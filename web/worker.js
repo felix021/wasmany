@@ -122,48 +122,44 @@ async function ensureRuntimeReady(runtimeBase, arm64Mode) {
     });
     globalThis.__wasmanySQLite = createWasmAnySQLiteBridge(SQL);
 
-    const fetchWasmBytes = async (file) => {
-      const qs = '?v=' + Date.now();
-      const r1 = await fetch(base + file + qs);
-      if (r1.ok) {
-        const ct = (r1.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('text/html')) {
-          return { resp: r1, buf: null };
+    const postBootStatus = (msg) => self.postMessage({ type: 'bootStatus', text: msg });
+
+    const loadWasmResource = async (file, importObject) => {
+      const url = base + file;
+      const r1 = await fetch(url);
+      if (r1.ok && !(r1.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+        if (importObject && WebAssembly.instantiateStreaming) {
+          try {
+            return await WebAssembly.instantiateStreaming(r1, importObject);
+          } catch (_) {
+            const buf = await (await fetch(url)).arrayBuffer();
+            return await WebAssembly.instantiate(buf, importObject);
+          }
         }
+        const buf = await r1.arrayBuffer();
+        return importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
       }
       // Static-host fallback: fetch pre-gzipped .wasm.gz and inflate in-browser via DecompressionStream
-      const r2 = await fetch(base + file + '.gz' + qs);
+      const r2 = await fetch(url + '.gz');
       if (!r2.ok) throw new Error('Failed to load ' + file + ' (' + r1.status + ' / gz ' + r2.status + ')');
-      if (typeof DecompressionStream === 'function' && r2.body) {
-        const ds = new DecompressionStream('gzip');
-        const inflated = new Response(r2.body.pipeThrough(ds));
-        return { resp: null, buf: await inflated.arrayBuffer() };
-      }
-      return { resp: null, buf: await r2.arrayBuffer() };
+      const buf = (typeof DecompressionStream === 'function' && r2.body)
+        ? await new Response(r2.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+        : await r2.arrayBuffer();
+      return importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
     };
 
+    postBootStatus('Loading WasmAny runtime…');
     const go = new Go();
-    let result;
-    const wasmLoaded = await fetchWasmBytes('wasmany.wasm');
-    if (wasmLoaded.resp && WebAssembly.instantiateStreaming) {
-      try {
-        result = await WebAssembly.instantiateStreaming(wasmLoaded.resp.clone(), go.importObject);
-      } catch (_) {
-        const buf = await wasmLoaded.resp.arrayBuffer();
-        result = await WebAssembly.instantiate(buf, go.importObject);
-      }
-    } else {
-      const buf = wasmLoaded.buf || (await wasmLoaded.resp.arrayBuffer());
-      result = await WebAssembly.instantiate(buf, go.importObject);
-    }
+    const result = await loadWasmResource('wasmany.wasm', go.importObject);
+
     // Initialize zero-copy C++ Tier-1 + Tier-2 ARM64->Wasm DBT engine sharing Go's WebAssembly.Memory
     const goMem = result.instance.exports.mem;
     globalThis.__wasmanyGoMem = goMem;
     const mode = arm64Mode || 'dbt';
     if (mode !== 'go' && goMem && typeof initWasmAnyArm64Engine === 'function') {
       try {
-        const coreLoaded = await fetchWasmBytes('arm64_core.wasm');
-        const coreBytes = coreLoaded.buf || (await coreLoaded.resp.arrayBuffer());
+        postBootStatus('Initializing ARM64 DBT engine…');
+        const coreBytes = await loadWasmResource('arm64_core.wasm', null);
         await initWasmAnyArm64Engine(goMem, coreBytes, {
           mode,
           onCompileError: (pc, err) => {
@@ -175,6 +171,7 @@ async function ensureRuntimeReady(runtimeBase, arm64Mode) {
         self.postMessage({ type: 'log', line: '[arm64-cpp] fallback to Go interpreter: ' + String(err) });
       }
     }
+    postBootStatus('Mounting app package…');
 
     // Start Go runtime loop (non-blocking)
     go.run(result.instance).catch((err) => {

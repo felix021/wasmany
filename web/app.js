@@ -855,7 +855,11 @@
         this.worker = new Worker('./worker.js');
         this.worker.onmessage = (ev) => {
           const msg = ev.data || {};
-          if (msg.type === 'log') {
+          if (msg.type === 'bootStatus') {
+          if (this.elBootText && msg.text) this.elBootText.textContent = msg.text;
+          return;
+        }
+        if (msg.type === 'log') {
             this.appendLog(msg.line);
           } else if (msg.type === 'ui') {
             this.applySnapshotJSON(msg.snapshot);
