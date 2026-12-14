@@ -1,0 +1,1780 @@
+// WasmAny Multi-App Studio
+// Runs multiple isolated iOS (.ipa) and Android (.apk) instances side-by-side in Web Workers.
+
+(() => {
+  const I18N = {
+    zh: {
+      subtitle: '纯浏览器 WebAssembly 运行时 · 同时运行多个 iOS (.ipa) & Android (.apk)',
+      uploadBtn: '安装本地 .ipa / .apk',
+      launchDual: '同时启动 iOS + Android',
+      emptyTitle: '拖放或选择 .ipa / .apk 即可在浏览器运行',
+      emptyDesc: '每个应用实例在独立 Web Worker 内运行（统一引擎约 3.9MB gzip），支持同页同时打开多个 iOS 与 Android 应用，内置硬件加速视频播放与全屏交互式 WebView。',
+      cancel: '取消',
+      booting: '正在启动隔离 Web Worker 运行时…',
+      downloading: '正在拉取安装包…',
+      console: '日志',
+      copyDiag: '复制诊断',
+      copied: '✓ 已复制',
+      restart: '重启',
+      close: '关闭',
+      videoBadge: '硬件视频播放中',
+      videoLoading: '正在加载视频…',
+      tapToPlay: '▶ 点击播放视频',
+      webOverlayBadge: '页面视图',
+      navPromptTitle: '拦截到页面跳转请求',
+      navPromptDesc: '应用内触发打开以下页面，是否在模拟浏览器窗口中打开？',
+      navOpenSim: '在模拟浏览器打开',
+      simBrowserDone: '完成',
+      simBrowserLoading: '正在加载页面…',
+      simStoreTitleIOS: '模拟 App Store 商店页',
+      simStoreTitleAnd: '模拟 Google Play 商店页',
+      simExternalFallback: '外部页面预览',
+      simClickedUrl: '原始链接',
+      simFinalUrl: '重定向最终目标',
+      simAppId: '应用标识',
+      simBlockedNote: '已安全拦截在运行环境模拟浏览器内，未打开宿主真实浏览器标签页。',
+      authSignIn: '登录授权',
+      authModalTitle: '登录以启用后端网络转发',
+      authModalDesc: '通过 OAuth / OIDC 登录后将签发 Bearer Token；账号通过后端白名单校验即可使用 HTTP / TCP / UDP 网络中继。',
+      authRelayOk: '转发已授权',
+      authRelayDenied: '未在转发白名单',
+      authCopyToken: '复制 Bearer Token',
+      authSignOut: '退出登录',
+      authSwitchAccount: '使用其他方式登录',
+    },
+    en: {
+      subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
+      uploadBtn: 'Install .ipa / .apk',
+      launchDual: 'Launch iOS + Android',
+      emptyTitle: 'Drop or pick an .ipa / .apk to run natively in your browser',
+      emptyDesc: 'Each app runs in its own isolated Web Worker (~3.9 MB gzipped unified engine) with GPU-accelerated video playback and full-screen interactive WebViews.',
+      cancel: 'Cancel',
+      booting: 'Booting isolated Web Worker runtime…',
+      downloading: 'Fetching app package…',
+      console: 'Logs',
+      copyDiag: 'Copy Diag',
+      copied: '✓ Copied',
+      restart: 'Restart',
+      close: 'Close',
+      videoBadge: 'Hardware Video',
+      videoLoading: 'Loading video…',
+      tapToPlay: '▶ Tap to Play Video',
+      webOverlayBadge: 'Web View',
+      navPromptTitle: 'External Page Request Intercepted',
+      navPromptDesc: 'The app requested to open the URL below. Open it inside the simulated in-device browser?',
+      navOpenSim: 'Open in Simulated Browser',
+      simBrowserDone: 'Done',
+      simBrowserLoading: 'Loading page…',
+      simStoreTitleIOS: 'Simulated App Store Sheet',
+      simStoreTitleAnd: 'Simulated Google Play Page',
+      simExternalFallback: 'External Page Preview',
+      simClickedUrl: 'Original URL',
+      simFinalUrl: 'Resolved Final URL',
+      simAppId: 'App Identifier',
+      simBlockedNote: 'Safely contained inside the simulated phone browser — no real browser tab was opened.',
+      authSignIn: 'Sign In',
+      authModalTitle: 'Sign In for Network Relay',
+      authModalDesc: 'Authenticate via OAuth / OIDC to receive a Bearer token. Accounts matching the backend whitelist can use HTTP / TCP / UDP relay.',
+      authRelayOk: 'Relay Allowed',
+      authRelayDenied: 'Not Whitelisted',
+      authCopyToken: 'Copy Bearer Token',
+      authSignOut: 'Sign Out',
+      authSwitchAccount: 'Sign in with another provider',
+    },
+  };
+
+  let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const t = (k) => (I18N[lang] && I18N[lang][k]) || I18N.en[k] || k;
+
+  let authState = { enabled: false, providers: [], authenticated: false, relayAllowed: true, relayReason: '', user: null };
+  let authToken = '';
+  try { authToken = localStorage.getItem('wasmany_auth_token') || ''; } catch (_) {}
+
+  function authHeaders() {
+    return authToken ? { Authorization: 'Bearer ' + authToken } : {};
+  }
+
+  function proxyURL(u) {
+    if (!u) return '';
+    if (u.startsWith(location.origin + '/') || u.startsWith('/') || u.startsWith('blob:') || u.startsWith('data:')) {
+      return u;
+    }
+    let out = '/api/fetch?url=' + encodeURIComponent(u);
+    if (authState.enabled && authToken) {
+      out += '&access_token=' + encodeURIComponent(authToken);
+    }
+    return out;
+  }
+
+  function broadcastAuthTokenToWorkers() {
+    for (const inst of instances.values()) {
+      if (inst.worker) {
+        inst.callWorker('setAuthToken', { token: authToken }).catch(() => {});
+      }
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderAuthUI() {
+    const slot = document.getElementById('authSlot');
+    if (!slot) return;
+    if (!authState.enabled) {
+      slot.style.display = 'none';
+      slot.innerHTML = '';
+      return;
+    }
+    slot.style.display = 'flex';
+    const btn = document.createElement('button');
+    btn.className = 'auth-pill';
+    btn.id = 'btnAuthTrigger';
+    if (authState.authenticated && authState.user) {
+      const dotCls = authState.relayAllowed ? 'ok' : 'warn';
+      const label = authState.user.name || authState.user.username || authState.user.email || authState.user.sub;
+      const badge = authState.relayAllowed ? t('authRelayOk') : t('authRelayDenied');
+      btn.innerHTML = `<span class="auth-dot ${dotCls}"></span><span>${escapeHtml(label)}</span><span style="opacity:.65;font-weight:500;">· ${escapeHtml(badge)}</span>`;
+    } else {
+      btn.innerHTML = `<span class="auth-dot off"></span><span>${escapeHtml(t('authSignIn'))}</span>`;
+    }
+    btn.onclick = () => openAuthModal();
+    slot.innerHTML = '';
+    slot.appendChild(btn);
+  }
+
+  function openAuthModal(errMsg) {
+    const modal = document.getElementById('authModal');
+    const accPanel = document.getElementById('authAccountPanel');
+    const listEl = document.getElementById('authProviderList');
+    const errEl = document.getElementById('authError');
+    if (!modal || !listEl) return;
+
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.style.display = 'block';
+    } else {
+      errEl.style.display = 'none';
+    }
+
+    if (authState.authenticated && authState.user) {
+      const u = authState.user;
+      accPanel.style.display = 'flex';
+      accPanel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div>
+            <div style="font-weight:700;color:#f8fafc;">${escapeHtml(u.name || u.username || u.sub)}</div>
+            <div style="color:#94a3b8;font-family:var(--mono);font-size:11px;">${escapeHtml(u.provider)} · ${escapeHtml(u.email || u.username || u.sub)}</div>
+          </div>
+          <span class="auth-status-badge ${authState.relayAllowed ? 'ok' : 'warn'}">${escapeHtml(authState.relayAllowed ? t('authRelayOk') : t('authRelayDenied'))}</span>
+        </div>
+        ${!authState.relayAllowed && authState.relayReason ? `<div style="color:#fbbf24;font-size:11px;">${escapeHtml(authState.relayReason)}</div>` : ''}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-sm" id="btnCopyBearerToken">${escapeHtml(t('authCopyToken'))}</button>
+          <button class="btn btn-sm" id="btnSignOutAuth">${escapeHtml(t('authSignOut'))}</button>
+        </div>
+      `;
+      const copyBtn = accPanel.querySelector('#btnCopyBearerToken');
+      if (copyBtn) copyBtn.onclick = () => copyTextWithFeedback(authToken, copyBtn);
+      const outBtn = accPanel.querySelector('#btnSignOutAuth');
+      if (outBtn) {
+        outBtn.onclick = async () => {
+          authToken = '';
+          try { localStorage.removeItem('wasmany_auth_token'); } catch (_) {}
+          try { await fetch('./api/auth/logout', { method: 'POST' }); } catch (_) {}
+          await refreshAuthStatus();
+          broadcastAuthTokenToWorkers();
+          modal.classList.remove('open');
+        };
+      }
+    } else {
+      accPanel.style.display = 'none';
+      accPanel.innerHTML = '';
+    }
+
+    listEl.innerHTML = '';
+    for (const p of authState.providers || []) {
+      const b = document.createElement('button');
+      b.className = 'auth-provider-btn';
+      b.innerHTML = `<span>${escapeHtml(p.name || p.id)}</span><span class="auth-provider-type">${escapeHtml(p.type || 'oidc')}</span>`;
+      b.onclick = () => {
+        const loginURL = './api/auth/login/' + encodeURIComponent(p.id);
+        const w = 520, h = 660;
+        const left = Math.max(0, Math.round((screen.width - w) / 2));
+        const top = Math.max(0, Math.round((screen.height - h) / 2));
+        const pop = window.open(loginURL, 'wasmany_oauth', `width=${w},height=${h},left=${left},top=${top},noopener=no`);
+        if (!pop) {
+          location.href = loginURL;
+        }
+      };
+      listEl.appendChild(b);
+    }
+    modal.classList.add('open');
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const resp = await fetch('./api/auth/status', { headers: authHeaders() });
+      if (resp.ok) {
+        authState = await resp.json();
+        if (authState.enabled && !authState.authenticated && authToken) {
+          authToken = '';
+          try { localStorage.removeItem('wasmany_auth_token'); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    renderAuthUI();
+  }
+
+  function buildNavGuardScript(instanceId, isSimBrowser, baseHref) {
+    const msgType = isSimBrowser ? 'wasmany:simNav' : 'wasmany:openUrl';
+    const baseTag = baseHref ? `<base href="${String(baseHref).replace(/"/g, '&quot;')}">` : '';
+    return `${baseTag}<script>(function(){
+      window.__wasmanyInstanceId=${Number(instanceId) || 0};
+      function notify(u,src){
+        if(!u) return;
+        try{
+          var abs=u;
+          try{ abs=new URL(String(u), document.baseURI).href; }catch(_){}
+          window.parent.postMessage({type:${JSON.stringify(msgType)},instanceId:window.__wasmanyInstanceId,url:abs,source:src},'*');
+        }catch(_){}
+      }
+      window.open=function(u){ if(u) notify(u,'window.open'); return null; };
+      document.addEventListener('click',function(e){
+        var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;
+        if(!a) return;
+        var raw=a.getAttribute('href')||'';
+        if(!raw||raw.startsWith('#')||raw.startsWith('javascript:')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        notify(a.href||raw,'anchor');
+      },true);
+    })();</script>`;
+  }
+
+  function prepareIframeHTML(html, instanceId = 0, isSimBrowser = false, baseHref = '') {
+    if (!html) return '';
+    const guard = buildNavGuardScript(instanceId, isSimBrowser, baseHref);
+    const vp = /<meta[^>]+viewport/i.test(html)
+      ? ''
+      : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">';
+    const inject = vp + guard;
+    if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + inject);
+    if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + '<head>' + inject + '</head>');
+    return inject + html;
+  }
+
+  let catalog = { apps: [], rewrites: [] };
+  const instances = new Map();
+  let nextInstId = 1;
+
+  function applyI18n() {
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const k = el.getAttribute('data-i18n');
+      if (k) el.textContent = t(k);
+    });
+    const btnLang = document.getElementById('btnLang');
+    if (btnLang) btnLang.textContent = lang === 'zh' ? 'EN' : '中文';
+    renderAuthUI();
+    renderCatalogControls();
+    for (const inst of instances.values()) {
+      inst.refreshLabels();
+    }
+  }
+
+  async function copyTextWithFeedback(text, btn) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    if (btn) {
+      const prev = btn.textContent;
+      btn.textContent = t('copied');
+      setTimeout(() => { btn.textContent = prev; }, 1600);
+    }
+  }
+
+  class AppInstance {
+    constructor(spec) {
+      this.id = nextInstId++;
+      this.spec = spec;
+      this.platform = spec.platform || '';
+      this.worker = null;
+      this.reqSeq = 1;
+      this.pending = new Map();
+      this.snapshot = null;
+      this.logs = [];
+      this.showConsole = false;
+      this.videoBlobCache = new Map();
+      this.lastRenderedWebKey = '';
+      this.lastRenderedOverlayKey = '';
+      this.lastSnapshotJSON = '';
+      this.timerHandle = null;
+      this.fullWebFrame = null;
+      this.fullWebKey = '';
+      this.fullWebReady = false;
+      this.pendingEvalScripts = [];
+      this.inFlightWebIpc = 0;
+      this.simHistory = [];
+      this.simHistIdx = -1;
+      this.lastPromptAt = 0;
+      this.lastPromptUrl = '';
+
+      this.buildDOM();
+    }
+
+    buildDOM() {
+      const card = document.createElement('div');
+      card.className = 'device-card';
+      card.dataset.instanceId = String(this.id);
+
+      card.innerHTML = `
+        <div class="device-header">
+          <div class="device-header-top">
+            <div class="device-meta">
+              <span class="platform-pill" data-role="pill">...</span>
+              <div style="min-width:0">
+                <div class="device-title" data-role="title"></div>
+                <div class="device-sub" data-role="sub"></div>
+              </div>
+            </div>
+            <button class="btn btn-sm btn-ghost" data-action="close">&times;</button>
+          </div>
+          <div class="device-actions">
+            <button class="btn btn-sm" data-action="copyDiag"></button>
+            <button class="btn btn-sm" data-action="console"></button>
+            <button class="btn btn-sm" data-action="restart"></button>
+          </div>
+        </div>
+        <div class="phone-bezel">
+          <div class="phone-statusbar">
+            <span>9:41</span>
+            <div data-role="cameraCutout"></div>
+            <span>5G · 100%</span>
+          </div>
+          <div class="phone-busy-bar" data-role="busyBar"></div>
+          <div class="phone-screen" data-role="screen"></div>
+          <div class="boot-cover" data-role="bootCover">
+            <div class="spinner"></div>
+            <div data-role="bootText"></div>
+          </div>
+          <div class="stage-overlay" data-role="stageOverlay" style="display:none;"></div>
+          <div class="sim-browser" data-role="simBrowser">
+            <div class="sim-browser-bar">
+              <button class="sim-nav-btn" data-sim="back" disabled title="Back"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
+              <button class="sim-nav-btn" data-sim="reload" title="Reload"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+              <div class="sim-addr" data-sim="addr">about:blank</div>
+              <button class="sim-done-btn" data-sim="done"></button>
+            </div>
+            <div class="sim-browser-progress" data-sim="progress"></div>
+            <div class="sim-browser-body" data-sim="body"></div>
+          </div>
+          <div class="nav-prompt-backdrop" data-role="navPrompt"></div>
+          <div class="dialog-backdrop" data-role="dialogBackdrop" style="display:none;"></div>
+          <div class="toast-banner" data-role="toast" style="display:none;"></div>
+        </div>
+        <div class="console-box hidden" data-role="console"></div>
+      `;
+
+      this.el = card;
+      this.elPill = card.querySelector('[data-role="pill"]');
+      this.elTitle = card.querySelector('[data-role="title"]');
+      this.elSub = card.querySelector('[data-role="sub"]');
+      this.elCameraCutout = card.querySelector('[data-role="cameraCutout"]');
+      this.elBusyBar = card.querySelector('[data-role="busyBar"]');
+      this.elScreen = card.querySelector('[data-role="screen"]');
+      this.elBootCover = card.querySelector('[data-role="bootCover"]');
+      this.elBootText = card.querySelector('[data-role="bootText"]');
+      this.elOverlay = card.querySelector('[data-role="stageOverlay"]');
+      this.elSimBrowser = card.querySelector('[data-role="simBrowser"]');
+      this.elSimBack = card.querySelector('[data-sim="back"]');
+      this.elSimReload = card.querySelector('[data-sim="reload"]');
+      this.elSimAddr = card.querySelector('[data-sim="addr"]');
+      this.elSimDone = card.querySelector('[data-sim="done"]');
+      this.elSimProgress = card.querySelector('[data-sim="progress"]');
+      this.elSimBody = card.querySelector('[data-sim="body"]');
+      this.elNavPrompt = card.querySelector('[data-role="navPrompt"]');
+      this.elDialog = card.querySelector('[data-role="dialogBackdrop"]');
+
+      this.elSimDone.onclick = () => this.closeSimBrowser();
+      this.elSimBack.onclick = () => {
+        if (this.simHistIdx > 0) {
+          this.simHistIdx--;
+          this.loadSimBrowserURL(this.simHistory[this.simHistIdx], false);
+        }
+      };
+      this.elSimReload.onclick = () => {
+        if (this.simHistIdx >= 0 && this.simHistory[this.simHistIdx]) {
+          this.loadSimBrowserURL(this.simHistory[this.simHistIdx], false);
+        }
+      };
+      this.elToast = card.querySelector('[data-role="toast"]');
+      this.elConsole = card.querySelector('[data-role="console"]');
+
+      this.btnCopyDiag = card.querySelector('[data-action="copyDiag"]');
+      this.btnConsole = card.querySelector('[data-action="console"]');
+      this.btnRestart = card.querySelector('[data-action="restart"]');
+      this.btnClose = card.querySelector('[data-action="close"]');
+
+      this.btnCopyDiag.onclick = () => copyTextWithFeedback(this.exportDiagnostics(), this.btnCopyDiag);
+      this.btnConsole.onclick = () => {
+        this.showConsole = !this.showConsole;
+        this.elConsole.classList.toggle('hidden', !this.showConsole);
+      };
+      this.btnRestart.onclick = () => this.start();
+      this.btnClose.onclick = () => removeInstance(this.id);
+
+      this.elTitle.textContent = this.spec.name || 'App';
+      this.refreshLabels();
+    }
+
+    refreshLabels() {
+      this.btnCopyDiag.textContent = t('copyDiag');
+      this.btnConsole.textContent = t('console');
+      this.btnRestart.textContent = t('restart');
+      this.btnClose.title = t('close');
+      if (this.elSimDone) this.elSimDone.textContent = t('simBrowserDone');
+      if (this.platform === 'ios') {
+        this.elPill.textContent = 'iOS ARM64';
+        this.elPill.className = 'platform-pill pill-ios';
+        this.elCameraCutout.className = 'phone-notch';
+      } else if (this.platform === 'android') {
+        this.elPill.textContent = 'Android Dalvik';
+        this.elPill.className = 'platform-pill pill-android';
+        this.elCameraCutout.className = 'phone-punch';
+      }
+      if (this.snapshot) {
+        this.renderSnapshot(this.snapshot);
+      }
+    }
+
+    appendLog(line) {
+      const ts = new Date().toISOString().slice(11, 23);
+      const entry = `${ts} ${line}`;
+      this.logs.push(entry);
+      if (this.logs.length > 500) this.logs.shift();
+      this.elConsole.textContent = this.logs.join('\n');
+      this.elConsole.scrollTop = this.elConsole.scrollHeight;
+      if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-')) {
+        console.log(`[WasmAny#${this.id}:${this.platform || '?'}] ${entry}`);
+      }
+    }
+
+    showToast(msg) {
+      this.elToast.textContent = msg;
+      this.elToast.style.display = 'block';
+      clearTimeout(this._toastTimer);
+      this._toastTimer = setTimeout(() => { this.elToast.style.display = 'none'; }, 2400);
+    }
+
+    exportDiagnostics() {
+      const vid = this.elOverlay.querySelector('video');
+      const vidState = vid ? {
+        src: vid.currentSrc || vid.src,
+        readyState: vid.readyState,
+        networkState: vid.networkState,
+        videoWidth: vid.videoWidth,
+        videoHeight: vid.videoHeight,
+        duration: vid.duration,
+        currentTime: vid.currentTime,
+        paused: vid.paused,
+        muted: vid.muted,
+        error: vid.error ? { code: vid.error.code, message: vid.error.message } : null,
+      } : null;
+      const ov = this.snapshot && (this.snapshot.ios?.overlay || this.snapshot.android?.overlay || null);
+      const header = {
+        instanceId: this.id,
+        platform: this.platform,
+        app: this.spec.name,
+        bundleId: this.snapshot?.bundleId || '',
+        origin: location.href,
+        ua: navigator.userAgent,
+        lastVideoSource: this.snapshot?.lastVideoSource || '',
+        overlayDisplay: getComputedStyle(this.elOverlay).display,
+        lastRenderedOverlayKey: this.lastRenderedOverlayKey,
+        overlay: ov ? {
+          videoUrl: ov.videoUrl,
+          videoEnded: ov.videoEnded,
+          webUrl: ov.webUrl,
+          webHtmlLen: (ov.webHtml || '').length,
+          vcClass: ov.vcClass || ov.activityClass || '',
+        } : null,
+        videoDOM: vidState,
+      };
+      return `=== WasmAny Diagnostics (#${this.id} ${this.platform}) ===\n${JSON.stringify(header, null, 2)}\n--- Last 100 Logs ---\n${this.logs.slice(-100).join('\n')}`;
+    }
+
+    callWorker(cmd, payload = {}, transfers = []) {
+      const showBusy = cmd === 'tapView' || cmd === 'selectSegment' || cmd === 'tapDialog';
+      if (showBusy && this.elBusyBar) this.elBusyBar.classList.add('active');
+      return new Promise((resolve, reject) => {
+        if (!this.worker) {
+          if (showBusy && this.elBusyBar) this.elBusyBar.classList.remove('active');
+          return reject(new Error('Worker not running'));
+        }
+        const reqId = this.reqSeq++;
+        this.pending.set(reqId, {
+          resolve: (v) => {
+            if (showBusy && this.elBusyBar && this.pending.size === 0) this.elBusyBar.classList.remove('active');
+            resolve(v);
+          },
+          reject: (e) => {
+            if (showBusy && this.elBusyBar && this.pending.size === 0) this.elBusyBar.classList.remove('active');
+            reject(e);
+          },
+        });
+        this.worker.postMessage(Object.assign({ reqId, cmd }, payload), transfers);
+      });
+    }
+
+    async start() {
+      this.teardownWorker();
+      this.logs = [];
+      this.elConsole.textContent = '';
+      this.lastRenderedWebKey = '';
+      this.lastRenderedOverlayKey = '';
+      this.lastSnapshotJSON = '';
+      this.elOverlay.style.display = 'none';
+      this.elOverlay.innerHTML = '';
+      this.elDialog.style.display = 'none';
+      this.elBootCover.style.display = 'flex';
+
+      try {
+        let pkgBytes = this.spec.bytes;
+        if (!pkgBytes && this.spec.file) {
+          this.elBootText.textContent = t('booting');
+          pkgBytes = new Uint8Array(await this.spec.file.arrayBuffer());
+          this.spec.bytes = pkgBytes;
+        } else if (!pkgBytes && this.spec.url) {
+          this.elBootText.textContent = t('downloading') + ' ' + (this.spec.name || '');
+          const resp = await fetch(this.spec.url);
+          if (!resp.ok) throw new Error('HTTP ' + resp.status + ' loading ' + this.spec.url);
+          pkgBytes = new Uint8Array(await resp.arrayBuffer());
+          this.spec.bytes = pkgBytes;
+        }
+
+        this.elBootText.textContent = t('booting');
+        this.worker = new Worker('./worker.js');
+        this.worker.onmessage = (ev) => {
+          const msg = ev.data || {};
+          if (msg.type === 'log') {
+            this.appendLog(msg.line);
+          } else if (msg.type === 'ui') {
+            this.applySnapshotJSON(msg.snapshot);
+          } else if (msg.type === 'openUrl') {
+            this.requestOpenURL(msg.url, msg.source || 'native');
+          } else if (msg.type === 'evalJs') {
+            this.handleEvalJS(msg.script);
+          } else if (msg.type === 'resp') {
+            const p = this.pending.get(msg.reqId);
+            if (p) {
+              this.pending.delete(msg.reqId);
+              if (msg.ok) p.resolve(msg.data);
+              else p.reject(new Error(msg.error || 'Worker error'));
+            }
+          }
+        };
+        this.worker.onerror = (err) => this.appendLog('[worker-error] ' + (err.message || err));
+
+        const rewrites = (catalog.rewrites || []).map((r) => ({
+          from: r.from,
+          to: r.to.startsWith('/') ? location.origin + r.to : r.to,
+        }));
+        const processArgs = (this.spec.processArgs || []).map((a) =>
+          a.replace(/=\//, '=' + location.origin + '/')
+        );
+
+        const copy = new Uint8Array(pkgBytes);
+        const snapJSON = await this.callWorker(
+          'boot',
+          {
+            runtimeBase: new URL('./runtime/', location.href).href,
+            bytes: copy.buffer,
+            options: {
+              proxyPrefix: location.origin + '/api/fetch?url=',
+              origin: location.origin,
+              authToken,
+              processArgs,
+              rewrites,
+              prefsJSON: this.spec.prefs ? JSON.stringify(this.spec.prefs) : '',
+            },
+          },
+          [copy.buffer]
+        );
+
+        this.applySnapshotJSON(snapJSON, true);
+        this.platform = this.snapshot.platform;
+        this.elTitle.textContent = this.spec.name || this.snapshot.appName || 'App';
+        this.elSub.textContent = this.snapshot.bundleId || '';
+        this.refreshLabels();
+        this.elBootCover.style.display = 'none';
+
+        // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
+        this.timerHandle = setInterval(() => {
+          if (this.worker && this.pending.size === 0 && !this.fullWebFrame) {
+            this.callWorker('tickTimers').then((sj) => this.applySnapshotJSON(sj)).catch(() => {});
+          }
+        }, 2000);
+      } catch (err) {
+        this.elBootText.textContent = 'Error: ' + (err.message || err);
+        this.appendLog('[boot-error] ' + (err.message || err));
+      }
+    }
+
+    teardownWorker() {
+      if (this.timerHandle) { clearInterval(this.timerHandle); this.timerHandle = null; }
+      if (this.worker) { this.worker.terminate(); this.worker = null; }
+      for (const p of this.pending.values()) p.reject(new Error('Worker terminated'));
+      this.pending.clear();
+      for (const u of this.videoBlobCache.values()) URL.revokeObjectURL(u);
+      this.videoBlobCache.clear();
+      this.fullWebFrame = null;
+      this.fullWebKey = '';
+      this.fullWebReady = false;
+      this.pendingEvalScripts = [];
+      this.inFlightWebIpc = 0;
+    }
+
+    findIOSInlineWeb(node) {
+      if (!node || node.hidden) return null;
+      if (node.webHtml || node.webUrl) return node;
+      for (const ch of node.children || []) {
+        const h = this.findIOSInlineWeb(ch);
+        if (h) return h;
+      }
+      return null;
+    }
+
+    findAndroidInlineWeb(node) {
+      if (!node || node.visibility === 8) return null;
+      if (node.webHtml || node.webUrl) return node;
+      for (const ch of node.children || []) {
+        const h = this.findAndroidInlineWeb(ch);
+        if (h) return h;
+      }
+      return null;
+    }
+
+    applySnapshotJSON(sj, force = false) {
+      if (!sj || sj === '{}') return;
+      if (!force && sj === this.lastSnapshotJSON) return;
+      try {
+        this.lastSnapshotJSON = sj;
+        this.snapshot = JSON.parse(sj);
+        this.renderSnapshot(this.snapshot);
+      } catch (_) {}
+    }
+
+    renderSnapshot(us) {
+      if (!us) return;
+      if (us.platform === 'ios' && us.ios) this.renderIOSNative(us.ios);
+      else if (us.platform === 'android' && us.android) this.renderAndroidNative(us.android);
+    }
+
+    // ==================== Native iOS UIKit Renderer ====================
+    renderIOSNative(snap) {
+      const inlineWeb = this.findIOSInlineWeb(snap.root);
+      const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
+      let preservedFrame = null;
+      if (webKey && webKey === this.lastRenderedWebKey) {
+        preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
+      }
+
+      const stage = document.createElement('div');
+      stage.className = 'ios-stage';
+      if (snap.title) {
+        const nav = document.createElement('div');
+        nav.style.cssText = 'position:absolute;left:0;right:0;top:0;height:48px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#0f172a;background:rgba(242,242,247,0.92);border-bottom:1px solid rgba(15,23,42,0.08);z-index:2;';
+        nav.textContent = snap.title;
+        stage.appendChild(nav);
+      }
+
+      const walk = (node, parentEl, ox, oy) => {
+        if (!node || node.hidden) return;
+        const x = (node.x || 0) - ox;
+        const y = (node.y || 0) - oy;
+        const w = node.w || 0;
+        const h = node.h || 0;
+        const cls = node.class || 'UIView';
+
+        let el;
+        if (cls === 'UIButton') {
+          el = document.createElement('button');
+          el.className = 'ios-node ios-btn';
+          el.textContent = node.title || node.text || '';
+          el.disabled = node.enabled === false;
+          el.onclick = async () => {
+            const sj = await this.callWorker('tapView', { id: node.ptr });
+            this.applySnapshotJSON(sj);
+          };
+        } else if (cls === 'UISegmentedControl') {
+          el = document.createElement('div');
+          el.className = 'ios-node ios-seg';
+          (node.segments || []).forEach((label, idx) => {
+            const b = document.createElement('button');
+            b.textContent = label;
+            if (idx === node.selectedSegment) b.className = 'active';
+            b.onclick = async () => {
+              const sj = await this.callWorker('selectSegment', { id: node.ptr, index: idx });
+              this.applySnapshotJSON(sj);
+            };
+            el.appendChild(b);
+          });
+        } else {
+          el = document.createElement('div');
+          el.className = 'ios-node';
+          if (node.text && cls !== 'UIView' && cls !== 'UIScrollView') {
+            el.textContent = node.text;
+            el.style.whiteSpace = cls === 'UITextView' ? 'pre-wrap' : 'pre-line';
+            el.style.overflowY = cls === 'UITextView' ? 'auto' : 'hidden';
+            el.style.wordBreak = 'break-word';
+          }
+        }
+
+        el.style.left = x + 'px';
+        el.style.top = y + 'px';
+        if (w > 0) el.style.width = w + 'px';
+        if (h > 0) el.style.height = h + 'px';
+        if (node.bgColor) el.style.background = node.bgColor;
+        if (node.textColor) el.style.color = node.textColor;
+        if (node.fontSize) el.style.fontSize = node.fontSize + 'px';
+        if (node.fontWeight && node.fontWeight >= 0.2) el.style.fontWeight = '700';
+        if (node.borderWidth && node.borderColor) el.style.border = `${node.borderWidth}px solid ${node.borderColor}`;
+        if (node.textAlign === 1) el.style.textAlign = 'center';
+        else if (node.textAlign === 2) el.style.textAlign = 'right';
+        if (node.alpha !== undefined && node.alpha < 1) el.style.opacity = String(node.alpha);
+        if (node.cornerRadius) el.style.borderRadius = node.cornerRadius + 'px';
+        if (cls === 'UIScrollView') { el.style.overflowY = 'auto'; el.style.overflowX = 'hidden'; }
+        if (cls === 'UITextView') { el.style.padding = '8px'; el.style.fontFamily = 'var(--mono)'; }
+
+        if (node.webHtml || node.webUrl) {
+          el.style.overflow = 'hidden';
+          if (w > 0 && h < 120) el.style.height = Math.max(h, 240) + 'px';
+          if (preservedFrame && inlineWeb && node.ptr === inlineWeb.ptr) {
+            el.appendChild(preservedFrame);
+          } else {
+            const ifr = document.createElement('iframe');
+            ifr.className = 'webview-frame';
+            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+            if (node.webHtml) ifr.srcdoc = prepareIframeHTML(node.webHtml, this.id, false);
+            else if (node.webUrl) ifr.src = proxyURL(node.webUrl);
+            el.appendChild(ifr);
+          }
+        }
+
+        parentEl.appendChild(el);
+        for (const ch of node.children || []) walk(ch, el, 0, 0);
+      };
+
+      if (snap.root) walk(snap.root, stage, 0, 0);
+      this.elScreen.innerHTML = '';
+      this.elScreen.appendChild(stage);
+      this.lastRenderedWebKey = webKey;
+
+      this.renderDialog(snap.alert ? {
+        title: snap.alert.title,
+        message: snap.alert.message,
+        hasInput: !!snap.alert.hasText,
+        multiline: !!snap.alert.multiline,
+        hint: snap.alert.prompt || '',
+        initialText: snap.alert.initialText || '',
+        actions: snap.alert.actions || [],
+      } : null);
+      this.renderOverlay(snap.overlay);
+    }
+
+    // ==================== Full-Bleed Interactive WebView App Shell (Tauri / Hybrid Android) ====================
+    hasNativeControls(node) {
+      if (!node) return false;
+      if (node.tag === 'Button' || (node.tag === 'TextView' && (node.clickable || (node.text && node.text.trim())))) {
+        return true;
+      }
+      for (const ch of node.children || []) {
+        if (this.hasNativeControls(ch)) return true;
+      }
+      return false;
+    }
+
+    handleEvalJS(script) {
+      if (!script) return;
+      this.appendLog('[webview-eval] ' + script.slice(0, 140));
+      if (!this.fullWebReady || !this.fullWebFrame || !this.fullWebFrame.contentWindow) {
+        this.pendingEvalScripts.push(script);
+        return;
+      }
+      this.evalInFullWebView(script);
+    }
+
+    evalInFullWebView(script) {
+      try {
+        const w = this.fullWebFrame && this.fullWebFrame.contentWindow;
+        if (!w) return;
+        if (script.includes('runCallback(') && this.inFlightWebIpc > 0) {
+          this.inFlightWebIpc--;
+        }
+        w.eval(script);
+      } catch (err) {
+        this.appendLog('[webview-eval-err] ' + String((err && err.message) || err));
+      }
+    }
+
+    renderFullWebView(wv) {
+      const key = `${wv.url || ''}|${(wv.html || '').length}`;
+      if (this.fullWebFrame && this.fullWebKey === key) {
+        return;
+      }
+      this.fullWebKey = key;
+      this.fullWebReady = false;
+      this.elScreen.innerHTML = '';
+      this.elScreen.classList.add('screen-full-webview');
+
+      const ifr = document.createElement('iframe');
+      ifr.className = 'webview-full-frame';
+      ifr.src = './webview-frame.html';
+      this.fullWebFrame = ifr;
+      this.elScreen.appendChild(ifr);
+
+      const baseURL = wv.url || 'http://tauri.localhost/';
+      let urlPath = '/';
+      try {
+        const parsed = new URL(baseURL);
+        urlPath = parsed.pathname + parsed.search + parsed.hash;
+      } catch (_) {}
+
+      const syncVals = wv.jsSyncValues || {};
+      const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
+      const self = this;
+
+      const stripRestrictiveCSP = (html) => {
+        if (typeof html !== 'string') return '';
+        return html.replace(/<meta[^>]+http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi, '');
+      };
+
+      const shouldInterceptURL = (rawUrl) => {
+        if (!rawUrl || typeof rawUrl !== 'string') return null;
+        if (/^https?:\/\/(tauri\.localhost|ipc\.localhost|appassets\.androidplatform\.net)(\/|$)/i.test(rawUrl)) {
+          return rawUrl;
+        }
+        if (rawUrl.startsWith('/') && !/^\/(api|apps|runtime|ios|ios-runtime|webview-frame\.html)(\/|$)/i.test(rawUrl)) {
+          try {
+            return new URL(rawUrl, baseURL).href;
+          } catch (_) {
+            return null;
+          }
+        }
+        return null;
+      };
+
+      const installBridge = (w) => {
+        if (!w) return;
+        // 1. Expose all @JavascriptInterface objects (sync getters from snapshot + async calls via Worker)
+        for (const ifaceName of jsIfaces) {
+          const cached = syncVals[ifaceName] || {};
+          const proxyObj = new Proxy({}, {
+            get(_, prop) {
+              if (typeof prop !== 'string') return undefined;
+              if (Object.prototype.hasOwnProperty.call(cached, prop)) {
+                return () => cached[prop];
+              }
+              return (...args) => {
+                const strArgs = args.map((a) => (a === undefined || a === null ? '' : String(a)));
+                if (ifaceName === 'ipc' && prop === 'postMessage') {
+                  self.inFlightWebIpc++;
+                }
+                self.appendLog(`[web-ipc] ${ifaceName}.${prop}(${(strArgs[0] || '').slice(0, 140)})`);
+                self.callWorker('webCallJSInterface', {
+                  iface: ifaceName,
+                  method: prop,
+                  argsJSON: JSON.stringify(strArgs),
+                }).catch((e) => {
+                  if (ifaceName === 'ipc' && prop === 'postMessage' && self.inFlightWebIpc > 0) {
+                    self.inFlightWebIpc--;
+                  }
+                  self.appendLog(`[web-ipc-err] ${ifaceName}.${prop}: ${e.message || e}`);
+                });
+              };
+            },
+          });
+          try {
+            Object.defineProperty(w, ifaceName, { value: proxyObj, configurable: true, writable: true });
+          } catch (_) {
+            w[ifaceName] = proxyObj;
+          }
+        }
+
+        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets)
+        if (!w.__wasmanyFetchHooked) {
+          const origFetch = w.fetch.bind(w);
+          w.fetch = async (input, init) => {
+            const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+            const targetUrl = shouldInterceptURL(rawUrl);
+            if (!targetUrl) {
+              return origFetch(input, init);
+            }
+            const method = (init && init.method) || (input && input.method) || 'GET';
+            const hdrObj = {};
+            const hIn = (init && init.headers) || (input && input.headers);
+            if (hIn) {
+              if (typeof hIn.forEach === 'function') {
+                hIn.forEach((v, k) => { hdrObj[k] = v; });
+              } else if (Array.isArray(hIn)) {
+                for (const [k, v] of hIn) hdrObj[k] = v;
+              } else if (typeof hIn === 'object') {
+                Object.assign(hdrObj, hIn);
+              }
+            }
+            const resJSON = await self.callWorker('webInterceptRequest', {
+              url: targetUrl,
+              method,
+              headersJSON: JSON.stringify(hdrObj),
+            });
+            const r = JSON.parse(resJSON || '{}');
+            if (!r.handled) {
+              return new Response('', { status: 404 });
+            }
+            const binStr = atob(r.bodyBase64 || '');
+            const bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+            const respHdrs = new Headers(r.headers || {});
+            if (r.mime && !respHdrs.has('content-type')) {
+              respHdrs.set('content-type', r.mime);
+            }
+            return new Response(bytes, { status: r.status || 200, headers: respHdrs });
+          };
+          w.__wasmanyFetchHooked = true;
+        }
+
+        // 3. Intercept window.open into WasmAny's simulated in-app browser
+        if (!w.__wasmanyOpenHooked) {
+          w.open = (u) => {
+            if (u) self.requestOpenURL(String(u), 'webview');
+            return null;
+          };
+          w.__wasmanyOpenHooked = true;
+        }
+
+        // 4. Forward WebView console errors & unhandled rejections to WasmAny console
+        if (!w.__wasmanyErrHooked) {
+          w.addEventListener('error', (ev) => {
+            self.appendLog('[webview-err] ' + (ev.message || String(ev.error || 'error')));
+          });
+          w.addEventListener('unhandledrejection', (ev) => {
+            self.appendLog('[webview-rej] ' + String(ev.reason || 'rejection'));
+          });
+          w.__wasmanyErrHooked = true;
+        }
+
+        // 5. Defer long watchdog timers while emulated ARM64 native IPC is actively computing
+        if (!w.__wasmanyTimerHooked) {
+          const origSetTimeout = w.setTimeout.bind(w);
+          const origClearTimeout = w.clearTimeout.bind(w);
+          const activeHandles = new Map();
+          w.setTimeout = (fn, delay, ...rest) => {
+            const ms = Number(delay) || 0;
+            if (ms < 5000 || typeof fn !== 'function') {
+              return origSetTimeout(fn, delay, ...rest);
+            }
+            let waited = 0;
+            let curId = 0;
+            const token = Math.floor(Math.random() * 1e9) + 1;
+            const fire = () => {
+              if (!activeHandles.has(token)) return;
+              if (self.inFlightWebIpc > 0 && waited < 60000) {
+                waited += 3000;
+                curId = origSetTimeout(fire, 3000);
+                activeHandles.set(token, curId);
+                return;
+              }
+              activeHandles.delete(token);
+              fn(...rest);
+            };
+            curId = origSetTimeout(fire, ms);
+            activeHandles.set(token, curId);
+            return token;
+          };
+          w.clearTimeout = (id) => {
+            if (activeHandles.has(id)) {
+              origClearTimeout(activeHandles.get(id));
+              activeHandles.delete(id);
+              return;
+            }
+            return origClearTimeout(id);
+          };
+          w.__wasmanyTimerHooked = true;
+        }
+
+        // 6. Hook Document.prototype.write / writeln so loader document.write(entryHtml) strips CSP & preserves bridge
+        if (!w.__wasmanyWriteHooked && w.Document && w.Document.prototype) {
+          const origWrite = w.Document.prototype.write;
+          const origWriteln = w.Document.prototype.writeln;
+          w.Document.prototype.write = function (...chunks) {
+            const joined = chunks.map(String).join('');
+            const res = origWrite.call(this, stripRestrictiveCSP(joined));
+            installBridge(w);
+            return res;
+          };
+          w.Document.prototype.writeln = function (...chunks) {
+            const joined = chunks.map(String).join('');
+            const res = origWriteln.call(this, stripRestrictiveCSP(joined));
+            installBridge(w);
+            return res;
+          };
+          w.__wasmanyWriteHooked = true;
+        }
+      };
+
+      let mounted = false;
+      ifr.addEventListener('load', () => {
+        if (mounted) return;
+        mounted = true;
+        try {
+          const w = ifr.contentWindow;
+          const d = ifr.contentDocument;
+          if (!w || !d) return;
+          installBridge(w);
+          d.open();
+          try {
+            w.history.replaceState(null, '', urlPath);
+          } catch (_) {}
+          d.write(stripRestrictiveCSP(wv.html || ''));
+          d.close();
+          try {
+            w.history.replaceState(null, '', urlPath);
+          } catch (_) {}
+          installBridge(w);
+          this.fullWebReady = true;
+          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}])`);
+          const queued = this.pendingEvalScripts.splice(0);
+          for (const sc of queued) {
+            this.evalInFullWebView(sc);
+          }
+        } catch (err) {
+          this.appendLog('[webview-mount-err] ' + String((err && err.message) || err));
+        }
+      });
+    }
+
+    // ==================== Native Android View Renderer ====================
+    renderAndroidNative(snap) {
+      if (snap.webView && snap.webView.html && !snap.overlay &&
+          ((snap.webView.jsInterfaces && snap.webView.jsInterfaces.length > 0) || !this.hasNativeControls(snap.root))) {
+        this.renderFullWebView(snap.webView);
+        if (snap.toast) this.showToast(snap.toast);
+        this.renderDialog(snap.dialog);
+        return;
+      }
+      this.elScreen.classList.remove('screen-full-webview');
+      const inlineWeb = this.findAndroidInlineWeb(snap.root);
+      const webKey = inlineWeb ? `and:${inlineWeb.id}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
+      let preservedFrame = null;
+      if (webKey && webKey === this.lastRenderedWebKey) {
+        preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
+      }
+
+      const rootEl = document.createElement('div');
+      rootEl.className = 'and-root';
+
+      const walk = (node, parentEl) => {
+        if (!node || node.visibility === 8 || node.visibility === 4) return;
+        const tag = node.tag || 'View';
+        const rn = node.resName || '';
+
+        if (node.webHtml || node.webUrl) {
+          const box = document.createElement('div');
+          box.className = 'and-embed-box';
+          box.style.height = '260px';
+          if (preservedFrame && inlineWeb && node.id === inlineWeb.id) {
+            box.appendChild(preservedFrame);
+          } else {
+            const ifr = document.createElement('iframe');
+            ifr.className = 'webview-frame';
+            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+            if (node.webHtml) ifr.srcdoc = prepareIframeHTML(node.webHtml, this.id, false);
+            else if (node.webUrl) ifr.src = proxyURL(node.webUrl);
+            box.appendChild(ifr);
+          }
+          parentEl.appendChild(box);
+          return;
+        }
+
+        if (tag === 'Button' || (tag === 'TextView' && node.clickable)) {
+          const el = document.createElement('button');
+          const bgName = node.bgResName || '';
+          const isChip = rn.startsWith('chip') || bgName.includes('chip');
+          const isOutline = bgName.includes('secondary') || bgName.includes('outline') || (node.textColor && node.textColor.includes('37,99,235'));
+          el.className = isChip ? 'and-chip' : (isOutline ? 'and-btn and-btn-outline' : 'and-btn');
+          if (bgName.includes('selected')) el.classList.add('selected');
+          el.textContent = (node.text || rn || 'Button').replace(/\uFFFD+/g, '').trim();
+          el.disabled = node.enabled === false;
+          if (node.bgColor && !isChip && !isOutline) el.style.background = node.bgColor;
+          if (node.textColor && !isChip) el.style.color = node.textColor;
+          if (node.weight > 0) el.style.flex = '1';
+          el.onclick = async () => {
+            const sj = await this.callWorker('tapView', { id: node.id });
+            this.applySnapshotJSON(sj);
+          };
+          parentEl.appendChild(el);
+          return;
+        }
+
+        if (tag === 'TextView') {
+          const el = document.createElement('div');
+          if (rn === 'tvLog' || node.monospace) el.className = 'and-log';
+          else {
+            el.style.whiteSpace = 'pre-wrap';
+            el.style.wordBreak = 'break-word';
+            el.style.lineHeight = '1.45';
+            if (node.bold) el.style.fontWeight = '700';
+            if (node.textSize) el.style.fontSize = Math.max(11, node.textSize) + 'px';
+            if (node.textColor) el.style.color = node.textColor;
+          }
+          el.textContent = node.text || '';
+          if (node.weight > 0) el.style.flex = '1';
+          parentEl.appendChild(el);
+          return;
+        }
+
+        const el = document.createElement('div');
+        if (node.bgResName === 'primary') el.className = 'and-header ' + (node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v');
+        else if (node.bgResName === 'bg_card') { el.className = 'and-card and-ll-v'; el.style.gap = '8px'; }
+        else if (tag === 'LinearLayout') { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        if (node.weight > 0) el.style.flex = '1';
+        parentEl.appendChild(el);
+        for (const ch of node.children || []) walk(ch, el);
+      };
+
+      if (snap.root) walk(snap.root, rootEl);
+      this.elScreen.innerHTML = '';
+      this.elScreen.appendChild(rootEl);
+      this.lastRenderedWebKey = webKey;
+
+      if (snap.toast) this.showToast(snap.toast);
+      this.renderDialog(snap.dialog);
+      this.renderOverlay(snap.overlay);
+    }
+
+    // ==================== Dialog & Fullscreen Modal / Media Overlay ====================
+    renderDialog(dl) {
+      if (!dl) {
+        this.elDialog.style.display = 'none';
+        this.elDialog.innerHTML = '';
+        return;
+      }
+      this.elDialog.style.display = 'flex';
+      this.elDialog.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'dialog-box';
+
+      if (dl.title) {
+        const h = document.createElement('div');
+        h.className = 'dialog-title';
+        h.textContent = dl.title;
+        box.appendChild(h);
+      }
+      const msgText = dl.message || dl.bodyText || '';
+      if (msgText) {
+        const m = document.createElement('div');
+        m.className = 'dialog-msg';
+        m.textContent = msgText;
+        box.appendChild(m);
+      }
+
+      let inputEl = null;
+      if (dl.hasInput) {
+        inputEl = document.createElement(dl.multiline ? 'textarea' : 'input');
+        inputEl.className = 'dialog-input';
+        if (dl.multiline) inputEl.rows = 6;
+        inputEl.placeholder = dl.hint || '';
+        inputEl.value = dl.initialText || '';
+        box.appendChild(inputEl);
+      }
+
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'dialog-actions';
+      (dl.actions || ['OK']).forEach((label, idx) => {
+        const b = document.createElement('button');
+        b.className = idx === (dl.actions.length - 1) ? 'and-btn' : 'and-chip';
+        b.textContent = label;
+        b.onclick = async () => {
+          const sj = await this.callWorker('tapDialog', { index: idx, inputText: inputEl ? inputEl.value : '' });
+          this.applySnapshotJSON(sj);
+        };
+        actionsRow.appendChild(b);
+      });
+      box.appendChild(actionsRow);
+      this.elDialog.appendChild(box);
+    }
+
+    async closeOverlay() {
+      const sj = await this.callWorker('dismissOverlay');
+      this.applySnapshotJSON(sj, true);
+    }
+
+    async renderOverlay(ov) {
+      if (!ov) {
+        if (this.lastRenderedOverlayKey !== '') {
+          this.lastRenderedOverlayKey = '';
+          this.elOverlay.style.display = 'none';
+          this.elOverlay.innerHTML = '';
+        }
+        return;
+      }
+
+      if (ov.isModalSheet) {
+        this.elOverlay.style.display = 'flex';
+        this.elOverlay.innerHTML = '';
+        const bar = document.createElement('div');
+        bar.className = 'stage-overlay-bar';
+        const titleEl = document.createElement('span');
+        titleEl.textContent = ov.sheetTitle || 'Detail';
+        bar.appendChild(titleEl);
+        const btnClose = document.createElement('button');
+        btnClose.className = 'btn btn-sm';
+        btnClose.dataset.action = 'dismiss-overlay';
+        btnClose.innerHTML = '&times;';
+        btnClose.onclick = () => this.closeOverlay();
+        bar.appendChild(btnClose);
+        const body = document.createElement('div');
+        body.style.cssText = 'flex:1;overflow:auto;padding:12px;background:#0f172a;color:#e2e8f0;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word;';
+        body.textContent = ov.sheetBody || '';
+        this.elOverlay.append(bar, body);
+        return;
+      }
+
+      const mode = (!ov.videoEnded && ov.videoUrl) ? 'video' : 'web';
+      const key = `${mode}|${ov.videoUrl || ''}|${ov.webUrl || ''}|${(ov.webHtml || '').length}`;
+      if (key === this.lastRenderedOverlayKey) return;
+      this.lastRenderedOverlayKey = key;
+
+      this.elOverlay.style.display = 'flex';
+      this.elOverlay.innerHTML = '';
+
+      const bar = document.createElement('div');
+      bar.className = 'stage-overlay-bar';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = mode === 'video' ? `▶ ${t('videoBadge')}` : (ov.vcClass || ov.activityClass || t('webOverlayBadge'));
+      bar.appendChild(titleSpan);
+
+      const ctrl = document.createElement('div');
+      ctrl.style.display = 'flex';
+      ctrl.style.gap = '6px';
+      const btnDismiss = document.createElement('button');
+      btnDismiss.className = 'btn btn-sm';
+      btnDismiss.dataset.action = 'dismiss-overlay';
+      btnDismiss.innerHTML = '&times;';
+      btnDismiss.onclick = () => this.closeOverlay();
+      ctrl.appendChild(btnDismiss);
+      bar.appendChild(ctrl);
+
+      const body = document.createElement('div');
+      body.className = 'stage-overlay-body';
+      this.elOverlay.append(bar, body);
+
+      if (mode === 'video' && ov.videoUrl) {
+        const vid = document.createElement('video');
+        vid.controls = true;
+        vid.autoplay = true;
+        vid.defaultMuted = true;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = 'auto';
+        vid.setAttribute('muted', '');
+        vid.setAttribute('playsinline', '');
+        vid.setAttribute('autoplay', '');
+        vid.onended = async () => {
+          const sj = await this.callWorker('videoEnded');
+          this.applySnapshotJSON(sj, true);
+        };
+        body.appendChild(vid);
+
+        const statusOv = document.createElement('div');
+        statusOv.className = 'video-status-overlay';
+        statusOv.innerHTML = `<div class="spinner"></div><div>${t('videoLoading')}</div>`;
+        body.appendChild(statusOv);
+
+        const hideStatus = () => statusOv.classList.add('hidden');
+        const showTapToPlay = (reason) => {
+          statusOv.classList.remove('hidden');
+          statusOv.innerHTML = '';
+          const playBtn = document.createElement('button');
+          playBtn.className = 'btn btn-primary';
+          playBtn.textContent = t('tapToPlay');
+          playBtn.onclick = () => { vid.muted = true; vid.play().then(hideStatus).catch(() => {}); };
+          statusOv.appendChild(playBtn);
+          if (reason) {
+            const note = document.createElement('div');
+            note.style.cssText = 'font-size:11px;color:#94a3b8;max-width:300px;word-break:break-word;';
+            note.textContent = reason;
+            statusOv.appendChild(note);
+          }
+        };
+
+        vid.addEventListener('loadeddata', () => { if (!vid.paused) hideStatus(); });
+        vid.addEventListener('playing', hideStatus);
+
+        const resolveFallbackURL = () => {
+          let src = (this.snapshot && this.snapshot.lastVideoSource) || '';
+          if (!src) return '';
+          for (const rw of catalog.rewrites || []) {
+            if (rw.from && src.startsWith(rw.from)) {
+              src = (rw.to.startsWith('/') ? location.origin + rw.to : rw.to) + src.slice(rw.from.length);
+              break;
+            }
+          }
+          return proxyURL(src);
+        };
+
+        let triedFallback = false;
+        vid.addEventListener('error', () => {
+          const fb = resolveFallbackURL();
+          if (!triedFallback && fb && vid.src !== fb) {
+            triedFallback = true;
+            vid.src = fb;
+            vid.load();
+            vid.play().then(hideStatus).catch((e) => showTapToPlay(String(e)));
+          } else {
+            showTapToPlay('Video decode error');
+          }
+        });
+
+        const startPlay = () => {
+          vid.load();
+          const pr = vid.play();
+          if (pr && typeof pr.then === 'function') pr.then(hideStatus).catch((e) => showTapToPlay(String(e)));
+        };
+
+        if (ov.videoUrl.startsWith('/') || ov.videoUrl.startsWith('file://')) {
+          const p = ov.videoUrl.replace(/^file:\/\//, '');
+          const buf = await this.callWorker('readVfsFile', { path: p });
+          if (vid.isConnected) {
+            if (buf && buf.byteLength > 0) {
+              let blobURL = this.videoBlobCache.get(p);
+              if (!blobURL) {
+                blobURL = URL.createObjectURL(new Blob([buf], { type: 'video/mp4' }));
+                this.videoBlobCache.set(p, blobURL);
+              }
+              vid.src = blobURL;
+              startPlay();
+            } else {
+              const fb = resolveFallbackURL();
+              if (fb) { triedFallback = true; vid.src = fb; startPlay(); }
+              else showTapToPlay('VFS video not found');
+            }
+          }
+        } else {
+          vid.src = proxyURL(ov.videoUrl);
+          startPlay();
+        }
+      } else {
+        const html = ov.webHtml || '';
+        const url = ov.webUrl || '';
+        if (url && /\.(png|jpe?g|gif|webp)(\?|$)/i.test(url)) {
+          const img = document.createElement('img');
+          img.src = proxyURL(url);
+          img.alt = 'Preview';
+          body.appendChild(img);
+        } else if (html) {
+          const ifr = document.createElement('iframe');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          ifr.srcdoc = prepareIframeHTML(html, this.id, false);
+          body.appendChild(ifr);
+        } else if (url) {
+          const ifr = document.createElement('iframe');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          ifr.src = proxyURL(url);
+          body.appendChild(ifr);
+        }
+      }
+    }
+
+    // ==================== External Navigation Guard & Simulated In-Phone Browser ====================
+    requestOpenURL(rawUrl, source = 'webview') {
+      const url = String(rawUrl || '').trim();
+      if (!url) return;
+      // Deduplicate rapid duplicate fire (e.g. window.open + anchor click in 300ms)
+      const now = Date.now();
+      if (url === this.lastPromptUrl && now - this.lastPromptAt < 400) return;
+      this.lastPromptUrl = url;
+      this.lastPromptAt = now;
+
+      this.appendLog(`[nav] intercepted openUrl (${source}): ${url}`);
+
+      let host = url;
+      try {
+        const u = new URL(url);
+        host = u.hostname || u.protocol.replace(/:$/, '');
+      } catch (_) {}
+
+      this.elNavPrompt.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'dialog-box';
+
+      const title = document.createElement('div');
+      title.className = 'dialog-title';
+      title.textContent = t('navPromptTitle');
+      box.appendChild(title);
+
+      const desc = document.createElement('div');
+      desc.className = 'dialog-msg';
+      desc.textContent = t('navPromptDesc');
+      box.appendChild(desc);
+
+      const card = document.createElement('div');
+      card.className = 'nav-url-card';
+      card.innerHTML = `
+        <div class="nav-url-host">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(host)}</span>
+          <span class="nav-src-pill">${escapeHtml(source)}</span>
+        </div>
+        <div class="nav-url-full"></div>
+      `;
+      card.querySelector('.nav-url-full').textContent = url;
+      box.appendChild(card);
+
+      const actions = document.createElement('div');
+      actions.className = 'dialog-actions';
+
+      const btnCancel = document.createElement('button');
+      btnCancel.className = 'and-chip';
+      btnCancel.dataset.navAction = 'cancel';
+      btnCancel.textContent = t('cancel');
+      btnCancel.onclick = () => {
+        this.elNavPrompt.classList.remove('open');
+        this.elNavPrompt.innerHTML = '';
+      };
+
+      const btnOpen = document.createElement('button');
+      btnOpen.className = 'and-btn';
+      btnOpen.dataset.navAction = 'confirm';
+      btnOpen.textContent = t('navOpenSim');
+      btnOpen.onclick = () => {
+        this.elNavPrompt.classList.remove('open');
+        this.elNavPrompt.innerHTML = '';
+        this.openSimBrowser(url);
+      };
+
+      actions.append(btnCancel, btnOpen);
+      box.appendChild(actions);
+      this.elNavPrompt.appendChild(box);
+      this.elNavPrompt.classList.add('open');
+    }
+
+    openSimBrowser(url) {
+      this.simHistory = [];
+      this.simHistIdx = -1;
+      this.elSimBrowser.classList.add('open');
+      this.loadSimBrowserURL(url, true);
+    }
+
+    closeSimBrowser() {
+      this.elSimBrowser.classList.remove('open');
+      this.elSimBody.innerHTML = '';
+      this.elSimProgress.classList.remove('loading');
+    }
+
+    isStoreLink(u) {
+      const low = String(u || '').toLowerCase();
+      return (
+        low.startsWith('itms-apps://') ||
+        low.startsWith('itms-appss://') ||
+        low.startsWith('market://') ||
+        low.startsWith('intent://') ||
+        low.includes('apps.apple.com/') ||
+        low.includes('itunes.apple.com/') ||
+        low.includes('play.google.com/store')
+      );
+    }
+
+    renderSimStoreCard(origUrl, finalUrl, note) {
+      const target = finalUrl || origUrl;
+      const isPlay = /play\.google\.com|market:\/\//i.test(target);
+      const isApple = /apps\.apple\.com|itunes\.apple\.com|itms-apps/i.test(target);
+      let appId = '';
+      const idMatch = target.match(/[?&]id=([^&]+)/i) || target.match(/\/id(\d+)/i);
+      if (idMatch) appId = idMatch[1];
+
+      const wrap = document.createElement('div');
+      wrap.className = 'sim-store-card';
+
+      const hero = document.createElement('div');
+      hero.className = 'sim-store-hero';
+      const badge = document.createElement('span');
+      badge.className = 'sim-store-badge' + (isPlay ? ' play' : '');
+      badge.textContent = isApple ? 'App Store' : (isPlay ? 'Google Play' : 'Web Page');
+
+      const heading = document.createElement('div');
+      heading.className = 'sim-store-title';
+      heading.textContent = isApple ? t('simStoreTitleIOS') : (isPlay ? t('simStoreTitleAnd') : t('simExternalFallback'));
+
+      const sub = document.createElement('div');
+      sub.style.cssText = 'font-size:11.5px;color:#475569;line-height:1.5;';
+      sub.textContent = note || t('simBlockedNote');
+      hero.append(badge, heading, sub);
+      wrap.appendChild(hero);
+
+      const kv = document.createElement('div');
+      kv.className = 'sim-store-kv';
+      const addRow = (label, val) => {
+        if (!val) return;
+        const l = document.createElement('div');
+        l.className = 'sim-store-kv-label';
+        l.textContent = label;
+        const v = document.createElement('div');
+        v.className = 'sim-store-kv-val';
+        v.textContent = val;
+        kv.append(l, v);
+      };
+      addRow(t('simAppId'), appId);
+      addRow(t('simFinalUrl'), finalUrl);
+      if (origUrl && origUrl !== finalUrl) addRow(t('simClickedUrl'), origUrl);
+      wrap.appendChild(kv);
+
+      this.elSimBody.innerHTML = '';
+      this.elSimBody.appendChild(wrap);
+    }
+
+    async loadSimBrowserURL(url, pushHistory = true) {
+      if (!url) return;
+      if (pushHistory) {
+        this.simHistory = this.simHistory.slice(0, this.simHistIdx + 1);
+        this.simHistory.push(url);
+        this.simHistIdx = this.simHistory.length - 1;
+      }
+      this.elSimBack.disabled = this.simHistIdx <= 0;
+      this.elSimAddr.textContent = url;
+      this.elSimProgress.classList.add('loading');
+
+      // Deep links (itms-apps://, market://, intent://) render immediately as simulated Store sheet
+      if (!/^https?:\/\//i.test(url)) {
+        this.elSimProgress.classList.remove('loading');
+        this.renderSimStoreCard(url, url, '');
+        return;
+      }
+
+      this.elSimBody.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#64748b;font-size:12.5px;">${t('simBrowserLoading')}</div>`;
+
+      try {
+        const resp = await fetch(proxyURL(url), { headers: authHeaders() });
+        const finalUrl = resp.headers.get('X-Final-URL') || url;
+        const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+        this.elSimAddr.textContent = finalUrl;
+        this.appendLog(`[sim-browser] ${resp.status} ${finalUrl} (${ct})`);
+
+        if (this.isStoreLink(finalUrl)) {
+          this.renderSimStoreCard(url, finalUrl, '');
+        } else if (resp.ok && (ct.includes('text/html') || ct.includes('application/xhtml') || ct === '')) {
+          const html = await resp.text();
+          const ifr = document.createElement('iframe');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          ifr.srcdoc = prepareIframeHTML(html, this.id, true, finalUrl);
+          this.elSimBody.innerHTML = '';
+          this.elSimBody.appendChild(ifr);
+        } else {
+          this.renderSimStoreCard(url, finalUrl, `HTTP ${resp.status} (${ct || 'unknown'})`);
+        }
+      } catch (err) {
+        this.renderSimStoreCard(url, url, String(err && err.message || err));
+      } finally {
+        this.elSimProgress.classList.remove('loading');
+      }
+    }
+  }
+
+  function updateEmptyVisibility() {
+    document.getElementById('emptyState').style.display = instances.size === 0 ? 'block' : 'none';
+  }
+
+  function addInstance(spec) {
+    const inst = new AppInstance(spec);
+    instances.set(inst.id, inst);
+    document.getElementById('devicesGrid').appendChild(inst.el);
+    updateEmptyVisibility();
+    inst.start();
+    return inst;
+  }
+
+  function removeInstance(id) {
+    const inst = instances.get(id);
+    if (!inst) return;
+    inst.teardownWorker();
+    inst.el.remove();
+    instances.delete(id);
+    updateEmptyVisibility();
+  }
+
+  function renderCatalogControls() {
+    const container = document.getElementById('catalogButtons');
+    const emptyActions = document.getElementById('emptyActions');
+    container.innerHTML = '';
+    emptyActions.innerHTML = '';
+
+    const apps = catalog.apps || [];
+    const iosApp = apps.find((a) => a.platform === 'ios');
+    const andApp = apps.find((a) => a.platform === 'android');
+
+    if (iosApp && andApp) {
+      const mkDual = () => {
+        const b = document.createElement('button');
+        b.className = 'btn btn-primary';
+        b.textContent = t('launchDual');
+        b.onclick = () => { addInstance(iosApp); addInstance(andApp); };
+        return b;
+      };
+      container.appendChild(mkDual());
+      emptyActions.appendChild(mkDual());
+    }
+
+    for (const app of apps) {
+      const mkBtn = () => {
+        const b = document.createElement('button');
+        b.className = 'btn ' + (app.platform === 'ios' ? 'btn-ios' : 'btn-android');
+        b.textContent = `+ ${app.label || app.name}`;
+        b.onclick = () => addInstance(app);
+        return b;
+      };
+      container.appendChild(mkBtn());
+      emptyActions.appendChild(mkBtn());
+    }
+  }
+
+  async function init() {
+    // Route intercepted openUrl & simulated-browser link navigation from sandboxed iframes
+    window.addEventListener('message', async (ev) => {
+      const data = ev.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'wasmany-auth' && ev.origin === location.origin) {
+        if (data.ok && data.token) {
+          authToken = data.token;
+          try { localStorage.setItem('wasmany_auth_token', authToken); } catch (_) {}
+          await refreshAuthStatus();
+          broadcastAuthTokenToWorkers();
+          const am = document.getElementById('authModal');
+          if (am) {
+            if (authState.relayAllowed) am.classList.remove('open');
+            else openAuthModal(authState.relayReason || t('authRelayDenied'));
+          }
+        } else if (data.error) {
+          openAuthModal(String(data.error));
+        }
+        return;
+      }
+      if (data.type !== 'wasmany:openUrl' && data.type !== 'wasmany:simNav') return;
+      let target = data.instanceId ? instances.get(Number(data.instanceId)) : null;
+      if (!target) {
+        for (const inst of instances.values()) {
+          const frames = inst.el.querySelectorAll('iframe');
+          for (const f of frames) {
+            if (f.contentWindow === ev.source) { target = inst; break; }
+          }
+          if (target) break;
+        }
+      }
+      if (!target) target = [...instances.values()][0];
+      if (!target) return;
+      if (data.type === 'wasmany:openUrl') {
+        target.requestOpenURL(data.url, data.source || 'webview');
+      } else if (data.type === 'wasmany:simNav') {
+        target.loadSimBrowserURL(data.url, true);
+      }
+    });
+
+    const btnCopyAll = document.getElementById('btnCopyAllDiag');
+    if (btnCopyAll) {
+      btnCopyAll.onclick = () => {
+        const all = [...instances.values()].map((i) => i.exportDiagnostics()).join('\n\n');
+        copyTextWithFeedback(all || 'No running instances', btnCopyAll);
+      };
+    }
+
+    document.getElementById('btnLang').onclick = () => {
+      lang = lang === 'zh' ? 'en' : 'zh';
+      applyI18n();
+    };
+
+    const fileInput = document.getElementById('fileInput');
+    fileInput.onchange = () => {
+      for (const file of fileInput.files || []) {
+        const platform = file.name.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
+        addInstance({ name: file.name, platform, file });
+      }
+      fileInput.value = '';
+    };
+
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('drag-active'); });
+    window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) document.body.classList.remove('drag-active'); });
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      document.body.classList.remove('drag-active');
+      for (const file of e.dataTransfer.files || []) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.ipa') || lower.endsWith('.apk')) {
+          addInstance({ name: file.name, platform: lower.endsWith('.ipa') ? 'ios' : 'android', file });
+        }
+      }
+    });
+
+    const btnCloseAuth = document.getElementById('btnCloseAuth');
+    if (btnCloseAuth) btnCloseAuth.onclick = () => document.getElementById('authModal').classList.remove('open');
+
+    await refreshAuthStatus();
+    try {
+      const resp = await fetch('./api/catalog');
+      if (resp.ok) catalog = await resp.json();
+    } catch (_) {}
+
+    applyI18n();
+
+    const qp = new URLSearchParams(location.search);
+    const auto = qp.get('autolaunch') || catalog.autoLaunch || '';
+    const apps = catalog.apps || [];
+    if (auto === 'dual') {
+      const iosApp = apps.find((a) => a.platform === 'ios');
+      const andApp = apps.find((a) => a.platform === 'android');
+      if (iosApp) addInstance(iosApp);
+      if (andApp) addInstance(andApp);
+    } else if (auto === 'ios') {
+      const iosApp = apps.find((a) => a.platform === 'ios');
+      if (iosApp) addInstance(iosApp);
+    } else if (auto === 'android') {
+      const andApp = apps.find((a) => a.platform === 'android');
+      if (andApp) addInstance(andApp);
+    }
+  }
+
+  window.__wasmanyOpenLocalURL = (url, name) => {
+    const fileName = String(name || 'app.apk');
+    const platform = fileName.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
+    addInstance({ name: fileName, platform, url: String(url) });
+  };
+
+  window.__wasmanyStudio = {
+    getInstances: () => [...instances.values()],
+    addInstance,
+    removeInstance,
+    setLang: (l) => { lang = l; applyI18n(); },
+    getAuthState: () => ({ ...authState, hasToken: Boolean(authToken) }),
+    setAuthToken: async (tok) => {
+      authToken = String(tok || '');
+      try {
+        if (authToken) localStorage.setItem('wasmany_auth_token', authToken);
+        else localStorage.removeItem('wasmany_auth_token');
+      } catch (_) {}
+      await refreshAuthStatus();
+      broadcastAuthTokenToWorkers();
+    },
+  };
+
+  init();
+})();

@@ -1,0 +1,345 @@
+package mem
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sync"
+)
+
+const (
+	ImageBase   uint64 = 0x100000000
+	HeapBase    uint64 = 0x200000000
+	HeapSize    uint64 = 128 * 1024 * 1024 // 128 MiB guest heap
+	StackBase   uint64 = 0x300000000
+	StackSize   uint64 = 4 * 1024 * 1024 // 4 MiB guest stack
+	TLSBase     uint64 = 0x310000000
+	TLSSize     uint64 = 64 * 1024
+	ImportBase  uint64 = 0x700000000 // Host C/dyld symbol trampolines (4B stride)
+	ObjCImpBase uint64 = 0x710000000 // Host ObjC method IMP trampolines (4B stride)
+	ObjCClsBase uint64 = 0x720000000 // Host ObjC Class object region
+	ObjCClsSize uint64 = 2 * 1024 * 1024
+	SentinelRet uint64 = 0x7FFF00000 // Return sentinel for CallGuest()
+)
+
+type Region struct {
+	Start uint64
+	Data  []byte
+	Name  string
+}
+
+type Memory struct {
+	mu       sync.Mutex
+	AtomicMu sync.Mutex
+	Regions   []*Region
+	heap      *Region
+	heapData  []byte
+	stack     *Region
+	stackData []byte
+	image     *Region
+	heapPtr   uint64
+	allocs    map[uint64]uint64 // ptr -> size
+	tls       *Region
+	cstrPool  map[string]uint64
+}
+
+func New() *Memory {
+	m := &Memory{
+		allocs:   make(map[uint64]uint64),
+		cstrPool: make(map[string]uint64),
+	}
+	m.heap = m.Map(HeapBase, make([]byte, HeapSize), "heap")
+	m.heapData = m.heap.Data
+	m.heapPtr = HeapBase + 0x1000
+	m.stack = m.Map(StackBase, make([]byte, StackSize), "stack")
+	m.stackData = m.stack.Data
+	m.tls = m.Map(TLSBase, make([]byte, TLSSize), "tls")
+	m.Map(ObjCClsBase, make([]byte, ObjCClsSize), "objc_host_cls")
+	return m
+}
+
+func (m *Memory) Map(start uint64, data []byte, name string) *Region {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := &Region{Start: start, Data: data, Name: name}
+	m.Regions = append(m.Regions, r)
+	if start == ImageBase && m.image == nil {
+		m.image = r
+	}
+	return r
+}
+
+func (m *Memory) StackTop() uint64 {
+	return StackBase + StackSize - 0x1000
+}
+
+func (m *Memory) TLSAddr() uint64 {
+	return TLSBase + 0x1000
+}
+
+func (m *Memory) Malloc(size uint64) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if size == 0 {
+		size = 16
+	}
+	aligned := (size + 15) &^ 15
+	if m.heapPtr+aligned > HeapBase+HeapSize {
+		panic(fmt.Sprintf("guest heap OOM requesting %d bytes (used %d)", size, m.heapPtr-HeapBase))
+	}
+	ptr := m.heapPtr
+	m.heapPtr += aligned
+	m.allocs[ptr] = size
+	return ptr
+}
+
+func (m *Memory) Calloc(count, size uint64) uint64 {
+	total := count * size
+	ptr := m.Malloc(total)
+	if total > 0 {
+		if sl, ok := m.Slice(ptr, total); ok {
+			clear(sl)
+		}
+	}
+	return ptr
+}
+
+func (m *Memory) Realloc(ptr, newSize uint64) uint64 {
+	if ptr == 0 {
+		return m.Malloc(newSize)
+	}
+	m.mu.Lock()
+	oldSize := m.allocs[ptr]
+	m.mu.Unlock()
+	if newSize <= oldSize {
+		return ptr
+	}
+	nptr := m.Malloc(newSize)
+	if oldSize > 0 {
+		if src, ok := m.Slice(ptr, oldSize); ok {
+			if dst, ok := m.Slice(nptr, oldSize); ok {
+				copy(dst, src)
+			}
+		}
+	}
+	return nptr
+}
+
+func (m *Memory) Free(ptr uint64) {
+	// Bump allocator for simplicity/safety (no use-after-free corruption)
+	m.mu.Lock()
+	delete(m.allocs, ptr)
+	m.mu.Unlock()
+}
+
+func (m *Memory) AllocCString(s string) uint64 {
+	m.mu.Lock()
+	if p, ok := m.cstrPool[s]; ok {
+		m.mu.Unlock()
+		return p
+	}
+	m.mu.Unlock()
+	p := m.Malloc(uint64(len(s) + 1))
+	m.WriteBytes(p, append([]byte(s), 0))
+	m.mu.Lock()
+	m.cstrPool[s] = p
+	m.mu.Unlock()
+	return p
+}
+
+func (m *Memory) find(addr uint64) (*Region, uint64) {
+	// Fast path for image, heap, stack (ordered by instruction-fetch & data frequency)
+	if img := m.image; img != nil && addr >= img.Start && addr < img.Start+uint64(len(img.Data)) {
+		return img, addr - img.Start
+	}
+	if addr >= HeapBase && addr < HeapBase+HeapSize {
+		return m.heap, addr - HeapBase
+	}
+	if addr >= StackBase && addr < StackBase+StackSize {
+		return m.stack, addr - StackBase
+	}
+	for _, r := range m.Regions {
+		if addr >= r.Start && addr < r.Start+uint64(len(r.Data)) {
+			return r, addr - r.Start
+		}
+	}
+	return nil, 0
+}
+
+// CodeRegion returns the primary executable image region (if mapped at ImageBase) for fast instruction fetch.
+func (m *Memory) CodeRegion() (uint64, []byte) {
+	if img := m.image; img != nil {
+		return img.Start, img.Data
+	}
+	return 0, nil
+}
+
+func (m *Memory) HeapData() []byte  { return m.heapData }
+func (m *Memory) StackData() []byte { return m.stackData }
+
+func (m *Memory) Slice(addr, size uint64) ([]byte, bool) {
+	r, off := m.find(addr)
+	if r == nil || off+size > uint64(len(r.Data)) {
+		return nil, false
+	}
+	return r.Data[off : off+size], true
+}
+
+func (m *Memory) ReadBytes(addr, size uint64) []byte {
+	sl, ok := m.Slice(addr, size)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, size)
+	copy(out, sl)
+	return out
+}
+
+func (m *Memory) WriteBytes(addr uint64, b []byte) bool {
+	sl, ok := m.Slice(addr, uint64(len(b)))
+	if !ok {
+		return false
+	}
+	copy(sl, b)
+	return true
+}
+
+func (m *Memory) ReadCString(addr uint64) string {
+	if addr == 0 {
+		return ""
+	}
+	r, off := m.find(addr)
+	if r == nil {
+		return ""
+	}
+	end := off
+	limit := uint64(len(r.Data))
+	for end < limit && r.Data[end] != 0 {
+		end++
+	}
+	return string(r.Data[off:end])
+}
+
+func (m *Memory) Read8(addr uint64) uint8 {
+	if off := addr - HeapBase; off < HeapSize {
+		return m.heapData[off]
+	}
+	if off := addr - StackBase; off < StackSize {
+		return m.stackData[off]
+	}
+	r, off := m.find(addr)
+	if r == nil {
+		return 0
+	}
+	return r.Data[off]
+}
+
+func (m *Memory) Read16(addr uint64) uint16 {
+	if off := addr - HeapBase; off+2 <= HeapSize {
+		return binary.LittleEndian.Uint16(m.heapData[off : off+2])
+	}
+	if off := addr - StackBase; off+2 <= StackSize {
+		return binary.LittleEndian.Uint16(m.stackData[off : off+2])
+	}
+	r, off := m.find(addr)
+	if r == nil || off+2 > uint64(len(r.Data)) {
+		return 0
+	}
+	return binary.LittleEndian.Uint16(r.Data[off : off+2])
+}
+
+func (m *Memory) Read32(addr uint64) uint32 {
+	if off := addr - HeapBase; off+4 <= HeapSize {
+		return binary.LittleEndian.Uint32(m.heapData[off : off+4])
+	}
+	if off := addr - StackBase; off+4 <= StackSize {
+		return binary.LittleEndian.Uint32(m.stackData[off : off+4])
+	}
+	r, off := m.find(addr)
+	if r == nil || off+4 > uint64(len(r.Data)) {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(r.Data[off : off+4])
+}
+
+func (m *Memory) Read64(addr uint64) uint64 {
+	if off := addr - HeapBase; off+8 <= HeapSize {
+		return binary.LittleEndian.Uint64(m.heapData[off : off+8])
+	}
+	if off := addr - StackBase; off+8 <= StackSize {
+		return binary.LittleEndian.Uint64(m.stackData[off : off+8])
+	}
+	r, off := m.find(addr)
+	if r == nil || off+8 > uint64(len(r.Data)) {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(r.Data[off : off+8])
+}
+
+func (m *Memory) ReadF32(addr uint64) float32 {
+	return math.Float32frombits(m.Read32(addr))
+}
+
+func (m *Memory) ReadF64(addr uint64) float64 {
+	return math.Float64frombits(m.Read64(addr))
+}
+
+func (m *Memory) Write8(addr uint64, v uint8) {
+	if off := addr - HeapBase; off < HeapSize {
+		m.heapData[off] = v
+		return
+	}
+	if off := addr - StackBase; off < StackSize {
+		m.stackData[off] = v
+		return
+	}
+	r, off := m.find(addr)
+	if r != nil {
+		r.Data[off] = v
+	}
+}
+
+func (m *Memory) Write16(addr uint64, v uint16) {
+	if off := addr - HeapBase; off+2 <= HeapSize {
+		binary.LittleEndian.PutUint16(m.heapData[off:off+2], v)
+		return
+	}
+	if off := addr - StackBase; off+2 <= StackSize {
+		binary.LittleEndian.PutUint16(m.stackData[off:off+2], v)
+		return
+	}
+	r, off := m.find(addr)
+	if r != nil && off+2 <= uint64(len(r.Data)) {
+		binary.LittleEndian.PutUint16(r.Data[off:off+2], v)
+	}
+}
+
+func (m *Memory) Write32(addr uint64, v uint32) {
+	if off := addr - HeapBase; off+4 <= HeapSize {
+		binary.LittleEndian.PutUint32(m.heapData[off:off+4], v)
+		return
+	}
+	if off := addr - StackBase; off+4 <= StackSize {
+		binary.LittleEndian.PutUint32(m.stackData[off:off+4], v)
+		return
+	}
+	r, off := m.find(addr)
+	if r != nil && off+4 <= uint64(len(r.Data)) {
+		binary.LittleEndian.PutUint32(r.Data[off:off+4], v)
+	}
+}
+
+func (m *Memory) Write64(addr uint64, v uint64) {
+	if off := addr - HeapBase; off+8 <= HeapSize {
+		binary.LittleEndian.PutUint64(m.heapData[off:off+8], v)
+		return
+	}
+	if off := addr - StackBase; off+8 <= StackSize {
+		binary.LittleEndian.PutUint64(m.stackData[off:off+8], v)
+		return
+	}
+	r, off := m.find(addr)
+	if r != nil && off+8 <= uint64(len(r.Data)) {
+		binary.LittleEndian.PutUint64(r.Data[off:off+8], v)
+	}
+}

@@ -1,0 +1,322 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// wsConn is a minimal, zero-dependency RFC 6455 WebSocket connection over net.Conn.
+type wsConn struct {
+	conn net.Conn
+	br   *bufio.Reader
+	wmu  sync.Mutex
+}
+
+func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return nil, fmt.Errorf("missing Upgrade: websocket header")
+	}
+	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if key == "" {
+		return nil, fmt.Errorf("missing Sec-WebSocket-Key")
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, fmt.Errorf("server does not support hijacking")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	h := sha1.Sum([]byte(key + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(h[:])
+	// Negotiate subprotocol when client passes e.g. ["wasmany-v1", "bearer.<token>"]
+	// so browser WebSocket connections can carry Bearer tokens without putting them in URLs.
+	selectedProto := ""
+	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, part := range strings.Split(hdr, ",") {
+			p := strings.TrimSpace(part)
+			if p == "wasmany-v1" {
+				selectedProto = "wasmany-v1"
+				break
+			}
+		}
+		if selectedProto != "" {
+			break
+		}
+	}
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n"
+	if selectedProto != "" {
+		resp += "Sec-WebSocket-Protocol: " + selectedProto + "\r\n"
+	}
+	resp += "\r\n"
+	if _, err := rw.WriteString(resp); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &wsConn{conn: conn, br: rw.Reader}, nil
+}
+
+func (ws *wsConn) ReadFrame() (opcode byte, payload []byte, err error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(ws.br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	opcode = hdr[0] & 0x0f
+	masked := (hdr[1] & 0x80) != 0
+	plen := uint64(hdr[1] & 0x7f)
+	switch plen {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(ws.br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		plen = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(ws.br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		plen = binary.BigEndian.Uint64(ext[:])
+	}
+	if plen > 16*1024*1024 {
+		return 0, nil, fmt.Errorf("ws frame too large: %d", plen)
+	}
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(ws.br, maskKey[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload = make([]byte, plen)
+	if plen > 0 {
+		if _, err := io.ReadFull(ws.br, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= maskKey[i&3]
+		}
+	}
+	return opcode, payload, nil
+}
+
+func (ws *wsConn) WriteFrame(opcode byte, payload []byte) error {
+	ws.wmu.Lock()
+	defer ws.wmu.Unlock()
+	var hdr [10]byte
+	hdr[0] = 0x80 | (opcode & 0x0f)
+	n := len(payload)
+	hl := 2
+	switch {
+	case n <= 125:
+		hdr[1] = byte(n)
+	case n <= 65535:
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hl = 4
+	default:
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		hl = 10
+	}
+	if _, err := ws.conn.Write(hdr[:hl]); err != nil {
+		return err
+	}
+	if n > 0 {
+		if _, err := ws.conn.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ws *wsConn) Close() {
+	_ = ws.WriteFrame(8, nil)
+	_ = ws.conn.Close()
+}
+
+// handleNetRelay exposes /api/net?proto=tcp&host=H&port=P and /api/net?proto=udp over WebSocket.
+// TCP frames carry raw stream bytes.
+// UDP frames carry: [u16 hostLen][host UTF-8][u16 port][datagram payload].
+// All destinations are validated against NetPolicy (loopback, metadata, private LAN blocked by default),
+// and when OAuth/OIDC auth is enabled, callers must present a whitelisted Bearer token.
+func handleNetRelay(policy *NetPolicy, auth *AuthManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if auth != nil {
+			if _, status, msg := auth.AuthorizeRelay(r); status != 0 {
+				if status == http.StatusUnauthorized {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="wasmany"`)
+				}
+				http.Error(w, msg, status)
+				return
+			}
+		}
+		proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
+		if proto == "" {
+			proto = "tcp"
+		}
+		if err := policy.CheckProtocol(proto); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		switch proto {
+		case "tcp":
+			host := strings.TrimSpace(r.URL.Query().Get("host"))
+			port, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("port")))
+			ip, err := policy.ResolveAndValidate(r.Context(), "tcp", host, port)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+			target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+			tcpConn, err := net.DialTimeout("tcp", target, 10*time.Second)
+			if err != nil {
+				http.Error(w, "tcp dial failed: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			ws, err := upgradeWebSocket(w, r)
+			if err != nil {
+				_ = tcpConn.Close()
+				return
+			}
+			log.Printf("[netrelay/tcp] connected %s (%s)", host, target)
+			defer func() {
+				_ = tcpConn.Close()
+				ws.Close()
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				buf := make([]byte, 32*1024)
+				for {
+					n, err := tcpConn.Read(buf)
+					if n > 0 {
+						if werr := ws.WriteFrame(2, buf[:n]); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+
+			for {
+				op, payload, err := ws.ReadFrame()
+				if err != nil {
+					break
+				}
+				switch op {
+				case 1, 2: // text or binary payload
+					if len(payload) > 0 {
+						if _, err := tcpConn.Write(payload); err != nil {
+							return
+						}
+					}
+				case 8: // close
+					return
+				case 9: // ping
+					_ = ws.WriteFrame(10, payload)
+				}
+			}
+			<-done
+
+		case "udp":
+			udpConn, err := net.ListenUDP("udp", nil)
+			if err != nil {
+				http.Error(w, "udp listen failed: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			ws, err := upgradeWebSocket(w, r)
+			if err != nil {
+				_ = udpConn.Close()
+				return
+			}
+			log.Printf("[netrelay/udp] opened %s", udpConn.LocalAddr())
+			defer func() {
+				_ = udpConn.Close()
+				ws.Close()
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				buf := make([]byte, 65535)
+				for {
+					n, raddr, err := udpConn.ReadFromUDP(buf)
+					if n > 0 && raddr != nil {
+						hbytes := []byte(raddr.IP.String())
+						frame := make([]byte, 2+len(hbytes)+2+n)
+						binary.BigEndian.PutUint16(frame[0:2], uint16(len(hbytes)))
+						copy(frame[2:2+len(hbytes)], hbytes)
+						binary.BigEndian.PutUint16(frame[2+len(hbytes):4+len(hbytes)], uint16(raddr.Port))
+						copy(frame[4+len(hbytes):], buf[:n])
+						if werr := ws.WriteFrame(2, frame); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+
+			for {
+				op, payload, err := ws.ReadFrame()
+				if err != nil {
+					break
+				}
+				switch op {
+				case 2: // binary UDP datagram frame
+					if len(payload) < 4 {
+						continue
+					}
+					hlen := int(binary.BigEndian.Uint16(payload[0:2]))
+					if 4+hlen > len(payload) {
+						continue
+					}
+					host := string(payload[2 : 2+hlen])
+					port := int(binary.BigEndian.Uint16(payload[2+hlen : 4+hlen]))
+					dgram := payload[4+hlen:]
+					ip, err := policy.ResolveAndValidate(context.Background(), "udp", host, port)
+					if err != nil {
+						continue
+					}
+					_, _ = udpConn.WriteToUDP(dgram, &net.UDPAddr{IP: ip, Port: port})
+				case 8:
+					return
+				case 9:
+					_ = ws.WriteFrame(10, payload)
+				}
+			}
+			<-done
+
+		default:
+			http.Error(w, "unsupported proto (use tcp or udp)", http.StatusBadRequest)
+		}
+	}
+}

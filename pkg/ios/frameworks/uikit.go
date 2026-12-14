@@ -1,0 +1,1868 @@
+package frameworks
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/felix021/wasmany/pkg/ios/objc"
+)
+
+type CGColorVal struct {
+	R, G, B, A float64
+}
+
+func (c CGColorVal) CSS() string {
+	return fmt.Sprintf("rgba(%d,%d,%d,%.3f)", int(c.R*255), int(c.G*255), int(c.B*255), c.A)
+}
+
+type UIFontVal struct {
+	Name   string
+	Size   float64
+	Weight float64
+}
+
+type UIActionTarget struct {
+	Target uint64
+	Action string
+	Events uint64
+}
+
+type UIViewNode struct {
+	Ptr             uint64
+	ClassName       string
+	Frame           [4]float64 // x, y, w, h
+	Bounds          [4]float64
+	Hidden          bool
+	Alpha           float64
+	BgColor         *CGColorVal
+	TintColor       *CGColorVal
+	CornerRadius    float64
+	BorderWidth     float64
+	BorderColor     *CGColorVal
+	Tag             int64
+	Superview       uint64
+	OwnerVC         uint64
+	Subviews        []uint64
+	Layer           uint64
+	UserInteraction bool
+
+	// Control / specific widget fields
+	Text            string
+	Placeholder     string
+	TextColor       *CGColorVal
+	Font            *UIFontVal
+	TextAlign       int64
+	NumLines        int64
+	Editable        bool
+	Enabled         bool
+	Selected        bool
+	Segments        []string
+	SelectedSegment int64
+	Targets         []UIActionTarget
+	VideoURL        string
+	WebURL          string
+	WebHTML         string
+	WebBaseURL      string
+	ImageName       string
+}
+
+type UIVCData struct {
+	View        uint64
+	Title       string
+	NavVC       uint64
+	PresentedVC uint64
+	Presenting  uint64
+	Children    []uint64
+	ViewLoaded  bool
+	Appeared    bool
+	// AlertController fields
+	AlertTitle   string
+	AlertMessage string
+	AlertActions []uint64
+	AlertFields  []uint64
+}
+
+type UIAlertActionData struct {
+	Title   string
+	Style   int64
+	Handler uint64
+}
+
+// UISnapshotNode is exported as JSON to render the live iOS view hierarchy in the browser DOM.
+type UISnapshotNode struct {
+	ID              string            `json:"id"`
+	Ptr             uint64            `json:"ptr"`
+	Class           string            `json:"class"`
+	X               float64           `json:"x"`
+	Y               float64           `json:"y"`
+	W               float64           `json:"w"`
+	H               float64           `json:"h"`
+	Hidden          bool              `json:"hidden,omitempty"`
+	Alpha           float64           `json:"alpha"`
+	BgColor         string            `json:"bgColor,omitempty"`
+	TextColor       string            `json:"textColor,omitempty"`
+	BorderColor     string            `json:"borderColor,omitempty"`
+	BorderWidth     float64           `json:"borderWidth,omitempty"`
+	CornerRadius    float64           `json:"cornerRadius,omitempty"`
+	FontSize        float64           `json:"fontSize,omitempty"`
+	FontWeight      float64           `json:"fontWeight,omitempty"`
+	Text            string            `json:"text,omitempty"`
+	Placeholder     string            `json:"placeholder,omitempty"`
+	TextAlign       int64             `json:"textAlign,omitempty"`
+	Editable        bool              `json:"editable,omitempty"`
+	Enabled         bool              `json:"enabled"`
+	Segments        []string          `json:"segments,omitempty"`
+	SelectedSegment int64             `json:"selectedSegment,omitempty"`
+	HasAction       bool              `json:"hasAction,omitempty"`
+	VideoURL        string            `json:"videoUrl,omitempty"`
+	WebURL          string            `json:"webUrl,omitempty"`
+	WebHTML         string            `json:"webHtml,omitempty"`
+	WebBaseURL      string            `json:"webBaseUrl,omitempty"`
+	Children        []*UISnapshotNode `json:"children,omitempty"`
+}
+
+type UIAlertSnapshot struct {
+	Ptr         uint64   `json:"ptr"`
+	Title       string   `json:"title"`
+	Message     string   `json:"message"`
+	Actions     []string `json:"actions"`
+	HasText     bool     `json:"hasText"`
+	Multiline   bool     `json:"multiline,omitempty"`
+	Prompt      string   `json:"prompt,omitempty"`
+	InitialText string   `json:"initialText,omitempty"`
+}
+
+type UIModalOverlay struct {
+	VCClass      string   `json:"vcClass"`
+	IsModalSheet bool     `json:"isModalSheet,omitempty"`
+	SheetTitle   string   `json:"sheetTitle,omitempty"`
+	SheetBody    string   `json:"sheetBody,omitempty"`
+	VideoURL     string   `json:"videoUrl,omitempty"`
+	VideoEnded   bool     `json:"videoEnded"`
+	WebURL       string   `json:"webUrl,omitempty"`
+	WebHTML      string   `json:"webHtml,omitempty"`
+	WebBaseURL   string   `json:"webBaseUrl,omitempty"`
+	CardTitle    string   `json:"cardTitle,omitempty"`
+	CardDesc     string   `json:"cardDesc,omitempty"`
+	CardCTA      string   `json:"cardCta,omitempty"`
+	Texts        []string `json:"texts,omitempty"`
+}
+
+type UISnapshot struct {
+	Title   string           `json:"title"`
+	Root    *UISnapshotNode  `json:"root"`
+	Alert   *UIAlertSnapshot `json:"alert,omitempty"`
+	Overlay *UIModalOverlay  `json:"overlay,omitempty"`
+}
+
+func (e *Env) RegisterUIKit() {
+	rt := e.RT
+
+	// Register UIKit & QuartzCore classes
+	rt.RegisterHostClass("UIResponder", "NSObject")
+	rt.RegisterHostClass("UIApplication", "UIResponder")
+	rt.RegisterHostClass("UIView", "UIResponder")
+	rt.RegisterHostClass("UIWindow", "UIView")
+	rt.RegisterHostClass("UIControl", "UIView")
+	rt.RegisterHostClass("UIButton", "UIControl")
+	rt.RegisterHostClass("UILabel", "UIView")
+	rt.RegisterHostClass("UISegmentedControl", "UIControl")
+	rt.RegisterHostClass("UIScrollView", "UIView")
+	rt.RegisterHostClass("UITextView", "UIScrollView")
+	rt.RegisterHostClass("UITextField", "UIControl")
+	rt.RegisterHostClass("UIImageView", "UIView")
+	rt.RegisterHostClass("UIStackView", "UIView")
+	rt.RegisterHostClass("UITableView", "UIScrollView")
+	rt.RegisterHostClass("UITableViewCell", "UIView")
+	rt.RegisterHostClass("UICollectionView", "UIScrollView")
+	rt.RegisterHostClass("UICollectionReusableView", "UIView")
+	rt.RegisterHostClass("UICollectionViewCell", "UICollectionReusableView")
+	rt.RegisterHostClass("UICollectionViewFlowLayout", "NSObject")
+	rt.RegisterHostClass("UIVisualEffectView", "UIView")
+	rt.RegisterHostClass("UIBlurEffect", "NSObject")
+	rt.RegisterHostClass("UIActivityIndicatorView", "UIView")
+	rt.RegisterHostClass("UIViewController", "UIResponder")
+	rt.RegisterHostClass("UINavigationController", "UIViewController")
+	rt.RegisterHostClass("UITabBarController", "UIViewController")
+	rt.RegisterHostClass("UIAlertController", "UIViewController")
+	rt.RegisterHostClass("UIAlertAction", "NSObject")
+	rt.RegisterHostClass("UINavigationItem", "NSObject")
+	rt.RegisterHostClass("UINavigationBar", "UIView")
+	rt.RegisterHostClass("UIBarButtonItem", "NSObject")
+	rt.RegisterHostClass("UIColor", "NSObject")
+	rt.RegisterHostClass("UIFont", "NSObject")
+	rt.RegisterHostClass("UIImage", "NSObject")
+	rt.RegisterHostClass("UIScreen", "NSObject")
+	rt.RegisterHostClass("UIDevice", "NSObject")
+	rt.RegisterHostClass("UIPasteboard", "NSObject")
+	rt.RegisterHostClass("UIGestureRecognizer", "NSObject")
+	rt.RegisterHostClass("UITapGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UIPanGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UITraitCollection", "NSObject")
+	rt.RegisterHostClass("UIWindowScene", "UIResponder")
+	rt.RegisterHostClass("UIBezierPath", "NSObject")
+	rt.RegisterHostClass("UINib", "NSObject")
+	rt.RegisterHostClass("NSTextAttachment", "NSObject")
+	rt.RegisterHostClass("NSLayoutConstraint", "NSObject")
+	rt.RegisterHostClass("NSLayoutAnchor", "NSObject")
+	rt.RegisterHostClass("UILayoutGuide", "NSObject")
+
+	// QuartzCore
+	rt.RegisterHostClass("CALayer", "NSObject")
+	rt.RegisterHostClass("CAShapeLayer", "CALayer")
+	rt.RegisterHostClass("CAGradientLayer", "CALayer")
+	rt.RegisterHostClass("CAReplicatorLayer", "CALayer")
+	rt.RegisterHostClass("CAAnimation", "NSObject")
+	rt.RegisterHostClass("CABasicAnimation", "CAAnimation")
+	rt.RegisterHostClass("CAKeyframeAnimation", "CAAnimation")
+	rt.RegisterHostClass("CAAnimationGroup", "CAAnimation")
+	rt.RegisterHostClass("CAMediaTimingFunction", "NSObject")
+	rt.RegisterHostClass("CATransaction", "NSObject")
+
+	// Data symbols
+	rt.AllocDataSymbol("_CGRectZero", 32)
+	rt.AllocDataSymbol("_CGPointZero", 16)
+	rt.AllocDataSymbol("_CGSizeZero", 16)
+	rt.AllocDataSymbol("_UIEdgeInsetsZero", 32)
+	rectNull := rt.AllocDataSymbol("_CGRectNull", 32)
+	rt.Mem.Write64(rectNull, math.Float64bits(math.Inf(1)))
+	rt.Mem.Write64(rectNull+8, math.Float64bits(math.Inf(1)))
+	affineId := rt.AllocDataSymbol("_CGAffineTransformIdentity", 48)
+	rt.Mem.Write64(affineId+0, math.Float64bits(1))
+	rt.Mem.Write64(affineId+24, math.Float64bits(1))
+	rt.AllocDataSymbol("_UIBackgroundTaskInvalid", 8)
+
+	setStrSym := func(sym, val string) {
+		p := rt.AllocDataSymbol(sym, 8)
+		rt.Mem.Write64(p, rt.MakeNSString(val))
+	}
+	for _, s := range []string{
+		"UIApplicationDidBecomeActiveNotification",
+		"UIApplicationDidChangeStatusBarFrameNotification",
+		"UIApplicationDidEnterBackgroundNotification",
+		"UIApplicationDidFinishLaunchingNotification",
+		"UIApplicationDidReceiveMemoryWarningNotification",
+		"UIApplicationProtectedDataDidBecomeAvailable",
+		"UIApplicationProtectedDataWillBecomeUnavailable",
+		"UIApplicationWillEnterForegroundNotification",
+		"UIApplicationWillResignActiveNotification",
+		"UIApplicationWillTerminateNotification",
+		"UIDeviceOrientationDidChangeNotification",
+		"UISceneDidActivateNotification",
+		"UISceneDidDisconnectNotification",
+		"UISceneDidEnterBackgroundNotification",
+		"UISceneWillConnectNotification",
+		"UISceneWillDeactivateNotification",
+		"UICollectionElementKindSectionFooter",
+		"UICollectionElementKindSectionHeader",
+		"NSFontAttributeName",
+		"kCAFillModeBackwards",
+		"kCAFillModeForwards",
+		"kCAMediaTimingFunctionDefault",
+		"kCAMediaTimingFunctionEaseIn",
+		"kCAMediaTimingFunctionEaseInEaseOut",
+		"kCAMediaTimingFunctionEaseOut",
+		"kCAMediaTimingFunctionLinear",
+	} {
+		setStrSym("_"+s, s)
+	}
+
+	e.registerCoreGraphicsAndQuartz()
+	e.registerUIKitClasses()
+}
+
+func (e *Env) registerCoreGraphicsAndQuartz() {
+	rt := e.RT
+
+	rt.RegisterSymbol("_CGRectGetWidth", func(rt *objc.Runtime) {
+		_, _, w, _ := rt.ReadRectRegs()
+		rt.CPU.SetD(0, math.Abs(w))
+	})
+	rt.RegisterSymbol("_CGRectGetHeight", func(rt *objc.Runtime) {
+		_, _, _, h := rt.ReadRectRegs()
+		rt.CPU.SetD(0, math.Abs(h))
+	})
+	rt.RegisterSymbol("_CGRectGetMinX", func(rt *objc.Runtime) {
+		x, _, _, _ := rt.ReadRectRegs()
+		rt.CPU.SetD(0, x)
+	})
+	rt.RegisterSymbol("_CGRectGetMinY", func(rt *objc.Runtime) {
+		_, y, _, _ := rt.ReadRectRegs()
+		rt.CPU.SetD(0, y)
+	})
+	rt.RegisterSymbol("_CGRectGetMidX", func(rt *objc.Runtime) {
+		x, _, w, _ := rt.ReadRectRegs()
+		rt.CPU.SetD(0, x+w/2)
+	})
+	rt.RegisterSymbol("_CGRectGetMidY", func(rt *objc.Runtime) {
+		_, y, _, h := rt.ReadRectRegs()
+		rt.CPU.SetD(0, y+h/2)
+	})
+	rt.RegisterSymbol("_CGRectIntegral", func(rt *objc.Runtime) {
+		x, y, w, h := rt.ReadRectRegs()
+		rt.WriteRectRegs(math.Floor(x), math.Floor(y), math.Ceil(w), math.Ceil(h))
+	})
+	rt.RegisterSymbol("_CGRectEqualToRect", func(rt *objc.Runtime) {
+		if rt.CPU.GetD(0) == rt.CPU.GetD(4) && rt.CPU.GetD(1) == rt.CPU.GetD(5) &&
+			rt.CPU.GetD(2) == rt.CPU.GetD(6) && rt.CPU.GetD(3) == rt.CPU.GetD(7) {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_CGRectContainsPoint", func(rt *objc.Runtime) {
+		x, y, w, h := rt.ReadRectRegs()
+		px, py := rt.CPU.GetD(4), rt.CPU.GetD(5)
+		if px >= x && px <= x+w && py >= y && py <= y+h {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_CGRectIntersectsRect", func(rt *objc.Runtime) {
+		x1, y1, w1, h1 := rt.ReadRectRegs()
+		x2, y2, w2, h2 := rt.CPU.GetD(4), rt.CPU.GetD(5), rt.CPU.GetD(6), rt.CPU.GetD(7)
+		if x1 < x2+w2 && x1+w1 > x2 && y1 < y2+h2 && y1+h1 > y2 {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_CGRectIntersection", func(rt *objc.Runtime) {
+		x1, y1, w1, h1 := rt.ReadRectRegs()
+		x2, y2, w2, h2 := rt.CPU.GetD(4), rt.CPU.GetD(5), rt.CPU.GetD(6), rt.CPU.GetD(7)
+		lx := math.Max(x1, x2)
+		ty := math.Max(y1, y2)
+		rx := math.Min(x1+w1, x2+w2)
+		by := math.Min(y1+h1, y2+h2)
+		if rx <= lx || by <= ty {
+			rt.WriteRectRegs(0, 0, 0, 0)
+			return
+		}
+		rt.WriteRectRegs(lx, ty, rx-lx, by-ty)
+	})
+	rt.RegisterSymbol("_NSStringFromCGRect", func(rt *objc.Runtime) {
+		x, y, w, h := rt.ReadRectRegs()
+		rt.CPU.X[0] = rt.MakeNSString(fmt.Sprintf("{{%g, %g}, {%g, %g}}", x, y, w, h))
+	})
+	rt.RegisterSymbol("_CACurrentMediaTime", func(rt *objc.Runtime) {
+		rt.CPU.SetD(0, 1000.0)
+	})
+
+	// Graphics context / CG stubs
+	for _, s := range []string{
+		"_UIGraphicsBeginImageContext", "_UIGraphicsBeginImageContextWithOptions",
+		"_UIGraphicsEndImageContext", "_UIGraphicsGetCurrentContext",
+		"_CGColorSpaceCreateDeviceRGB", "_CGColorSpaceRelease", "_CGColorSpaceGetModel",
+		"_CGBitmapContextCreate", "_CGBitmapContextCreateImage",
+		"_CGContextRelease", "_CGContextFillRect", "_CGContextDrawImage",
+		"_CGContextSetFillColorWithColor", "_CGContextSetStrokeColorWithColor",
+		"_CGContextAddPath", "_CGContextAddArc", "_CGContextClip",
+		"_CGContextDrawPath", "_CGContextStrokePath", "_CGContextSetLineWidth",
+		"_CGContextSetLineCap", "_CGContextSetLineJoin", "_CGContextScaleCTM",
+		"_CGContextTranslateCTM", "_CGContextConcatCTM", "_CGPathCreateMutable",
+		"_CGPathMoveToPoint", "_CGPathAddLineToPoint", "_CGPathCloseSubpath",
+		"_CGImageRelease", "_CGImageCreateCopy", "_CGImageGetWidth", "_CGImageGetHeight",
+		"_CGImageGetBitsPerComponent", "_CGImageGetBitmapInfo", "_CGImageGetColorSpace",
+		"_CGDataProviderCreateWithCFData", "_CGDataProviderRelease",
+		"_CGImageCreateWithPNGDataProvider", "_CGImageCreateWithJPEGDataProvider",
+	} {
+		rt.RegisterSymbol(s, func(rt *objc.Runtime) { rt.CPU.X[0] = 1 })
+	}
+	rt.RegisterSymbol("_UIGraphicsGetImageFromCurrentImageContext", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIImage", "ctx")
+	})
+	rt.RegisterSymbol("_UIImagePNGRepresentation", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = e.MakeNSData([]byte{0x89, 'P', 'N', 'G'})
+	})
+	rt.RegisterSymbol("_UIImageJPEGRepresentation", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = e.MakeNSData([]byte{0xff, 0xd8, 0xff})
+	})
+
+	// CALayer
+	rt.AddMethod("CALayer", "setCornerRadius:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				vn.CornerRadius = rt.CPU.GetD(0)
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "cornerRadius", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				rt.CPU.SetD(0, vn.CornerRadius)
+				return
+			}
+		}
+		rt.CPU.SetD(0, 0)
+	})
+	rt.AddMethod("CALayer", "setBorderWidth:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				vn.BorderWidth = rt.CPU.GetD(0)
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "setBorderColor:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				vn.BorderColor = e.getColor(rt.CPU.X[2])
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "setBackgroundColor:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				vn.BgColor = e.getColor(rt.CPU.X[2])
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "setMasksToBounds:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("CALayer", "setFrame:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				x, y, w, h := rt.ReadRectRegs()
+				vn.Frame = [4]float64{x, y, w, h}
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "frame", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				rt.WriteRectRegs(vn.Frame[0], vn.Frame[1], vn.Frame[2], vn.Frame[3])
+				return
+			}
+		}
+		rt.WriteRectRegs(0, 0, 390, 844)
+	})
+	rt.AddMethod("CALayer", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vn, ok := ho.Data.(*UIViewNode); ok {
+				rt.WriteRectRegs(0, 0, vn.Frame[2], vn.Frame[3])
+				return
+			}
+		}
+		rt.WriteRectRegs(0, 0, 390, 844)
+	})
+	rt.AddMethod("CALayer", "addSublayer:", func(rt *objc.Runtime, self uint64, sel string) {
+		// If an AVPlayerLayer is added to a view's layer, bind video URL onto the view!
+		sub := rt.CPU.X[2]
+		if subHo := rt.GetHostObj(sub); subHo != nil {
+			if pl, ok := subHo.Data.(*avPlayerLayerData); ok {
+				if ho := rt.GetHostObj(self); ho != nil {
+					if vn, ok2 := ho.Data.(*UIViewNode); ok2 {
+						vn.VideoURL = e.playerURL(pl.Player)
+					}
+				}
+			}
+		}
+	})
+	rt.AddMethod("CALayer", "insertSublayer:atIndex:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "addSublayer:", rt.CPU.X[2])
+	})
+	rt.AddMethod("CALayer", "removeFromSuperlayer", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("CALayer", "addAnimation:forKey:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("CALayer", "removeAllAnimations", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("CALayer", "sublayers", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray(nil)
+	})
+}
+
+func (e *Env) getView(ptr uint64) *UIViewNode {
+	if ptr == 0 {
+		return nil
+	}
+	ho := e.RT.EnsureHostObj(ptr)
+	if vn, ok := ho.Data.(*UIViewNode); ok {
+		return vn
+	}
+	clsName := "UIView"
+	if ho.Class != nil {
+		clsName = ho.Class.Name
+	}
+	vn := &UIViewNode{
+		Ptr:             ptr,
+		ClassName:       clsName,
+		Alpha:           1.0,
+		Enabled:         true,
+		UserInteraction: true,
+	}
+	ho.Data = vn
+	return vn
+}
+
+func (e *Env) getVC(ptr uint64) *UIVCData {
+	if ptr == 0 {
+		return nil
+	}
+	ho := e.RT.EnsureHostObj(ptr)
+	if vc, ok := ho.Data.(*UIVCData); ok {
+		return vc
+	}
+	vc := &UIVCData{}
+	ho.Data = vc
+	return vc
+}
+
+func (e *Env) getColor(ptr uint64) *CGColorVal {
+	if ptr == 0 {
+		return nil
+	}
+	if ho := e.RT.GetHostObj(ptr); ho != nil {
+		if c, ok := ho.Data.(*CGColorVal); ok {
+			return c
+		}
+	}
+	return nil
+}
+
+func (e *Env) registerUIKitClasses() {
+	rt := e.RT
+
+	// UIApplicationMain(argc, argv, principalClassName, delegateClassName)
+	rt.RegisterSymbol("_UIApplicationMain", func(rt *objc.Runtime) {
+		delName := rt.GoString(rt.CPU.X[3])
+		rt.Log("[uikit] UIApplicationMain(delegate=%q)", delName)
+		app := rt.AllocHostObj("UIApplication", nil)
+		e.App = app
+
+		var del uint64
+		if delName != "" {
+			if cls := rt.Classes[delName]; cls != nil {
+				del = rt.AllocInstance(cls)
+				del = rt.CallObjC(del, "init")
+			}
+		}
+		e.AppDelegate = del
+
+		// Invoke -[AppDelegate application:didFinishLaunchingWithOptions:]
+		if del != 0 {
+			rt.CallObjC(del, "application:didFinishLaunchingWithOptions:", app, 0)
+		}
+		e.PostNotification("UIApplicationDidFinishLaunchingNotification", app, 0)
+		e.PostNotification("UIApplicationDidBecomeActiveNotification", app, 0)
+		// Drain initial startup tasks
+		rt.DrainQueues(2000)
+		if e.OnUIUpdate != nil {
+			e.OnUIUpdate()
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	// UIApplication
+	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.App == 0 {
+			e.App = rt.AllocHostObj("UIApplication", nil)
+		}
+		rt.CPU.X[0] = e.App
+	})
+	rt.AddMethod("UIApplication", "delegate", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.AppDelegate
+	})
+	rt.AddMethod("UIApplication", "keyWindow", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.KeyWindow
+	})
+	rt.AddMethod("UIApplication", "windows", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.KeyWindow != 0 {
+			rt.CPU.X[0] = e.MakeNSArray([]uint64{e.KeyWindow})
+		} else {
+			rt.CPU.X[0] = e.MakeNSArray(nil)
+		}
+	})
+	rt.AddMethod("UIApplication", "connectedScenes", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("NSSet", &nsArrayData{})
+	})
+	rt.AddMethod("UIApplication", "applicationState", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 }) // Active
+	rt.AddMethod("UIApplication", "statusBarOrientation", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.AddMethod("UIApplication", "preferredContentSizeCategory", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString("UICTContentSizeCategoryL")
+	})
+	rt.AddMethod("UIApplication", "statusBarFrame", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.WriteRectRegs(0, 0, 390, 47)
+	})
+	rt.AddMethod("UIApplication", "canOpenURL:", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.AddMethod("UIApplication", "openURL:", func(rt *objc.Runtime, self uint64, sel string) {
+		u := e.urlString(rt.CPU.X[2])
+		rt.Log("[uikit] openURL: %s", u)
+		if u != "" && e.OnOpenURL != nil {
+			e.OnOpenURL(u)
+		}
+		rt.CPU.X[0] = 1
+	})
+	rt.AddMethod("UIApplication", "openURL:options:completionHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		u := e.urlString(rt.CPU.X[2])
+		rt.Log("[uikit] openURL: %s", u)
+		if u != "" && e.OnOpenURL != nil {
+			e.OnOpenURL(u)
+		}
+		if cb := rt.CPU.X[4]; cb != 0 {
+			rt.InvokeBlock(cb, 1)
+		}
+	})
+	rt.AddMethod("UIApplication", "beginBackgroundTaskWithExpirationHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 1
+	})
+	rt.AddMethod("UIApplication", "endBackgroundTask:", func(rt *objc.Runtime, self uint64, sel string) {})
+
+	// UIScreen (iPhone 14/15: 390 x 844 @3x)
+	mainScreen := rt.AllocHostObj("UIScreen", nil)
+	rt.AddClassMethod("UIScreen", "mainScreen", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = mainScreen
+	})
+	rt.AddMethod("UIScreen", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.WriteRectRegs(0, 0, 390, 844)
+	})
+	rt.AddMethod("UIScreen", "nativeBounds", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.WriteRectRegs(0, 0, 1170, 2532)
+	})
+	rt.AddMethod("UIScreen", "scale", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 3.0)
+	})
+	rt.AddMethod("UIScreen", "nativeScale", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 3.0)
+	})
+
+	// UIDevice
+	curDevice := rt.AllocHostObj("UIDevice", nil)
+	rt.AddClassMethod("UIDevice", "currentDevice", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = curDevice
+	})
+	rt.AddMethod("UIDevice", "systemName", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("iOS") })
+	rt.AddMethod("UIDevice", "systemVersion", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("17.0") })
+	rt.AddMethod("UIDevice", "model", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("iPhone") })
+	rt.AddMethod("UIDevice", "name", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("iPhone") })
+	rt.AddMethod("UIDevice", "userInterfaceIdiom", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 }) // Phone
+	rt.AddMethod("UIDevice", "orientation", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })         // Portrait
+	rt.AddMethod("UIDevice", "identifierForVendor", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("NSUUID", "00001234-5678-9ABC-DEF0-123456789ABC")
+	})
+	rt.AddMethod("UIDevice", "batteryLevel", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.SetS(0, 0.95) })
+	rt.AddMethod("UIDevice", "batteryState", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 2 })
+	rt.AddMethod("UIDevice", "setBatteryMonitoringEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIDevice", "isBatteryMonitoringEnabled", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+
+	// UIPasteboard
+	pbSingleton := rt.AllocHostObj("UIPasteboard", nil)
+	rt.AddClassMethod("UIPasteboard", "generalPasteboard", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = pbSingleton
+	})
+	rt.AddMethod("UIPasteboard", "string", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.Clipboard == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = rt.MakeNSString(e.Clipboard)
+	})
+	rt.AddMethod("UIPasteboard", "setString:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.Clipboard = rt.GoString(rt.CPU.X[2])
+	})
+
+	// UIColor
+	makeColor := func(r, g, b, a float64) uint64 {
+		return rt.AllocHostObj("UIColor", &CGColorVal{r, g, b, a})
+	}
+	rt.AddClassMethod("UIColor", "colorWithRed:green:blue:alpha:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = makeColor(rt.CPU.GetD(0), rt.CPU.GetD(1), rt.CPU.GetD(2), rt.CPU.GetD(3))
+	})
+	rt.AddClassMethod("UIColor", "colorWithWhite:alpha:", func(rt *objc.Runtime, self uint64, sel string) {
+		w := rt.CPU.GetD(0)
+		rt.CPU.X[0] = makeColor(w, w, w, rt.CPU.GetD(1))
+	})
+	namedColors := map[string][4]float64{
+		"whiteColor":                     {1, 1, 1, 1},
+		"blackColor":                     {0, 0, 0, 1},
+		"clearColor":                     {0, 0, 0, 0},
+		"redColor":                       {1, 0.23, 0.19, 1},
+		"greenColor":                     {0.2, 0.78, 0.35, 1},
+		"blueColor":                      {0, 0.48, 1, 1},
+		"grayColor":                      {0.56, 0.56, 0.58, 1},
+		"lightGrayColor":                 {0.78, 0.78, 0.8, 1},
+		"darkGrayColor":                  {0.33, 0.33, 0.35, 1},
+		"orangeColor":                    {1, 0.58, 0, 1},
+		"yellowColor":                    {1, 0.8, 0, 1},
+		"systemBackgroundColor":          {0.97, 0.97, 0.98, 1},
+		"secondarySystemBackgroundColor": {0.93, 0.94, 0.96, 1},
+		"tertiarySystemBackgroundColor":  {1, 1, 1, 1},
+		"labelColor":                     {0.07, 0.08, 0.11, 1},
+		"secondaryLabelColor":            {0.42, 0.44, 0.49, 1},
+		"tertiaryLabelColor":             {0.58, 0.6, 0.65, 1},
+		"systemBlueColor":                {0.05, 0.44, 0.98, 1},
+		"systemGreenColor":               {0.18, 0.72, 0.36, 1},
+		"systemIndigoColor":              {0.35, 0.34, 0.84, 1},
+		"systemOrangeColor":              {0.95, 0.52, 0.1, 1},
+		"systemRedColor":                 {0.92, 0.22, 0.22, 1},
+		"systemGrayColor":                {0.55, 0.55, 0.58, 1},
+		"systemGray2Color":               {0.68, 0.68, 0.70, 1},
+		"systemGray3Color":               {0.78, 0.78, 0.80, 1},
+		"systemGray4Color":               {0.82, 0.82, 0.84, 1},
+		"systemGray5Color":               {0.89, 0.9, 0.92, 1},
+		"systemGray6Color":               {0.94, 0.95, 0.97, 1},
+		"separatorColor":                 {0.82, 0.84, 0.87, 1},
+	}
+	for name, rgba := range namedColors {
+		c := rgba
+		rt.AddClassMethod("UIColor", name, func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = makeColor(c[0], c[1], c[2], c[3])
+		})
+	}
+	rt.AddMethod("UIColor", "CGColor", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIColor", "colorWithAlphaComponent:", func(rt *objc.Runtime, self uint64, sel string) {
+		c := e.getColor(self)
+		if c == nil {
+			rt.CPU.X[0] = makeColor(0, 0, 0, rt.CPU.GetD(0))
+			return
+		}
+		rt.CPU.X[0] = makeColor(c.R, c.G, c.B, rt.CPU.GetD(0))
+	})
+
+	// UIFont
+	rt.AddClassMethod("UIFont", "systemFontOfSize:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIFont", &UIFontVal{Name: "system", Size: rt.CPU.GetD(0), Weight: 400})
+	})
+	rt.AddClassMethod("UIFont", "boldSystemFontOfSize:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIFont", &UIFontVal{Name: "system", Size: rt.CPU.GetD(0), Weight: 700})
+	})
+	rt.AddClassMethod("UIFont", "systemFontOfSize:weight:", func(rt *objc.Runtime, self uint64, sel string) {
+		w := 400.0
+		if rt.CPU.GetD(1) > 0.1 {
+			w = 600
+		}
+		rt.CPU.X[0] = rt.AllocHostObj("UIFont", &UIFontVal{Name: "system", Size: rt.CPU.GetD(0), Weight: w})
+	})
+	rt.AddClassMethod("UIFont", "monospacedSystemFontOfSize:weight:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIFont", &UIFontVal{Name: "mono", Size: rt.CPU.GetD(0), Weight: 400})
+	})
+	rt.AddClassMethod("UIFont", "fontWithName:size:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIFont", &UIFontVal{Name: rt.GoString(rt.CPU.X[2]), Size: rt.CPU.GetD(0), Weight: 400})
+	})
+	rt.AddMethod("UIFont", "pointSize", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if f, ok := ho.Data.(*UIFontVal); ok {
+				rt.CPU.SetD(0, f.Size)
+				return
+			}
+		}
+		rt.CPU.SetD(0, 14)
+	})
+
+	// UIImage
+	rt.AddClassMethod("UIImage", "imageNamed:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIImage", rt.GoString(rt.CPU.X[2]))
+	})
+	rt.AddClassMethod("UIImage", "imageWithData:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIImage", "data")
+	})
+	rt.AddClassMethod("UIImage", "imageWithContentsOfFile:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIImage", rt.GoString(rt.CPU.X[2]))
+	})
+	rt.AddMethod("UIImage", "initWithData:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = e.ReadNSData(rt.CPU.X[2])
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIImage", "initWithData:scale:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = e.ReadNSData(rt.CPU.X[2])
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIImage", "CGImage", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIImage", "scale", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 1.0)
+	})
+	rt.AddMethod("UIImage", "size", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 64)
+		rt.CPU.SetD(1, 64)
+	})
+
+	// UIView
+	rt.AddMethod("UIView", "init", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self)
+		rt.WriteRectRegs(0, 0, 0, 0)
+		rt.CPU.X[0] = rt.CallObjC(self, "initWithFrame:")
+	})
+	rt.AddMethod("UIView", "initWithFrame:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		x, y, w, h := rt.ReadRectRegs()
+		vn.Frame = [4]float64{x, y, w, h}
+		vn.Bounds = [4]float64{0, 0, w, h}
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIView", "setFrame:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		x, y, w, h := rt.ReadRectRegs()
+		vn.Frame = [4]float64{x, y, w, h}
+		vn.Bounds = [4]float64{0, 0, w, h}
+	})
+	rt.AddMethod("UIView", "frame", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		rt.WriteRectRegs(vn.Frame[0], vn.Frame[1], vn.Frame[2], vn.Frame[3])
+	})
+	rt.AddMethod("UIView", "setBounds:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		x, y, w, h := rt.ReadRectRegs()
+		vn.Bounds = [4]float64{x, y, w, h}
+		vn.Frame[2], vn.Frame[3] = w, h
+	})
+	rt.AddMethod("UIView", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		rt.WriteRectRegs(0, 0, vn.Frame[2], vn.Frame[3])
+	})
+	rt.AddMethod("UIView", "center", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		rt.CPU.SetD(0, vn.Frame[0]+vn.Frame[2]/2)
+		rt.CPU.SetD(1, vn.Frame[1]+vn.Frame[3]/2)
+	})
+	rt.AddMethod("UIView", "setCenter:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		vn.Frame[0] = rt.CPU.GetD(0) - vn.Frame[2]/2
+		vn.Frame[1] = rt.CPU.GetD(1) - vn.Frame[3]/2
+	})
+	rt.AddMethod("UIView", "safeAreaInsets", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.WriteRectRegs(47, 0, 34, 0)
+	})
+	rt.AddMethod("UIView", "setBackgroundColor:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).BgColor = e.getColor(rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "backgroundColor", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("UIView", "setTintColor:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).TintColor = e.getColor(rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "setHidden:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).Hidden = rt.CPU.X[2] != 0
+	})
+	rt.AddMethod("UIView", "isHidden", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.getView(self).Hidden {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.AddMethod("UIView", "setAlpha:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).Alpha = rt.CPU.GetD(0)
+	})
+	rt.AddMethod("UIView", "alpha", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, e.getView(self).Alpha)
+	})
+	rt.AddMethod("UIView", "setTag:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).Tag = int64(rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "tag", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = uint64(e.getView(self).Tag)
+	})
+	rt.AddMethod("UIView", "layer", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		if vn.Layer == 0 {
+			vn.Layer = rt.AllocHostObj("CALayer", vn)
+		}
+		rt.CPU.X[0] = vn.Layer
+	})
+	rt.AddMethod("UIView", "addSubview:", func(rt *objc.Runtime, self uint64, sel string) {
+		sub := rt.CPU.X[2]
+		if sub == 0 || sub == self {
+			return
+		}
+		parent := e.getView(self)
+		child := e.getView(sub)
+		child.Superview = self
+		for _, s := range parent.Subviews {
+			if s == sub {
+				return
+			}
+		}
+		parent.Subviews = append(parent.Subviews, sub)
+	})
+	rt.AddMethod("UIView", "insertSubview:atIndex:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "addSubview:", rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "insertSubview:belowSubview:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "addSubview:", rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "insertSubview:aboveSubview:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "addSubview:", rt.CPU.X[2])
+	})
+	rt.AddMethod("UIView", "bringSubviewToFront:", func(rt *objc.Runtime, self uint64, sel string) {
+		sub := rt.CPU.X[2]
+		parent := e.getView(self)
+		out := parent.Subviews[:0]
+		found := false
+		for _, s := range parent.Subviews {
+			if s == sub {
+				found = true
+				continue
+			}
+			out = append(out, s)
+		}
+		if found {
+			out = append(out, sub)
+		}
+		parent.Subviews = out
+	})
+	rt.AddMethod("UIView", "removeFromSuperview", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		var containsView func(uint64, uint64) bool
+		containsView = func(root, target uint64) bool {
+			if root == 0 || target == 0 {
+				return false
+			}
+			if root == target {
+				return true
+			}
+			for _, sub := range e.getView(root).Subviews {
+				if containsView(sub, target) {
+					return true
+				}
+			}
+			return false
+		}
+		if e.ActiveWebView != 0 && containsView(self, e.ActiveWebView) {
+			e.ActiveWebHTML = ""
+			e.ActiveWebURL = ""
+		}
+		if vn.Superview != 0 {
+			p := e.getView(vn.Superview)
+			out := p.Subviews[:0]
+			for _, s := range p.Subviews {
+				if s != self {
+					out = append(out, s)
+				}
+			}
+			p.Subviews = out
+			vn.Superview = 0
+		}
+	})
+	rt.AddMethod("UIView", "nextResponder", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		if vn.OwnerVC != 0 {
+			rt.CPU.X[0] = vn.OwnerVC
+			return
+		}
+		rt.CPU.X[0] = vn.Superview
+	})
+	rt.AddMethod("UIView", "superview", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.getView(self).Superview
+	})
+	rt.AddMethod("UIView", "subviews", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray(e.getView(self).Subviews)
+	})
+	rt.AddMethod("UIView", "window", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.KeyWindow
+	})
+	rt.AddMethod("UIView", "viewWithTag:", func(rt *objc.Runtime, self uint64, sel string) {
+		tag := int64(rt.CPU.X[2])
+		var walk func(uint64) uint64
+		walk = func(p uint64) uint64 {
+			vn := e.getView(p)
+			if vn.Tag == tag {
+				return p
+			}
+			for _, c := range vn.Subviews {
+				if r := walk(c); r != 0 {
+					return r
+				}
+			}
+			return 0
+		}
+		rt.CPU.X[0] = walk(self)
+	})
+	rt.AddMethod("UIView", "convertRect:toView:", func(rt *objc.Runtime, self uint64, sel string) {
+		x, y, w, h := rt.ReadRectRegs()
+		// Accumulate superview origins into window coordinates
+		cur := self
+		for cur != 0 {
+			vn := e.getView(cur)
+			if vn == nil || vn.ClassName == "UIWindow" {
+				break
+			}
+			x += vn.Frame[0]
+			y += vn.Frame[1]
+			cur = vn.Superview
+		}
+		rt.WriteRectRegs(x, y, w, h)
+	})
+	rt.AddMethod("UIView", "convertRect:fromView:", func(rt *objc.Runtime, self uint64, sel string) {
+		x, y, w, h := rt.ReadRectRegs()
+		rt.WriteRectRegs(x, y, w, h)
+	})
+	rt.AddMethod("UIView", "setClipsToBounds:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "setAutoresizingMask:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "setTranslatesAutoresizingMaskIntoConstraints:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "setUserInteractionEnabled:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).UserInteraction = rt.CPU.X[2] != 0
+	})
+	rt.AddMethod("UIView", "isUserInteractionEnabled", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.getView(self).UserInteraction {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.AddMethod("UIView", "setContentMode:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "addGestureRecognizer:", func(rt *objc.Runtime, self uint64, sel string) {
+		gr := rt.CPU.X[2]
+		if ho := rt.GetHostObj(gr); ho != nil {
+			if t, ok := ho.Data.(UIActionTarget); ok {
+				vn := e.getView(self)
+				vn.Targets = append(vn.Targets, t)
+			}
+		}
+	})
+	rt.AddMethod("UIGestureRecognizer", "initWithTarget:action:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = UIActionTarget{
+			Target: rt.CPU.X[2],
+			Action: rt.SelectorName(rt.CPU.X[3]),
+		}
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIGestureRecognizer", "setDelegate:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIGestureRecognizer", "view", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("UIBlurEffect", "effectWithStyle:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIBlurEffect", nil)
+	})
+	rt.AddClassMethod("UIBlurEffect", "effectWithStyle:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIBlurEffect", nil)
+	})
+	rt.AddMethod("UIVisualEffectView", "initWithEffect:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self)
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIVisualEffectView", "contentView", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIActivityIndicatorView", "setActivityIndicatorViewStyle:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIActivityIndicatorView", "startAnimating", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIActivityIndicatorView", "stopAnimating", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIActivityIndicatorView", "isAnimating", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("UIView", "setNeedsLayout", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "layoutIfNeeded", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "layoutSubviews")
+	})
+	rt.AddMethod("UIView", "layoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "sizeToFit", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "addConstraint:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "addConstraints:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "safeAreaLayoutGuide", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UILayoutGuide", self)
+	})
+	for _, anc := range []string{"topAnchor", "bottomAnchor", "leadingAnchor", "trailingAnchor", "leftAnchor", "rightAnchor", "widthAnchor", "heightAnchor", "centerXAnchor", "centerYAnchor"} {
+		a := anc
+		rt.AddMethod("UIView", a, func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = rt.AllocHostObj("NSLayoutAnchor", a)
+		})
+		rt.AddMethod("UILayoutGuide", a, func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = rt.AllocHostObj("NSLayoutAnchor", a)
+		})
+	}
+	for _, cSel := range []string{
+		"constraintEqualToAnchor:", "constraintEqualToAnchor:constant:",
+		"constraintGreaterThanOrEqualToAnchor:", "constraintGreaterThanOrEqualToAnchor:constant:",
+		"constraintLessThanOrEqualToAnchor:", "constraintLessThanOrEqualToAnchor:constant:",
+		"constraintEqualToConstant:",
+	} {
+		rt.AddMethod("NSLayoutAnchor", cSel, func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = rt.AllocHostObj("NSLayoutConstraint", sel)
+		})
+	}
+	rt.AddClassMethod("NSLayoutConstraint", "activateConstraints:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("NSLayoutConstraint", "setActive:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddClassMethod("UIView", "animateWithDuration:animations:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.InvokeBlock(rt.CPU.X[2])
+	})
+	rt.AddClassMethod("UIView", "animateWithDuration:animations:completion:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.InvokeBlock(rt.CPU.X[2])
+		if rt.CPU.X[3] != 0 {
+			rt.InvokeBlock(rt.CPU.X[3], 1)
+		}
+	})
+	rt.AddClassMethod("UIView", "animateWithDuration:delay:options:animations:completion:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.InvokeBlock(rt.CPU.X[3])
+		if rt.CPU.X[4] != 0 {
+			rt.InvokeBlock(rt.CPU.X[4], 1)
+		}
+	})
+
+	// UIWindow
+	rt.AddMethod("UIWindow", "setRootViewController:", func(rt *objc.Runtime, self uint64, sel string) {
+		vc := rt.CPU.X[2]
+		e.KeyWindow = self
+		e.RootVC = vc
+		vn := e.getView(self)
+		if vn.Frame[2] == 0 {
+			vn.Frame = [4]float64{0, 0, 390, 844}
+		}
+		if vc != 0 {
+			v := rt.CallObjC(vc, "view")
+			if v != 0 {
+				rt.CallObjC(self, "addSubview:", v)
+			}
+		}
+	})
+	rt.AddMethod("UIWindow", "rootViewController", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.RootVC
+	})
+	rt.AddMethod("UIWindow", "windowScene", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("UIWindow", "makeKeyAndVisible", func(rt *objc.Runtime, self uint64, sel string) {
+		e.KeyWindow = self
+		if e.RootVC != 0 {
+			e.ensureVCAppeared(e.RootVC)
+		}
+	})
+
+	// UIViewController & UINavigationController
+	rt.AddMethod("UIViewController", "init", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getVC(self)
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIViewController", "initWithNibName:bundle:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getVC(self)
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIViewController", "view", func(rt *objc.Runtime, self uint64, sel string) {
+		vc := e.getVC(self)
+		if vc.View == 0 {
+			rt.CallObjC(self, "loadView")
+			if vc.View == 0 {
+				v := rt.AllocHostObj("UIView", nil)
+				vn := e.getView(v)
+				vn.Frame = [4]float64{0, 0, 390, 844}
+				vn.OwnerVC = self
+				vc.View = v
+			} else {
+				e.getView(vc.View).OwnerVC = self
+			}
+			if !vc.ViewLoaded {
+				vc.ViewLoaded = true
+				rt.CallObjC(self, "viewDidLoad")
+			}
+		}
+		rt.CPU.X[0] = vc.View
+	})
+	rt.AddMethod("UIViewController", "loadView", func(rt *objc.Runtime, self uint64, sel string) {
+		vc := e.getVC(self)
+		if vc.View == 0 {
+			v := rt.AllocHostObj("UIView", nil)
+			vn := e.getView(v)
+			vn.Frame = [4]float64{0, 0, 390, 844}
+			vc.View = v
+		}
+	})
+	rt.AddMethod("UIViewController", "setView:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getVC(self).View = rt.CPU.X[2]
+	})
+	rt.AddMethod("UIViewController", "viewDidLoad", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewWillAppear:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewDidAppear:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewWillDisappear:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewDidDisappear:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewDidLayoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setTitle:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getVC(self).Title = rt.GoString(rt.CPU.X[2])
+	})
+	rt.AddMethod("UIViewController", "title", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString(e.getVC(self).Title)
+	})
+	rt.AddMethod("UIViewController", "navigationController", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.getVC(self).NavVC
+	})
+	rt.AddMethod("UIViewController", "navigationItem", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UINavigationItem", self)
+	})
+	rt.AddMethod("UIViewController", "setEdgesForExtendedLayout:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setModalPresentationStyle:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "presentViewController:animated:completion:", func(rt *objc.Runtime, self uint64, sel string) {
+		presented := rt.CPU.X[2]
+		comp := rt.CPU.X[4]
+		vc := e.getVC(self)
+		vc.PresentedVC = presented
+		pvc := e.getVC(presented)
+		pvc.Presenting = self
+
+		cls := rt.GetObjectClass(presented)
+		if cls != nil && cls.Name == "UIAlertController" {
+			e.ActiveAlert = presented
+			rt.Log("[uikit] presenting UIAlertController: %q - %q", pvc.AlertTitle, pvc.AlertMessage)
+		} else {
+			e.PresentedVC = presented
+			e.VideoEnded = false
+			e.ActiveVideoURL = ""
+			e.ActiveWebHTML = ""
+			e.ActiveWebURL = ""
+			rt.Log("[uikit] presenting VC %s", cls.Name)
+			pv := rt.CallObjC(presented, "view")
+			if pv != 0 && e.KeyWindow != 0 {
+				rt.CallObjC(e.KeyWindow, "addSubview:", pv)
+			}
+			e.ensureVCAppeared(presented)
+		}
+		if comp != 0 {
+			rt.InvokeBlock(comp)
+		}
+		if e.OnUIUpdate != nil {
+			e.OnUIUpdate()
+		}
+	})
+	rt.AddMethod("UIViewController", "dismissViewControllerAnimated:completion:", func(rt *objc.Runtime, self uint64, sel string) {
+		comp := rt.CPU.X[3]
+		vc := e.getVC(self)
+		if vc.PresentedVC != 0 {
+			pvc := e.getVC(vc.PresentedVC)
+			if pvc.View != 0 {
+				rt.CallObjC(pvc.View, "removeFromSuperview")
+			}
+			if e.ActiveAlert == vc.PresentedVC {
+				e.ActiveAlert = 0
+			}
+			if e.PresentedVC == vc.PresentedVC {
+				e.PresentedVC = 0
+				e.ActiveVideoURL = ""
+				e.VideoEnded = false
+			}
+			vc.PresentedVC = 0
+		} else if vc.Presenting != 0 {
+			if vc.View != 0 {
+				rt.CallObjC(vc.View, "removeFromSuperview")
+			}
+			e.getVC(vc.Presenting).PresentedVC = 0
+			if e.ActiveAlert == self {
+				e.ActiveAlert = 0
+			}
+			if e.PresentedVC == self {
+				e.PresentedVC = 0
+				e.ActiveVideoURL = ""
+				e.VideoEnded = false
+			}
+		}
+		if comp != 0 {
+			rt.InvokeBlock(comp)
+		}
+		if e.OnUIUpdate != nil {
+			e.OnUIUpdate()
+		}
+	})
+	rt.AddMethod("UIViewController", "presentedViewController", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.getVC(self).PresentedVC
+	})
+	rt.AddMethod("UIViewController", "presentingViewController", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.getVC(self).Presenting
+	})
+
+	// UINavigationController
+	rt.AddMethod("UINavigationController", "initWithRootViewController:", func(rt *objc.Runtime, self uint64, sel string) {
+		root := rt.CPU.X[2]
+		nvc := e.getVC(self)
+		nvc.Children = []uint64{root}
+		e.getVC(root).NavVC = self
+		v := rt.CallObjC(root, "view")
+		nvc.View = v
+		nvc.ViewLoaded = true
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UINavigationController", "topViewController", func(rt *objc.Runtime, self uint64, sel string) {
+		nvc := e.getVC(self)
+		if len(nvc.Children) > 0 {
+			rt.CPU.X[0] = nvc.Children[len(nvc.Children)-1]
+		}
+	})
+	rt.AddMethod("UINavigationController", "visibleViewController", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.CallObjC(self, "topViewController")
+	})
+	rt.AddMethod("UINavigationController", "viewControllers", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray(e.getVC(self).Children)
+	})
+	rt.AddMethod("UINavigationController", "navigationBar", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UINavigationBar", nil)
+	})
+	rt.AddMethod("UINavigationBar", "setTranslucent:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UINavigationItem", "setRightBarButtonItem:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UINavigationItem", "setLeftBarButtonItem:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UINavigationItem", "setTitle:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if vcPtr, ok := ho.Data.(uint64); ok {
+				e.getVC(vcPtr).Title = rt.GoString(rt.CPU.X[2])
+			}
+		}
+	})
+
+	// UIAlertController / UIAlertAction
+	rt.AddClassMethod("UIAlertController", "alertControllerWithTitle:message:preferredStyle:", func(rt *objc.Runtime, self uint64, sel string) {
+		ac := rt.AllocHostObj("UIAlertController", &UIVCData{
+			AlertTitle:   rt.GoString(rt.CPU.X[2]),
+			AlertMessage: rt.GoString(rt.CPU.X[3]),
+		})
+		rt.CPU.X[0] = ac
+	})
+	rt.AddMethod("UIAlertController", "addAction:", func(rt *objc.Runtime, self uint64, sel string) {
+		vc := e.getVC(self)
+		vc.AlertActions = append(vc.AlertActions, rt.CPU.X[2])
+	})
+	rt.AddMethod("UIAlertController", "addTextFieldWithConfigurationHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		tf := rt.AllocHostObj("UITextField", nil)
+		e.getView(tf)
+		vc := e.getVC(self)
+		vc.AlertFields = append(vc.AlertFields, tf)
+		if cb := rt.CPU.X[2]; cb != 0 {
+			rt.InvokeBlock(cb, tf)
+		}
+	})
+	rt.AddMethod("UIAlertController", "textFields", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray(e.getVC(self).AlertFields)
+	})
+	rt.AddClassMethod("UIAlertAction", "actionWithTitle:style:handler:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("UIAlertAction", &UIAlertActionData{
+			Title:   rt.GoString(rt.CPU.X[2]),
+			Style:   int64(rt.CPU.X[3]),
+			Handler: rt.CopyBlock(rt.CPU.X[4]),
+		})
+	})
+
+	// UIControl
+	rt.AddMethod("UIControl", "addTarget:action:forControlEvents:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		vn.Targets = append(vn.Targets, UIActionTarget{
+			Target: rt.CPU.X[2],
+			Action: rt.SelectorName(rt.CPU.X[3]),
+			Events: rt.CPU.X[4],
+		})
+	})
+	rt.AddMethod("UIControl", "setEnabled:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).Enabled = rt.CPU.X[2] != 0
+	})
+	rt.AddMethod("UIControl", "isEnabled", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.getView(self).Enabled {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.AddMethod("UIControl", "setSelected:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).Selected = rt.CPU.X[2] != 0
+	})
+	rt.AddMethod("UIControl", "isSelected", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.getView(self).Selected {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+
+	// UIButton
+	rt.AddClassMethod("UIButton", "buttonWithType:", func(rt *objc.Runtime, self uint64, sel string) {
+		b := rt.AllocHostObj("UIButton", nil)
+		e.getView(b)
+		rt.CPU.X[0] = b
+	})
+	rt.AddMethod("UIButton", "setTitle:forState:", func(rt *objc.Runtime, self uint64, sel string) {
+		if rt.CPU.X[3] == 0 || e.getView(self).Text == "" {
+			e.getView(self).Text = rt.GoString(rt.CPU.X[2])
+		}
+	})
+	rt.AddMethod("UIButton", "titleForState:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString(e.getView(self).Text)
+	})
+	rt.AddMethod("UIButton", "currentTitle", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString(e.getView(self).Text)
+	})
+	rt.AddMethod("UIButton", "setTitleColor:forState:", func(rt *objc.Runtime, self uint64, sel string) {
+		if rt.CPU.X[3] == 0 {
+			e.getView(self).TextColor = e.getColor(rt.CPU.X[2])
+		}
+	})
+	rt.AddMethod("UIButton", "setImage:forState:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIButton", "setBackgroundImage:forState:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIButton", "setContentEdgeInsets:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIButton", "titleLabel", func(rt *objc.Runtime, self uint64, sel string) {
+		// Return self as label proxy so titleLabel.font = ... updates button font!
+		rt.CPU.X[0] = self
+	})
+
+	// UILabel / UITextView / UITextField shared text methods
+	for _, cls := range []string{"UILabel", "UITextView", "UITextField", "UIButton"} {
+		rt.AddMethod(cls, "setText:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).Text = rt.GoString(rt.CPU.X[2])
+		})
+		rt.AddMethod(cls, "text", func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = rt.MakeNSString(e.getView(self).Text)
+		})
+		rt.AddMethod(cls, "setFont:", func(rt *objc.Runtime, self uint64, sel string) {
+			if ho := rt.GetHostObj(rt.CPU.X[2]); ho != nil {
+				if f, ok := ho.Data.(*UIFontVal); ok {
+					e.getView(self).Font = f
+				}
+			}
+		})
+		rt.AddMethod(cls, "font", func(rt *objc.Runtime, self uint64, sel string) {
+			f := e.getView(self).Font
+			if f == nil {
+				f = &UIFontVal{Name: "system", Size: 14, Weight: 400}
+			}
+			rt.CPU.X[0] = rt.AllocHostObj("UIFont", f)
+		})
+		rt.AddMethod(cls, "setTextColor:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).TextColor = e.getColor(rt.CPU.X[2])
+		})
+		rt.AddMethod(cls, "setTextAlignment:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).TextAlign = int64(rt.CPU.X[2])
+		})
+		rt.AddMethod(cls, "setNumberOfLines:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).NumLines = int64(rt.CPU.X[2])
+		})
+		rt.AddMethod(cls, "setLineBreakMode:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setAdjustsFontSizeToFitWidth:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setEditable:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).Editable = rt.CPU.X[2] != 0
+		})
+		rt.AddMethod(cls, "setSelectable:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setPlaceholder:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).Placeholder = rt.GoString(rt.CPU.X[2])
+		})
+		rt.AddMethod(cls, "setBorderStyle:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setAutocorrectionType:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setAutocapitalizationType:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setClearButtonMode:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setReturnKeyType:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setKeyboardType:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "scrollRangeToVisible:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setTextContainerInset:", func(rt *objc.Runtime, self uint64, sel string) {})
+		rt.AddMethod(cls, "setAttributedText:", func(rt *objc.Runtime, self uint64, sel string) {
+			e.getView(self).Text = rt.GoString(rt.CallObjC(rt.CPU.X[2], "string"))
+		})
+	}
+
+	// UISegmentedControl
+	rt.AddMethod("UISegmentedControl", "initWithItems:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		items := e.ReadNSArray(rt.CPU.X[2])
+		vn.Segments = make([]string, len(items))
+		for i, it := range items {
+			vn.Segments[i] = rt.GoString(it)
+		}
+		vn.SelectedSegment = 0
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UISegmentedControl", "setSelectedSegmentIndex:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self).SelectedSegment = int64(rt.CPU.X[2])
+	})
+	rt.AddMethod("UISegmentedControl", "selectedSegmentIndex", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = uint64(e.getView(self).SelectedSegment)
+	})
+	rt.AddMethod("UISegmentedControl", "numberOfSegments", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = uint64(len(e.getView(self).Segments))
+	})
+	rt.AddMethod("UISegmentedControl", "setTitleTextAttributes:forState:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UISegmentedControl", "setSelectedSegmentTintColor:", func(rt *objc.Runtime, self uint64, sel string) {})
+
+	// UIScrollView / UIStackView / UIImageView
+	rt.AddMethod("UIScrollView", "setContentSize:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "setShowsVerticalScrollIndicator:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "setShowsHorizontalScrollIndicator:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "setBounces:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "setDelegate:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "setContentOffset:animated:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIStackView", "addArrangedSubview:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CallObjC(self, "addSubview:", rt.CPU.X[2])
+	})
+	rt.AddMethod("UIStackView", "setAxis:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIStackView", "setSpacing:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIStackView", "setDistribution:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIStackView", "setAlignment:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIImageView", "initWithImage:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.getView(self)
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIImageView", "setImage:", func(rt *objc.Runtime, self uint64, sel string) {})
+}
+
+func (e *Env) ensureVCAppeared(vcPtr uint64) {
+	if vcPtr == 0 {
+		return
+	}
+	vc := e.getVC(vcPtr)
+	if !vc.ViewLoaded {
+		e.RT.CallObjC(vcPtr, "view")
+	}
+	if !vc.Appeared {
+		vc.Appeared = true
+		e.RT.CallObjC(vcPtr, "viewWillAppear:", 0)
+		e.RT.CallObjC(vcPtr, "viewDidLayoutSubviews")
+		e.RT.CallObjC(vcPtr, "viewDidAppear:", 0)
+	}
+	for _, ch := range vc.Children {
+		e.ensureVCAppeared(ch)
+	}
+}
+
+// ExportUI builds a JSON-serializable snapshot of the active UIWindow tree + any presented UIAlertController.
+func (e *Env) ExportUI() UISnapshot {
+	snap := UISnapshot{}
+	if e.RootVC != 0 {
+		rvc := e.getVC(e.RootVC)
+		snap.Title = rvc.Title
+		if len(rvc.Children) > 0 {
+			top := e.getVC(rvc.Children[len(rvc.Children)-1])
+			if top.Title != "" {
+				snap.Title = top.Title
+			}
+		}
+	}
+	var walk func(uint64) *UISnapshotNode
+	walk = func(ptr uint64) *UISnapshotNode {
+		if ptr == 0 {
+			return nil
+		}
+		vn := e.getView(ptr)
+		node := &UISnapshotNode{
+			ID:              fmt.Sprintf("v_%x", ptr),
+			Ptr:             ptr,
+			Class:           vn.ClassName,
+			X:               vn.Frame[0],
+			Y:               vn.Frame[1],
+			W:               vn.Frame[2],
+			H:               vn.Frame[3],
+			Hidden:          vn.Hidden,
+			Alpha:           vn.Alpha,
+			BorderWidth:     vn.BorderWidth,
+			CornerRadius:    vn.CornerRadius,
+			Text:            vn.Text,
+			Placeholder:     vn.Placeholder,
+			TextAlign:       vn.TextAlign,
+			Editable:        vn.Editable,
+			Enabled:         vn.Enabled,
+			Segments:        vn.Segments,
+			SelectedSegment: vn.SelectedSegment,
+			HasAction:       len(vn.Targets) > 0,
+			VideoURL:        vn.VideoURL,
+			WebURL:          vn.WebURL,
+			WebHTML:         vn.WebHTML,
+			WebBaseURL:      vn.WebBaseURL,
+		}
+		if vn.BgColor != nil {
+			node.BgColor = vn.BgColor.CSS()
+		}
+		if vn.TextColor != nil {
+			node.TextColor = vn.TextColor.CSS()
+		}
+		if vn.BorderColor != nil {
+			node.BorderColor = vn.BorderColor.CSS()
+		}
+		if vn.Font != nil {
+			node.FontSize = vn.Font.Size
+			node.FontWeight = vn.Font.Weight
+		}
+		for _, sub := range vn.Subviews {
+			node.Children = append(node.Children, walk(sub))
+		}
+		return node
+	}
+	if e.KeyWindow != 0 {
+		snap.Root = walk(e.KeyWindow)
+	}
+	if e.ActiveAlert != 0 {
+		avc := e.getVC(e.ActiveAlert)
+		al := &UIAlertSnapshot{
+			Ptr:     e.ActiveAlert,
+			Title:   avc.AlertTitle,
+			Message: avc.AlertMessage,
+			HasText: len(avc.AlertFields) > 0,
+		}
+		if len(avc.AlertFields) > 0 {
+			tf := e.getView(avc.AlertFields[0])
+			al.Prompt = tf.Placeholder
+			al.InitialText = tf.Text
+		}
+		if ho := e.RT.GetHostObj(e.ActiveAlert); ho != nil {
+			if cvc := ho.Props["contentViewController"]; cvc != 0 {
+				var scanTV func(uint64)
+				scanTV = func(ptr uint64) {
+					if ptr == 0 {
+						return
+					}
+					vn := e.getView(ptr)
+					if vn.ClassName == "UITextView" {
+						al.HasText = true
+						al.Multiline = true
+						if vn.Text != "" {
+							al.InitialText = vn.Text
+						}
+					}
+					for _, s := range vn.Subviews {
+						scanTV(s)
+					}
+				}
+				scanTV(e.getVC(cvc).View)
+			}
+		}
+		for _, actPtr := range avc.AlertActions {
+			if ho := e.RT.GetHostObj(actPtr); ho != nil {
+				if ad, ok := ho.Data.(*UIAlertActionData); ok {
+					al.Actions = append(al.Actions, ad.Title)
+				}
+			}
+		}
+		snap.Alert = al
+	}
+	if e.PresentedVC != 0 {
+		cls := e.RT.GetObjectClass(e.PresentedVC)
+		vcName := "UIViewController"
+		if cls != nil {
+			vcName = cls.Name
+		}
+		ov := &UIModalOverlay{
+			VCClass:    vcName,
+			VideoURL:   e.ActiveVideoURL,
+			VideoEnded: e.VideoEnded,
+			WebURL:     e.ActiveWebURL,
+			WebHTML:    e.ActiveWebHTML,
+			WebBaseURL: e.ActiveWebBase,
+		}
+		pvc := e.getVC(e.PresentedVC)
+		if vcName == "UINavigationController" && len(pvc.Children) > 0 {
+			topVC := e.getVC(pvc.Children[len(pvc.Children)-1])
+			ov.IsModalSheet = true
+			ov.SheetTitle = topVC.Title
+			if topVC.View != 0 {
+				var findText func(uint64)
+				findText = func(ptr uint64) {
+					if ptr == 0 || ov.SheetBody != "" {
+						return
+					}
+					vn := e.getView(ptr)
+					if vn.ClassName == "UITextView" && vn.Text != "" {
+						ov.SheetBody = vn.Text
+						return
+					}
+					for _, s := range vn.Subviews {
+						findText(s)
+					}
+				}
+				findText(topVC.View)
+			}
+		}
+		// Extract text labels & buttons inside the presented VC
+		var collectTexts func(uint64)
+		collectTexts = func(ptr uint64) {
+			if ptr == 0 {
+				return
+			}
+			vn := e.getView(ptr)
+			if vn.Text != "" {
+				ov.Texts = append(ov.Texts, vn.Text)
+				if vn.ClassName == "UIButton" && ov.CardCTA == "" {
+					ov.CardCTA = vn.Text
+				} else if ov.CardTitle == "" {
+					ov.CardTitle = vn.Text
+				} else if ov.CardDesc == "" && vn.Text != ov.CardTitle {
+					ov.CardDesc = vn.Text
+				}
+			}
+			if vn.WebHTML != "" && ov.WebHTML == "" {
+				ov.WebHTML = vn.WebHTML
+			}
+			for _, s := range vn.Subviews {
+				collectTexts(s)
+			}
+		}
+		if pvc != nil && pvc.View != 0 {
+			collectTexts(pvc.View)
+		}
+		snap.Overlay = ov
+	}
+	return snap
+}
+
+// DismissPresentedVC closes the currently presented modal view controller.
+func (e *Env) DismissPresentedVC() bool {
+	if e.PresentedVC == 0 {
+		return false
+	}
+	modalVC := e.PresentedVC
+	pvc := e.getVC(modalVC)
+	cls := e.RT.GetObjectClass(modalVC)
+	isNavSheet := cls != nil && cls.Name == "UINavigationController"
+	// Try tapping the presented VC's close/dismiss button if present
+	if !isNavSheet && pvc != nil && pvc.View != 0 {
+		var closeBtn uint64
+		var findClose func(uint64)
+		findClose = func(ptr uint64) {
+			if ptr == 0 || closeBtn != 0 {
+				return
+			}
+			vn := e.getView(ptr)
+			for _, t := range vn.Targets {
+				la := strings.ToLower(t.Action)
+				if strings.Contains(la, "close") || strings.Contains(la, "dismiss") {
+					closeBtn = ptr
+					return
+				}
+			}
+			for _, s := range vn.Subviews {
+				findClose(s)
+			}
+		}
+		findClose(pvc.View)
+		if closeBtn != 0 {
+			e.TapView(closeBtn)
+		}
+	}
+	if e.PresentedVC != 0 {
+		e.RT.CallObjC(modalVC, "dismissViewControllerAnimated:completion:", 0, 0)
+		e.PresentedVC = 0
+		e.ActiveVideoURL = ""
+		e.ActiveWebHTML = ""
+		e.ActiveWebURL = ""
+		e.VideoEnded = false
+	}
+	e.RT.DrainQueues(2000)
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+	return true
+}
+
+// TapView fires UIControl target-action handlers on viewPtr (e.g. UIButton touchUpInside).
+func (e *Env) TapView(viewPtr uint64) bool {
+	vn := e.getView(viewPtr)
+	if vn == nil || !vn.Enabled || len(vn.Targets) == 0 {
+		return false
+	}
+	for _, t := range vn.Targets {
+		if t.Target != 0 && t.Action != "" {
+			if strings.HasSuffix(t.Action, ":") {
+				e.RT.CallObjC(t.Target, t.Action, viewPtr)
+			} else {
+				e.RT.CallObjC(t.Target, t.Action)
+			}
+		}
+	}
+	e.RT.DrainQueues(2000)
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+	return true
+}
+
+// SelectSegment selects index on a UISegmentedControl and triggers UIControlEventValueChanged.
+func (e *Env) SelectSegment(viewPtr uint64, index int64) bool {
+	vn := e.getView(viewPtr)
+	if vn == nil {
+		return false
+	}
+	vn.SelectedSegment = index
+	for _, t := range vn.Targets {
+		if t.Target != 0 && t.Action != "" {
+			if strings.HasSuffix(t.Action, ":") {
+				e.RT.CallObjC(t.Target, t.Action, viewPtr)
+			} else {
+				e.RT.CallObjC(t.Target, t.Action)
+			}
+		}
+	}
+	e.RT.DrainQueues(2000)
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+	return true
+}
+
+// TapAlertAction triggers an action button on the currently presented UIAlertController.
+func (e *Env) TapAlertAction(index int, inputText string) bool {
+	if e.ActiveAlert == 0 {
+		return false
+	}
+	avc := e.getVC(e.ActiveAlert)
+	if inputText != "" {
+		if len(avc.AlertFields) > 0 {
+			e.getView(avc.AlertFields[0]).Text = inputText
+		}
+		// Also sync any UITextView inside contentViewController (e.g. ViewController.m pasteJson!)
+		if ho := e.RT.GetHostObj(e.ActiveAlert); ho != nil {
+			if cvc := ho.Props["contentViewController"]; cvc != 0 {
+				var setTV func(uint64)
+				setTV = func(ptr uint64) {
+					if ptr == 0 {
+						return
+					}
+					vn := e.getView(ptr)
+					if vn.ClassName == "UITextView" {
+						vn.Text = inputText
+					}
+					for _, s := range vn.Subviews {
+						setTV(s)
+					}
+				}
+				setTV(e.getVC(cvc).View)
+			}
+		}
+	}
+	if index < 0 || index >= len(avc.AlertActions) {
+		return false
+	}
+	actPtr := avc.AlertActions[index]
+	e.ActiveAlert = 0
+	if ho := e.RT.GetHostObj(actPtr); ho != nil {
+		if ad, ok := ho.Data.(*UIAlertActionData); ok && ad.Handler != 0 {
+			e.RT.InvokeBlock(ad.Handler, actPtr)
+		}
+	}
+	e.RT.DrainQueues(2000)
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+	return true
+}
+
+// FindViewByText finds the first clickable UIViewNode (or any UIViewNode) whose Text contains substr.
+func (e *Env) FindViewByText(substr string) *UIViewNode {
+	var fallback *UIViewNode
+	var found *UIViewNode
+	var walk func(uint64)
+	walk = func(ptr uint64) {
+		if ptr == 0 || found != nil {
+			return
+		}
+		vn := e.getView(ptr)
+		if strings.Contains(vn.Text, substr) {
+			if len(vn.Targets) > 0 {
+				found = vn
+				return
+			}
+			if fallback == nil {
+				fallback = vn
+			}
+		}
+		for _, s := range vn.Subviews {
+			walk(s)
+		}
+	}
+	walk(e.KeyWindow)
+	if found != nil {
+		return found
+	}
+	return fallback
+}
+
+// FindViewByClass finds the first UIViewNode matching className.
+func (e *Env) FindViewByClass(className string) *UIViewNode {
+	var found *UIViewNode
+	var walk func(uint64)
+	walk = func(ptr uint64) {
+		if ptr == 0 || found != nil {
+			return
+		}
+		vn := e.getView(ptr)
+		if vn.ClassName == className {
+			found = vn
+			return
+		}
+		for _, s := range vn.Subviews {
+			walk(s)
+		}
+	}
+	walk(e.KeyWindow)
+	return found
+}

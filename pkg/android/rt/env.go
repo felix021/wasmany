@@ -1,0 +1,572 @@
+package rt
+
+import (
+	"archive/zip"
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/felix021/wasmany/pkg/android/dex"
+	"github.com/felix021/wasmany/pkg/android/vm"
+)
+
+type HTTPResponse struct {
+	StatusCode int
+	Headers    map[string]string
+	Body       []byte
+	Err        error
+}
+
+type VFS struct {
+	mu      sync.RWMutex
+	RootDir string // optional host temp dir for CLI sqlite; empty in Wasm
+	DataDir string
+	Files   map[string][]byte
+	Dirs    map[string]bool
+}
+
+func NewVFS(hostRoot string) *VFS {
+	dataDir := "/data/user/0/app.wasmany.sandbox"
+	v := &VFS{
+		RootDir: hostRoot,
+		DataDir: dataDir,
+		Files:   make(map[string][]byte),
+		Dirs:    make(map[string]bool),
+	}
+	v.EnsurePackageDirs("app.wasmany.sandbox")
+	return v
+}
+
+func (v *VFS) EnsurePackageDirs(pkg string) {
+	if pkg == "" {
+		pkg = "app.wasmany.sandbox"
+	}
+	v.DataDir = "/data/user/0/" + pkg
+	for _, d := range []string{
+		"/", "/data", "/data/user", "/data/user/0",
+		v.DataDir, v.DataDir + "/files", v.DataDir + "/cache",
+		v.DataDir + "/databases", v.DataDir + "/shared_prefs",
+		"/sdcard", "/storage/emulated/0",
+		"/storage/emulated/0/Android/data/" + pkg + "/files",
+		"/storage/emulated/0/Android/data/" + pkg + "/cache",
+	} {
+		v.MkdirAll(d)
+	}
+}
+
+func (v *VFS) Norm(p string) string {
+	p = strings.TrimPrefix(p, "file://")
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = v.DataDir + "/" + p
+	}
+	return path.Clean(p)
+}
+
+func (v *VFS) HostPath(guestPath string) string {
+	np := v.Norm(guestPath)
+	if v.RootDir == "" {
+		return np
+	}
+	return filepath.Join(v.RootDir, strings.TrimPrefix(np, "/"))
+}
+
+func (v *VFS) MkdirAll(p string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	np := v.Norm(p)
+	parts := strings.Split(strings.Trim(np, "/"), "/")
+	cur := ""
+	v.Dirs["/"] = true
+	for _, pt := range parts {
+		if pt == "" {
+			continue
+		}
+		cur += "/" + pt
+		v.Dirs[cur] = true
+	}
+	if v.RootDir != "" {
+		_ = os.MkdirAll(v.HostPath(np), 0755)
+	}
+}
+
+func (v *VFS) WriteFile(p string, data []byte) error {
+	np := v.Norm(p)
+	v.MkdirAll(path.Dir(np))
+	v.mu.Lock()
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	v.Files[np] = cp
+	v.mu.Unlock()
+	if v.RootDir != "" {
+		hp := v.HostPath(np)
+		_ = os.MkdirAll(filepath.Dir(hp), 0755)
+		return os.WriteFile(hp, cp, 0644)
+	}
+	return nil
+}
+
+func (v *VFS) AppendFile(p string, data []byte) error {
+	np := v.Norm(p)
+	v.MkdirAll(path.Dir(np))
+	v.mu.Lock()
+	old := v.Files[np]
+	cp := make([]byte, len(old)+len(data))
+	copy(cp, old)
+	copy(cp[len(old):], data)
+	v.Files[np] = cp
+	v.mu.Unlock()
+	if v.RootDir != "" {
+		hp := v.HostPath(np)
+		_ = os.MkdirAll(filepath.Dir(hp), 0755)
+		return os.WriteFile(hp, cp, 0644)
+	}
+	return nil
+}
+
+// ReadFileView returns a read-only view of the file bytes without copying.
+// Safe because WriteFile and AppendFile always install freshly allocated slices.
+func (v *VFS) ReadFileView(p string) ([]byte, bool) {
+	np := v.Norm(p)
+	v.mu.RLock()
+	b, ok := v.Files[np]
+	v.mu.RUnlock()
+	if ok {
+		return b, true
+	}
+	if v.RootDir != "" {
+		if fb, err := os.ReadFile(v.HostPath(np)); err == nil {
+			v.mu.Lock()
+			if cur, exists := v.Files[np]; exists {
+				v.mu.Unlock()
+				return cur, true
+			}
+			v.Files[np] = fb
+			v.mu.Unlock()
+			return fb, true
+		}
+	}
+	return nil, false
+}
+
+func (v *VFS) ReadFile(p string) ([]byte, bool) {
+	if b, ok := v.ReadFileView(p); ok {
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		return cp, true
+	}
+	return nil, false
+}
+
+func (v *VFS) Exists(p string) (bool, bool) {
+	np := v.Norm(p)
+	v.mu.RLock()
+	_, isFile := v.Files[np]
+	isDir := v.Dirs[np]
+	v.mu.RUnlock()
+	if isFile {
+		return true, false
+	}
+	if isDir {
+		return true, true
+	}
+	if v.RootDir != "" {
+		if st, err := os.Stat(v.HostPath(np)); err == nil {
+			return true, st.IsDir()
+		}
+	}
+	return false, false
+}
+
+func (v *VFS) Remove(p string) bool {
+	np := v.Norm(p)
+	v.mu.Lock()
+	_, existed := v.Files[np]
+	delete(v.Files, np)
+	if v.Dirs[np] {
+		existed = true
+		delete(v.Dirs, np)
+		prefix := np + "/"
+		for k := range v.Files {
+			if strings.HasPrefix(k, prefix) {
+				delete(v.Files, k)
+			}
+		}
+		for k := range v.Dirs {
+			if strings.HasPrefix(k, prefix) {
+				delete(v.Dirs, k)
+			}
+		}
+	}
+	v.mu.Unlock()
+	if v.RootDir != "" {
+		_ = os.RemoveAll(v.HostPath(np))
+	}
+	return existed
+}
+
+func (v *VFS) ListDir(p string) []string {
+	np := v.Norm(p)
+	prefix := np
+	if prefix != "/" {
+		prefix += "/"
+	}
+	seen := make(map[string]bool)
+	v.mu.RLock()
+	for k := range v.Files {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest != "" {
+				name := strings.SplitN(rest, "/", 2)[0]
+				seen[name] = true
+			}
+		}
+	}
+	for k := range v.Dirs {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest != "" {
+				name := strings.SplitN(rest, "/", 2)[0]
+				seen[name] = true
+			}
+		}
+	}
+	v.mu.RUnlock()
+	var out []string
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+type ManifestProvider struct {
+	Name     string
+	MetaData map[string]string
+}
+
+type Env struct {
+	VM        *vm.VM
+	VFS       *VFS
+	HTTPFetch func(method, url string, headers map[string]string, body []byte) HTTPResponse
+	StartTime time.Time
+
+	APKFiles          map[string][]byte
+	ResTable          *dex.ResourceTable
+	PkgName           string
+	AppClassName      string
+	MainActivityClass string
+	Providers         []ManifestProvider
+	AppObj            *vm.Object
+	MainAct           *vm.Object
+	TopAct            *vm.Object
+	MainThread        *vm.Object
+
+	Prefs     map[string]map[string]any
+	Clipboard string
+	LastToast string
+
+	// UI & Ad Presentation state
+	RootView      *ViewNode
+	ActiveDialog  *DialogState
+	PresentedActivity *ActivityPresentation
+	ActiveWebHTML   string
+	ActiveWebURL    string
+	ActiveWebView   *vm.Object
+	ActiveWebClient *vm.Object
+	WebJSInterfaces map[string]*vm.Object
+	OnEvalJS        func(script string)
+	OnUIUpdate        func()
+	OnOpenURL         func(url string)
+	LoadNativeLibrary func(libName string) error
+
+	// Internal SQLite tracking
+	sqlMu sync.Mutex
+}
+
+type ActivityPresentation struct {
+	ActivityClass string
+	ActivityObj   *vm.Object
+	VideoURL      string
+	VideoEnded    bool
+	WebURL        string
+	WebHTML       string
+	MediaPlayer   *vm.Object
+	VideoPlayer   *vm.Object
+	Texts         []string
+}
+
+func NewEnv(v *vm.VM, vfs *VFS) *Env {
+	e := &Env{
+		VM:        v,
+		VFS:       vfs,
+		StartTime: time.Now(),
+		APKFiles:  make(map[string][]byte),
+		PkgName:         "app.wasmany.sandbox",
+		Prefs:           make(map[string]map[string]any),
+		WebJSInterfaces: make(map[string]*vm.Object),
+	}
+	e.HTTPFetch = defaultHTTPFetch
+	e.RegisterJDKLang()
+	e.RegisterJDKUtilIO()
+	e.RegisterJDKNetJSONXML()
+	e.RegisterSQLite()
+	e.RegisterAndroidCore()
+	e.RegisterAndroidUIMedia()
+	return e
+}
+
+func (e *Env) MountAPK(apkBytes []byte) error {
+	zr, err := zip.NewReader(bytes.NewReader(apkBytes), int64(len(apkBytes)))
+	if err != nil {
+		return fmt.Errorf("open apk zip: %w", err)
+	}
+	var dexNames []string
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		e.APKFiles[f.Name] = b
+		if strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex") {
+			dexNames = append(dexNames, f.Name)
+		}
+	}
+	sort.Strings(dexNames)
+	for _, dn := range dexNames {
+		df, err := dex.Parse(dn, e.APKFiles[dn])
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", dn, err)
+		}
+		e.VM.LoadDex(df)
+	}
+	if arsc, ok := e.APKFiles["resources.arsc"]; ok {
+		if rt, err := dex.ParseARSC(arsc); err == nil {
+			e.ResTable = rt
+		}
+	}
+	// Parse AndroidManifest.xml to auto-discover package name, Application class, and launcher Activity
+	if mb, ok := e.APKFiles["AndroidManifest.xml"]; ok {
+		if root, err := dex.ParseAXML(mb); err == nil && root != nil {
+			if pkgAttr, ok := root.Attrs["package"]; ok && pkgAttr.RawValue != "" {
+				e.PkgName = pkgAttr.RawValue
+				e.VFS.EnsurePackageDirs(e.PkgName)
+			}
+			resolveCls := func(raw string) string {
+				if raw == "" {
+					return ""
+				}
+				if strings.HasPrefix(raw, ".") {
+					return e.PkgName + raw
+				}
+				if !strings.Contains(raw, ".") {
+					return e.PkgName + "." + raw
+				}
+				return raw
+			}
+			var firstAct string
+			for _, ch := range root.Children {
+				if ch.Tag == "application" {
+					if a, ok := ch.Attrs["name"]; ok && a.RawValue != "" {
+						e.AppClassName = resolveCls(a.RawValue)
+					}
+					for _, ac := range ch.Children {
+						if ac.Tag == "provider" {
+							if pa, ok := ac.Attrs["name"]; ok && pa.RawValue != "" {
+								mp := ManifestProvider{
+									Name:     resolveCls(pa.RawValue),
+									MetaData: make(map[string]string),
+								}
+								for _, mc := range ac.Children {
+									if mc.Tag == "meta-data" {
+										k := mc.Attrs["name"].RawValue
+										va := mc.Attrs["value"]
+										val := va.RawValue
+										if val == "" && va.DataType == 1 && e.ResTable != nil {
+											if ent, ok := e.ResTable.ByID[va.Data]; ok {
+												val = ent.StrVal
+											}
+										}
+										if k != "" {
+											mp.MetaData[k] = val
+										}
+									}
+								}
+								e.Providers = append(e.Providers, mp)
+							}
+							continue
+						}
+						if ac.Tag != "activity" && ac.Tag != "activity-alias" {
+							continue
+						}
+						na, ok := ac.Attrs["name"]
+						if !ok || na.RawValue == "" {
+							continue
+						}
+						cls := resolveCls(na.RawValue)
+						if firstAct == "" {
+							firstAct = cls
+						}
+						isMain, isLauncher := false, false
+						for _, inf := range ac.Children {
+							if inf.Tag != "intent-filter" {
+								continue
+							}
+							for _, sub := range inf.Children {
+								if sub.Tag == "action" && sub.Attrs["name"].RawValue == "android.intent.action.MAIN" {
+									isMain = true
+								}
+								if sub.Tag == "category" && sub.Attrs["name"].RawValue == "android.intent.category.LAUNCHER" {
+									isLauncher = true
+								}
+							}
+						}
+						if isMain && isLauncher {
+							e.MainActivityClass = cls
+						}
+					}
+				}
+			}
+			if e.MainActivityClass == "" {
+				e.MainActivityClass = firstAct
+			}
+		}
+	}
+	return nil
+}
+
+// Boot launches the APK's Application (defaulting to android.app.Application) and Launcher Activity automatically.
+func (e *Env) Boot() error {
+	appDesc := "Landroid/app/Application;"
+	if e.AppClassName != "" {
+		appDesc = vm.ClassNameToDescriptor(e.AppClassName)
+	}
+	appObj := e.VM.NewObject(appDesc)
+	e.AppObj = appObj
+	if initM := e.VM.LookupDirectOrStatic(appDesc, "<init>", "()V"); initM != nil {
+		_, _ = e.VM.ExecMethod(initM, appObj, nil)
+	}
+	// Run manifest ContentProviders (e.g. androidx.startup.InitializationProvider) before Application.onCreate()
+	for _, prov := range e.Providers {
+		pDesc := vm.ClassNameToDescriptor(prov.Name)
+		if e.VM.LookupDirectOrStatic(pDesc, "<init>", "()V") == nil {
+			continue
+		}
+		pObj := e.VM.NewObject(pDesc)
+		if initM := e.VM.LookupDirectOrStatic(pDesc, "<init>", "()V"); initM != nil {
+			_, _ = e.VM.ExecMethod(initM, pObj, nil)
+		}
+		if _, exc := e.VM.CallVirtual(pObj, "onCreate", "()Z"); exc != nil {
+			e.VM.Log("[provider] %s.onCreate exc: %s", prov.Name, e.VM.GoString(exc))
+		}
+	}
+	_, _ = e.VM.CallVirtual(appObj, "onCreate", "()V")
+	if e.MainActivityClass == "" {
+		return fmt.Errorf("no launcher activity found in AndroidManifest.xml")
+	}
+	actDesc := vm.ClassNameToDescriptor(e.MainActivityClass)
+	actObj := e.VM.NewObject(actDesc)
+	e.MainAct = actObj
+	e.TopAct = actObj
+	if initM := e.VM.LookupDirectOrStatic(actDesc, "<init>", "()V"); initM != nil {
+		if _, exc := e.VM.ExecMethod(initM, actObj, nil); exc != nil {
+			e.VM.Log("[boot] MainActivity.<init> exc: %s", e.VM.GoString(exc))
+		}
+	}
+	if _, exc := e.VM.CallVirtual(actObj, "onCreate", "(Landroid/os/Bundle;)V", vm.NullVal()); exc != nil {
+		e.VM.Log("[boot] MainActivity.onCreate exc: %s", e.VM.GoString(exc))
+	}
+	e.dispatchLifecycleCallbacks(actObj, "onActivityCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
+	e.dispatchLifecycleCallbacks(actObj, "onActivityPostCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
+	if !actObj.GetField("_finishing").Bool() && e.TopAct == actObj {
+		if m := e.VM.LookupVirtual(actObj.Class, "onStart", "()V"); m != nil && m.Code != nil {
+			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
+				e.VM.Log("[boot] MainActivity.onStart exc: %s", e.VM.GoString(exc))
+			}
+		}
+		e.dispatchLifecycleCallbacks(actObj, "onActivityStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
+		e.dispatchLifecycleCallbacks(actObj, "onActivityPostStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
+		if m := e.VM.LookupVirtual(actObj.Class, "onResume", "()V"); m != nil && m.Code != nil {
+			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
+				e.VM.Log("[boot] MainActivity.onResume exc: %s", e.VM.GoString(exc))
+			}
+		}
+		e.dispatchLifecycleCallbacks(actObj, "onActivityResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
+		e.dispatchLifecycleCallbacks(actObj, "onActivityPostResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
+	}
+	e.VM.DrainQueues(2000)
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+	return nil
+}
+
+func (e *Env) dispatchLifecycleCallbacks(act *vm.Object, method, desc string, args ...vm.Val) {
+	var all []*vm.Object
+	if act != nil {
+		if list, ok := act.Data.([]*vm.Object); ok {
+			all = append(all, list...)
+		}
+	}
+	if e.AppObj != nil {
+		if list, ok := e.AppObj.Data.([]*vm.Object); ok {
+			all = append(all, list...)
+		}
+	}
+	for _, cb := range all {
+		if m := e.VM.LookupVirtual(cb.Class, method, desc); m != nil && (m.Code != nil || m.Native != nil) {
+			if _, exc := e.VM.ExecMethod(m, cb, args); exc != nil {
+				e.VM.Log("[lifecycle] %s.%s exc: %s", cb.Class.Descriptor, method, e.VM.GoString(exc))
+			}
+		}
+	}
+}
+
+func defaultHTTPFetch(method, targetURL string, headers map[string]string, body []byte) HTTPResponse {
+	if method == "" {
+		method = "GET"
+	}
+	var rdr io.Reader
+	if len(body) > 0 {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, targetURL, rdr)
+	if err != nil {
+		return HTTPResponse{Err: err}
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+	for k, val := range headers {
+		req.Header.Set(k, val)
+	}
+	client := &http.Client{Timeout: 25 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return HTTPResponse{Err: err}
+	}
+	defer resp.Body.Close()
+	rb, err := io.ReadAll(resp.Body)
+	hdrs := make(map[string]string)
+	for k, vals := range resp.Header {
+		if len(vals) > 0 {
+			hdrs[k] = vals[0]
+		}
+	}
+	return HTTPResponse{
+		StatusCode: resp.StatusCode,
+		Headers:    hdrs,
+		Body:       rb,
+		Err:        err,
+	}
+}

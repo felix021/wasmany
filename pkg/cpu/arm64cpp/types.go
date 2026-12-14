@@ -1,0 +1,152 @@
+package arm64cpp
+
+import (
+	"fmt"
+	"unsafe"
+
+	"github.com/felix021/wasmany/pkg/ios/mem"
+)
+
+const (
+	ExitStepBudget   uint32 = 0
+	ExitRetSentinel  uint32 = 1
+	ExitTrampoline   uint32 = 2
+	ExitSVC          uint32 = 3
+	ExitUnhandledIns uint32 = 4
+	ExitMemMiss      uint32 = 5
+	ExitHotPC        uint32 = 6
+	ExitFault        uint32 = 7
+	ExitCompiledPC   uint32 = 8
+	ExitContinue     uint32 = 9
+
+	MaxExtraRegions = 32
+	ProfileSlots    = 2048
+	ScratchArenaCap = 256 * 1024 // 256 KB scratch arena for DBT Wasm emission
+)
+
+// CPUState mirrors WasmAnyCPUState in arm64_abi.h byte-for-byte.
+// Contains zero Go pointer fields so it is safe to pass to cgo and shared Wasm memory.
+type CPUState struct {
+	X          [31]uint64
+	SP         uint64
+	PC         uint64
+	TPIDR      uint64
+	NZCV       uint32
+	ExitReason uint32
+	LastIns    uint32
+	ExclValid  uint32
+	Steps      uint64
+	SentinelPC uint64
+	VLo        [32]uint64
+	VHi        [32]uint64
+	ExclAddr   uint64
+	ExclVal    uint64
+	ExclVal2   uint64
+	Pad1       uint64
+}
+
+// MemRegion mirrors WasmAnyMemRegion in arm64_abi.h.
+type MemRegion struct {
+	Base uint64
+	Ptr  uint64
+	Len  uint64
+}
+
+// MemMap mirrors WasmAnyMemMap in arm64_abi.h.
+type MemMap struct {
+	Img        MemRegion
+	Heap       MemRegion
+	Stack      MemRegion
+	TrampBase  uint64
+	ExtraCount uint32
+	MapGen     uint32
+	Extra      [MaxExtraRegions]MemRegion
+}
+
+// ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
+type ProfileSlot struct {
+	PC    uint64
+	Count uint32
+	Flags uint32
+}
+
+// ProfileTable is a fixed-size 32 KB open-addressed hotness hash table.
+type ProfileTable [ProfileSlots]ProfileSlot
+
+// ExecContext holds reusable pinned scratch buffers for a CPU instance.
+type ExecContext struct {
+	State         CPUState
+	Mem           MemMap
+	Profile       ProfileTable
+	Arena         [ScratchArenaCap]byte
+	lastRegionCnt int
+}
+
+func init() {
+	var st CPUState
+	if unsafe.Sizeof(st) != 848 {
+		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 848", unsafe.Sizeof(st)))
+	}
+	if unsafe.Offsetof(st.SP) != 0x0F8 || unsafe.Offsetof(st.PC) != 0x100 ||
+		unsafe.Offsetof(st.NZCV) != 0x110 || unsafe.Offsetof(st.Steps) != 0x120 ||
+		unsafe.Offsetof(st.VLo) != 0x130 || unsafe.Offsetof(st.VHi) != 0x230 {
+		panic("arm64cpp.CPUState field offset mismatch with arm64_abi.h")
+	}
+	var mm MemMap
+	if unsafe.Offsetof(mm.Heap) != 24 || unsafe.Offsetof(mm.Stack) != 48 ||
+		unsafe.Offsetof(mm.TrampBase) != 72 || unsafe.Offsetof(mm.ExtraCount) != 80 ||
+		unsafe.Offsetof(mm.Extra) != 88 {
+		panic("arm64cpp.MemMap field offset mismatch with arm64_abi.h")
+	}
+	var ps ProfileSlot
+	if unsafe.Sizeof(ps) != 16 {
+		panic("arm64cpp.ProfileSlot size mismatch with arm64_abi.h")
+	}
+}
+
+func slicePtr(b []byte) uint64 {
+	if len(b) == 0 {
+		return 0
+	}
+	return uint64(uintptr(unsafe.Pointer(&b[0])))
+}
+
+// SyncMemMap updates dst from m when regions have been added or initialized.
+func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
+	n := len(m.Regions)
+	if n == ctx.lastRegionCnt && ctx.Mem.Heap.Len != 0 {
+		return
+	}
+	mm := &ctx.Mem
+	imgBase, imgData := m.CodeRegion()
+	mm.Img = MemRegion{Base: imgBase, Ptr: slicePtr(imgData), Len: uint64(len(imgData))}
+
+	heapData := m.HeapData()
+	mm.Heap = MemRegion{Base: mem.HeapBase, Ptr: slicePtr(heapData), Len: uint64(len(heapData))}
+
+	stackData := m.StackData()
+	mm.Stack = MemRegion{Base: mem.StackBase, Ptr: slicePtr(stackData), Len: uint64(len(stackData))}
+
+	mm.TrampBase = mem.ImportBase
+
+	extraCnt := uint32(0)
+	for _, r := range m.Regions {
+		if len(r.Data) == 0 {
+			continue
+		}
+		if (r.Start == imgBase && len(imgData) > 0) || r.Start == mem.HeapBase || r.Start == mem.StackBase {
+			continue
+		}
+		if extraCnt < MaxExtraRegions {
+			mm.Extra[extraCnt] = MemRegion{
+				Base: r.Start,
+				Ptr:  slicePtr(r.Data),
+				Len:  uint64(len(r.Data)),
+			}
+			extraCnt++
+		}
+	}
+	mm.ExtraCount = extraCnt
+	mm.MapGen++
+	ctx.lastRegionCnt = n
+}

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WasmAny — Run iOS (.ipa) &amp; Android (.apk) in Browser</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">W</div>
+      <div>
+        <div class="brand-title">WasmAny</div>
+        <div class="brand-sub" data-i18n="subtitle">纯浏览器 WebAssembly 运行时 · 同时运行多个 iOS (.ipa) &amp; Android (.apk)</div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div id="catalogButtons" class="toolbar"></div>
+      <label class="btn btn-primary" for="fileInput" id="btnUploadLabel">
+        <span>+</span>
+        <span data-i18n="uploadBtn">安装本地 .ipa / .apk</span>
+      </label>
+      <input id="fileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
+      <button class="btn" id="btnCopyAllDiag" data-i18n="copyDiag">复制诊断日志</button>
+      <div id="authSlot" class="auth-slot" style="display:none;"></div>
+      <button class="btn" id="btnLang">EN</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap">
+    <div class="empty-drop" id="emptyState">
+      <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器运行</h2>
+      <p data-i18n="emptyDesc">每个应用实例在独立 Web Worker 内运行（统一引擎约 3.9MB gzip），支持同页同时打开多个 iOS 与 Android 应用，内置硬件加速视频播放与全屏交互式 WebView。</p>
+      <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
+    </div>
+    <div class="devices-grid" id="devicesGrid"></div>
+  </main>
+
+  <div class="modal-bg" id="authModal">
+    <div class="modal-card" style="max-width:440px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong id="authModalTitle" data-i18n="authModalTitle">登录以启用后端网络转发</strong>
+        <button class="btn btn-sm btn-ghost" id="btnCloseAuth">&times;</button>
+      </div>
+      <div id="authModalDesc" style="font-size:12px;color:#94a3b8;line-height:1.5;" data-i18n="authModalDesc">通过 OAuth / OIDC 登录后将签发 Bearer Token；账号通过后端白名单校验即可使用 HTTP / TCP / UDP 网络中继。</div>
+      <div id="authAccountPanel" style="display:none;" class="auth-account-panel"></div>
+      <div id="authProviderList" class="auth-provider-list"></div>
+      <div id="authError" style="font-size:12px;color:#f87171;display:none;"></div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

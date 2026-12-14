@@ -1,0 +1,562 @@
+package server
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Exported helpers wrapping internal constructors for CLI & mobile callers.
+func DefaultNetPolicyConfig() NetPolicyConfig                     { return defaultNetPolicyConfig() }
+func LoadNetPolicyFile(p string, cfg *NetPolicyConfig) error      { return loadNetPolicyFile(p, cfg) }
+func CompileNetPolicy(cfg NetPolicyConfig) (*NetPolicy, error)    { return compileNetPolicy(cfg) }
+func ParsePortCSV(csv string) ([]int, error)                      { return parsePortCSV(csv) }
+func LoadAuthConfigFile(p string) (AuthConfig, error)             { return loadAuthConfigFile(p) }
+func NewAuthManager(cfg AuthConfig) (*AuthManager, error)         { return newAuthManager(cfg) }
+
+// Options configures a WasmAny HTTP/WebSocket server instance (desktop CLI or embedded mobile).
+type Options struct {
+	Addr        string
+	WebDir      string            // Directory on disk containing web/ assets (used if WebFS == nil)
+	WebFS       fs.FS             // Optional fs.FS (e.g., ZIP sub-FS from Android APK or go:embed)
+	CatalogPath string            // Optional external catalog JSON file
+	MaxProxyMB  int64             // Max /api/fetch response size in MB (default 64)
+	Mounts      map[string]string // Extra /prefix -> disk directory static mounts
+	Policy      *NetPolicy        // Required compiled NetPolicy (defaults applied if nil)
+	Auth        *AuthManager      // Optional AuthManager (disabled if nil)
+}
+
+type pasteEntry struct {
+	Body      []byte
+	MediaType string
+	CreatedAt time.Time
+}
+
+type pasteStore struct {
+	mu      sync.RWMutex
+	entries map[string]pasteEntry
+}
+
+func newPasteStore() *pasteStore {
+	return &pasteStore{entries: make(map[string]pasteEntry)}
+}
+
+func (ps *pasteStore) put(body []byte, mediaType string) string {
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	id := hex.EncodeToString(buf[:])
+	ps.mu.Lock()
+	if len(ps.entries) > 512 {
+		cutoff := time.Now().Add(-2 * time.Hour)
+		for k, v := range ps.entries {
+			if v.CreatedAt.Before(cutoff) {
+				delete(ps.entries, k)
+			}
+		}
+	}
+	ps.entries[id] = pasteEntry{Body: body, MediaType: mediaType, CreatedAt: time.Now()}
+	ps.mu.Unlock()
+	return id
+}
+
+func (ps *pasteStore) get(id string) (pasteEntry, bool) {
+	ps.mu.RLock()
+	e, ok := ps.entries[id]
+	ps.mu.RUnlock()
+	return e, ok
+}
+
+type localFileEntry struct {
+	Name string
+	Path string
+}
+
+// Instance holds a running or mountable WasmAny HTTP/WebSocket server.
+type Instance struct {
+	Handler   http.Handler
+	Policy    *NetPolicy
+	Auth      *AuthManager
+	localMu   sync.RWMutex
+	localFile map[string]localFileEntry
+	httpSrv   *http.Server
+	ln        net.Listener
+	zipCloser io.Closer
+}
+
+// RegisterLocalFile registers a local .ipa/.apk file on disk (used by mobile "Open With" intents)
+// and returns a one-time URL path (/api/local-file/<id>) readable by the embedded WebView.
+func (inst *Instance) RegisterLocalFile(name, diskPath string) string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	id := hex.EncodeToString(buf[:])
+	inst.localMu.Lock()
+	inst.localFile[id] = localFileEntry{Name: name, Path: diskPath}
+	inst.localMu.Unlock()
+	return "/api/local-file/" + id
+}
+
+// Close shuts down a running local server and releases any open APK zip handle.
+func (inst *Instance) Close() {
+	if inst.httpSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = inst.httpSrv.Shutdown(ctx)
+		cancel()
+	}
+	if inst.ln != nil {
+		_ = inst.ln.Close()
+	}
+	if inst.zipCloser != nil {
+		_ = inst.zipCloser.Close()
+	}
+}
+
+// Port returns the bound TCP port when started via StartLocal.
+func (inst *Instance) Port() int {
+	if inst.ln == nil {
+		return 0
+	}
+	if ta, ok := inst.ln.Addr().(*net.TCPAddr); ok {
+		return ta.Port
+	}
+	return 0
+}
+
+// OpenAPKWebFS opens an Android APK (ZIP) directly and returns a sub-FS rooted at prefix (e.g. "assets/web").
+func OpenAPKWebFS(apkPath, prefix string) (fs.FS, io.Closer, error) {
+	rc, err := zip.OpenReader(apkPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	sub, err := fs.Sub(rc, strings.Trim(prefix, "/"))
+	if err != nil {
+		_ = rc.Close()
+		return nil, nil, err
+	}
+	return sub, rc, nil
+}
+
+func newHTTPClient(policy *NetPolicy) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid port %q", portStr)
+			}
+			ip, err := policy.ResolveAndValidate(ctx, "http", host, port)
+			if err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portStr))
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   45 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			port := 80
+			if req.URL.Scheme == "https" {
+				port = 443
+			}
+			if pStr := req.URL.Port(); pStr != "" {
+				if pv, err := strconv.Atoi(pStr); err == nil {
+					port = pv
+				}
+			}
+			if err := policy.checkHostAndPort("http", req.URL.Hostname(), port); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
+func contentTypeForExt(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".wasm":
+		return "application/wasm"
+	case ".js", ".mjs":
+		return "application/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	default:
+		return ""
+	}
+}
+
+// serveFSWithPreGzip serves static files from any fs.FS (disk dir OR Android APK zip),
+// transparently delivering pre-compressed .gz variants when the client accepts gzip.
+func serveFSWithPreGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, relPath string) {
+	clean := strings.TrimPrefix(path.Clean("/"+relPath), "/")
+	if clean == "" || clean == "." {
+		clean = "index.html"
+	}
+	if st, err := fs.Stat(fsys, clean); err == nil && st.IsDir() {
+		clean = path.Join(clean, "index.html")
+	}
+
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		gzName := clean + ".gz"
+		if st, err := fs.Stat(fsys, gzName); err == nil && !st.IsDir() {
+			if f, err := fsys.Open(gzName); err == nil {
+				defer f.Close()
+				if ct := contentTypeForExt(path.Ext(clean)); ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Vary", "Accept-Encoding")
+				w.Header().Set("Cache-Control", "no-cache")
+				if st.Size() > 0 {
+					w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+				}
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = io.Copy(w, f)
+				}
+				return
+			}
+		}
+	}
+
+	f, err := fsys.Open(clean)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	ext := strings.ToLower(path.Ext(clean))
+	if ct := contentTypeForExt(ext); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if ext == ".wasm" || ext == ".html" || ext == ".js" || ext == ".css" || ext == ".json" {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	if rs, ok := f.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, st.Name(), st.ModTime(), rs)
+		return
+	}
+	if st.Size() > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, f)
+	}
+}
+
+// New constructs a configured WasmAny server Instance without binding a socket yet.
+func New(opts Options) (*Instance, error) {
+	if opts.MaxProxyMB <= 0 {
+		opts.MaxProxyMB = 64
+	}
+	netPolicy := opts.Policy
+	if netPolicy == nil {
+		var err error
+		netPolicy, err = compileNetPolicy(defaultNetPolicyConfig())
+		if err != nil {
+			return nil, err
+		}
+	}
+	authMgr := opts.Auth
+	if authMgr == nil {
+		var err error
+		authMgr, err = newAuthManager(AuthConfig{Enabled: false})
+		if err != nil {
+			return nil, err
+		}
+	}
+	webFS := opts.WebFS
+	if webFS == nil {
+		if opts.WebDir == "" {
+			opts.WebDir = "./web"
+		}
+		webFS = os.DirFS(opts.WebDir)
+	}
+
+	inst := &Instance{
+		Policy:    netPolicy,
+		Auth:      authMgr,
+		localFile: make(map[string]localFileEntry),
+	}
+
+	client := newHTTPClient(netPolicy)
+	pastes := newPasteStore()
+	mux := http.NewServeMux()
+
+	authMgr.RegisterRoutes(mux)
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"service":"wasmany-server"}`))
+	})
+	mux.HandleFunc("/api/net-policy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(netPolicy.Summary())
+	})
+	mux.HandleFunc("/api/catalog", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if opts.CatalogPath == "" {
+			_, _ = w.Write([]byte(`{"apps":[],"rewrites":[]}`))
+			return
+		}
+		b, err := os.ReadFile(opts.CatalogPath)
+		if err != nil {
+			http.Error(w, `{"error":"catalog unavailable"}`, http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(b)
+	})
+
+	// Mobile "Open With" local package stream endpoint (only serves explicitly registered files)
+	mux.HandleFunc("/api/local-file/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/local-file/")
+		inst.localMu.RLock()
+		entry, ok := inst.localFile[id]
+		inst.localMu.RUnlock()
+		if !ok || entry.Path == "" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, entry.Path)
+	})
+
+	handleFetchRelay := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, *")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Final-URL, Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if _, status, msg := authMgr.AuthorizeRelay(r); status != 0 {
+			if status == http.StatusUnauthorized {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="wasmany"`)
+			}
+			http.Error(w, msg, status)
+			return
+		}
+		if err := netPolicy.CheckHTTPMethod(r.Method); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		target := strings.TrimSpace(r.URL.Query().Get("url"))
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			http.Error(w, "invalid url parameter", http.StatusBadRequest)
+			return
+		}
+		dstPort := 80
+		if u.Scheme == "https" {
+			dstPort = 443
+		}
+		if ps := u.Port(); ps != "" {
+			if pv, perr := strconv.Atoi(ps); perr == nil {
+				dstPort = pv
+			}
+		}
+		if err := netPolicy.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+
+		method := r.Method
+		if method != http.MethodGet && method != http.MethodPost && method != http.MethodHead {
+			method = http.MethodGet
+		}
+		var bodyReader io.Reader
+		if method == http.MethodPost && r.Body != nil {
+			bodyReader = io.LimitReader(r.Body, 4<<20)
+		}
+		req, err := http.NewRequestWithContext(r.Context(), method, target, bodyReader)
+		if err != nil {
+			http.Error(w, "bad upstream request", http.StatusBadRequest)
+			return
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
+		if ct := r.Header.Get("Content-Type"); ct != "" && method == http.MethodPost {
+			req.Header.Set("Content-Type", ct)
+		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			req.Header.Set("Range", rng)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			status := http.StatusBadGateway
+			if strings.Contains(err.Error(), "denied by") || strings.Contains(err.Error(), "not in allow_") || strings.Contains(err.Error(), "redirect blocked") {
+				status = http.StatusForbidden
+			}
+			http.Error(w, "upstream fetch failed: "+err.Error(), status)
+			return
+		}
+		defer resp.Body.Close()
+
+		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		if resp.Request != nil && resp.Request.URL != nil {
+			w.Header().Set("X-Final-URL", resp.Request.URL.String())
+		}
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.WriteHeader(resp.StatusCode)
+		if method != http.MethodHead {
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, opts.MaxProxyMB<<20))
+		}
+	}
+	mux.HandleFunc("/api/fetch", handleFetchRelay)
+	mux.HandleFunc("/api/proxy-fetch", handleFetchRelay)
+
+	mux.HandleFunc("/api/paste", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		if err != nil || len(body) == 0 {
+			http.Error(w, "empty body", http.StatusBadRequest)
+			return
+		}
+		mt := r.Header.Get("Content-Type")
+		if mt == "" {
+			mt = "application/json; charset=utf-8"
+		}
+		id := pastes.put(body, mt)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id":   id,
+			"path": "/p/" + id,
+		})
+	})
+	mux.HandleFunc("/p/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/p/")
+		e, ok := pastes.get(id)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Type", e.MediaType)
+		_, _ = w.Write(e.Body)
+	})
+
+	mux.HandleFunc("/api/net", handleNetRelay(netPolicy, authMgr))
+
+	for prefix, dir := range opts.Mounts {
+		p := prefix
+		mountFS := os.DirFS(dir)
+		mux.HandleFunc(p+"/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			rel := strings.TrimPrefix(r.URL.Path, p)
+			serveFSWithPreGzip(w, r, mountFS, rel)
+		})
+	}
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		serveFSWithPreGzip(w, r, webFS, r.URL.Path)
+	})
+
+	inst.Handler = mux
+	return inst, nil
+}
+
+// StartLocal binds a local listener (e.g. "127.0.0.1:0") and serves in a background goroutine.
+func StartLocal(opts Options) (*Instance, error) {
+	if opts.Addr == "" {
+		opts.Addr = "127.0.0.1:0"
+	}
+	inst, err := New(opts)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", opts.Addr)
+	if err != nil {
+		return nil, err
+	}
+	srv := &http.Server{
+		Handler:           inst.Handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	inst.ln = ln
+	inst.httpSrv = srv
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("[wasmany-local] serve error: %v", err)
+		}
+	}()
+	return inst, nil
+}
+
+// ListenAndServe binds opts.Addr and blocks until the server exits.
+func ListenAndServe(opts Options) error {
+	if opts.Addr == "" {
+		opts.Addr = ":8080"
+	}
+	inst, err := New(opts)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              opts.Addr,
+		Handler:           inst.Handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("wasmany-server listening on %s (web=%s, catalog=%q, auth=%v, policy=%+v)",
+		opts.Addr, opts.WebDir, opts.CatalogPath, inst.Auth.Enabled, inst.Policy.Summary())
+	return srv.ListenAndServe()
+}

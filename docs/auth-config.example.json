@@ -1,0 +1,60 @@
+{
+  "enabled": true,
+  "public_base_url": "https://wasmany.example.com",
+  "token_secret": "env:WASMANY_AUTH_SECRET",
+  "token_ttl_hours": 24,
+  "providers": [
+    {
+      "id": "oidc",
+      "type": "oidc",
+      "name": "Corporate SSO (OIDC)",
+      "issuer": "https://sso.example.com",
+      "client_id": "env:OIDC_CLIENT_ID",
+      "client_secret": "env:OIDC_CLIENT_SECRET",
+      "scopes": ["openid", "email", "profile"]
+    },
+    {
+      "id": "dingtalk",
+      "type": "dingtalk",
+      "name": "DingTalk",
+      "client_id": "env:DINGTALK_CLIENT_ID",
+      "client_secret": "env:DINGTALK_CLIENT_SECRET"
+    },
+    {
+      "id": "feishu",
+      "type": "feishu",
+      "name": "Feishu",
+      "client_id": "env:FEISHU_CLIENT_ID",
+      "client_secret": "env:FEISHU_CLIENT_SECRET"
+    },
+    {
+      "id": "google",
+      "type": "google",
+      "name": "Google",
+      "client_id": "env:GOOGLE_CLIENT_ID",
+      "client_secret": "env:GOOGLE_CLIENT_SECRET"
+    },
+    {
+      "id": "github",
+      "type": "github",
+      "name": "GitHub",
+      "client_id": "env:GITHUB_CLIENT_ID",
+      "client_secret": "env:GITHUB_CLIENT_SECRET"
+    }
+  ],
+  "relay_whitelist": {
+    "allow_all_authenticated": false,
+    "emails": [
+      "alice@example.com",
+      "*@example.com"
+    ],
+    "subjects": [
+      "dingtalk:replace-with-union-id",
+      "feishu:replace-with-union-id"
+    ],
+    "usernames": [
+      "github:octocat"
+    ]
+  },
+  "static_tokens": []
+}

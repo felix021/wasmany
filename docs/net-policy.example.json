@@ -1,0 +1,33 @@
+{
+  "enable_http": true,
+  "enable_tcp": true,
+  "enable_udp": true,
+  "allow_private": false,
+  "allow_loopback": false,
+  "allow_cidrs": [
+    "10.20.0.10/32"
+  ],
+  "deny_cidrs": [
+    "169.254.0.0/16",
+    "10.0.0.0/8"
+  ],
+  "allow_hosts": [],
+  "deny_hosts": [
+    "*.internal",
+    "metadata.google.internal"
+  ],
+  "allow_ports": [],
+  "deny_ports": [
+    25,
+    445,
+    3306,
+    5432,
+    6379
+  ],
+  "http_allow_methods": [
+    "GET",
+    "HEAD",
+    "POST",
+    "OPTIONS"
+  ]
+}
