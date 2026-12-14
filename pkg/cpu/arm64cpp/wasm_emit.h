@@ -145,6 +145,8 @@ static constexpr uint8_t OP_F32_ADD   = 0x92;
 static constexpr uint8_t OP_F32_SUB   = 0x93;
 static constexpr uint8_t OP_F32_MUL   = 0x94;
 static constexpr uint8_t OP_F32_DIV   = 0x95;
+static constexpr uint8_t OP_F32_MIN   = 0x96;
+static constexpr uint8_t OP_F32_MAX   = 0x97;
 static constexpr uint8_t OP_F64_ABS   = 0x99;
 static constexpr uint8_t OP_F64_NEG   = 0x9a;
 static constexpr uint8_t OP_F64_SQRT  = 0x9f;
@@ -152,6 +154,19 @@ static constexpr uint8_t OP_F64_ADD   = 0xa0;
 static constexpr uint8_t OP_F64_SUB   = 0xa1;
 static constexpr uint8_t OP_F64_MUL   = 0xa2;
 static constexpr uint8_t OP_F64_DIV   = 0xa3;
+static constexpr uint8_t OP_F64_MIN   = 0xa4;
+static constexpr uint8_t OP_F64_MAX   = 0xa5;
+
+// Saturating float-to-int conversions (0xfc prefix)
+static constexpr uint8_t OP_FC_PREFIX             = 0xfc;
+static constexpr uint8_t FC_I32_TRUNC_SAT_F32_S   = 0x00;
+static constexpr uint8_t FC_I32_TRUNC_SAT_F32_U   = 0x01;
+static constexpr uint8_t FC_I32_TRUNC_SAT_F64_S   = 0x02;
+static constexpr uint8_t FC_I32_TRUNC_SAT_F64_U   = 0x03;
+static constexpr uint8_t FC_I64_TRUNC_SAT_F32_S   = 0x04;
+static constexpr uint8_t FC_I64_TRUNC_SAT_F32_U   = 0x05;
+static constexpr uint8_t FC_I64_TRUNC_SAT_F64_S   = 0x06;
+static constexpr uint8_t FC_I64_TRUNC_SAT_F64_U   = 0x07;
 
 // Conversions & reinterpretations
 static constexpr uint8_t OP_I32_WRAP_I64         = 0xa7;

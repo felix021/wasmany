@@ -520,18 +520,24 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
                 in.reads_nzcv = true;
                 return in;
             }
-            // FP 2-source (FMUL, FDIV, FADD, FSUB, FNMUL)
+            // FP 2-source (FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL)
             if ((ins & 0x7f200c00u) == 0x1e200800u) {
                 uint32_t opc = (ins >> 12) & 0xfu;
-                if (opc <= 3u || opc == 8u) {
+                if (opc <= 8u) {
                     in.supported = true;
                     return in;
                 }
                 return in;
             }
-            // SCVTF / UCVTF / FMOV GPR<->FP
+            // FCVTZS / FCVTZU / SCVTF / UCVTF / FMOV GPR<->FP
             if ((ins & 0x5f20fc00u) == 0x1e200000u) {
+                uint32_t rmode = (ins >> 19) & 3u;
                 uint32_t opcode = (ins >> 16) & 7u;
+                if (rmode == 3u && (opcode == 0u || opcode == 1u)) {
+                    in.supported = true;
+                    mark_w(in, rd);
+                    return in;
+                }
                 if (opcode == 2u || opcode == 3u) {
                     in.supported = true;
                     mark_r(in, rn);
@@ -571,6 +577,47 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
         if ((ins & 0x9ff80c00u) == 0x0f000400u) {
             in.supported = true;
             return in;
+        }
+        // Advanced SIMD float 3-same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMAX/FMIN/FMAXNM/FMINNM on 2S/4S/2D)
+        if ((ins & 0x9f200400u) == 0x0e200400u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t sz = (ins >> 22) & 3u;
+            uint32_t opc = (ins >> 11) & 0x1fu;
+            bool is_f64 = (sz & 1u) != 0u;
+            if (!is_f64 || q == 1u) {
+                if ((u == 0u && (opc == 0x19u || opc == 0x1au || opc == 0x1eu || opc == 0x18u)) ||
+                    (u == 1u && (sz & 2u) == 0u && (opc == 0x1bu || opc == 0x1fu))) {
+                    in.supported = true;
+                    return in;
+                }
+            }
+        }
+        // SIMD 2-reg misc vector float convert & unary (SCVTF/UCVTF/FCVTZS/FCVTZU/FABS/FNEG/FSQRT on 2S/4S/2D)
+        if ((ins & 0x9fbffc00u) == 0x0e21d800u || (ins & 0x9fbffc00u) == 0x0ea1b800u ||
+            (ins & 0x9fbffc00u) == 0x0ea0f800u || (ins & 0xbfbffc00u) == 0x2ea1f800u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t sz = (ins >> 22) & 1u;
+            if (sz == 0u || q == 1u) {
+                in.supported = true;
+                return in;
+            }
+        }
+        // SIMD scalar FCVTZS / FCVTZU (0x5ea1b800) & DUP scalar (0x5e000400)
+        if ((ins & 0x5fbffc00u) == 0x5ea1b800u || ((ins & 0xffe0fc00u) == 0x5e000400u && (((ins >> 16) & 0x1fu) != 0u))) {
+            in.supported = true;
+            return in;
+        }
+        // Advanced SIMD float vector x indexed element (FMUL/FMLA/FMLS on 2S/4S/2D)
+        if ((ins & 0x9f000400u) == 0x0f000000u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t sz = (ins >> 22) & 3u;
+            uint32_t opc = (ins >> 12) & 0xfu;
+            if (u == 0u && (sz == 2u || (sz == 3u && q == 1u)) && (opc == 0x1u || opc == 0x5u || opc == 0x9u)) {
+                in.supported = true;
+                return in;
+            }
         }
     }
 
@@ -2573,7 +2620,7 @@ struct DBTCompiler {
                     return;
                 }
 
-                // FP 2-source (FMUL, FDIV, FADD, FSUB, FNMUL)
+                // FP 2-source (FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL)
                 if ((ins & 0x7f200c00u) == 0x1e200800u) {
                     uint32_t opc = (ins >> 12) & 0xfu;
                     w.local_get(L_CPU);
@@ -2584,6 +2631,8 @@ struct DBTCompiler {
                             case 1: w.u8(wasm::OP_F64_DIV); break;
                             case 2: w.u8(wasm::OP_F64_ADD); break;
                             case 3: w.u8(wasm::OP_F64_SUB); break;
+                            case 4: case 6: w.u8(wasm::OP_F64_MAX); break;
+                            case 5: case 7: w.u8(wasm::OP_F64_MIN); break;
                             case 8: w.u8(wasm::OP_F64_MUL); w.u8(wasm::OP_F64_NEG); break;
                         }
                         w.mem_op(wasm::OP_F64_STORE, 3, OFF_VLO + rd * 8u);
@@ -2594,6 +2643,8 @@ struct DBTCompiler {
                             case 1: w.u8(wasm::OP_F32_DIV); break;
                             case 2: w.u8(wasm::OP_F32_ADD); break;
                             case 3: w.u8(wasm::OP_F32_SUB); break;
+                            case 4: case 6: w.u8(wasm::OP_F32_MAX); break;
+                            case 5: case 7: w.u8(wasm::OP_F32_MIN); break;
                             case 8: w.u8(wasm::OP_F32_MUL); w.u8(wasm::OP_F32_NEG); break;
                         }
                         w.u8(wasm::OP_I32_REINTERPRET_F32); w.u8(wasm::OP_I64_EXTEND_I32_U);
@@ -2603,9 +2654,27 @@ struct DBTCompiler {
                     return;
                 }
 
-                // SCVTF / UCVTF / FMOV GPR<->FP
+                // FCVTZS / FCVTZU / SCVTF / UCVTF / FMOV GPR<->FP
                 if ((ins & 0x5f20fc00u) == 0x1e200000u) {
+                    uint32_t rmode = (ins >> 19) & 3u;
                     uint32_t opcode = (ins >> 16) & 7u;
+                    if (rmode == 3u && (opcode == 0u || opcode == 1u)) {
+                        if (rd != 31u) {
+                            if (ftype == 1u) load_fp_d(rn);
+                            else load_fp_s(rn);
+                            w.u8(wasm::OP_FC_PREFIX);
+                            if (sf) {
+                                if (ftype == 1u) w.u8(opcode == 0u ? wasm::FC_I64_TRUNC_SAT_F64_S : wasm::FC_I64_TRUNC_SAT_F64_U);
+                                else w.u8(opcode == 0u ? wasm::FC_I64_TRUNC_SAT_F32_S : wasm::FC_I64_TRUNC_SAT_F32_U);
+                            } else {
+                                if (ftype == 1u) w.u8(opcode == 0u ? wasm::FC_I32_TRUNC_SAT_F64_S : wasm::FC_I32_TRUNC_SAT_F64_U);
+                                else w.u8(opcode == 0u ? wasm::FC_I32_TRUNC_SAT_F32_S : wasm::FC_I32_TRUNC_SAT_F32_U);
+                                w.u8(wasm::OP_I64_EXTEND_I32_U);
+                            }
+                            emit_setX(rd);
+                        }
+                        return;
+                    }
                     if (opcode == 2u || opcode == 3u) {
                         w.local_get(L_CPU);
                         emit_getX(rn);
@@ -2653,9 +2722,13 @@ struct DBTCompiler {
                     if (o1 == 1u) w.u8(wasm::OP_F64_NEG);
                     w.mem_op(wasm::OP_F64_STORE, 3, OFF_VLO + rd * 8u);
                 } else {
-                    load_fp_s(ra); load_fp_s(rn); load_fp_s(rm); w.u8(wasm::OP_F32_MUL);
-                    w.u8(o0 == 0u ? wasm::OP_F32_ADD : wasm::OP_F32_SUB);
-                    if (o1 == 1u) w.u8(wasm::OP_F32_NEG);
+                    load_fp_s(ra); w.u8(wasm::OP_F64_PROMOTE_F32);
+                    load_fp_s(rn); w.u8(wasm::OP_F64_PROMOTE_F32);
+                    load_fp_s(rm); w.u8(wasm::OP_F64_PROMOTE_F32);
+                    w.u8(wasm::OP_F64_MUL);
+                    w.u8(o0 == 0u ? wasm::OP_F64_ADD : wasm::OP_F64_SUB);
+                    if (o1 == 1u) w.u8(wasm::OP_F64_NEG);
+                    w.u8(wasm::OP_F32_DEMOTE_F64);
                     w.u8(wasm::OP_I32_REINTERPRET_F32); w.u8(wasm::OP_I64_EXTEND_I32_U);
                     w.mem_op(wasm::OP_I64_STORE, 3, OFF_VLO + rd * 8u);
                 }
@@ -2817,6 +2890,212 @@ struct DBTCompiler {
                 emit_mod(OFF_VLO);
                 if (q) emit_mod(OFF_VHI);
                 else zero_vhi(rd);
+                return;
+            }
+            // Advanced SIMD float 3-same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMAX/FMIN/FMAXNM/FMINNM on 2S/4S/2D)
+            if ((ins & 0x9f200400u) == 0x0e200400u) {
+                uint32_t q = (ins >> 30) & 1u;
+                uint32_t u = (ins >> 29) & 1u;
+                uint32_t sz = (ins >> 22) & 3u;
+                uint32_t opc = (ins >> 11) & 0x1fu;
+                bool is_f64 = (sz & 1u) != 0u;
+                bool hi = (sz & 2u) != 0u;
+                auto emit_fop = [&](bool f64) {
+                    if (u == 0u && opc == 0x1au) w.u8(hi ? (f64 ? wasm::OP_F64_SUB : wasm::OP_F32_SUB) : (f64 ? wasm::OP_F64_ADD : wasm::OP_F32_ADD));
+                    else if (u == 1u && opc == 0x1bu) w.u8(f64 ? wasm::OP_F64_MUL : wasm::OP_F32_MUL);
+                    else if (u == 1u && opc == 0x1fu) w.u8(f64 ? wasm::OP_F64_DIV : wasm::OP_F32_DIV);
+                    else if (u == 0u && (opc == 0x1eu || opc == 0x18u)) w.u8(hi ? (f64 ? wasm::OP_F64_MIN : wasm::OP_F32_MIN) : (f64 ? wasm::OP_F64_MAX : wasm::OP_F32_MAX));
+                };
+                bool is_fma = (u == 0u && opc == 0x19u);
+                if (is_f64) {
+                    for (uint32_t p = 0; p < 2u; p++) {
+                        uint32_t voff = (p == 0u) ? OFF_VLO : OFF_VHI;
+                        w.local_get(L_CPU);
+                        if (is_fma) {
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rd * 8u);
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rn * 8u);
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rm * 8u);
+                            w.u8(wasm::OP_F64_MUL);
+                            w.u8(hi ? wasm::OP_F64_SUB : wasm::OP_F64_ADD);
+                        } else {
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rn * 8u);
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rm * 8u);
+                            emit_fop(true);
+                        }
+                        w.mem_op(wasm::OP_F64_STORE, 3, voff + rd * 8u);
+                    }
+                } else {
+                    auto emit_s_pair = [&](uint32_t voff) {
+                        for (uint32_t b = 0; b < 8u; b += 4u) {
+                            w.local_get(L_CPU);
+                            if (is_fma) {
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rd * 8u + b);
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rn * 8u + b);
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rm * 8u + b);
+                                w.u8(wasm::OP_F32_MUL);
+                                w.u8(hi ? wasm::OP_F32_SUB : wasm::OP_F32_ADD);
+                            } else {
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rn * 8u + b);
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rm * 8u + b);
+                                emit_fop(false);
+                            }
+                            w.mem_op(wasm::OP_F32_STORE, 2, voff + rd * 8u + b);
+                        }
+                    };
+                    emit_s_pair(OFF_VLO);
+                    if (q) emit_s_pair(OFF_VHI);
+                    else zero_vhi(rd);
+                }
+                return;
+            }
+            // SIMD 2-reg misc vector float convert & unary (SCVTF/UCVTF/FCVTZS/FCVTZU/FABS/FNEG/FSQRT on 2S/4S/2D)
+            if ((ins & 0x9fbffc00u) == 0x0e21d800u || (ins & 0x9fbffc00u) == 0x0ea1b800u ||
+                (ins & 0x9fbffc00u) == 0x0ea0f800u || (ins & 0xbfbffc00u) == 0x2ea1f800u) {
+                uint32_t q = (ins >> 30) & 1u;
+                uint32_t u = (ins >> 29) & 1u;
+                uint32_t sz = (ins >> 22) & 1u;
+                bool isCvtToF = (ins & 0x9fbffc00u) == 0x0e21d800u;
+                bool isCvtToI = (ins & 0x9fbffc00u) == 0x0ea1b800u;
+                bool isAbsNeg = (ins & 0x9fbffc00u) == 0x0ea0f800u;
+                if (sz == 1u) {
+                    for (uint32_t p = 0; p < 2u; p++) {
+                        uint32_t voff = (p == 0u) ? OFF_VLO : OFF_VHI;
+                        w.local_get(L_CPU);
+                        w.local_get(L_CPU);
+                        if (isCvtToF) {
+                            w.mem_op(wasm::OP_I64_LOAD, 3, voff + rn * 8u);
+                            w.u8(u == 0u ? wasm::OP_F64_CONVERT_I64_S : wasm::OP_F64_CONVERT_I64_U);
+                            w.mem_op(wasm::OP_F64_STORE, 3, voff + rd * 8u);
+                        } else if (isCvtToI) {
+                            w.mem_op(wasm::OP_F64_LOAD, 3, voff + rn * 8u);
+                            w.u8(wasm::OP_FC_PREFIX);
+                            w.u8(u == 0u ? wasm::FC_I64_TRUNC_SAT_F64_S : wasm::FC_I64_TRUNC_SAT_F64_U);
+                            w.mem_op(wasm::OP_I64_STORE, 3, voff + rd * 8u);
+                        } else {
+                            w.mem_op(wasm::OP_F64_LOAD, 3, voff + rn * 8u);
+                            w.u8(isAbsNeg ? (u == 0u ? wasm::OP_F64_ABS : wasm::OP_F64_NEG) : wasm::OP_F64_SQRT);
+                            w.mem_op(wasm::OP_F64_STORE, 3, voff + rd * 8u);
+                        }
+                    }
+                } else {
+                    auto emit_s_pair = [&](uint32_t voff) {
+                        for (uint32_t b = 0; b < 8u; b += 4u) {
+                            w.local_get(L_CPU);
+                            w.local_get(L_CPU);
+                            if (isCvtToF) {
+                                w.mem_op(wasm::OP_I32_LOAD, 2, voff + rn * 8u + b);
+                                w.u8(u == 0u ? wasm::OP_F32_CONVERT_I32_S : wasm::OP_F32_CONVERT_I32_U);
+                                w.mem_op(wasm::OP_F32_STORE, 2, voff + rd * 8u + b);
+                            } else if (isCvtToI) {
+                                w.mem_op(wasm::OP_F32_LOAD, 2, voff + rn * 8u + b);
+                                w.u8(wasm::OP_FC_PREFIX);
+                                w.u8(u == 0u ? wasm::FC_I32_TRUNC_SAT_F32_S : wasm::FC_I32_TRUNC_SAT_F32_U);
+                                w.mem_op(wasm::OP_I32_STORE, 2, voff + rd * 8u + b);
+                            } else {
+                                w.mem_op(wasm::OP_F32_LOAD, 2, voff + rn * 8u + b);
+                                w.u8(isAbsNeg ? (u == 0u ? wasm::OP_F32_ABS : wasm::OP_F32_NEG) : wasm::OP_F32_SQRT);
+                                w.mem_op(wasm::OP_F32_STORE, 2, voff + rd * 8u + b);
+                            }
+                        }
+                    };
+                    emit_s_pair(OFF_VLO);
+                    if (q) emit_s_pair(OFF_VHI);
+                    else zero_vhi(rd);
+                }
+                return;
+            }
+            // SIMD scalar FCVTZS / FCVTZU (0x5ea1b800)
+            if ((ins & 0x5fbffc00u) == 0x5ea1b800u) {
+                uint32_t u = (ins >> 29) & 1u;
+                uint32_t sz = (ins >> 22) & 1u;
+                w.local_get(L_CPU);
+                if (sz == 1u) {
+                    load_fp_d(rn);
+                    w.u8(wasm::OP_FC_PREFIX);
+                    w.u8(u == 0u ? wasm::FC_I64_TRUNC_SAT_F64_S : wasm::FC_I64_TRUNC_SAT_F64_U);
+                } else {
+                    load_fp_s(rn);
+                    w.u8(wasm::OP_FC_PREFIX);
+                    w.u8(u == 0u ? wasm::FC_I32_TRUNC_SAT_F32_S : wasm::FC_I32_TRUNC_SAT_F32_U);
+                    w.u8(wasm::OP_I64_EXTEND_I32_U);
+                }
+                w.mem_op(wasm::OP_I64_STORE, 3, OFF_VLO + rd * 8u);
+                zero_vhi(rd);
+                return;
+            }
+            // DUP scalar element (0x5e000400): MOV Sd/Dd, Vn.Ts[idx]
+            if ((ins & 0xffe0fc00u) == 0x5e000400u) {
+                uint32_t imm5 = (ins >> 16) & 0x1fu;
+                uint32_t tz = 0;
+                while (tz < 4u && ((imm5 >> tz) & 1u) == 0u) tz++;
+                uint32_t idx = imm5 >> (tz + 1u);
+                uint32_t esize = 8u << tz;
+                uint32_t bitOff = idx * esize;
+                uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
+                w.local_get(L_CPU);
+                w.local_get(L_CPU);
+                if (bitOff < 64u) {
+                    w.mem_op(wasm::OP_I64_LOAD, 3, OFF_VLO + rn * 8u);
+                    if (bitOff > 0u) { w.i64_const(bitOff); w.u8(wasm::OP_I64_SHR_U); }
+                } else {
+                    w.mem_op(wasm::OP_I64_LOAD, 3, OFF_VHI + rn * 8u);
+                    if (bitOff > 64u) { w.i64_const(bitOff - 64u); w.u8(wasm::OP_I64_SHR_U); }
+                }
+                if (esize < 64u) { w.i64_const(static_cast<int64_t>(mask)); w.u8(wasm::OP_I64_AND); }
+                w.mem_op(wasm::OP_I64_STORE, 3, OFF_VLO + rd * 8u);
+                zero_vhi(rd);
+                return;
+            }
+            // Advanced SIMD float vector x indexed element (FMUL/FMLA/FMLS on 2S/4S/2D)
+            if ((ins & 0x9f000400u) == 0x0f000000u) {
+                uint32_t q = (ins >> 30) & 1u;
+                uint32_t sz = (ins >> 22) & 3u;
+                uint32_t lBit = (ins >> 21) & 1u;
+                uint32_t mBit = (ins >> 20) & 1u;
+                uint32_t rmLow = (ins >> 16) & 0xfu;
+                uint32_t opc = (ins >> 12) & 0xfu; // 1=FMLA, 5=FMLS, 9=FMUL
+                uint32_t hBit = (ins >> 11) & 1u;
+                uint32_t vrm = (mBit << 4) | rmLow;
+                if (sz == 3u) { // 2D
+                    uint32_t srcOff = (hBit ? OFF_VHI : OFF_VLO) + vrm * 8u;
+                    // Load indexed double bits into loc_t0 first to avoid aliasing when rd == vrm!
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, srcOff); w.local_set(loc_t0);
+                    for (uint32_t p = 0; p < 2u; p++) {
+                        uint32_t voff = (p == 0u) ? OFF_VLO : OFF_VHI;
+                        w.local_get(L_CPU);
+                        if (opc == 0x1u || opc == 0x5u) {
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rd * 8u);
+                        }
+                        w.local_get(L_CPU); w.mem_op(wasm::OP_F64_LOAD, 3, voff + rn * 8u);
+                        w.local_get(loc_t0); w.u8(wasm::OP_F64_REINTERPRET_I64);
+                        w.u8(wasm::OP_F64_MUL);
+                        if (opc == 0x1u) w.u8(wasm::OP_F64_ADD);
+                        else if (opc == 0x5u) w.u8(wasm::OP_F64_SUB);
+                        w.mem_op(wasm::OP_F64_STORE, 3, voff + rd * 8u);
+                    }
+                } else { // 2S / 4S
+                    uint32_t idx = (hBit << 1) | lBit;
+                    uint32_t srcOff = ((idx >= 2u) ? OFF_VHI : OFF_VLO) + vrm * 8u + (idx & 1u) * 4u;
+                    // Load indexed float bits into loc_t0 first to avoid aliasing when rd == vrm!
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD32_U, 2, srcOff); w.local_set(loc_t0);
+                    auto emit_s_pair = [&](uint32_t voff) {
+                        for (uint32_t b = 0; b < 8u; b += 4u) {
+                            w.local_get(L_CPU);
+                            if (opc == 0x1u || opc == 0x5u) {
+                                w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rd * 8u + b);
+                            }
+                            w.local_get(L_CPU); w.mem_op(wasm::OP_F32_LOAD, 2, voff + rn * 8u + b);
+                            w.local_get(loc_t0); w.u8(wasm::OP_I32_WRAP_I64); w.u8(wasm::OP_F32_REINTERPRET_I32);
+                            w.u8(wasm::OP_F32_MUL);
+                            if (opc == 0x1u) w.u8(wasm::OP_F32_ADD);
+                            else if (opc == 0x5u) w.u8(wasm::OP_F32_SUB);
+                            w.mem_op(wasm::OP_F32_STORE, 2, voff + rd * 8u + b);
+                        }
+                    };
+                    emit_s_pair(OFF_VLO);
+                    if (q) emit_s_pair(OFF_VHI);
+                    else zero_vhi(rd);
+                }
                 return;
             }
         }

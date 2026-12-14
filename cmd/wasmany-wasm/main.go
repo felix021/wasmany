@@ -53,6 +53,7 @@ type appSession struct {
 	onUIUpdate      js.Value
 	onOpenURL       js.Value
 	onEvalJS        js.Value
+	onNeedVSync     js.Value
 	stopCh          chan struct{}
 
 	// iOS state
@@ -260,6 +261,12 @@ func (s *appSession) emitEvalJS(script string) {
 	}
 }
 
+func (s *appSession) emitNeedVSync() {
+	if s.onNeedVSync.Type() == js.TypeFunction {
+		s.onNeedVSync.Invoke()
+	}
+}
+
 func (s *appSession) logLine(msg string) {
 	if s.onLog.Type() == js.TypeFunction {
 		s.onLog.Invoke(msg)
@@ -289,11 +296,18 @@ func main() {
 		var rewrites []urlRewrite
 		var processArgs []string
 		var initPrefs map[string]map[string]any
-		var onLog, onUI, onOpenURL, onEvalJS js.Value
+		var onLog, onUI, onOpenURL, onEvalJS, onNeedVSync js.Value
 		authToken := ""
+		surfW, surfH := int32(760), int32(1448)
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
+			if v := opts.Get("surfaceWidth"); v.Type() == js.TypeNumber && v.Int() > 0 {
+				surfW = int32(v.Int())
+			}
+			if v := opts.Get("surfaceHeight"); v.Type() == js.TypeNumber && v.Int() > 0 {
+				surfH = int32(v.Int())
+			}
 			if v := opts.Get("proxyPrefix"); v.Type() == js.TypeString && v.String() != "" {
 				proxyPrefix = v.String()
 			}
@@ -314,6 +328,9 @@ func main() {
 			}
 			if v := opts.Get("onEvalJS"); v.Type() == js.TypeFunction {
 				onEvalJS = v
+			}
+			if v := opts.Get("onNeedVSync"); v.Type() == js.TypeFunction {
+				onNeedVSync = v
 			}
 			if rwArr := opts.Get("rewrites"); rwArr.Type() == js.TypeObject {
 				rwLen := rwArr.Get("length").Int()
@@ -368,8 +385,10 @@ func main() {
 				onUIUpdate:  onUI,
 				onOpenURL:   onOpenURL,
 				onEvalJS:    onEvalJS,
+				onNeedVSync: onNeedVSync,
 				stopCh:      make(chan struct{}),
 			}
+			gpuSink := newJSGPUSink()
 
 			if platform == "ios" {
 				m := mem.New()
@@ -405,6 +424,14 @@ func main() {
 				}
 				env.OnUIUpdate = s.emitUI
 				env.OnOpenURL = s.emitOpenURL
+				env.OnNeedVSync = s.emitNeedVSync
+				env.SurfaceWidth = surfW
+				env.SurfaceHeight = surfH
+				env.GLES.SetSink(gpuSink)
+				env.GLES.Resize(surfW, surfH)
+				env.Canvas2D.SetSink(gpuSink)
+				env.Canvas2D.Resize(surfW, surfH)
+				env.Audio.SetSink(jsWriteAudioPCM16)
 
 				img, err := macho.Load(machoBytes, m, rt.ResolveMachODataSymbol)
 				if err != nil {
@@ -431,6 +458,15 @@ func main() {
 				vfs := androidrt.NewVFS("")
 				env := androidrt.NewEnv(v, vfs)
 				natRT := elfjni.New(v, env)
+				natRT.EnableVSyncPacing(true)
+				env.SurfaceWidth = surfW
+				env.SurfaceHeight = surfH
+				env.GLES.SetSink(gpuSink)
+				env.GLES.Resize(surfW, surfH)
+				env.Canvas2D.SetSink(gpuSink)
+				env.Canvas2D.Resize(surfW, surfH)
+				env.Audio.SetSink(jsWriteAudioPCM16)
+				env.OnNeedVSync = s.emitNeedVSync
 				if origin != "" {
 					dialer := elfjni.NewWSNetDialer(origin)
 					dialer.SetAuthToken(authToken)
@@ -480,7 +516,7 @@ func main() {
 						time.Sleep(40 * time.Millisecond)
 						natRT.PumpALooper()
 						v.DrainQueues(200)
-						if env.ActiveWebHTML != "" {
+						if env.ActiveWebHTML != "" || env.GLES.FrameCount > 0 || env.Canvas2D.FrameCount > 0 {
 							break
 						}
 					}
@@ -719,6 +755,101 @@ func main() {
 			return "{}"
 		}
 		return sess.snapshotJSON()
+	}))
+
+	api.Set("onVSync", js.FuncOf(func(this js.Value, args []js.Value) any {
+		ts := 0.0
+		if len(args) >= 1 && args[0].Type() == js.TypeNumber {
+			ts = args[0].Float()
+		}
+		return makePromise(func() (any, error) {
+			if sess == nil {
+				return nil, nil
+			}
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			if sess.platform == "ios" && sess.iosEnv != nil {
+				sess.iosEnv.TickVSync(ts)
+			} else if sess.platform == "android" && sess.andEnv != nil {
+				sess.andEnv.TickVSync(ts)
+			}
+			return nil, nil
+		})
+	}))
+
+	api.Set("sendTouch", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 4 {
+			return nil
+		}
+		action := int32(args[0].Int())
+		ptrID := int32(args[1].Int())
+		x := float32(args[2].Float())
+		y := float32(args[3].Float())
+		go func() {
+			if sess.platform == "ios" && sess.iosEnv != nil {
+				sess.mu.Lock()
+				sess.iosEnv.DispatchTouch(action, ptrID, x, y)
+				sess.mu.Unlock()
+			} else if sess.platform == "android" && sess.andEnv != nil {
+				sess.andEnv.DispatchTouch(action, ptrID, x, y)
+			}
+		}()
+		return nil
+	}))
+
+	api.Set("sendKey", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 2 {
+			return nil
+		}
+		action := int32(args[0].Int())
+		keyCode := int32(args[1].Int())
+		go func() {
+			if sess.platform == "android" && sess.andEnv != nil {
+				sess.andEnv.DispatchKey(action, keyCode)
+			}
+		}()
+		return nil
+	}))
+
+	api.Set("resizeSurface", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 2 {
+			return nil
+		}
+		w, h := int32(args[0].Int()), int32(args[1].Int())
+		if sess.platform == "ios" && sess.iosEnv != nil {
+			sess.iosEnv.SurfaceWidth = w
+			sess.iosEnv.SurfaceHeight = h
+			sess.iosEnv.GLES.Resize(w, h)
+			sess.iosEnv.Canvas2D.Resize(w, h)
+		} else if sess.platform == "android" && sess.andEnv != nil {
+			sess.andEnv.SurfaceWidth = w
+			sess.andEnv.SurfaceHeight = h
+			sess.andEnv.GLES.Resize(w, h)
+			sess.andEnv.Canvas2D.Resize(w, h)
+		}
+		return nil
+	}))
+
+	api.Set("gpuStats", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil {
+			return "{}"
+		}
+		out := map[string]any{}
+		if sess.platform == "ios" && sess.iosEnv != nil {
+			out["glFrames"] = sess.iosEnv.GLES.FrameCount
+			out["glDraws"] = sess.iosEnv.GLES.TotalDrawCalls
+			out["glTris"] = sess.iosEnv.GLES.TotalTriangles
+			out["c2dFrames"] = sess.iosEnv.Canvas2D.FrameCount
+			out["audioPackets"] = sess.iosEnv.Audio.Packets
+		} else if sess.platform == "android" && sess.andEnv != nil {
+			out["glFrames"] = sess.andEnv.GLES.FrameCount
+			out["glDraws"] = sess.andEnv.GLES.TotalDrawCalls
+			out["glTris"] = sess.andEnv.GLES.TotalTriangles
+			out["c2dFrames"] = sess.andEnv.Canvas2D.FrameCount
+			out["audioPackets"] = sess.andEnv.Audio.Packets
+		}
+		b, _ := json.Marshal(out)
+		return string(b)
 	}))
 
 	js.Global().Set("WasmAny", api)

@@ -53,7 +53,8 @@ echo "==> Staging web/ + wasmany.wasm.gz + arm64_core.wasm.gz assets..."
 mkdir -p "$WORK/assets/web/runtime"
 cp web/index.html web/styles.css web/app.js web/worker.js web/webview-frame.html "$WORK/assets/web/"
 cp web/runtime/wasm_exec.js web/runtime/sql-wasm.js web/runtime/sqlite-bridge.js \
-   web/runtime/arm64-engine.js web/runtime/sql-wasm.wasm.gz \
+   web/runtime/arm64-engine.js web/runtime/gpu-webgl2.js web/runtime/gpu-canvas2d.js \
+   web/runtime/audio-bridge.js web/runtime/sql-wasm.wasm.gz \
    web/runtime/arm64_core.wasm.gz web/runtime/wasmany.wasm.gz "$WORK/assets/web/runtime/"
 
 # 4. Compile Android resources & link base APK via aapt2

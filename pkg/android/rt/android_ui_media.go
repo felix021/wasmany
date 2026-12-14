@@ -190,6 +190,7 @@ func (e *Env) RegisterAndroidUIMedia() {
 			if self == e.MainAct || e.RootView == nil {
 				e.RootView = vn
 			}
+			e.trackGraphicView(args[0].Ref)
 		}
 		return vm.NullVal(), nil
 	})

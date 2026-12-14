@@ -15,14 +15,19 @@
 - [x] Implemented C++ Tier-2 ARM64 → WebAssembly Dynamic Binary Translator (`pkg/cpu/arm64cpp/arm64_dbt.cpp`, `wasm_emit.h`) with multi-block CFG discovery, `br_table` loop dispatch, register & NZCV liveness pruning, fused `CMP+B.cond`, inline 3-region memory fast paths, scalar FP, and NEON SIMD (~1,045 MIPS in V8, ~7.4× over C++ Tier-1 and ~100× over Go-Wasm baseline).
 - [x] Removed all app-specific runtime hooks; generic `.ipa` (`Info.plist` XML + binary `bplist00` parser) and `.apk` execution across Desktop Browser, Native CLI, Android APK, and iOS IPA/Simulator.
 
+### Rendering & Graphics Acceleration *(Done — see [docs/graphics-acceleration-design.md](graphics-acceleration-design.md))*
+- [x] Implemented a unified zero-copy binary GPU command buffer (`pkg/gpu`: `GLESContext`, `Canvas2D`, `AudioBridge`, GLSL ES sanitizer, MSL → GLSL ES 3.00 shader transpiler, and clean-room ETC1/ETC2 software fallback decoder) feeding dedicated `OffscreenCanvas` WebGL2, 2D Canvas, and Web Audio executors in Web Workers (`web/runtime/{gpu-webgl2.js,gpu-canvas2d.js,audio-bridge.js}`) with VSync pacing and multi-touch/keyboard forwarding.
+- [x] Implemented Android NDK & Java game graphics bridges (`libEGL.so`, `libGLESv2.so`/`libGLESv3.so`, `libandroid.so` `ANativeActivity`/`ANativeWindow`/`AAssetManager`/`AInputQueue`/`AChoreographer`, `libOpenSLES.so`, Java `GLSurfaceView`/`GLES20`/`GLES30`/`Matrix`/`SurfaceView`/`Canvas`/`Paint`/`Bitmap`/`AudioTrack`).
+- [x] Implemented iOS Metal & OpenGL ES bridges (`MTLDevice`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder`, `MTLBuffer`, `MTLTexture`, `MTLLibrary`, `MTLVertexDescriptor`, `MTKView`, `CAMetalLayer`, `EAGLContext`, `GLKView`, `CADisplayLink`, `CoreGraphics`, `UITouch`, and single/double-precision `libm`).
+- [x] Extended Tier-2 ARM64 → Wasm DBT with scalar FP (`FMIN`/`FMAX`/`FCVTZS`/`FCVTZU`) and NEON float SIMD (`FADD`/`FSUB`/`FMUL`/`FDIV`/`FMLA`/`FMLS`/`FMAX`/`FMIN`, indexed element multiply-accumulate, `SCVTF`/`UCVTF`/`FCVTZS`/`FABS`/`FNEG`/`FSQRT`, scalar `DUP`) for smooth 60 FPS 3D game math across Desktop Chromium, Android WebView, and iOS `WKWebView`.
+
 ## Planned Milestones
 
 ### 1. Native Execution Extensions & Code Decoupling
 - [ ] Optional Android-only native direct `PROT_EXEC` execution path for iOS Mach-O / Android ELF binaries.
 - [ ] Extract `pkg/ios/arm64` and `pkg/ios/mem` into shared packages (`pkg/cpu/arm64`, `pkg/cpu/mem`) cleanly decoupled from iOS naming.
 
-### 2. Rendering & Graphics Acceleration
-- [ ] Optional WebGL2 / OffscreenCanvas backend for custom `CALayer` / Android `Canvas` / OpenGL ES drawing workloads.
+### 2. Layout Engine Parity
 - [ ] Richer layout engine parity (`AutoLayout` constraint solver for iOS, `ConstraintLayout` / `RecyclerView` for Android).
 
 ### 3. Developer Experience & Persistence

@@ -329,6 +329,17 @@
       this.lastPromptAt = 0;
       this.lastPromptUrl = '';
 
+      // GPU / VSync / Audio state
+      this.gpuActiveKind = '';
+      this.vsyncRAF = 0;
+      this.vsyncActive = false;
+      this.vsyncInFlight = false;
+      this.fallbackGL = null;
+      this.fallback2D = null;
+      this.audio = typeof WasmAnyAudio === 'function' ? new WasmAnyAudio() : null;
+      this.surfaceWidth = 760;
+      this.surfaceHeight = 1448;
+
       this.buildDOM();
     }
 
@@ -350,6 +361,7 @@
             <button class="btn btn-sm btn-ghost" data-action="close">&times;</button>
           </div>
           <div class="device-actions">
+            <button class="btn btn-sm" data-action="mute" style="display:none;">🔊</button>
             <button class="btn btn-sm" data-action="copyDiag"></button>
             <button class="btn btn-sm" data-action="console"></button>
             <button class="btn btn-sm" data-action="restart"></button>
@@ -363,6 +375,9 @@
           </div>
           <div class="phone-busy-bar" data-role="busyBar"></div>
           <div class="phone-screen" data-role="screen"></div>
+          <div class="gpu-stage" data-role="gpuStage" tabindex="0">
+            <div class="gpu-hud" data-role="gpuHud" style="display:none;"></div>
+          </div>
           <div class="boot-cover" data-role="bootCover">
             <div class="spinner"></div>
             <div data-role="bootText"></div>
@@ -392,6 +407,8 @@
       this.elCameraCutout = card.querySelector('[data-role="cameraCutout"]');
       this.elBusyBar = card.querySelector('[data-role="busyBar"]');
       this.elScreen = card.querySelector('[data-role="screen"]');
+      this.elGpuStage = card.querySelector('[data-role="gpuStage"]');
+      this.elGpuHud = card.querySelector('[data-role="gpuHud"]');
       this.elBootCover = card.querySelector('[data-role="bootCover"]');
       this.elBootText = card.querySelector('[data-role="bootText"]');
       this.elOverlay = card.querySelector('[data-role="stageOverlay"]');
@@ -420,10 +437,19 @@
       this.elToast = card.querySelector('[data-role="toast"]');
       this.elConsole = card.querySelector('[data-role="console"]');
 
+      this.btnMute = card.querySelector('[data-action="mute"]');
       this.btnCopyDiag = card.querySelector('[data-action="copyDiag"]');
       this.btnConsole = card.querySelector('[data-action="console"]');
       this.btnRestart = card.querySelector('[data-action="restart"]');
       this.btnClose = card.querySelector('[data-action="close"]');
+
+      if (this.btnMute && this.audio) {
+        this.btnMute.onclick = () => {
+          this.audio.setMuted(!this.audio.muted);
+          this.btnMute.textContent = this.audio.muted ? '🔇' : '🔊';
+        };
+      }
+      this._bindGPUInput();
 
       this.btnCopyDiag.onclick = () => copyTextWithFeedback(this.exportDiagnostics(), this.btnCopyDiag);
       this.btnConsole.onclick = () => {
@@ -464,9 +490,121 @@
       if (this.logs.length > 500) this.logs.shift();
       this.elConsole.textContent = this.logs.join('\n');
       this.elConsole.scrollTop = this.elConsole.scrollHeight;
-      if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-')) {
+      if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-') || line.startsWith('[gpu') || line.startsWith('[egl') || line.startsWith('[gles') || line.startsWith('[metal')) {
         console.log(`[WasmAny#${this.id}:${this.platform || '?'}] ${entry}`);
       }
+    }
+
+    _bindGPUInput() {
+      const stage = this.elGpuStage;
+      if (!stage) return;
+      const sendPtr = (action, ev) => {
+        if (!this.worker || !this.gpuActiveKind) return;
+        if (this.audio) this.audio.ensureContext();
+        const rect = stage.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const x = ((ev.clientX - rect.left) / rect.width) * this.surfaceWidth;
+        const y = ((ev.clientY - rect.top) / rect.height) * this.surfaceHeight;
+        this.worker.postMessage({ cmd: 'touch', action, pointerId: ev.pointerId || 0, x, y });
+      };
+      stage.addEventListener('pointerdown', (ev) => {
+        stage.focus();
+        try { stage.setPointerCapture(ev.pointerId); } catch (_) {}
+        sendPtr(0, ev); // ACTION_DOWN
+      });
+      stage.addEventListener('pointermove', (ev) => {
+        if (ev.buttons !== 0 || ev.pointerType === 'touch') sendPtr(2, ev); // ACTION_MOVE
+      });
+      stage.addEventListener('pointerup', (ev) => sendPtr(1, ev)); // ACTION_UP
+      stage.addEventListener('pointercancel', (ev) => sendPtr(3, ev)); // ACTION_CANCEL
+      stage.addEventListener('keydown', (ev) => {
+        if (!this.worker || !this.gpuActiveKind) return;
+        this.worker.postMessage({ cmd: 'key', action: 0, keyCode: ev.keyCode || 0 });
+      });
+      stage.addEventListener('keyup', (ev) => {
+        if (!this.worker || !this.gpuActiveKind) return;
+        this.worker.postMessage({ cmd: 'key', action: 1, keyCode: ev.keyCode || 0 });
+      });
+    }
+
+    _createGPUSurfaces() {
+      this.gpuActiveKind = '';
+      this.fallbackGL = null;
+      this.fallback2D = null;
+      this.elGpuStage.classList.remove('active');
+      this.elGpuHud.style.display = 'none';
+      for (const old of this.elGpuStage.querySelectorAll('canvas.gpu-canvas')) old.remove();
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.surfaceWidth = Math.round(380 * dpr);
+      this.surfaceHeight = Math.round(724 * dpr);
+
+      const cGL = document.createElement('canvas');
+      cGL.className = 'gpu-canvas';
+      cGL.width = this.surfaceWidth;
+      cGL.height = this.surfaceHeight;
+      this.elCanvasGL = cGL;
+
+      const c2D = document.createElement('canvas');
+      c2D.className = 'gpu-canvas';
+      c2D.width = this.surfaceWidth;
+      c2D.height = this.surfaceHeight;
+      this.elCanvas2D = c2D;
+
+      this.elGpuStage.insertBefore(c2D, this.elGpuHud);
+      this.elGpuStage.insertBefore(cGL, c2D);
+
+      let offGL = null;
+      let off2D = null;
+      if (typeof cGL.transferControlToOffscreen === 'function') {
+        try {
+          offGL = cGL.transferControlToOffscreen();
+          off2D = c2D.transferControlToOffscreen();
+        } catch (_) {
+          offGL = null;
+          off2D = null;
+        }
+      }
+      return { offGL, off2D };
+    }
+
+    _activateGPU(kind) {
+      if (this.gpuActiveKind === kind) return;
+      this.gpuActiveKind = kind;
+      this.elGpuStage.classList.add('active');
+      this.elCanvasGL.classList.toggle('active', kind === 'webgl2');
+      this.elCanvas2D.classList.toggle('active', kind === 'canvas2d');
+      this.elGpuHud.style.display = 'block';
+      this._startVSyncLoop();
+    }
+
+    _updateGPUHud(st) {
+      if (!st || !this.elGpuHud) return;
+      const fps = st.fps ? `${st.fps} FPS` : `${st.frames}f`;
+      const extra = st.lastFrameDraws !== undefined ? ` · ${st.lastFrameDraws} draws` : '';
+      const tag = st.backend && st.backend.includes('canvas2d') ? '2D' : 'WebGL2';
+      this.elGpuHud.textContent = `${fps} · ${tag}${extra}`;
+    }
+
+    _startVSyncLoop() {
+      if (this.vsyncActive) return;
+      this.vsyncActive = true;
+      const tick = (ts) => {
+        if (!this.vsyncActive || !this.worker) return;
+        this.vsyncRAF = requestAnimationFrame(tick);
+        if (this.vsyncInFlight) return;
+        this.vsyncInFlight = true;
+        this.callWorker('vsync', { ts }).catch(() => {}).finally(() => {
+          this.vsyncInFlight = false;
+        });
+      };
+      this.vsyncRAF = requestAnimationFrame(tick);
+    }
+
+    _stopVSyncLoop() {
+      this.vsyncActive = false;
+      this.vsyncInFlight = false;
+      if (this.vsyncRAF) { cancelAnimationFrame(this.vsyncRAF); this.vsyncRAF = 0; }
     }
 
     showToast(msg) {
@@ -574,6 +712,45 @@
             this.requestOpenURL(msg.url, msg.source || 'native');
           } else if (msg.type === 'evalJs') {
             this.handleEvalJS(msg.script);
+          } else if (msg.type === 'gpuActivated') {
+            this._activateGPU(msg.kind || 'webgl2');
+          } else if (msg.type === 'gpuStats') {
+            this._updateGPUHud(msg.stats);
+          } else if (msg.type === 'needVSync') {
+            this._startVSyncLoop();
+          } else if (msg.type === 'gpuGLBatch') {
+            if (!this.fallbackGL && typeof WasmAnyWebGL2 === 'function') {
+              try {
+                this.fallbackGL = new WasmAnyWebGL2(this.elCanvasGL, {
+                  offscreen: false,
+                  onActivated: (k) => this._activateGPU(k),
+                  onFrame: (st) => this._updateGPUHud(st),
+                });
+              } catch (_) {}
+            }
+            if (this.fallbackGL && msg.buf) {
+              const u8 = new Uint8Array(msg.buf);
+              this.fallbackGL.executeBatch(u8, 0, u8.byteLength, 0, null, '');
+            }
+          } else if (msg.type === 'gpu2DBatch') {
+            if (!this.fallback2D && typeof WasmAnyCanvas2D === 'function') {
+              try {
+                this.fallback2D = new WasmAnyCanvas2D(this.elCanvas2D, {
+                  offscreen: false,
+                  onActivated: (k) => this._activateGPU(k),
+                  onFrame: (st) => this._updateGPUHud(st),
+                });
+              } catch (_) {}
+            }
+            if (this.fallback2D && msg.buf) {
+              const u8 = new Uint8Array(msg.buf);
+              this.fallback2D.executeBatch(u8, 0, u8.byteLength);
+            }
+          } else if (msg.type === 'audioPCM') {
+            if (this.btnMute) this.btnMute.style.display = 'inline-flex';
+            if (this.audio && msg.buf) {
+              this.audio.enqueuePCM16(msg.sampleRate, msg.channels, msg.buf);
+            }
           } else if (msg.type === 'resp') {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -585,6 +762,7 @@
         };
         this.worker.onerror = (err) => this.appendLog('[worker-error] ' + (err.message || err));
 
+        const { offGL, off2D } = this._createGPUSurfaces();
         const rewrites = (catalog.rewrites || []).map((r) => ({
           from: r.from,
           to: r.to.startsWith('/') ? location.origin + r.to : r.to,
@@ -594,11 +772,18 @@
         );
 
         const copy = new Uint8Array(pkgBytes);
+        const transfers = [copy.buffer];
+        if (offGL) transfers.push(offGL);
+        if (off2D) transfers.push(off2D);
         const snapJSON = await this.callWorker(
           'boot',
           {
             runtimeBase: new URL('./runtime/', location.href).href,
             bytes: copy.buffer,
+            offscreenGL: offGL,
+            offscreen2D: off2D,
+            surfaceWidth: this.surfaceWidth,
+            surfaceHeight: this.surfaceHeight,
             options: {
               proxyPrefix: location.origin + '/api/fetch?url=',
               origin: location.origin,
@@ -608,7 +793,7 @@
               prefsJSON: this.spec.prefs ? JSON.stringify(this.spec.prefs) : '',
             },
           },
-          [copy.buffer]
+          transfers
         );
 
         this.applySnapshotJSON(snapJSON, true);
@@ -620,7 +805,7 @@
 
         // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
         this.timerHandle = setInterval(() => {
-          if (this.worker && this.pending.size === 0 && !this.fullWebFrame) {
+          if (this.worker && this.pending.size === 0 && !this.fullWebFrame && !this.gpuActiveKind) {
             this.callWorker('tickTimers').then((sj) => this.applySnapshotJSON(sj)).catch(() => {});
           }
         }, 2000);
@@ -631,6 +816,7 @@
     }
 
     teardownWorker() {
+      this._stopVSyncLoop();
       if (this.timerHandle) { clearInterval(this.timerHandle); this.timerHandle = null; }
       if (this.worker) { this.worker.terminate(); this.worker = null; }
       for (const p of this.pending.values()) p.reject(new Error('Worker terminated'));
@@ -642,6 +828,10 @@
       this.fullWebReady = false;
       this.pendingEvalScripts = [];
       this.inFlightWebIpc = 0;
+      this.gpuActiveKind = '';
+      this.fallbackGL = null;
+      this.fallback2D = null;
+      if (this.elGpuStage) this.elGpuStage.classList.remove('active');
     }
 
     findIOSInlineWeb(node) {

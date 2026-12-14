@@ -4,11 +4,10 @@
 
 **WasmAny** is a lightweight, clean-room WebAssembly runtime that runs **both iOS (`.ipa`) and Android (`.apk`) apps natively inside a web browser** — side by side on the same page, with zero VM images, zero server-side emulators, and zero cloud streaming.
 
-- **Single ~3.9 MB gzipped Wasm binary** covering both platforms:
-  - **iOS**: ARM64 Mach-O + Objective-C runtime + UIKit / WebKit / AVFoundation.
-  - **Android**: Multi-DEX Dalvik VM + **64-bit ARM64 ELF `.so` / JNI / multi-threaded `pthread` / `futex` / `epoll` / `ALooper`** + AppCompat + full-bleed interactive WebView IPC (capable of running complex Rust / Tauri 2.0 Android APKs in the browser).
-- **Multi-app concurrency on one page**: open multiple `.ipa` and `.apk` apps simultaneously. Each instance runs in its own isolated **Web Worker** with its own Wasm heap, in-memory VFS, and `sql.js` SQLite database — keeping the browser UI thread smooth at 60 fps.
-- **Hardware-accelerated media & interactive WebViews**: videos play through the browser's GPU `<video>` pipeline; WebViews render in GPU-composited `<iframe>`s (with same-origin `webview-frame.html` hosting bidirectional `@JavascriptInterface` / `shouldInterceptRequest` / `evaluateJavascript` IPC and in-app simulated browser navigation).
+- **Single ~4.0 MB gzipped Wasm binary + ~33 KB C++ ARM64 DBT core** covering both platforms:
+  - **iOS**: ARM64 Mach-O + Objective-C runtime + UIKit / WebKit / AVFoundation + **Metal (`MTKView` + MSL→GLSL ES 3.00) / OpenGL ES / `CADisplayLink` / CoreGraphics**.
+  - **Android**: Multi-DEX Dalvik VM + **64-bit ARM64 ELF `.so` / JNI / `ANativeActivity` / `libEGL` / `libGLESv2`/`v3` / `libOpenSLES` / multi-threaded `pthread` / `futex` / `epoll` / `ALooper`** + Java `GLSurfaceView`/`GLES20`/`Canvas` + AppCompat + full-bleed interactive WebView IPC.
+- **Hardware-accelerated 3D/2D graphics & audio**: zero-copy binary GPU command streams drive **WebGL2 (`OffscreenCanvas` in Web Worker)**, **2D Canvas**, and **Web Audio API** at 60 FPS with VSync pacing, NEON float SIMD JIT acceleration, and multi-touch/pointer forwarding — alongside GPU `<video>` playback and interactive same-origin WebViews.
 - **Real TCP + UDP networking, browser-local loopback & configurable security policy**:
   - Guest loopback traffic (`127.0.0.0/8`, `::1`, `localhost`) **never** leaves the browser — it routes directly in-memory or across running WasmAny app Workers via `BroadcastChannel("wasmany-loopback-v1")`.
   - External HTTP(S) (`/api/fetch`) and raw TCP/UDP (`/api/net?proto=tcp|udp`) are relayed by the zero-dependency Go backend (`cmd/wasmany-server`) behind a unified, DNS-rebinding-resistant `NetPolicy` (default-deny on loopback, cloud metadata, and private LAN; configurable per CIDR, host, port, and HTTP method).

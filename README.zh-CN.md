@@ -4,11 +4,10 @@
 
 **WasmAny** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）和 Android（`.apk`）应用**，支持在同一页面同时打开多个应用实例，不需要下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
 
-- **单一引擎仅 ~3.9 MB（gzip）**，同时覆盖双端原生执行：
-  - **iOS**：ARM64 Mach-O + Objective-C 运行时 + UIKit / WebKit / AVFoundation。
-  - **Android**：Multi-DEX Dalvik 虚拟机 + **64 位 ARM64 ELF `.so` / JNI / 多线程 `pthread` / `futex` / `epoll` / `ALooper`** + AppCompat + 全屏交互式 WebView 双向 IPC（可直接运行 Rust / Tauri 2.0 等带大型原生 `.so` 的 Android APK）。
-- **同页多开、完全隔离**：支持在同一个页面上同时运行多个 `.ipa` 和 `.apk`（比如 iOS + Android 并排对比）。每个实例运行在独立的 **Web Worker** 中，拥有独立的 Wasm 内存、虚拟文件系统（VFS）和 `sql.js` SQLite 数据库，主线程稳定保持 60 fps。
-- **硬件加速渲染与交互式 WebView**：视频走浏览器原生 GPU `<video>` 解码；WebView 走同源 `<iframe>`（`web/webview-frame.html`），完整打通 `@JavascriptInterface`、`shouldInterceptRequest`、`evaluateJavascript`，并拦截外链跳转在运行环境内以模拟浏览器窗口打开。
+- **单一引擎约 ~4.0 MB（gzip）+ ~33 KB C++ ARM64 DBT 核心**，同时覆盖双端原生执行：
+  - **iOS**：ARM64 Mach-O + Objective-C 运行时 + UIKit / WebKit / AVFoundation + **Metal（`MTKView` + MSL→GLSL ES 3.00）/ OpenGL ES / `CADisplayLink` / CoreGraphics**。
+  - **Android**：Multi-DEX Dalvik 虚拟机 + **64 位 ARM64 ELF `.so` / JNI / `ANativeActivity` / `libEGL` / `libGLESv2`/`v3` / `libOpenSLES` / 多线程 `pthread` / `futex` / `epoll` / `ALooper`** + Java `GLSurfaceView`/`GLES20`/`Canvas` + AppCompat + 全屏交互式 WebView 双向 IPC。
+- **硬件加速 3D/2D 图形与音频**：零拷贝二进制 GPU 命令流直连 Web Worker 内的 **WebGL2（`OffscreenCanvas`）**、**2D Canvas** 与 **Web Audio API**，配合 VSync 节拍、NEON 浮点 SIMD 动态二进制翻译与多点触控转发，桌面与移动端均可稳定 60 FPS 流畅运行 3D/2D 游戏；同时支持原生 GPU `<video>` 解码和同源交互式 WebView。
 - **真实 TCP + UDP 网络、浏览器内回环总线与可配置安全策略**：
   - 应用访问回环地址（`127.0.0.0/8`、`::1`、`localhost`）时**绝不经由后端代理**，直接在同一浏览器内通过内存管道或跨 Worker 的 `BroadcastChannel("wasmany-loopback-v1")` 互通。
   - 外部 HTTP(S)（`/api/fetch`）与原生 TCP / UDP（`/api/net?proto=tcp|udp`）通过零第三方依赖的 Go 后端（`cmd/wasmany-server`）转发，统一受防 DNS 重绑定的 `NetPolicy` 安全策略管控（默认禁止回环、云元数据与局域网私网段，支持按 CIDR、域名、端口、HTTP 方法按需放行或拦截）。

@@ -140,6 +140,7 @@ type Runtime struct {
 	jniFuncs      map[uint64]TrapFunc
 	jniFuncNames  map[uint64]string
 	totalSteps    uint64
+	gfx           *ndkGfxState
 }
 
 type looperWatch struct {
@@ -217,6 +218,7 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 
 	r.initBionic()
 	r.initJNI()
+	r.initGraphicsAndGameNDK()
 	return r
 }
 

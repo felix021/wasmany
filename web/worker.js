@@ -2,15 +2,120 @@
 // Each running .ipa or .apk gets its own Worker, its own sql.js SQLite store,
 // and its own Go->WebAssembly runtime instance — keeping the main UI thread at 60fps.
 
-/* global importScripts, Go, initSqlJs, createWasmAnySQLiteBridge, WasmAny */
+/* global importScripts, Go, initSqlJs, createWasmAnySQLiteBridge, WasmAny, WasmAnyWebGL2, WasmAnyCanvas2D */
 
 let readyPromise = null;
+let gpuGL = null;
+let gpu2D = null;
+let gpuMode = 'none'; // 'offscreen' | 'fallback'
+let gpuActivatedKind = '';
+let lastHudPost = 0;
+
+function initWorkerGPU(offscreenGL, offscreen2D, width, height) {
+  gpuGL = null;
+  gpu2D = null;
+  gpuMode = 'fallback';
+  gpuActivatedKind = '';
+
+  const notifyActivated = (kind, caps) => {
+    if (gpuActivatedKind === kind) return;
+    gpuActivatedKind = kind;
+    self.postMessage({ type: 'gpuActivated', kind, caps: caps || null });
+  };
+  const notifyFrame = (st) => {
+    const now = performance.now();
+    if (now - lastHudPost >= 250) {
+      lastHudPost = now;
+      self.postMessage({ type: 'gpuStats', stats: st });
+    }
+  };
+
+  if (offscreenGL && typeof WasmAnyWebGL2 === 'function') {
+    try {
+      offscreenGL.width = width || 760;
+      offscreenGL.height = height || 1448;
+      gpuGL = new WasmAnyWebGL2(offscreenGL, {
+        offscreen: true,
+        onActivated: notifyActivated,
+        onFrame: notifyFrame,
+      });
+      gpuMode = 'offscreen';
+    } catch (e) {
+      self.postMessage({ type: 'log', line: '[gpu] OffscreenCanvas WebGL2 unavailable, falling back to main thread: ' + String(e) });
+    }
+  }
+  if (offscreen2D && typeof WasmAnyCanvas2D === 'function') {
+    try {
+      offscreen2D.width = width || 760;
+      offscreen2D.height = height || 1448;
+      gpu2D = new WasmAnyCanvas2D(offscreen2D, {
+        offscreen: true,
+        onActivated: notifyActivated,
+        onFrame: notifyFrame,
+      });
+    } catch (e) {
+      self.postMessage({ type: 'log', line: '[gpu] OffscreenCanvas 2D unavailable, falling back to main thread: ' + String(e) });
+    }
+  }
+
+  globalThis.__wasmanyGPU = {
+    mode: gpuMode,
+    flushGL: (ptr, len, syncOp, syncArgs, syncStr) => {
+      const goMem = globalThis.__wasmanyGoMem;
+      if (!goMem) return { ret: 0, data: null };
+      if (gpuGL) {
+        return gpuGL.executeBatch(new Uint8Array(goMem.buffer), ptr, len, syncOp, syncArgs, syncStr);
+      }
+      // Main-thread fallback: transfer copy of binary command buffer to main thread
+      if (len > 0) {
+        const copy = new Uint8Array(len);
+        copy.set(new Uint8Array(goMem.buffer, ptr, len));
+        self.postMessage({ type: 'gpuGLBatch', buf: copy.buffer }, [copy.buffer]);
+      }
+      if (!syncOp) return { ret: 0, data: null };
+      // Sync queries in fallback mode return sane defaults
+      if (syncOp === 4 || syncOp === 5) return { ret: 1, data: null }; // compile/link ok
+      if (syncOp === 8) return { ret: 0x8CD5, data: null }; // FRAMEBUFFER_COMPLETE
+      return { ret: 0, data: null };
+    },
+    flush2D: (ptr, len) => {
+      const goMem = globalThis.__wasmanyGoMem;
+      if (!goMem || len <= 0) return;
+      if (gpu2D) {
+        gpu2D.executeBatch(new Uint8Array(goMem.buffer), ptr, len);
+        return;
+      }
+      const copy = new Uint8Array(len);
+      copy.set(new Uint8Array(goMem.buffer, ptr, len));
+      self.postMessage({ type: 'gpu2DBatch', buf: copy.buffer }, [copy.buffer]);
+    },
+    writeAudio: (sampleRate, channels, ptr, numSamples) => {
+      const goMem = globalThis.__wasmanyGoMem;
+      if (!goMem || numSamples <= 0) return;
+      const byteLen = numSamples * 2;
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(goMem.buffer, ptr, byteLen));
+      self.postMessage({ type: 'audioPCM', sampleRate, channels, buf: copy.buffer }, [copy.buffer]);
+    },
+    stats: () => ({
+      gl: gpuGL ? gpuGL.stats() : null,
+      c2d: gpu2D ? gpu2D.stats() : null,
+    }),
+  };
+}
 
 async function ensureRuntimeReady(runtimeBase, arm64Mode) {
   if (readyPromise) return readyPromise;
   readyPromise = (async () => {
     const base = (runtimeBase || './runtime/').replace(/\/?$/, '/');
-    importScripts(base + 'wasm_exec.js', base + 'sql-wasm.js', base + 'sqlite-bridge.js', base + 'arm64-engine.js');
+    importScripts(
+      base + 'wasm_exec.js',
+      base + 'sql-wasm.js',
+      base + 'sqlite-bridge.js',
+      base + 'arm64-engine.js',
+      base + 'gpu-webgl2.js',
+      base + 'gpu-canvas2d.js'
+    );
 
     const SQL = await initSqlJs({
       locateFile: (f) => base + f,
@@ -72,12 +177,16 @@ self.onmessage = async (ev) => {
   try {
     if (cmd === 'boot') {
       await ensureRuntimeReady(msg.runtimeBase, msg.options && msg.options.arm64Mode);
+      initWorkerGPU(msg.offscreenGL || null, msg.offscreen2D || null, msg.surfaceWidth || 760, msg.surfaceHeight || 1448);
       const bytes = new Uint8Array(msg.bytes);
       const opts = Object.assign({}, msg.options || {}, {
+        surfaceWidth: msg.surfaceWidth || 760,
+        surfaceHeight: msg.surfaceHeight || 1448,
         onLog: (line) => self.postMessage({ type: 'log', line: String(line) }),
         onUIUpdate: (snapJSON) => self.postMessage({ type: 'ui', snapshot: snapJSON }),
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),
         onEvalJS: (script) => self.postMessage({ type: 'evalJs', script: String(script) }),
+        onNeedVSync: () => self.postMessage({ type: 'needVSync' }),
       });
       const snapJSON = await WasmAny.boot(bytes, opts);
       self.postMessage({ type: 'resp', reqId, ok: true, data: snapJSON });
@@ -159,6 +268,40 @@ self.onmessage = async (ev) => {
           ? globalThis.__wasmanyArm64.stats()
           : null;
         self.postMessage({ type: 'resp', reqId, ok: true, data: stats });
+        break;
+      }
+      case 'vsync': {
+        if (WasmAny.onVSync) {
+          await WasmAny.onVSync(msg.ts || performance.now());
+        }
+        self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        break;
+      }
+      case 'touch': {
+        if (WasmAny.sendTouch) {
+          WasmAny.sendTouch(msg.action | 0, msg.pointerId | 0, Number(msg.x) || 0, Number(msg.y) || 0);
+        }
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        break;
+      }
+      case 'key': {
+        if (WasmAny.sendKey) {
+          WasmAny.sendKey(msg.action | 0, msg.keyCode | 0);
+        }
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        break;
+      }
+      case 'resizeSurface': {
+        if (WasmAny.resizeSurface) {
+          WasmAny.resizeSurface(msg.width | 0, msg.height | 0);
+        }
+        self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        break;
+      }
+      case 'gpuStats': {
+        const st = globalThis.__wasmanyGPU ? globalThis.__wasmanyGPU.stats() : null;
+        const goSt = WasmAny.gpuStats ? JSON.parse(WasmAny.gpuStats() || '{}') : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: { worker: st, runtime: goSt } });
         break;
       }
       default:

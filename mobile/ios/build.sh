@@ -100,6 +100,8 @@ cp "$ROOT/web/index.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
    "$ROOT/web/worker.js" "$ROOT/web/webview-frame.html" "$APP_DIR/web/"
 cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/sqlite-bridge.js" "$ROOT/web/runtime/arm64-engine.js" \
+   "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \
+   "$ROOT/web/runtime/audio-bridge.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
    "$ROOT/web/runtime/wasmany.wasm.gz" "$APP_DIR/web/runtime/"
 

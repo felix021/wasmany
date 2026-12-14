@@ -206,11 +206,57 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_atan2", func(rt *objc.Runtime) {
 		rt.CPU.SetD(0, math.Atan2(rt.CPU.GetD(0), rt.CPU.GetD(1)))
 	})
+	rt.RegisterSymbol("_atan2f", func(rt *objc.Runtime) {
+		rt.CPU.SetS(0, float32(math.Atan2(float64(rt.CPU.GetS(0)), float64(rt.CPU.GetS(1)))))
+	})
 	rt.RegisterSymbol("___sincos_stret", func(rt *objc.Runtime) {
 		s, c := math.Sincos(rt.CPU.GetD(0))
 		rt.CPU.SetD(0, s)
 		rt.CPU.SetD(1, c)
 	})
+	rt.RegisterSymbol("___sincosf_stret", func(rt *objc.Runtime) {
+		s, c := math.Sincos(float64(rt.CPU.GetS(0)))
+		rt.CPU.SetS(0, float32(s))
+		rt.CPU.SetS(1, float32(c))
+	})
+	regMath1 := func(name string, fn func(float64) float64) {
+		rt.RegisterSymbol("_"+name, func(rt *objc.Runtime) { rt.CPU.SetD(0, fn(rt.CPU.GetD(0))) })
+		rt.RegisterSymbol("_"+name+"f", func(rt *objc.Runtime) { rt.CPU.SetS(0, float32(fn(float64(rt.CPU.GetS(0))))) })
+	}
+	regMath1("sin", math.Sin)
+	regMath1("cos", math.Cos)
+	regMath1("tan", math.Tan)
+	regMath1("asin", math.Asin)
+	regMath1("acos", math.Acos)
+	regMath1("atan", math.Atan)
+	regMath1("sinh", math.Sinh)
+	regMath1("cosh", math.Cosh)
+	regMath1("tanh", math.Tanh)
+	regMath1("sqrt", math.Sqrt)
+	regMath1("cbrt", math.Cbrt)
+	regMath1("exp", math.Exp)
+	regMath1("exp2", math.Exp2)
+	regMath1("expm1", math.Expm1)
+	regMath1("log", math.Log)
+	regMath1("log2", math.Log2)
+	regMath1("log10", math.Log10)
+	regMath1("log1p", math.Log1p)
+	regMath1("floor", math.Floor)
+	regMath1("ceil", math.Ceil)
+	regMath1("round", math.Round)
+	regMath1("trunc", math.Trunc)
+	regMath1("fabs", math.Abs)
+	regMath2 := func(name string, fn func(float64, float64) float64) {
+		rt.RegisterSymbol("_"+name, func(rt *objc.Runtime) { rt.CPU.SetD(0, fn(rt.CPU.GetD(0), rt.CPU.GetD(1))) })
+		rt.RegisterSymbol("_"+name+"f", func(rt *objc.Runtime) { rt.CPU.SetS(0, float32(fn(float64(rt.CPU.GetS(0)), float64(rt.CPU.GetS(1))))) })
+	}
+	regMath2("fmod", math.Mod)
+	regMath2("hypot", math.Hypot)
+	regMath2("fmin", math.Min)
+	regMath2("fmax", math.Max)
+	regMath2("copysign", math.Copysign)
+	rt.RegisterSymbol("_ldexp", func(rt *objc.Runtime) { rt.CPU.SetD(0, math.Ldexp(rt.CPU.GetD(0), int(int32(rt.CPU.X[0])))) })
+	rt.RegisterSymbol("_ldexpf", func(rt *objc.Runtime) { rt.CPU.SetS(0, float32(math.Ldexp(float64(rt.CPU.GetS(0)), int(int32(rt.CPU.X[0]))))) })
 	rt.RegisterSymbol("_sleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
 	// Error / Lock / Thread / Atomic

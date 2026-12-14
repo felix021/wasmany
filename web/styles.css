@@ -182,6 +182,27 @@ html, body {
   background: #f8fafc; color: #0f172a;
 }
 
+/* Hardware-Accelerated GPU / 2D Game Surface */
+.gpu-stage {
+  position: absolute; top: 30px; left: 0; right: 0; bottom: 0;
+  z-index: 8; display: none; background: #000000;
+  touch-action: none; user-select: none; overflow: hidden;
+}
+.gpu-stage.active { display: block; }
+.gpu-canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  display: none; touch-action: none;
+}
+.gpu-canvas.active { display: block; }
+.gpu-hud {
+  position: absolute; top: 8px; right: 8px; z-index: 12;
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(2, 6, 23, 0.72); color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+  backdrop-filter: blur(6px); cursor: pointer; user-select: none;
+}
+
 /* Loading Cover inside Phone */
 .boot-cover {
   position: absolute; inset: 0; z-index: 15;
@@ -452,3 +473,17 @@ html, body {
 }
 .auth-status-badge.ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
 .auth-status-badge.warn { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+
+/* Mobile viewport fit: keep entire game/app canvas above the fold without scrolling */
+@media (max-width: 600px) {
+  .topbar { padding: 8px 12px; gap: 8px; }
+  .stage-wrap { padding: 8px; }
+  .device-card { width: 100%; max-width: 100%; padding: 10px; border-radius: 16px; gap: 8px; }
+  .phone-bezel {
+    width: 100%;
+    max-width: 392px;
+    height: clamp(440px, calc(100dvh - 188px), 766px);
+    border-radius: 26px;
+    border-width: 4px;
+  }
+}

@@ -3213,6 +3213,92 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			}
 			return nil
 		}
+		// Advanced SIMD float 3-same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMAX/FMIN/FMAXNM/FMINNM on 2S/4S/2D)
+		if (u == 0 && (opcode == 0x19 || opcode == 0x1a || opcode == 0x1e || opcode == 0x18)) ||
+			(u == 1 && (size&2) == 0 && (opcode == 0x1b || opcode == 0x1f)) {
+			isF64 := (size & 1) != 0
+			hi := (size & 2) != 0
+			if !isF64 || q == 1 {
+				if isF64 {
+					var out [2]uint64
+					for p := 0; p < 2; p++ {
+						a := math.Float64frombits(c.V[rn][p])
+						b := math.Float64frombits(c.V[rm][p])
+						d := math.Float64frombits(c.V[rd][p])
+						var r float64
+						switch {
+						case u == 0 && opcode == 0x1a:
+							if hi {
+								r = a - b
+							} else {
+								r = a + b
+							}
+						case u == 1 && opcode == 0x1b:
+							r = a * b
+						case u == 1 && opcode == 0x1f:
+							r = a / b
+						case u == 0 && opcode == 0x19:
+							if hi {
+								r = d - a*b
+							} else {
+								r = d + a*b
+							}
+						default:
+							if hi {
+								r = math.Min(a, b)
+							} else {
+								r = math.Max(a, b)
+							}
+						}
+						out[p] = math.Float64bits(r)
+					}
+					c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				} else {
+					var out [2]uint64
+					words := 1
+					if q == 1 {
+						words = 2
+					}
+					for w := 0; w < words; w++ {
+						var res uint64
+						for l := 0; l < 2; l++ {
+							a := math.Float32frombits(uint32(c.V[rn][w] >> (l * 32)))
+							b := math.Float32frombits(uint32(c.V[rm][w] >> (l * 32)))
+							d := math.Float32frombits(uint32(c.V[rd][w] >> (l * 32)))
+							var r float32
+							switch {
+							case u == 0 && opcode == 0x1a:
+								if hi {
+									r = a - b
+								} else {
+									r = a + b
+								}
+							case u == 1 && opcode == 0x1b:
+								r = a * b
+							case u == 1 && opcode == 0x1f:
+								r = a / b
+							case u == 0 && opcode == 0x19:
+								if hi {
+									r = d - a*b
+								} else {
+									r = d + a*b
+								}
+							default:
+								if hi {
+									r = float32(math.Min(float64(a), float64(b)))
+								} else {
+									r = float32(math.Max(float64(a), float64(b)))
+								}
+							}
+							res |= uint64(math.Float32bits(r)) << (l * 32)
+						}
+						out[w] = res
+					}
+					c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				}
+				return nil
+			}
+		}
 		// Pairwise three-same ops: SMAXP/UMAXP (0x14), SMINP/UMINP (0x15), ADDP (0x17, u=0)
 		if opcode == 0x14 || opcode == 0x15 || (opcode == 0x17 && u == 0) {
 			esize := uint(8 << size)
@@ -3638,6 +3724,93 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 
+	// Advanced SIMD 2-reg misc vector float convert & unary:
+	// SCVTF/UCVTF (0x0e21d800), FCVTZS/FCVTZU (0x0ea1b800), FABS (0x0ea0f800), FNEG (0x2ea0f800), FSQRT (0x2ea1f800)
+	if (ins&0x9fbffc00) == 0x0e21d800 || (ins&0x9fbffc00) == 0x0ea1b800 ||
+		(ins&0x9fbffc00) == 0x0ea0f800 || (ins&0xbfbffc00) == 0x2ea1f800 {
+		q := (ins >> 30) & 1
+		u := (ins >> 29) & 1
+		sz := (ins >> 22) & 1
+		isCvtToF := (ins & 0x9fbffc00) == 0x0e21d800
+		isCvtToI := (ins & 0x9fbffc00) == 0x0ea1b800
+		isAbsNeg := (ins & 0x9fbffc00) == 0x0ea0f800
+		isSqrt := (ins & 0xbfbffc00) == 0x2ea1f800
+		if sz == 1 && q == 1 {
+			for p := 0; p < 2; p++ {
+				v := c.V[rn][p]
+				var out uint64
+				switch {
+				case isCvtToF:
+					if u == 0 {
+						out = math.Float64bits(float64(int64(v)))
+					} else {
+						out = math.Float64bits(float64(v))
+					}
+				case isCvtToI:
+					f := math.Float64frombits(v)
+					if u == 0 {
+						out = uint64(int64(f))
+					} else if f > 0 {
+						out = uint64(f)
+					}
+				case isAbsNeg:
+					f := math.Float64frombits(v)
+					if u == 0 {
+						out = math.Float64bits(math.Abs(f))
+					} else {
+						out = math.Float64bits(-f)
+					}
+				case isSqrt:
+					out = math.Float64bits(math.Sqrt(math.Float64frombits(v)))
+				}
+				c.V[rd][p] = out
+			}
+			return nil
+		}
+		if sz == 0 {
+			words := 1
+			if q == 1 {
+				words = 2
+			}
+			var outW [2]uint64
+			for w := 0; w < words; w++ {
+				var res uint64
+				for l := 0; l < 2; l++ {
+					bits := uint32(c.V[rn][w] >> (l * 32))
+					var ob uint32
+					switch {
+					case isCvtToF:
+						if u == 0 {
+							ob = math.Float32bits(float32(int32(bits)))
+						} else {
+							ob = math.Float32bits(float32(bits))
+						}
+					case isCvtToI:
+						f := math.Float32frombits(bits)
+						if u == 0 {
+							ob = uint32(int32(f))
+						} else if f > 0 {
+							ob = uint32(f)
+						}
+					case isAbsNeg:
+						f := math.Float32frombits(bits)
+						if u == 0 {
+							ob = math.Float32bits(float32(math.Abs(float64(f))))
+						} else {
+							ob = math.Float32bits(-f)
+						}
+					case isSqrt:
+						ob = math.Float32bits(float32(math.Sqrt(float64(math.Float32frombits(bits)))))
+					}
+					res |= uint64(ob) << (l * 32)
+				}
+				outW[w] = res
+			}
+			c.V[rd][0], c.V[rd][1] = outW[0], outW[1]
+			return nil
+		}
+	}
+
 	// Advanced SIMD vector x indexed element: MUL (u=0,op=8), MLA (u=1,op=0), MLS (u=1,op=4), SQDMULH (u=0,op=c), SQRDMULH (u=0,op=d)
 	if (ins & 0x9f000400) == 0x0f000000 {
 		q := (ins >> 30) & 1
@@ -3648,6 +3821,55 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		rmLow := (ins >> 16) & 0xf
 		opcode := (ins >> 12) & 0xf
 		hBit := (ins >> 11) & 1
+		// Advanced SIMD float vector x indexed element: FMUL (op=9), FMLA (op=1), FMLS (op=5)
+		if u == 0 && (size == 2 || (size == 3 && q == 1)) && (opcode == 0x1 || opcode == 0x5 || opcode == 0x9) {
+			vrm := (mBit << 4) | rmLow
+			if size == 3 {
+				b := math.Float64frombits(c.V[vrm][hBit])
+				var out [2]uint64
+				for p := 0; p < 2; p++ {
+					a := math.Float64frombits(c.V[rn][p])
+					d := math.Float64frombits(c.V[rd][p])
+					var r float64
+					if opcode == 0x9 {
+						r = a * b
+					} else if opcode == 0x1 {
+						r = d + a*b
+					} else {
+						r = d - a*b
+					}
+					out[p] = math.Float64bits(r)
+				}
+				c.V[rd][0], c.V[rd][1] = out[0], out[1]
+			} else {
+				idx := (hBit << 1) | lBit
+				b := math.Float32frombits(uint32(c.V[vrm][idx>>1] >> ((idx & 1) * 32)))
+				var out [2]uint64
+				words := 1
+				if q == 1 {
+					words = 2
+				}
+				for w := 0; w < words; w++ {
+					var res uint64
+					for l := 0; l < 2; l++ {
+						a := math.Float32frombits(uint32(c.V[rn][w] >> (l * 32)))
+						d := math.Float32frombits(uint32(c.V[rd][w] >> (l * 32)))
+						var r float32
+						if opcode == 0x9 {
+							r = a * b
+						} else if opcode == 0x1 {
+							r = d + a*b
+						} else {
+							r = d - a*b
+						}
+						res |= uint64(math.Float32bits(r)) << (l * 32)
+					}
+					out[w] = res
+				}
+				c.V[rd][0], c.V[rd][1] = out[0], out[1]
+			}
+			return nil
+		}
 		if size == 1 || size == 2 {
 			esize := uint(8 << size)
 			mask := (uint64(1) << esize) - 1

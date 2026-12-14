@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/felix021/wasmany/pkg/gpu"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -54,6 +55,20 @@ type Env struct {
 	OnPlayVideo func(url string, playerPtr uint64)
 	OnLoadWeb   func(url string, html string, baseURL string, webViewPtr uint64)
 	OnLog       func(line string)
+	OnNeedVSync func()
+
+	// Hardware Graphics & Audio Backends
+	GLES          *gpu.GLESContext
+	Canvas2D      *gpu.Canvas2D
+	Audio         *gpu.AudioBridge
+	SurfaceWidth  int32
+	SurfaceHeight int32
+	DisplayLinks  []*CADisplayLinkData
+	ActiveMTKView uint64
+	ActiveGLKView uint64
+	MTKViews      map[uint64]*mtkViewData
+	GLKViews      map[uint64]*glkViewData
+	LastVSyncSec  float64
 
 	// Open files (stdio FILE*)
 	mu        sync.Mutex
@@ -172,12 +187,21 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 		nextFD:         0x60000100,
 		tlsMap:         make(map[uint64]uint64),
 		NextQueueID:    1,
+		SurfaceWidth:   760,
+		SurfaceHeight:  1448,
+		GLES:           gpu.NewGLESContext(nil, 760, 1448),
+		Canvas2D:       gpu.NewCanvas2D(nil, 760, 1448),
+		Audio:          gpu.NewAudioBridge(nil),
+		MTKViews:       make(map[uint64]*mtkViewData),
+		GLKViews:       make(map[uint64]*glkViewData),
 	}
 	e.RegisterLibSystem()
 	e.RegisterSQLite()
 	e.RegisterFoundation()
 	e.RegisterUIKit()
 	e.RegisterMediaAndMisc()
+	e.RegisterGLESAndDisplay()
+	e.RegisterMetal()
 	return e
 }
 

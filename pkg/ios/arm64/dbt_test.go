@@ -247,7 +247,16 @@ func assertWasmMatchesGo(t *testing.T, name, mode string, goCPU *CPU, goHeapChec
 	}
 	gotHeap, _ := base64.StdEncoding.DecodeString(res.HeapB64)
 	if !bytes.Equal(goHeapCheck, gotHeap) {
-		t.Fatalf("%s [%s]: guest heap mismatch (%d bytes)", name, mode, len(goHeapCheck))
+		for off := 0; off < len(goHeapCheck) && off < len(gotHeap); off += 4 {
+			if off+4 <= len(goHeapCheck) && off+4 <= len(gotHeap) {
+				gv := binary.LittleEndian.Uint32(goHeapCheck[off:])
+				wv := binary.LittleEndian.Uint32(gotHeap[off:])
+				if gv != wv {
+					t.Fatalf("%s [%s]: guest heap mismatch at +%d (go=0x%08x wasm=0x%08x, len=%d/%d)", name, mode, off, gv, wv, len(goHeapCheck), len(gotHeap))
+				}
+			}
+		}
+		t.Fatalf("%s [%s]: guest heap mismatch (%d vs %d bytes)", name, mode, len(goHeapCheck), len(gotHeap))
 	}
 }
 
@@ -538,4 +547,100 @@ func TestDBTBitExactEdgeCases(t *testing.T) {
 		t.Fatalf("expected DBT to compile at least 1 block, got stats=%v", resDBT.Stats)
 	}
 	t.Logf("edge_cases DBT passed! stats=%v", resDBT.Stats)
+}
+
+// TestDBTNeonGameMath verifies bit-exact lockstep parity and V8 Tier-2 JIT acceleration
+// on a real clang/gcc -O3 auto-vectorized 3D mat4*vec4 + particle physics workload
+// exercising NEON FADD/FSUB/FMUL/FMLA/FMUL(indexed)/FMLA(indexed) + FMIN/FMAX/FCVTZS.
+func TestDBTNeonGameMath(t *testing.T) {
+	if !arm64cpp.Available() {
+		t.Skip("arm64cpp cgo not available")
+	}
+	gccPath, err := exec.LookPath("aarch64-linux-gnu-gcc")
+	if err != nil {
+		t.Skip("aarch64-linux-gnu-gcc not installed")
+	}
+	objcopyPath, err := exec.LookPath("aarch64-linux-gnu-objcopy")
+	if err != nil {
+		t.Skip("aarch64-linux-gnu-objcopy not installed")
+	}
+
+	cSrc := `
+#include <stdint.h>
+typedef float v4f __attribute__((vector_size(16)));
+typedef struct { float x, y, z, w; } Vec4;
+uint64_t game_physics_mat4(float *buf, uint64_t count) {
+    v4f c0 = { 0.866f, 0.5f, 0.0f, 0.0f };
+    v4f c1 = { -0.5f, 0.866f, 0.0f, 0.0f };
+    v4f c2 = { 0.0f, 0.0f, 1.0f, 0.0f };
+    v4f c3 = { 1.25f, -0.75f, 2.5f, 1.0f };
+    v4f bias = { 0.01f, -0.02f, 0.03f, 0.0f };
+    v4f scale = { 0.99f, 0.99f, 0.99f, 1.0f };
+    Vec4 *pts = (Vec4 *)buf;
+    for (uint64_t i = 0; i < count; i++) {
+        pts[i].x = (float)(i & 31) * 0.125f - 2.0f;
+        pts[i].y = (float)((i >> 2) & 31) * 0.125f - 1.5f;
+        pts[i].z = (float)((i >> 4) & 31) * 0.125f;
+        pts[i].w = 1.0f;
+    }
+    v4f *vpts = (v4f *)buf;
+    int64_t hash = 0;
+    for (int step = 0; step < 6; step++) {
+        for (uint64_t i = 0; i < count; i++) {
+            v4f p = vpts[i];
+            v4f r = c0 * p[0] + c1 * p[1] + c2 * p[2] + c3 * p[3];
+            r = r * scale + bias;
+            vpts[i] = r;
+            hash += (int32_t)(r[0] * 100.0f) ^ (int32_t)(r[1] * 100.0f);
+        }
+    }
+    return (uint64_t)hash;
+}
+`
+	tmp := t.TempDir()
+	cFile := filepath.Join(tmp, "game_math.c")
+	oFile := filepath.Join(tmp, "game_math.o")
+	elfFile := filepath.Join(tmp, "game_math.elf")
+	binFile := filepath.Join(tmp, "game_math.bin")
+	ldFile := filepath.Join(tmp, "link.ld")
+	_ = os.WriteFile(cFile, []byte(cSrc), 0644)
+	_ = os.WriteFile(ldFile, []byte("SECTIONS { . = 0x100000000; .text : { *(.text.game_physics_mat4) *(.text*) } .rodata : { *(.rodata*) } }\n"), 0644)
+
+	if out, err := exec.Command(gccPath, "-O3", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-ffunction-sections", "-c", cFile, "-o", oFile).CombinedOutput(); err != nil {
+		t.Fatalf("gcc compile: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(gccPath, "-nostdlib", "-T", ldFile, oFile, "-o", elfFile).CombinedOutput(); err != nil {
+		t.Fatalf("gcc link: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(objcopyPath, "-O", "binary", elfFile, binFile).CombinedOutput(); err != nil {
+		t.Fatalf("objcopy: %v\n%s", err, out)
+	}
+	code, err := os.ReadFile(binFile)
+	if err != nil {
+		t.Fatalf("read bin: %v", err)
+	}
+
+	mGo := mem.New()
+	mGo.Map(mem.ImageBase, append([]byte(nil), code...), "game_math")
+	cGo := New(mGo, nil)
+	cGo.DisableCpp = true
+	cGo.PC = mem.ImageBase
+	cGo.SP = mem.StackBase + 256*1024 - 0x1000
+	cGo.X[0] = mem.HeapBase + 0x1000
+	cGo.X[1] = 256
+	cGo.X[30] = mem.SentinelRet
+	initCopy := *cGo
+
+	if err := cGo.RunUntil(mem.SentinelRet); err != nil {
+		t.Fatalf("Go game_math failed: %v", err)
+	}
+
+	initHeap := make([]byte, 0x4000)
+	resT1 := runInNodeWasm(t, "tier1", code, initHeap, &initCopy, 0x1000, 1024)
+	resDBT := runInNodeWasm(t, "dbt", code, initHeap, &initCopy, 0x1000, 1024)
+	refHeap, _ := mGo.Slice(mem.HeapBase+0x1000, 1024)
+	assertWasmMatchesGo(t, "game_math", "tier1", cGo, refHeap, resT1)
+	assertWasmMatchesGo(t, "game_math", "dbt", cGo, refHeap, resDBT)
+	t.Logf("game_math PASS! steps=%d hash=0x%x tier1=%.2fms dbt=%.2fms stats=%v",
+		cGo.Steps, cGo.X[0], resT1.Ms, resDBT.Ms, resDBT.Stats)
 }

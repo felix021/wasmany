@@ -16,6 +16,7 @@ import (
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
+	"github.com/felix021/wasmany/pkg/gpu"
 )
 
 type HTTPResponse struct {
@@ -266,6 +267,7 @@ type Env struct {
 	PkgName           string
 	AppClassName      string
 	MainActivityClass string
+	NativeActivityLib string
 	Providers         []ManifestProvider
 	AppObj            *vm.Object
 	MainAct           *vm.Object
@@ -286,9 +288,30 @@ type Env struct {
 	ActiveWebClient *vm.Object
 	WebJSInterfaces map[string]*vm.Object
 	OnEvalJS        func(script string)
-	OnUIUpdate        func()
-	OnOpenURL         func(url string)
-	LoadNativeLibrary func(libName string) error
+	OnUIUpdate           func()
+	OnOpenURL            func(url string)
+	OnNeedVSync          func()
+	LoadNativeLibrary    func(libName string) error
+	OnBootNativeActivity func(libName string) error
+
+	// Hardware Graphics & Audio Backends
+	GLES     *gpu.GLESContext
+	Canvas2D *gpu.Canvas2D
+	Audio    *gpu.AudioBridge
+
+	// Active Java Graphics Views, Surfaces, Choreographer & Input
+	ActiveGLView       *vm.Object
+	ActiveGLRenderer   *vm.Object
+	GLSurfaceReady     bool
+	ActiveSurfaceView  *vm.Object
+	ActiveCustomView   *vm.Object
+	SurfaceCallbacks   []*vm.Object
+	ChoreographerCbs   []*vm.Object
+	NativeVSyncHook    func(tsMs float64)
+	NativeTouchHook    func(action, pointerID int32, x, y float32)
+	NativeKeyHook      func(action, keyCode int32)
+	SurfaceWidth       int32
+	SurfaceHeight      int32
 
 	// Internal SQLite tracking
 	sqlMu sync.Mutex
@@ -308,13 +331,18 @@ type ActivityPresentation struct {
 
 func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e := &Env{
-		VM:        v,
-		VFS:       vfs,
-		StartTime: time.Now(),
-		APKFiles:  make(map[string][]byte),
+		VM:              v,
+		VFS:             vfs,
+		StartTime:       time.Now(),
+		APKFiles:        make(map[string][]byte),
 		PkgName:         "app.wasmany.sandbox",
 		Prefs:           make(map[string]map[string]any),
 		WebJSInterfaces: make(map[string]*vm.Object),
+		SurfaceWidth:    760,
+		SurfaceHeight:   1448,
+		GLES:            gpu.NewGLESContext(nil, 760, 1448),
+		Canvas2D:        gpu.NewCanvas2D(nil, 760, 1448),
+		Audio:           gpu.NewAudioBridge(nil),
 	}
 	e.HTTPFetch = defaultHTTPFetch
 	e.RegisterJDKLang()
@@ -323,6 +351,7 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.RegisterSQLite()
 	e.RegisterAndroidCore()
 	e.RegisterAndroidUIMedia()
+	e.RegisterAndroidGraphics()
 	return e
 }
 
@@ -420,7 +449,14 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 							firstAct = cls
 						}
 						isMain, isLauncher := false, false
+						actLib := ""
 						for _, inf := range ac.Children {
+							if inf.Tag == "meta-data" {
+								if inf.Attrs["name"].RawValue == "android.app.lib_name" && inf.Attrs["value"].RawValue != "" {
+									actLib = inf.Attrs["value"].RawValue
+								}
+								continue
+							}
 							if inf.Tag != "intent-filter" {
 								continue
 							}
@@ -435,6 +471,11 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 						}
 						if isMain && isLauncher {
 							e.MainActivityClass = cls
+							if actLib != "" {
+								e.NativeActivityLib = actLib
+							}
+						} else if actLib != "" && e.NativeActivityLib == "" {
+							e.NativeActivityLib = actLib
 						}
 					}
 				}
@@ -476,6 +517,24 @@ func (e *Env) Boot() error {
 	if e.MainActivityClass == "" {
 		return fmt.Errorf("no launcher activity found in AndroidManifest.xml")
 	}
+	// If this APK launches android.app.NativeActivity (or has android.app.lib_name and no DEX Activity class),
+	// bootstrap the native ARM64 ANativeActivity_onCreate entrypoint directly!
+	if e.NativeActivityLib != "" && e.OnBootNativeActivity != nil {
+		actDescCheck := vm.ClassNameToDescriptor(e.MainActivityClass)
+		hasDexAct := e.VM.LookupDirectOrStatic(actDescCheck, "onCreate", "(Landroid/os/Bundle;)V") != nil
+		if e.MainActivityClass == "android.app.NativeActivity" || !hasDexAct {
+			e.MainAct = e.VM.NewObject("Landroid/app/NativeActivity;")
+			e.TopAct = e.MainAct
+			if err := e.OnBootNativeActivity(e.NativeActivityLib); err != nil {
+				return err
+			}
+			e.VM.DrainQueues(2000)
+			if e.OnUIUpdate != nil {
+				e.OnUIUpdate()
+			}
+			return nil
+		}
+	}
 	actDesc := vm.ClassNameToDescriptor(e.MainActivityClass)
 	actObj := e.VM.NewObject(actDesc)
 	e.MainAct = actObj
@@ -507,6 +566,8 @@ func (e *Env) Boot() error {
 		e.dispatchLifecycleCallbacks(actObj, "onActivityPostResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
 	}
 	e.VM.DrainQueues(2000)
+	// Kick initial GLSurfaceView / SurfaceView / custom Canvas onDraw frame if present
+	e.NotifySurfaceReady()
 	if e.OnUIUpdate != nil {
 		e.OnUIUpdate()
 	}

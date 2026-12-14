@@ -106,6 +106,10 @@ static inline double fp_ldexp_small(double x, int exp) {
     uint64_t pow2_bits = static_cast<uint64_t>(1023 + exp) << 52;
     return x * bits_to_f64(pow2_bits);
 }
+static inline float u32_to_f32(uint32_t b) { float v; __builtin_memcpy(&v, &b, 4); return v; }
+static inline uint32_t f32_to_u32(float v) { uint32_t b; __builtin_memcpy(&b, &v, 4); return b; }
+static inline double u64_to_f64(uint64_t b) { double v; __builtin_memcpy(&v, &b, 8); return v; }
+static inline uint64_t f64_to_u64(double v) { uint64_t b; __builtin_memcpy(&b, &v, 8); return b; }
 
 // Safe float -> integer conversions (avoids Wasm trap on NaN / out-of-range).
 static inline int64_t fp_to_i64(double d) {
@@ -2103,6 +2107,55 @@ struct Interp {
                 return 0;
             }
 
+            // Advanced SIMD float 3-same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMAX/FMIN/FMAXNM/FMINNM on 2S/4S/2D)
+            if ((u == 0u && (opcode == 0x19u || opcode == 0x1au || opcode == 0x1eu || opcode == 0x18u)) ||
+                (u == 1u && (size & 2u) == 0u && (opcode == 0x1bu || opcode == 0x1fu))) {
+                bool is_f64 = (size & 1u) != 0u;
+                bool hi = (size & 2u) != 0u;
+                if (!is_f64 || q == 1u) {
+                    if (is_f64) {
+                        double outD[2] = {0.0, 0.0};
+                        for (int p = 0; p < 2; p++) {
+                            double a = u64_to_f64(p == 0 ? cpu->v_lo[rn] : cpu->v_hi[rn]);
+                            double b = u64_to_f64(p == 0 ? cpu->v_lo[rm] : cpu->v_hi[rm]);
+                            double d = u64_to_f64(p == 0 ? cpu->v_lo[rd] : cpu->v_hi[rd]);
+                            if (u == 0u && opcode == 0x1au) outD[p] = hi ? (a - b) : (a + b);
+                            else if (u == 1u && opcode == 0x1bu) outD[p] = a * b;
+                            else if (u == 1u && opcode == 0x1fu) outD[p] = a / b;
+                            else if (u == 0u && opcode == 0x19u) outD[p] = hi ? (d - a * b) : (d + a * b);
+                            else outD[p] = hi ? (a < b ? a : b) : (a > b ? a : b);
+                        }
+                        cpu->v_lo[rd] = f64_to_u64(outD[0]);
+                        cpu->v_hi[rd] = f64_to_u64(outD[1]);
+                    } else {
+                        uint64_t outW[2] = {0, 0};
+                        int words2 = q ? 2 : 1;
+                        for (int w = 0; w < words2; w++) {
+                            uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                            uint64_t bw = (w == 0) ? cpu->v_lo[rm] : cpu->v_hi[rm];
+                            uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                            uint64_t res = 0;
+                            for (int l = 0; l < 2; l++) {
+                                float a = u32_to_f32(static_cast<uint32_t>(aw >> (l * 32)));
+                                float b = u32_to_f32(static_cast<uint32_t>(bw >> (l * 32)));
+                                float d = u32_to_f32(static_cast<uint32_t>(dw >> (l * 32)));
+                                float r = 0.0f;
+                                if (u == 0u && opcode == 0x1au) r = hi ? (a - b) : (a + b);
+                                else if (u == 1u && opcode == 0x1bu) r = a * b;
+                                else if (u == 1u && opcode == 0x1fu) r = a / b;
+                                else if (u == 0u && opcode == 0x19u) r = hi ? (d - a * b) : (d + a * b);
+                                else r = hi ? (a < b ? a : b) : (a > b ? a : b);
+                                res |= static_cast<uint64_t>(f32_to_u32(r)) << (l * 32);
+                            }
+                            outW[w] = res;
+                        }
+                        cpu->v_lo[rd] = outW[0];
+                        cpu->v_hi[rd] = outW[1];
+                    }
+                    return 0;
+                }
+            }
+
             uint32_t esize = 8u << size;
             uint32_t lpw = 64u / esize;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
@@ -2321,6 +2374,64 @@ struct Interp {
             }
             return 0;
         }
+        // Advanced SIMD 2-reg misc vector float convert & unary:
+        // SCVTF/UCVTF (0x0e21d800), FCVTZS/FCVTZU (0x0ea1b800), FABS (0x0ea0f800), FNEG (0x2ea0f800), FSQRT (0x2ea1f800)
+        if ((ins & 0x9fbffc00u) == 0x0e21d800u || (ins & 0x9fbffc00u) == 0x0ea1b800u ||
+            (ins & 0x9fbffc00u) == 0x0ea0f800u || (ins & 0xbfbffc00u) == 0x2ea1f800u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t sz = (ins >> 22) & 1u;
+            bool isCvtToF = (ins & 0x9fbffc00u) == 0x0e21d800u;
+            bool isCvtToI = (ins & 0x9fbffc00u) == 0x0ea1b800u;
+            bool isAbsNeg = (ins & 0x9fbffc00u) == 0x0ea0f800u;
+            bool isSqrt   = (ins & 0xbfbffc00u) == 0x2ea1f800u;
+            if (sz == 1u && q == 1u) {
+                uint64_t outD[2];
+                for (int p = 0; p < 2; p++) {
+                    uint64_t v = (p == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                    if (isCvtToF) outD[p] = f64_to_u64(u == 0u ? static_cast<double>(static_cast<int64_t>(v)) : static_cast<double>(v));
+                    else if (isCvtToI) {
+                        double f = fp_trunc(u64_to_f64(v));
+                        outD[p] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
+                    } else if (isAbsNeg) {
+                        double f = u64_to_f64(v);
+                        outD[p] = f64_to_u64(u == 0u ? (f < 0.0 ? -f : f) : -f);
+                    } else if (isSqrt) {
+                        outD[p] = f64_to_u64(__builtin_sqrt(u64_to_f64(v)));
+                    } else outD[p] = v;
+                }
+                cpu->v_lo[rd] = outD[0];
+                cpu->v_hi[rd] = outD[1];
+                return 0;
+            }
+            if (sz == 0u) {
+                uint64_t outW[2] = {0, 0};
+                int words2 = q ? 2 : 1;
+                for (int w = 0; w < words2; w++) {
+                    uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                    uint64_t res = 0;
+                    for (int l = 0; l < 2; l++) {
+                        uint32_t bits = static_cast<uint32_t>(aw >> (l * 32));
+                        uint32_t ob = 0;
+                        if (isCvtToF) ob = f32_to_u32(u == 0u ? static_cast<float>(static_cast<int32_t>(bits)) : static_cast<float>(bits));
+                        else if (isCvtToI) {
+                            double f = fp_trunc(static_cast<double>(u32_to_f32(bits)));
+                            ob = (u == 0u) ? static_cast<uint32_t>(fp_to_i32(f)) : fp_to_u32(f);
+                        } else if (isAbsNeg) {
+                            float f = u32_to_f32(bits);
+                            ob = f32_to_u32(u == 0u ? (f < 0.0f ? -f : f) : -f);
+                        } else if (isSqrt) {
+                            ob = f32_to_u32(__builtin_sqrtf(u32_to_f32(bits)));
+                        }
+                        res |= static_cast<uint64_t>(ob) << (l * 32);
+                    }
+                    outW[w] = res;
+                }
+                cpu->v_lo[rd] = outW[0];
+                cpu->v_hi[rd] = outW[1];
+                return 0;
+            }
+        }
         // Advanced SIMD vector x indexed element: MUL, MLA, MLS, SQDMULH, SQRDMULH
         if ((ins & 0x9f000400u) == 0x0f000000u) {
             uint32_t q = (ins >> 30) & 1u;
@@ -2331,6 +2442,44 @@ struct Interp {
             uint32_t rmLow = (ins >> 16) & 0xfu;
             uint32_t opcode = (ins >> 12) & 0xfu;
             uint32_t hBit = (ins >> 11) & 1u;
+            // Advanced SIMD float vector x indexed element: FMUL (op=9), FMLA (op=1), FMLS (op=5)
+            if (u == 0u && (size == 2u || (size == 3u && q == 1u)) && (opcode == 0x1u || opcode == 0x5u || opcode == 0x9u)) {
+                uint32_t vrm = (mBit << 4) | rmLow;
+                if (size == 3u) {
+                    double b = u64_to_f64(hBit ? cpu->v_hi[vrm] : cpu->v_lo[vrm]);
+                    double outD[2];
+                    for (int p = 0; p < 2; p++) {
+                        double a = u64_to_f64(p == 0 ? cpu->v_lo[rn] : cpu->v_hi[rn]);
+                        double d = u64_to_f64(p == 0 ? cpu->v_lo[rd] : cpu->v_hi[rd]);
+                        if (opcode == 0x9u) outD[p] = a * b;
+                        else if (opcode == 0x1u) outD[p] = d + a * b;
+                        else outD[p] = d - a * b;
+                    }
+                    cpu->v_lo[rd] = f64_to_u64(outD[0]);
+                    cpu->v_hi[rd] = f64_to_u64(outD[1]);
+                } else {
+                    uint32_t idx = (hBit << 1) | lBit;
+                    uint64_t sw = (idx >= 2u) ? cpu->v_hi[vrm] : cpu->v_lo[vrm];
+                    float b = u32_to_f32(static_cast<uint32_t>(sw >> ((idx & 1u) * 32u)));
+                    uint64_t outW[2] = {0, 0};
+                    int words2 = q ? 2 : 1;
+                    for (int w = 0; w < words2; w++) {
+                        uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                        uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                        uint64_t res = 0;
+                        for (int l = 0; l < 2; l++) {
+                            float a = u32_to_f32(static_cast<uint32_t>(aw >> (l * 32)));
+                            float d = u32_to_f32(static_cast<uint32_t>(dw >> (l * 32)));
+                            float r = (opcode == 0x9u) ? (a * b) : ((opcode == 0x1u) ? (d + a * b) : (d - a * b));
+                            res |= static_cast<uint64_t>(f32_to_u32(r)) << (l * 32);
+                        }
+                        outW[w] = res;
+                    }
+                    cpu->v_lo[rd] = outW[0];
+                    cpu->v_hi[rd] = outW[1];
+                }
+                return 0;
+            }
             if (size == 1u || size == 2u) {
                 uint32_t esize = 8u << size;
                 uint64_t mask = (1ULL << esize) - 1ULL;
