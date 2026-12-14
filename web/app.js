@@ -14,7 +14,17 @@
       downloading: '正在拉取安装包…',
       console: '日志',
       copyDiag: '复制诊断',
+      reportIssue: '提交 Issue',
       copied: '✓ 已复制',
+      copiedOpenIssue: '✓ 已复制诊断日志，正在打开 GitHub Issue…',
+      anomalyTitleExc: '运行遇到异常',
+      anomalyTitleBlank: '应用启动后未渲染可见界面',
+      anomalyHint: '无需上传 .apk / .ipa —— 点击下方按钮将一键复制含异常堆栈与缺失 API 的诊断日志，并跳转 GitHub Issue 页面粘贴反馈。',
+      anomalyCta: '一键复制诊断日志并提交 Issue',
+      anomalyShortCta: '复制日志并提 Issue',
+      anomalyViewLogs: '查看日志',
+      anomalyDismiss: '忽略',
+      anomalyBarPrefix: '运行时异常',
       restart: '重启',
       close: '关闭',
       videoBadge: '硬件视频播放中',
@@ -70,7 +80,17 @@
       downloading: 'Fetching app package…',
       console: 'Logs',
       copyDiag: 'Copy Diag',
+      reportIssue: 'Report Issue',
       copied: '✓ Copied',
+      copiedOpenIssue: '✓ Diagnostics copied — opening GitHub Issue…',
+      anomalyTitleExc: 'Runtime Exception Detected',
+      anomalyTitleBlank: 'No Visible UI Rendered',
+      anomalyHint: 'No need to attach your .apk / .ipa — click below to copy full diagnostics (stack traces & missing APIs) and open a pre-filled GitHub Issue.',
+      anomalyCta: 'Copy Diag & Open GitHub Issue',
+      anomalyShortCta: 'Copy & Report Issue',
+      anomalyViewLogs: 'View Logs',
+      anomalyDismiss: 'Dismiss',
+      anomalyBarPrefix: 'Runtime error',
       restart: 'Restart',
       close: 'Close',
       videoBadge: 'Hardware Video',
@@ -125,6 +145,7 @@
   try { authToken = localStorage.getItem('wasmany_auth_token') || ''; } catch (_) {}
 
   const SELF_HOST_DOC_URL = 'https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md';
+  const GITHUB_NEW_ISSUE_URL = 'https://github.com/felix021/wasmany/issues/new';
   let backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
   let customBackendURL = '';
   try { customBackendURL = (localStorage.getItem('wasmany_backend_url') || '').trim(); } catch (_) {}
@@ -491,6 +512,15 @@
       this.surfaceWidth = 760;
       this.surfaceHeight = 1448;
 
+      // Structured diagnostics & anomaly tracking
+      this.exceptions = [];
+      this.unimplCounts = new Map();
+      this.runtimeStats = { engineMode: '', launcher: '', dexCount: 0, classCount: 0, dalvikSteps: 0, arm64Steps: 0 };
+      this.bootError = '';
+      this.bootCompleted = false;
+      this.anomalyDismissed = false;
+      this.blankCheckTimer = null;
+
       this.buildDOM();
     }
 
@@ -514,6 +544,7 @@
           <div class="device-actions">
             <button class="btn btn-sm" data-action="mute" style="display:none;">🔊</button>
             <button class="btn btn-sm" data-action="copyDiag"></button>
+            <button class="btn btn-sm" data-action="reportIssue"></button>
             <button class="btn btn-sm" data-action="console"></button>
             <button class="btn btn-sm" data-action="restart"></button>
           </div>
@@ -546,6 +577,7 @@
           </div>
           <div class="nav-prompt-backdrop" data-role="navPrompt"></div>
           <div class="dialog-backdrop" data-role="dialogBackdrop" style="display:none;"></div>
+          <div class="anomaly-panel" data-role="anomalyPanel" style="display:none;"></div>
           <div class="toast-banner" data-role="toast" style="display:none;"></div>
         </div>
         <div class="console-box hidden" data-role="console"></div>
@@ -585,11 +617,13 @@
           this.loadSimBrowserURL(this.simHistory[this.simHistIdx], false);
         }
       };
+      this.elAnomaly = card.querySelector('[data-role="anomalyPanel"]');
       this.elToast = card.querySelector('[data-role="toast"]');
       this.elConsole = card.querySelector('[data-role="console"]');
 
       this.btnMute = card.querySelector('[data-action="mute"]');
       this.btnCopyDiag = card.querySelector('[data-action="copyDiag"]');
+      this.btnReportIssue = card.querySelector('[data-action="reportIssue"]');
       this.btnConsole = card.querySelector('[data-action="console"]');
       this.btnRestart = card.querySelector('[data-action="restart"]');
       this.btnClose = card.querySelector('[data-action="close"]');
@@ -603,6 +637,7 @@
       this._bindGPUInput();
 
       this.btnCopyDiag.onclick = () => copyTextWithFeedback(this.exportDiagnostics(), this.btnCopyDiag);
+      this.btnReportIssue.onclick = () => this.copyDiagAndOpenIssue(this.btnReportIssue);
       this.btnConsole.onclick = () => {
         this.showConsole = !this.showConsole;
         this.elConsole.classList.toggle('hidden', !this.showConsole);
@@ -616,6 +651,7 @@
 
     refreshLabels() {
       this.btnCopyDiag.textContent = t('copyDiag');
+      if (this.btnReportIssue) this.btnReportIssue.textContent = t('reportIssue');
       this.btnConsole.textContent = t('console');
       this.btnRestart.textContent = t('restart');
       this.btnClose.title = t('close');
@@ -632,6 +668,7 @@
       if (this.snapshot) {
         this.renderSnapshot(this.snapshot);
       }
+      this.updateAnomalyUI();
     }
 
     appendLog(line) {
@@ -641,9 +678,301 @@
       if (this.logs.length > 500) this.logs.shift();
       this.elConsole.textContent = this.logs.join('\n');
       this.elConsole.scrollTop = this.elConsole.scrollHeight;
+      this.inspectLogLine(line, ts);
       if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-') || line.startsWith('[gpu') || line.startsWith('[egl') || line.startsWith('[gles') || line.startsWith('[metal')) {
         console.log(`[WasmAny#${this.id}:${this.platform || '?'}] ${entry}`);
       }
+    }
+
+    inspectLogLine(line, ts) {
+      if (!line) return;
+      // Track runtime stats from structured engine logs
+      let m;
+      if ((m = line.match(/^\[arm64-cpp\] engine ready \(mode=([^)]+)\)/))) {
+        this.runtimeStats.engineMode = m[1];
+        return;
+      }
+      if ((m = line.match(/^\[wasmany\/android\] Mounted [^\s]+ \(dex=(\d+), classes=(\d+), launcher=([^)]+)\)/))) {
+        this.runtimeStats.dexCount = Number(m[1]);
+        this.runtimeStats.classCount = Number(m[2]);
+        this.runtimeStats.launcher = m[3];
+        return;
+      }
+      if ((m = line.match(/^\[wasmany\/android\] Ready \((\d+) Dalvik steps, (\d+) ARM64 steps\)/))) {
+        this.runtimeStats.dalvikSteps = Number(m[1]);
+        this.runtimeStats.arm64Steps = Number(m[2]);
+        return;
+      }
+      // Track deduplicated missing APIs / native symbols
+      if ((m = line.match(/^\[(UNIMPL|UNIMPL-SYM|elf-unimpl)\]\s+(.+)$/))) {
+        const key = `[${m[1]}] ${m[2].trim()}`;
+        this.unimplCounts.set(key, (this.unimplCounts.get(key) || 0) + 1);
+        return;
+      }
+      // Detect real uncaught runtime / VM / native / worker / WebView exceptions
+      const isExc =
+        line.startsWith('[boot-error]') ||
+        line.startsWith('[worker-error]') ||
+        line.startsWith('[webview-err]') ||
+        line.startsWith('[webview-mount-err]') ||
+        line.startsWith('[web-ipc-err]') ||
+        line.includes(' exc: ') ||
+        line.includes('exit err:') ||
+        line.includes('VM step limit exceeded') ||
+        line.includes('step limit exceeded') ||
+        line.includes('executed zero instruction') ||
+        line.includes('native abort()');
+      if (isExc) {
+        const clean = line.trim();
+        const existing = this.exceptions.find((x) => x.message === clean);
+        if (existing) {
+          existing.count++;
+          existing.lastAt = ts;
+        } else if (this.exceptions.length < 30) {
+          this.exceptions.push({ at: ts, lastAt: ts, count: 1, message: clean });
+        }
+        if (this.bootCompleted || this.bootError) {
+          this.updateAnomalyUI();
+        }
+      }
+    }
+
+    hasAndroidVisibleNode(node) {
+      if (!node || node.visibility === 8) return false;
+      if (node.text && String(node.text).trim()) return true;
+      if (node.imageB64 || node.webHtml || node.webUrl) return true;
+      const visibleTags = new Set(['Button', 'EditText', 'ImageView', 'Switch', 'CheckBox', 'SeekBar', 'ProgressBar', 'SurfaceView', 'GLSurfaceView', 'WebView', 'VideoView']);
+      if (visibleTags.has(node.tag)) return true;
+      for (const ch of node.children || []) {
+        if (this.hasAndroidVisibleNode(ch)) return true;
+      }
+      return false;
+    }
+
+    hasIOSVisibleNode(node) {
+      if (!node || node.hidden) return false;
+      if ((node.text && String(node.text).trim()) || (node.title && String(node.title).trim())) return true;
+      if (node.imageB64 || node.webHtml || node.webUrl) return true;
+      const visibleCls = new Set(['UIButton', 'UILabel', 'UIImageView', 'UITextField', 'UITextView', 'UISegmentedControl', 'WKWebView', 'MTKView', 'GLKView']);
+      if (visibleCls.has(node.class)) return true;
+      for (const ch of node.children || []) {
+        if (this.hasIOSVisibleNode(ch)) return true;
+      }
+      return false;
+    }
+
+    hasVisibleUI() {
+      if (this.gpuActiveKind || this.fullWebFrame) return true;
+      if (this.elOverlay && this.elOverlay.style.display !== 'none' && this.elOverlay.childElementCount > 0) return true;
+      const s = this.snapshot;
+      if (!s) return false;
+      if (s.platform === 'android' && s.android) {
+        if (s.android.overlay) return true;
+        if (s.android.webView && (s.android.webView.html || s.android.webView.url)) return true;
+        if (this.findAndroidInlineWeb(s.android.root)) return true;
+        return this.hasAndroidVisibleNode(s.android.root);
+      }
+      if (s.platform === 'ios' && s.ios) {
+        if (s.ios.overlay) return true;
+        if (this.findIOSInlineWeb(s.ios.root)) return true;
+        return this.hasIOSVisibleNode(s.ios.root);
+      }
+      return false;
+    }
+
+    getTopUnimpl(limit = 25) {
+      return [...this.unimplCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, limit)
+        .map(([api, count]) => ({ api, count }));
+    }
+
+    updateAnomalyUI(allowBlankAlert = false) {
+      if (!this.elAnomaly) return;
+      if (this.anomalyDismissed) {
+        this.elAnomaly.style.display = 'none';
+        return;
+      }
+      const hasUI = this.hasVisibleUI();
+      const hasExc = this.exceptions.length > 0 || !!this.bootError;
+      const isBlankAfterBoot = this.bootCompleted && !hasUI && (hasExc || allowBlankAlert);
+
+      // Hide while healthy or still booting without fatal error
+      if (!this.bootError && !isBlankAfterBoot && !hasExc) {
+        this.elAnomaly.style.display = 'none';
+        return;
+      }
+      if (!this.bootError && !this.bootCompleted) {
+        this.elAnomaly.style.display = 'none';
+        return;
+      }
+
+      const mode = (this.bootError || isBlankAfterBoot) ? 'card' : 'bar';
+      const firstErr = this.bootError || (this.exceptions[0] ? this.exceptions[0].message : '');
+
+      if (mode === 'card') {
+        const title = hasExc ? t('anomalyTitleExc') : t('anomalyTitleBlank');
+        const detailLines = [];
+        if (this.bootError) detailLines.push('[boot-error] ' + this.bootError);
+        for (const ex of this.exceptions.slice(0, 4)) {
+          const suffix = ex.count > 1 ? ` (×${ex.count})` : '';
+          if (!this.bootError || !ex.message.includes(this.bootError)) {
+            detailLines.push(ex.message + suffix);
+          }
+        }
+        if (detailLines.length === 0) {
+          const topU = this.getTopUnimpl(6);
+          if (topU.length > 0) {
+            detailLines.push('Top unimplemented APIs:');
+            for (const u of topU) detailLines.push(`  ${u.api}${u.count > 1 ? ` (×${u.count})` : ''}`);
+          } else {
+            detailLines.push(`Platform=${this.platform || 'unknown'} · Dalvik=${this.runtimeStats.dalvikSteps} · ARM64=${this.runtimeStats.arm64Steps}`);
+          }
+        }
+        this.elAnomaly.className = 'anomaly-panel mode-card';
+        this.elAnomaly.innerHTML = '';
+
+        const box = document.createElement('div');
+        box.className = 'anomaly-card';
+
+        const hdr = document.createElement('div');
+        hdr.className = 'anomaly-hdr';
+        hdr.textContent = '⚠️ ' + title;
+        box.appendChild(hdr);
+
+        const pre = document.createElement('pre');
+        pre.className = 'anomaly-detail';
+        pre.textContent = detailLines.join('\n');
+        box.appendChild(pre);
+
+        const hint = document.createElement('div');
+        hint.className = 'anomaly-hint';
+        hint.textContent = t('anomalyHint');
+        box.appendChild(hint);
+
+        const primaryBtn = document.createElement('button');
+        primaryBtn.className = 'btn btn-primary anomaly-cta';
+        primaryBtn.textContent = '📋 ' + t('anomalyCta');
+        primaryBtn.onclick = () => this.copyDiagAndOpenIssue(primaryBtn);
+        box.appendChild(primaryBtn);
+
+        const row = document.createElement('div');
+        row.className = 'anomaly-sub-actions';
+
+        const logBtn = document.createElement('button');
+        logBtn.className = 'btn btn-sm';
+        logBtn.textContent = t('anomalyViewLogs');
+        logBtn.onclick = () => {
+          this.showConsole = true;
+          this.elConsole.classList.remove('hidden');
+        };
+        row.appendChild(logBtn);
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.className = 'btn btn-sm btn-ghost';
+        dismissBtn.textContent = t('anomalyDismiss');
+        dismissBtn.onclick = () => {
+          this.anomalyDismissed = true;
+          this.elAnomaly.style.display = 'none';
+        };
+        row.appendChild(dismissBtn);
+
+        box.appendChild(row);
+        this.elAnomaly.appendChild(box);
+        this.elAnomaly.style.display = 'flex';
+      } else {
+        this.elAnomaly.className = 'anomaly-panel mode-bar';
+        this.elAnomaly.innerHTML = '';
+
+        const bar = document.createElement('div');
+        bar.className = 'anomaly-bar';
+
+        const txt = document.createElement('div');
+        txt.className = 'anomaly-bar-text';
+        txt.title = firstErr;
+        txt.textContent = `⚠️ ${t('anomalyBarPrefix')} (${this.exceptions.length}): ${firstErr.slice(0, 72)}`;
+        bar.appendChild(txt);
+
+        const acts = document.createElement('div');
+        acts.className = 'anomaly-bar-actions';
+
+        const repBtn = document.createElement('button');
+        repBtn.className = 'btn btn-sm btn-primary';
+        repBtn.textContent = t('anomalyShortCta');
+        repBtn.onclick = () => this.copyDiagAndOpenIssue(repBtn);
+        acts.appendChild(repBtn);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.className = 'btn btn-sm btn-ghost';
+        closeBtn.textContent = '×';
+        closeBtn.title = t('anomalyDismiss');
+        closeBtn.onclick = () => {
+          this.anomalyDismissed = true;
+          this.elAnomaly.style.display = 'none';
+        };
+        acts.appendChild(closeBtn);
+
+        bar.appendChild(acts);
+        this.elAnomaly.appendChild(bar);
+        this.elAnomaly.style.display = 'flex';
+      }
+    }
+
+    buildGitHubIssueURL() {
+      const appName = this.spec.name || this.snapshot?.appName || 'Unknown App';
+      const bundleId = this.snapshot?.bundleId || '';
+      const plat = this.platform || 'unknown';
+      const firstErr = (this.bootError || (this.exceptions[0] ? this.exceptions[0].message : '') || (!this.hasVisibleUI() ? 'Blank screen after launch' : 'Runtime issue'))
+        .replace(/\s+/g, ' ')
+        .slice(0, 80);
+      const title = `[Compat][${plat}] ${bundleId || appName}: ${firstErr}`;
+
+      const lines = [
+        '### App Info (no APK/IPA upload needed)',
+        `- **App**: \`${appName}\``,
+        `- **Bundle / Package ID**: \`${bundleId || '(unknown)'}\``,
+        `- **Platform**: \`${plat}\` · **Engine**: \`${this.runtimeStats.engineMode || 'default'}\` · **Backend**: \`${backendState.mode}\``,
+        `- **Steps**: Dalvik=${this.runtimeStats.dalvikSteps}, ARM64=${this.runtimeStats.arm64Steps}`,
+        `- **Browser**: \`${navigator.userAgent}\``,
+        '',
+        '### Captured Exceptions',
+      ];
+      if (this.bootError) {
+        lines.push('```text', '[boot-error] ' + this.bootError, '```');
+      } else if (this.exceptions.length > 0) {
+        lines.push('```text');
+        for (const ex of this.exceptions.slice(0, 5)) {
+          lines.push(ex.message.slice(0, 260) + (ex.count > 1 ? ` (×${ex.count})` : ''));
+        }
+        lines.push('```');
+      } else {
+        lines.push('_No explicit exception logged (e.g. blank screen or UI mismatch)._');
+      }
+      const topU = this.getTopUnimpl(10);
+      if (topU.length > 0) {
+        lines.push('', '### Top Unimplemented APIs', '```text');
+        for (const u of topU) lines.push(`${u.api}${u.count > 1 ? ` (×${u.count})` : ''}`);
+        lines.push('```');
+      }
+      lines.push(
+        '',
+        '### Full Diagnostics',
+        '> 📋 Full WasmAny diagnostics have been copied to your clipboard — please paste (`Ctrl+V` / `Cmd+V`) inside the code block below:',
+        '',
+        '```text',
+        '<!-- Paste WasmAny Diagnostics here -->',
+        '```'
+      );
+      const body = lines.join('\n').slice(0, 3200);
+      return `${GITHUB_NEW_ISSUE_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+    }
+
+    copyDiagAndOpenIssue(btn) {
+      const diag = this.exportDiagnostics();
+      copyTextWithFeedback(diag, btn);
+      this.showToast(t('copiedOpenIssue'));
+      const url = this.buildGitHubIssueURL();
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
 
     _bindGPUInput() {
@@ -727,6 +1056,7 @@
       this.elCanvas2D.classList.toggle('active', kind === 'canvas2d');
       this.elGpuHud.style.display = 'block';
       this._startVSyncLoop();
+      this.updateAnomalyUI(false);
     }
 
     _updateGPUHud(st) {
@@ -786,9 +1116,19 @@
         app: this.spec.name,
         bundleId: this.snapshot?.bundleId || '',
         origin: location.href,
+        backendMode: backendState.mode,
         ua: navigator.userAgent,
+        runtimeStats: this.runtimeStats,
+        uiState: {
+          hasVisibleUI: this.hasVisibleUI(),
+          hasFullWebView: !!this.fullWebFrame,
+          gpuActiveKind: this.gpuActiveKind || '',
+          overlayDisplay: getComputedStyle(this.elOverlay).display,
+        },
+        bootError: this.bootError || '',
+        exceptions: this.exceptions,
+        topUnimpl: this.getTopUnimpl(30),
         lastVideoSource: this.snapshot?.lastVideoSource || '',
-        overlayDisplay: getComputedStyle(this.elOverlay).display,
         lastRenderedOverlayKey: this.lastRenderedOverlayKey,
         overlay: ov ? {
           videoUrl: ov.videoUrl,
@@ -799,7 +1139,7 @@
         } : null,
         videoDOM: vidState,
       };
-      return `=== WasmAny Diagnostics (#${this.id} ${this.platform}) ===\n${JSON.stringify(header, null, 2)}\n--- Last 100 Logs ---\n${this.logs.slice(-100).join('\n')}`;
+      return `=== WasmAny Diagnostics (#${this.id} ${this.platform}) ===\n${JSON.stringify(header, null, 2)}\n--- Last 120 Logs ---\n${this.logs.slice(-120).join('\n')}`;
     }
 
     callWorker(cmd, payload = {}, transfers = []) {
@@ -828,6 +1168,16 @@
     async start() {
       this.teardownWorker();
       this.logs = [];
+      this.exceptions = [];
+      this.unimplCounts = new Map();
+      this.runtimeStats = { engineMode: '', launcher: '', dexCount: 0, classCount: 0, dalvikSteps: 0, arm64Steps: 0 };
+      this.bootError = '';
+      this.bootCompleted = false;
+      this.anomalyDismissed = false;
+      if (this.elAnomaly) {
+        this.elAnomaly.style.display = 'none';
+        this.elAnomaly.innerHTML = '';
+      }
       this.elConsole.textContent = '';
       this.lastRenderedWebKey = '';
       this.lastRenderedOverlayKey = '';
@@ -955,8 +1305,15 @@
         this.platform = this.snapshot.platform;
         this.elTitle.textContent = this.spec.name || this.snapshot.appName || 'App';
         this.elSub.textContent = this.snapshot.bundleId || '';
+        this.bootCompleted = true;
         this.refreshLabels();
         this.elBootCover.style.display = 'none';
+        this.updateAnomalyUI(false);
+        this.blankCheckTimer = setTimeout(() => {
+          if (this.bootCompleted && !this.hasVisibleUI()) {
+            this.updateAnomalyUI(true);
+          }
+        }, 1200);
 
         // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
         this.timerHandle = setInterval(() => {
@@ -965,13 +1322,17 @@
           }
         }, 2000);
       } catch (err) {
-        this.elBootText.textContent = 'Error: ' + (err.message || err);
-        this.appendLog('[boot-error] ' + (err.message || err));
+        this.bootError = String((err && err.message) || err);
+        this.elBootCover.style.display = 'none';
+        this.elBootText.textContent = 'Error: ' + this.bootError;
+        this.appendLog('[boot-error] ' + this.bootError);
+        this.updateAnomalyUI(true);
       }
     }
 
     teardownWorker() {
       this._stopVSyncLoop();
+      if (this.blankCheckTimer) { clearTimeout(this.blankCheckTimer); this.blankCheckTimer = null; }
       if (this.timerHandle) { clearInterval(this.timerHandle); this.timerHandle = null; }
       if (this.worker) { this.worker.terminate(); this.worker = null; }
       for (const p of this.pending.values()) p.reject(new Error('Worker terminated'));
@@ -1023,6 +1384,7 @@
       if (!us) return;
       if (us.platform === 'ios' && us.ios) this.renderIOSNative(us.ios);
       else if (us.platform === 'android' && us.android) this.renderAndroidNative(us.android);
+      if (this.bootCompleted) this.updateAnomalyUI(false);
     }
 
     // ==================== Native iOS UIKit Renderer ====================

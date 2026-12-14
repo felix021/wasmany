@@ -3,6 +3,7 @@ package rt
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1418,9 +1419,10 @@ func (e *Env) RegisterJDKLang() {
 		return vm.RefVal(v.NewString(name)), nil
 	})
 	v.RegisterNative("Ljava/lang/Throwable;", "printStackTrace", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		v.Log("[stacktrace] %s", v.GoString(self))
+		formatted := v.FormatException(self)
+		v.Log("[stacktrace] %s", formatted)
 		if len(args) > 0 && args[0].Ref != nil {
-			_, _ = v.CallVirtual(args[0].Ref, "println", "(Ljava/lang/String;)V", vm.RefVal(v.NewString(v.GoString(self))))
+			_, _ = v.CallVirtual(args[0].Ref, "println", "(Ljava/lang/String;)V", vm.RefVal(v.NewString(formatted)))
 		}
 		return vm.NullVal(), nil
 	})
@@ -1508,16 +1510,72 @@ func (e *Env) registerPrimitives() {
 		return vm.IntVal(vm.UnboxValue("I", self).Int()), nil
 	})
 	v.RegisterNative("Ljava/lang/Integer;", "numberOfLeadingZeros", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.LeadingZeros32(uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "numberOfTrailingZeros", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.TrailingZeros32(uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "bitCount", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.OnesCount32(uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "highestOneBit", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		x := uint32(args[0].Int())
 		if x == 0 {
-			return vm.IntVal(32), nil
+			return vm.IntVal(0), nil
 		}
-		var n int32
-		for (x & 0x80000000) == 0 {
-			n++
-			x <<= 1
+		return vm.IntVal(int32(uint32(1) << (31 - bits.LeadingZeros32(x)))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "lowestOneBit", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := args[0].Int()
+		return vm.IntVal(x & -x), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "rotateLeft", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.RotateLeft32(uint32(args[0].Int()), int(args[1].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "rotateRight", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.RotateLeft32(uint32(args[0].Int()), -int(args[1].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "reverseBytes", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.ReverseBytes32(uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "reverse", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.Reverse32(uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "compare", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, b := args[0].Int(), args[1].Int()
+		if a < b {
+			return vm.IntVal(-1), nil
 		}
-		return vm.IntVal(n), nil
+		if a > b {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "compareUnsigned", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, b := uint32(args[0].Int()), uint32(args[1].Int())
+		if a < b {
+			return vm.IntVal(-1), nil
+		}
+		if a > b {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "signum", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := args[0].Int()
+		if x < 0 {
+			return vm.IntVal(-1), nil
+		}
+		if x > 0 {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "toBinaryString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(strconv.FormatUint(uint64(uint32(args[0].Int())), 2))), nil
+	})
+	v.RegisterNative("Ljava/lang/Integer;", "toUnsignedString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(strconv.FormatUint(uint64(uint32(args[0].Int())), 10))), nil
 	})
 
 	// Long
@@ -1533,6 +1591,7 @@ func (e *Env) registerPrimitives() {
 	})
 	v.RegisterStaticField("Ljava/lang/Long;", "TYPE", "Ljava/lang/Class;", vm.RefVal(v.ClassObject(v.ResolveClass("J"))))
 	v.RegisterStaticField("Ljava/lang/Long;", "MAX_VALUE", "J", vm.LongVal(math.MaxInt64))
+	v.RegisterStaticField("Ljava/lang/Long;", "MIN_VALUE", "J", vm.LongVal(math.MinInt64))
 	v.RegisterNative("Ljava/lang/Long;", "<init>", "(J)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("value", args[0])
 		self.Data = args[0].Long()
@@ -1592,6 +1651,71 @@ func (e *Env) registerPrimitives() {
 	v.RegisterNative("Ljava/lang/Long;", "hashCode", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		x := uint64(vm.UnboxValue("J", self).Long())
 		return vm.IntVal(int32(x ^ (x >> 32))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "numberOfLeadingZeros", "(J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.LeadingZeros64(uint64(args[0].Long())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "numberOfTrailingZeros", "(J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.TrailingZeros64(uint64(args[0].Long())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "bitCount", "(J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bits.OnesCount64(uint64(args[0].Long())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "highestOneBit", "(J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := uint64(args[0].Long())
+		if x == 0 {
+			return vm.LongVal(0), nil
+		}
+		return vm.LongVal(int64(uint64(1) << (63 - bits.LeadingZeros64(x)))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "lowestOneBit", "(J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := args[0].Long()
+		return vm.LongVal(x & -x), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "rotateLeft", "(JI)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(int64(bits.RotateLeft64(uint64(args[0].Long()), int(args[1].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "rotateRight", "(JI)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(int64(bits.RotateLeft64(uint64(args[0].Long()), -int(args[1].Int())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "reverseBytes", "(J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(int64(bits.ReverseBytes64(uint64(args[0].Long())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "reverse", "(J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(int64(bits.Reverse64(uint64(args[0].Long())))), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "compare", "(JJ)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, b := args[0].Long(), args[1].Long()
+		if a < b {
+			return vm.IntVal(-1), nil
+		}
+		if a > b {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "compareUnsigned", "(JJ)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, b := uint64(args[0].Long()), uint64(args[1].Long())
+		if a < b {
+			return vm.IntVal(-1), nil
+		}
+		if a > b {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "signum", "(J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := args[0].Long()
+		if x < 0 {
+			return vm.IntVal(-1), nil
+		}
+		if x > 0 {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/lang/Long;", "toBinaryString", "(J)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(strconv.FormatUint(uint64(args[0].Long()), 2))), nil
 	})
 
 	// Float & Double

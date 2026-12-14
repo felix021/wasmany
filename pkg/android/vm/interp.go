@@ -77,29 +77,32 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		if exc == nil {
 			return false
 		}
-		for _, ti := range code.Tries {
-			if throwPC >= ti.StartAddr && throwPC < ti.StartAddr+uint32(ti.InsnCount) {
-				for _, h := range ti.Handlers {
-					catchCls := v.ResolveClass(h.Type)
-					if exc.Class != nil && v.IsAssignableFrom(exc.Class, catchCls) {
+		if !exc.GetField("_vmFatal").Bool() {
+			for _, ti := range code.Tries {
+				if throwPC >= ti.StartAddr && throwPC < ti.StartAddr+uint32(ti.InsnCount) {
+					for _, h := range ti.Handlers {
+						catchCls := v.ResolveClass(h.Type)
+						if exc.Class != nil && v.IsAssignableFrom(exc.Class, catchCls) {
+							lastExc = exc
+							pc = h.Addr
+							return true
+						}
+					}
+					if ti.CatchAll >= 0 {
 						lastExc = exc
-						pc = h.Addr
+						pc = uint32(ti.CatchAll)
 						return true
 					}
 				}
-				if ti.CatchAll >= 0 {
-					lastExc = exc
-					pc = uint32(ti.CatchAll)
-					return true
-				}
 			}
 		}
+		frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, throwPC)
 		if trace, ok := exc.Data.([]string); ok {
 			if len(trace) < 32 {
-				exc.Data = append(trace, fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, throwPC))
+				exc.Data = append(trace, frame)
 			}
-		} else if exc.Data == nil {
-			exc.Data = []string{fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, throwPC)}
+		} else {
+			exc.Data = []string{frame}
 		}
 		return false
 	}
@@ -107,7 +110,11 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 	for int(pc) < len(insns) {
 		v.Steps++
 		if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
-			return NullVal(), v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d)", v.MaxSteps))
+			frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, pc)
+			exc := v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d) at %s", v.MaxSteps, frame))
+			exc.SetField("_vmFatal", BoolVal(true))
+			exc.Data = []string{frame}
+			return NullVal(), exc
 		}
 		curPC := pc
 		w0 := insns[pc]

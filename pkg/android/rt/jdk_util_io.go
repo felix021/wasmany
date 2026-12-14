@@ -737,6 +737,56 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([BIIB)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			from, to, val := int(args[1].Int()), int(args[2].Int()), byte(args[3].Int())
+			for i := from; i < to && i < len(arr.ArrByte); i++ {
+				if i >= 0 {
+					arr.ArrByte[i] = val
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([JJ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			val := args[1].Long()
+			for i := range arr.ArrInt {
+				arr.ArrInt[i] = val
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([JIIJ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			from, to, val := int(args[1].Int()), int(args[2].Int()), args[3].Long()
+			for i := from; i < to && i < len(arr.ArrInt); i++ {
+				if i >= 0 {
+					arr.ArrInt[i] = val
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([Ljava/lang/Object;Ljava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			for i := range arr.ArrRef {
+				arr.ArrRef[i] = args[1].Ref
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([Ljava/lang/Object;IILjava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			from, to := int(args[1].Int()), int(args[2].Int())
+			for i := from; i < to && i < len(arr.ArrRef); i++ {
+				if i >= 0 {
+					arr.ArrRef[i] = args[3].Ref
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Ljava/util/Arrays;", "toString", "([Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref == nil {
 			return vm.RefVal(v.NewString("null")), nil
@@ -2568,7 +2618,7 @@ func (e *Env) registerCryptoZip() {
 		}
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	unsafeGetObj := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrRef != nil {
@@ -2581,8 +2631,8 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	}
+	unsafePutObj := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrRef != nil {
@@ -2595,8 +2645,8 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getInt", "(Ljava/lang/Object;J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	}
+	unsafeGetInt := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrInt != nil {
@@ -2609,8 +2659,8 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putInt", "(Ljava/lang/Object;JI)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	}
+	unsafePutInt := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrInt != nil {
@@ -2623,8 +2673,8 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getLong", "(Ljava/lang/Object;J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	}
+	unsafeGetLong := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrInt != nil {
@@ -2637,8 +2687,8 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.LongVal(0), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putLong", "(Ljava/lang/Object;JJ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	}
+	unsafePutLong := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
 			if o.ArrInt != nil {
@@ -2651,7 +2701,64 @@ func (e *Env) registerCryptoZip() {
 			}
 		}
 		return vm.NullVal(), nil
+	}
+	v.RegisterNative("Lsun/misc/Unsafe;", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", unsafeGetObj)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;", unsafeGetObj)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", unsafePutObj)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putObjectVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V", unsafePutObj)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", unsafePutObj)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getInt", "(Ljava/lang/Object;J)I", unsafeGetInt)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getIntVolatile", "(Ljava/lang/Object;J)I", unsafeGetInt)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putInt", "(Ljava/lang/Object;JI)V", unsafePutInt)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putIntVolatile", "(Ljava/lang/Object;JI)V", unsafePutInt)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putOrderedInt", "(Ljava/lang/Object;JI)V", unsafePutInt)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getLong", "(Ljava/lang/Object;J)J", unsafeGetLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getLongVolatile", "(Ljava/lang/Object;J)J", unsafeGetLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putLong", "(Ljava/lang/Object;JJ)V", unsafePutLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putLongVolatile", "(Ljava/lang/Object;JJ)V", unsafePutLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putOrderedLong", "(Ljava/lang/Object;JJ)V", unsafePutLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetObj(v, self, args[:2])
+		if cur.Ref == args[2].Ref {
+			_, _ = unsafePutObj(v, self, []vm.Val{args[0], args[1], args[3]})
+			return vm.BoolVal(true), nil
+		}
+		return vm.BoolVal(false), nil
 	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetInt(v, self, args[:2])
+		if cur.Int() == args[2].Int() {
+			_, _ = unsafePutInt(v, self, []vm.Val{args[0], args[1], args[3]})
+			return vm.BoolVal(true), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetLong(v, self, args[:2])
+		if cur.Long() == args[2].Long() {
+			_, _ = unsafePutLong(v, self, []vm.Val{args[0], args[1], args[3]})
+			return vm.BoolVal(true), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "getAndAddInt", "(Ljava/lang/Object;JI)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetInt(v, self, args[:2])
+		_, _ = unsafePutInt(v, self, []vm.Val{args[0], args[1], vm.IntVal(cur.Int() + args[2].Int())})
+		return cur, nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "getAndAddLong", "(Ljava/lang/Object;JJ)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetLong(v, self, args[:2])
+		_, _ = unsafePutLong(v, self, []vm.Val{args[0], args[1], vm.LongVal(cur.Long() + args[2].Long())})
+		return cur, nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "getAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cur, _ := unsafeGetObj(v, self, args[:2])
+		_, _ = unsafePutObj(v, self, args)
+		return cur, nil
+	})
+	for _, fence := range []string{"loadFence", "storeFence", "fullFence"} {
+		v.RegisterNative("Lsun/misc/Unsafe;", fence, "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	}
 	v.RegisterNative("Lsun/misc/Unsafe;", "getFloat", "(Ljava/lang/Object;J)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()

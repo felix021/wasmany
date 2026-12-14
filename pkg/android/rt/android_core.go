@@ -517,6 +517,12 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/os/Handler;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/os/Handler;", "createAsync", "(Landroid/os/Looper;)Landroid/os/Handler;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/os/Handler;")), nil
+	})
+	v.RegisterNative("Landroid/os/Handler;", "createAsync", "(Landroid/os/Looper;Landroid/os/Handler$Callback;)Landroid/os/Handler;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/os/Handler;")), nil
+	})
 	v.RegisterNative("Landroid/os/Handler;", "obtainMessage", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m := v.NewObject("Landroid/os/Message;")
 		if len(args) >= 1 {
@@ -1015,6 +1021,7 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterHostClass("Landroid/os/Trace;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/os/Trace;", "beginSection", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/os/Trace;", "endSection", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/os/Trace;", "isEnabled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.BoolVal(false), nil })
 
 	// Android KeyStore / KeyGenParameterSpec / KeyGenerator (in-memory software keystore)
 	v.RegisterHostClass("Landroid/security/keystore/KeyGenParameterSpec;", "Ljava/lang/Object;")
@@ -1168,6 +1175,16 @@ func (e *Env) RegisterAndroidCore() {
 	})
 	v.RegisterNative("Landroid/content/pm/PackageManager;", "queryIntentActivities", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(e.NewJavaList(nil)), nil
+	})
+	v.RegisterNative("Landroid/content/pm/PackageManager;", "hasSystemFeature", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			feat := v.GoString(args[0].Ref)
+			switch feat {
+			case "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch", "android.hardware.screen.portrait", "android.hardware.opengles.aep":
+				return vm.BoolVal(true), nil
+			}
+		}
+		return vm.BoolVal(false), nil
 	})
 
 	// android.content.Context & ContextWrapper

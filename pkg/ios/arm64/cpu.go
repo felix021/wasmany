@@ -185,6 +185,16 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 	}
 	ctx := c.cppCtx
 	const defaultQuantum uint64 = 2_000_000
+	const maxTrampBeforeYield uint64 = 1024
+	yieldNow := func() {
+		if runtime.GOOS == "js" {
+			time.Sleep(time.Millisecond)
+		} else {
+			runtime.Gosched()
+		}
+	}
+	lastYieldSteps := c.Steps
+	trampSinceYield := uint64(0)
 	for c.PC != stopPC {
 		if c.PC >= mem.ImportBase {
 			if c.OnTrap == nil {
@@ -196,6 +206,12 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			}
 			if c.PC == prevPC {
 				c.PC = c.X[30]
+			}
+			trampSinceYield++
+			if c.Steps-lastYieldSteps >= defaultQuantum || trampSinceYield >= maxTrampBeforeYield {
+				lastYieldSteps = c.Steps
+				trampSinceYield = 0
+				yieldNow()
 			}
 			continue
 		}
@@ -223,11 +239,9 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			if c.PC != stopPC && c.PC < mem.ImportBase && c.MaxSteps > 0 && c.Steps >= c.MaxSteps {
 				return fmt.Errorf("step limit exceeded (%d) at PC=0x%x", c.MaxSteps, c.PC)
 			}
-			if runtime.GOOS == "js" {
-				time.Sleep(time.Millisecond)
-			} else {
-				runtime.Gosched()
-			}
+			lastYieldSteps = c.Steps
+			trampSinceYield = 0
+			yieldNow()
 		case arm64cpp.ExitUnhandledIns, arm64cpp.ExitSVC:
 			ins := ctx.State.LastIns
 			c.Steps++
@@ -236,6 +250,11 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 				return fmt.Errorf("PC=0x%x ins=0x%08x (LR=0x%x): %w", c.PC, ins, c.X[30], err)
 			}
 			c.PC = nextPC
+			if c.Steps-lastYieldSteps >= defaultQuantum {
+				lastYieldSteps = c.Steps
+				trampSinceYield = 0
+				yieldNow()
+			}
 		case arm64cpp.ExitFault:
 			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x)", c.PC, c.X[30])
 		default:
@@ -253,6 +272,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 	codeEnd := codeStart + uint64(len(codeData))
 	heapData := c.Mem.HeapData()
 	stackData := c.Mem.StackData()
+	trampSinceYield := uint64(0)
 	for c.PC != stopPC {
 		if c.PC >= mem.ImportBase {
 			if c.OnTrap == nil {
@@ -265,6 +285,15 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			// If trap handler didn't manually change PC, return via LR (X30)
 			if c.PC == prevPC {
 				c.PC = c.X[30]
+			}
+			trampSinceYield++
+			if trampSinceYield >= 1024 {
+				trampSinceYield = 0
+				if runtime.GOOS == "js" {
+					time.Sleep(time.Millisecond)
+				} else {
+					runtime.Gosched()
+				}
 			}
 			continue
 		}

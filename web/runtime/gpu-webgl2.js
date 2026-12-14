@@ -27,7 +27,8 @@
       this.gl = canvas.getContext('webgl2', ctxAttrs);
       this.isWebGL2 = Boolean(this.gl);
       if (!this.gl) {
-        this.gl = canvas.getContext('webgl', ctxAttrs) || canvas.getContext('experimental-webgl', ctxAttrs);
+        this.gl = canvas.getContext('webgl', ctxAttrs) ||
+          (typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas ? null : canvas.getContext('experimental-webgl', ctxAttrs));
       }
       if (!this.gl) {
         throw new Error('WebGL2/WebGL context creation failed');

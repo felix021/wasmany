@@ -166,7 +166,7 @@ func (e *Env) drawCustomView(view *vm.Object) {
 	e.Canvas2D.Resize(e.SurfaceWidth, e.SurfaceHeight)
 	canvas := e.VM.NewObjectWithData("Landroid/graphics/Canvas;", e.Canvas2D)
 	if _, exc := e.VM.CallVirtual(view, "onDraw", "(Landroid/graphics/Canvas;)V", vm.RefVal(canvas)); exc != nil {
-		e.VM.Log("[canvas] onDraw exc: %s", e.VM.GoString(exc))
+		e.VM.Log("[canvas] onDraw exc: %s", e.VM.FormatException(exc))
 	}
 	e.Canvas2D.Present()
 }
@@ -201,7 +201,7 @@ func (e *Env) TickVSync(tsMs float64) {
 		gl10 := e.VM.NewObject("Ljavax/microedition/khronos/opengles/GL10;")
 		if _, exc := e.VM.CallVirtual(e.ActiveGLRenderer, "onDrawFrame",
 			"(Ljavax/microedition/khronos/opengles/GL10;)V", vm.RefVal(gl10)); exc != nil {
-			e.VM.Log("[glsurface] onDrawFrame exc: %s", e.VM.GoString(exc))
+			e.VM.Log("[glsurface] onDrawFrame exc: %s", e.VM.FormatException(exc))
 		}
 		e.GLES.SwapBuffers()
 	}

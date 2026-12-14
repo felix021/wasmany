@@ -666,7 +666,7 @@ func (e *Env) RegisterSQLite() {
 		v.Log("[sqlite] open(%s) new=%v ver=%d", dbPath, isNew, hs.version)
 		if isNew {
 			if _, exc := v.CallVirtual(self, "onCreate", "(Landroid/database/sqlite/SQLiteDatabase;)V", vm.RefVal(dbObj)); exc != nil {
-				v.Log("[sqlite] onCreate exc: %s", v.GoString(exc))
+				v.Log("[sqlite] onCreate exc: %s", v.FormatException(exc))
 			}
 		}
 		return vm.RefVal(dbObj), nil

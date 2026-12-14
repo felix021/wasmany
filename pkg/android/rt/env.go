@@ -510,7 +510,7 @@ func (e *Env) Boot() error {
 			_, _ = e.VM.ExecMethod(initM, pObj, nil)
 		}
 		if _, exc := e.VM.CallVirtual(pObj, "onCreate", "()Z"); exc != nil {
-			e.VM.Log("[provider] %s.onCreate exc: %s", prov.Name, e.VM.GoString(exc))
+			e.VM.Log("[provider] %s.onCreate exc: %s", prov.Name, e.VM.FormatException(exc))
 		}
 	}
 	_, _ = e.VM.CallVirtual(appObj, "onCreate", "()V")
@@ -541,25 +541,25 @@ func (e *Env) Boot() error {
 	e.TopAct = actObj
 	if initM := e.VM.LookupDirectOrStatic(actDesc, "<init>", "()V"); initM != nil {
 		if _, exc := e.VM.ExecMethod(initM, actObj, nil); exc != nil {
-			e.VM.Log("[boot] MainActivity.<init> exc: %s", e.VM.GoString(exc))
+			e.VM.Log("[boot] MainActivity.<init> exc: %s", e.VM.FormatException(exc))
 		}
 	}
 	if _, exc := e.VM.CallVirtual(actObj, "onCreate", "(Landroid/os/Bundle;)V", vm.NullVal()); exc != nil {
-		e.VM.Log("[boot] MainActivity.onCreate exc: %s", e.VM.GoString(exc))
+		e.VM.Log("[boot] MainActivity.onCreate exc: %s", e.VM.FormatException(exc))
 	}
 	e.dispatchLifecycleCallbacks(actObj, "onActivityCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
 	e.dispatchLifecycleCallbacks(actObj, "onActivityPostCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
 	if !actObj.GetField("_finishing").Bool() && e.TopAct == actObj {
 		if m := e.VM.LookupVirtual(actObj.Class, "onStart", "()V"); m != nil && m.Code != nil {
 			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
-				e.VM.Log("[boot] MainActivity.onStart exc: %s", e.VM.GoString(exc))
+				e.VM.Log("[boot] MainActivity.onStart exc: %s", e.VM.FormatException(exc))
 			}
 		}
 		e.dispatchLifecycleCallbacks(actObj, "onActivityStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
 		e.dispatchLifecycleCallbacks(actObj, "onActivityPostStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
 		if m := e.VM.LookupVirtual(actObj.Class, "onResume", "()V"); m != nil && m.Code != nil {
 			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
-				e.VM.Log("[boot] MainActivity.onResume exc: %s", e.VM.GoString(exc))
+				e.VM.Log("[boot] MainActivity.onResume exc: %s", e.VM.FormatException(exc))
 			}
 		}
 		e.dispatchLifecycleCallbacks(actObj, "onActivityResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
@@ -589,7 +589,7 @@ func (e *Env) dispatchLifecycleCallbacks(act *vm.Object, method, desc string, ar
 	for _, cb := range all {
 		if m := e.VM.LookupVirtual(cb.Class, method, desc); m != nil && (m.Code != nil || m.Native != nil) {
 			if _, exc := e.VM.ExecMethod(m, cb, args); exc != nil {
-				e.VM.Log("[lifecycle] %s.%s exc: %s", cb.Class.Descriptor, method, e.VM.GoString(exc))
+				e.VM.Log("[lifecycle] %s.%s exc: %s", cb.Class.Descriptor, method, e.VM.FormatException(exc))
 			}
 		}
 	}

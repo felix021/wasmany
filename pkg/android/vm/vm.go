@@ -439,8 +439,59 @@ func (v *VM) NewArray(arrDesc string, length int) *Object {
 func (v *VM) NewThrowable(classDesc, msg string) *Object {
 	o := v.NewObject(classDesc)
 	o.SetField("detailMessage", RefVal(v.NewString(msg)))
-	o.Data = msg
 	return o
+}
+
+// FormatException returns a human-readable diagnostic summary including exception
+// class, detail message, cause (if any), and top Dalvik stack trace frames.
+func (v *VM) FormatException(exc *Object) string {
+	if exc == nil {
+		return ""
+	}
+	clsName := "Throwable"
+	if exc.Class != nil && exc.Class.Descriptor != "" {
+		clsName = DescriptorToClassName(exc.Class.Descriptor)
+	}
+	msg := ""
+	if dm := exc.GetField("detailMessage").Ref; dm != nil {
+		msg = v.GoString(dm)
+	} else if s, ok := exc.Data.(string); ok {
+		msg = s
+	}
+	var sb strings.Builder
+	sb.WriteString(clsName)
+	if msg != "" {
+		sb.WriteString(": ")
+		sb.WriteString(msg)
+	}
+	if cause := exc.GetField("cause").Ref; cause != nil && cause != exc {
+		cName := "Throwable"
+		if cause.Class != nil && cause.Class.Descriptor != "" {
+			cName = DescriptorToClassName(cause.Class.Descriptor)
+		}
+		cMsg := ""
+		if cdm := cause.GetField("detailMessage").Ref; cdm != nil {
+			cMsg = v.GoString(cdm)
+		}
+		sb.WriteString(" | cause: ")
+		sb.WriteString(cName)
+		if cMsg != "" {
+			sb.WriteString(": ")
+			sb.WriteString(cMsg)
+		}
+	}
+	if trace, ok := exc.Data.([]string); ok && len(trace) > 0 {
+		limit := len(trace)
+		if limit > 8 {
+			limit = 8
+		}
+		sb.WriteString(" | at ")
+		sb.WriteString(strings.Join(trace[:limit], " <- "))
+		if len(trace) > limit {
+			sb.WriteString(fmt.Sprintf(" (+%d more)", len(trace)-limit))
+		}
+	}
+	return sb.String()
 }
 
 func (v *VM) IsAssignableFrom(sub, super *Class) bool {
