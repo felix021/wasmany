@@ -308,7 +308,7 @@ func main() {
 			if v := opts.Get("surfaceHeight"); v.Type() == js.TypeNumber && v.Int() > 0 {
 				surfH = int32(v.Int())
 			}
-			if v := opts.Get("proxyPrefix"); v.Type() == js.TypeString && v.String() != "" {
+			if v := opts.Get("proxyPrefix"); v.Type() == js.TypeString {
 				proxyPrefix = v.String()
 			}
 			if v := opts.Get("origin"); v.Type() == js.TypeString && v.String() != "" {

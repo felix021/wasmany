@@ -1,0 +1,111 @@
+# Self-Hosting the WasmAny Backend (`wasmany-server`) / 自建 WasmAny 后端指南
+
+WasmAny's public demo at **`https://wasmany.felix021.com`** runs **100% client-side in WebAssembly** — your `.ipa` and `.apk` files never leave your browser.
+
+Because static hosting (like GitHub Pages) has no server-side proxy, browsers restrict guest apps from making non-CORS HTTP requests or opening raw TCP/UDP sockets. By running your own lightweight **`wasmany-server`** backend and entering its URL in the Studio UI, you unlock **full HTTP(S), TCP, and UDP networking** while keeping complete control over your traffic and security policy.
+
+---
+
+## What Works Offline vs. With a Self-Hosted Backend / 离线模式 vs 自建后端对比
+
+| Capability / 能力 | Pure Browser Demo (No Backend / 无后端) | With Self-Hosted `wasmany-server` (自建后端) |
+| :--- | :---: | :---: |
+| Upload & run local `.ipa` / `.apk` (iOS & Android) | ✅ 100% local | ✅ 100% local |
+| C++ ARM64 DBT JIT + Multi-DEX Dalvik + SQLite + VFS | ✅ | ✅ |
+| 60 FPS WebGL2 / Metal / GLES3 / Canvas2D / Web Audio | ✅ | ✅ |
+| In-browser loopback (`127.0.0.1` / `localhost` via `BroadcastChannel`) | ✅ | ✅ |
+| CORS-enabled HTTPS APIs | ✅ Direct `fetch()` | ✅ |
+| Arbitrary HTTP(S) requests (bypassing browser CORS) | ❌ | ✅ `/api/fetch` |
+| Raw TCP & UDP sockets (SSH, game servers, custom protocols) | ❌ | ✅ `/api/net` (WebSocket relay) |
+| Custom `NetPolicy` allow/deny rules & OAuth2/OIDC whitelist | ❌ | ✅ |
+
+---
+
+## Option 1: Run Locally with Go (Fastest — ~30 seconds) / 方式一：本地 Go 一键启动
+
+Requires **Go 1.24+** (standard library only, zero third-party Go modules):
+
+```bash
+git clone https://github.com/felix021/wasmany.git
+cd wasmany
+
+# Build the standalone backend binary
+go build -ldflags="-s -w" -o bin/wasmany-server ./cmd/wasmany-server
+
+# Start on localhost:8080 (CORS enabled by default for https://wasmany.felix021.com)
+./bin/wasmany-server -addr 127.0.0.1:8080
+```
+
+> **Tip**: Modern Chromium/Firefox/Safari treat `http://127.0.0.1:8080` as a secure context, so you can connect `https://wasmany.felix021.com/studio/` directly to your local `http://127.0.0.1:8080` without setting up TLS!
+>
+> If you also want to serve the full Studio UI locally from the same process, run `make all` first and open `http://127.0.0.1:8080`.
+
+---
+
+## Option 2: Deploy on a Remote Server with HTTPS (Caddy / Nginx) / 方式二：远程服务器 + HTTPS 部署
+
+When connecting from `https://wasmany.felix021.com` to a remote server, browsers require **HTTPS** (and `wss://` for WebSockets).
+
+### 1. Start `wasmany-server` on your server
+
+```bash
+./bin/wasmany-server \
+  -addr 127.0.0.1:8080 \
+  -net-policy ./docs/net-policy.example.json
+```
+
+If you need apps to reach your private LAN (e.g., SSH to home servers), pass `-allow-private` or allow specific CIDRs via `-allow-cidr 192.168.1.0/24` (and **always** enable `-auth-config` if the server is exposed to the internet!).
+
+### 2. Put Caddy in front for automatic HTTPS + WebSocket support
+
+```caddyfile
+relay.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Or Nginx:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name relay.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+### 3. Optional: Run via Docker
+
+```bash
+docker run -d --name wasmany-server --network host \
+  -v $(pwd):/src -w /src golang:1.24-alpine \
+  go run ./cmd/wasmany-server -addr :8080
+```
+
+---
+
+## Connecting Your Backend to `https://wasmany.felix021.com` / 在网页端接入自建后端
+
+1. Open **[https://wasmany.felix021.com/studio/](https://wasmany.felix021.com/studio/)**.
+2. Click the **Backend / 后端** pill in the top toolbar.
+3. Enter your backend origin (for example `http://127.0.0.1:8080` or `https://relay.example.com`) and click **Test & Save (测试并保存)**.
+   - WasmAny probes `<backend>/healthz` and `<backend>/api/net-policy`, displays the active HTTP/TCP/UDP relay status, and saves the URL in your browser's `localStorage`.
+   - You can also pass the backend URL directly via query string:
+     `https://wasmany.felix021.com/studio/?backend=https://relay.example.com`
+4. Upload or restart your `.ipa` / `.apk` — all guest HTTP (`/api/fetch`) and TCP/UDP (`/api/net`) traffic now relays through your own backend.
+
+---
+
+## Security Recommendations / 安全建议
+
+1. **Default-Deny `NetPolicy`**: Out of the box, `wasmany-server` blocks loopback (`127.0.0.0/8`, `::1`), cloud metadata (`169.254.0.0/16`), and private RFC 1918 LANs on both HTTP and TCP/UDP relays, with DNS-rebinding protection. Customize rules via `-net-policy` (see [`docs/net-policy.example.json`](net-policy.example.json)) or CLI flags (`-allow-cidr`, `-deny-port`, `-disable-udp`).
+2. **Require OAuth2 / OIDC Auth on Public Servers**: Never expose an unauthenticated relay with `-allow-private` to the public internet. Pass `-auth-config ./docs/auth-config.example.json` to require GitHub / Google / OIDC login and whitelist only your own account(s). The Studio UI automatically detects auth-enabled backends and shows a **Sign In** button.
+3. **Verify Active Policy Anytime**: Visit `https://relay.example.com/api/net-policy` to inspect the live relay policy JSON.

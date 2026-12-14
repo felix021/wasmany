@@ -1,0 +1,63 @@
+name: Deploy WasmAny Site & Demo to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install clang & lld for wasm32 ARM64 core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Build unified Wasm runtime & C++ ARM64 DBT core
+        run: |
+          make build-wasm
+          gzip -d -k -f web/runtime/sql-wasm.wasm.gz
+
+      - name: Assemble GitHub Pages static site
+        run: |
+          rm -rf _site
+          mkdir -p _site/studio
+          cp site/index.html _site/index.html
+          cp -R web/* _site/studio/
+          printf 'wasmany.felix021.com\n' > _site/CNAME
+          touch _site/.nojekyll
+          ls -lh _site _site/studio/runtime
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

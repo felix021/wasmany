@@ -41,6 +41,23 @@
       authCopyToken: '复制 Bearer Token',
       authSignOut: '退出登录',
       authSwitchAccount: '使用其他方式登录',
+      homeLink: '← 主页',
+      backendOffline: '无后端离线模式',
+      backendLocal: '本地后端已连接',
+      backendCustom: '自建后端已连接',
+      backendModalTitle: '网络后端设置（自建 wasmany-server）',
+      backendModalDesc: 'WasmAny 默认在浏览器内完全离线运行（安装包零上传）。如需让应用访问非 CORS 接口或真实 TCP / UDP Socket，可自建轻量 Go 后端并在此填入服务地址。',
+      backendUrlLabel: '后端地址（留空表示纯前端离线模式）',
+      backendSaveBtn: '测试并保存',
+      backendOfflineBtn: '切换离线模式',
+      backendDocLink: '查看自建后端文档 →',
+      backendTesting: '正在探测后端 /healthz …',
+      backendSavedOk: '✓ 已连接并保存（新启动或重启实例生效）',
+      backendSavedOffline: '✓ 已切换为纯前端无后端离线模式',
+      backendErrReach: '无法连接该后端：请确认 wasmany-server 已运行且支持 CORS / HTTPS。',
+      emptyOfflineNote: '当前为纯前端无后端模式（安装包仅在本地浏览器执行，不上传任何文件）。需要完整 HTTP / TCP / UDP 网络能力？',
+      emptyConfigBackend: '配置自建后端',
+      emptyReadDoc: '查看自建后端文档 →',
     },
     en: {
       subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
@@ -80,6 +97,23 @@
       authCopyToken: 'Copy Bearer Token',
       authSignOut: 'Sign Out',
       authSwitchAccount: 'Sign in with another provider',
+      homeLink: '← Home',
+      backendOffline: 'Offline Mode',
+      backendLocal: 'Local Backend',
+      backendCustom: 'Custom Backend',
+      backendModalTitle: 'Network Backend (Self-Hosted wasmany-server)',
+      backendModalDesc: 'WasmAny runs 100% client-side by default (packages never leave your browser). To unlock non-CORS HTTP and raw TCP/UDP sockets, run your own lightweight Go backend and enter its URL below.',
+      backendUrlLabel: 'Backend URL (leave empty for pure-browser offline mode)',
+      backendSaveBtn: 'Test & Save',
+      backendOfflineBtn: 'Use Offline Mode',
+      backendDocLink: 'Self-Host Backend Docs →',
+      backendTesting: 'Probing backend /healthz …',
+      backendSavedOk: '✓ Connected and saved (applies to new or restarted apps)',
+      backendSavedOffline: '✓ Switched to pure-browser offline mode',
+      backendErrReach: 'Could not reach backend: ensure wasmany-server is running and reachable over HTTPS/localhost.',
+      emptyOfflineNote: 'Running in pure-browser serverless mode (your packages stay 100% local). Need full HTTP / TCP / UDP networking?',
+      emptyConfigBackend: 'Configure Backend',
+      emptyReadDoc: 'Self-Hosting Guide →',
     },
   };
 
@@ -90,6 +124,111 @@
   let authToken = '';
   try { authToken = localStorage.getItem('wasmany_auth_token') || ''; } catch (_) {}
 
+  const SELF_HOST_DOC_URL = 'https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md';
+  let backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+  let customBackendURL = '';
+  try { customBackendURL = (localStorage.getItem('wasmany_backend_url') || '').trim(); } catch (_) {}
+
+  function normalizeBackendOrigin(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return u.origin;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function activeBackendOrigin() {
+    return backendState.origin || '';
+  }
+
+  function apiURL(path) {
+    const base = activeBackendOrigin();
+    if (!base) return '';
+    return base + (path.startsWith('/') ? path : '/' + path);
+  }
+
+  async function probeBackend(origin) {
+    const clean = normalizeBackendOrigin(origin);
+    if (!clean) return { ok: false, error: 'Invalid URL' };
+    try {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 3500);
+      const r = await fetch(clean + '/healthz', { cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(tid);
+      if (!r.ok) return { ok: false, error: 'HTTP ' + r.status };
+      const j = await r.json();
+      if (!j || j.service !== 'wasmany-server') return { ok: false, error: 'Not a wasmany-server endpoint' };
+      let policy = null;
+      try {
+        const pr = await fetch(clean + '/api/net-policy', { cache: 'no-store' });
+        if (pr.ok) policy = await pr.json();
+      } catch (_) {}
+      return { ok: true, origin: clean, policy };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+  }
+
+  function renderBackendUI() {
+    const slot = document.getElementById('backendSlot');
+    if (slot) {
+      slot.innerHTML = '';
+      const btn = document.createElement('button');
+      btn.className = 'auth-pill';
+      btn.id = 'btnBackendTrigger';
+      let dotCls = 'off';
+      let label = t('backendOffline');
+      if (backendState.mode === 'local') { dotCls = 'ok'; label = t('backendLocal'); }
+      else if (backendState.mode === 'custom') { dotCls = 'ok'; label = t('backendCustom'); }
+      btn.innerHTML = `<span class="auth-dot ${dotCls}"></span><span>${escapeHtml(label)}</span>`;
+      btn.onclick = () => openBackendModal();
+      slot.appendChild(btn);
+    }
+    const hint = document.getElementById('emptyBackendHint');
+    if (hint) {
+      if (backendState.mode === 'offline') {
+        hint.style.display = 'block';
+        hint.innerHTML = `
+          <span>${escapeHtml(t('emptyOfflineNote'))}</span>
+          <span style="margin-left:6px;display:inline-flex;gap:10px;align-items:center;">
+            <a href="#" id="lnkOpenBackendModal" style="color:#38bdf8;font-weight:600;text-decoration:none;">${escapeHtml(t('emptyConfigBackend'))}</a>
+            <a href="${SELF_HOST_DOC_URL}" target="_blank" rel="noopener" style="color:#a5b4fc;font-weight:600;text-decoration:none;">${escapeHtml(t('emptyReadDoc'))}</a>
+          </span>
+        `;
+        const lnk = hint.querySelector('#lnkOpenBackendModal');
+        if (lnk) lnk.onclick = (e) => { e.preventDefault(); openBackendModal(); };
+      } else {
+        hint.style.display = 'none';
+      }
+    }
+  }
+
+  function openBackendModal() {
+    const modal = document.getElementById('backendModal');
+    const box = document.getElementById('backendStatusBox');
+    const inp = document.getElementById('backendUrlInput');
+    const msg = document.getElementById('backendTestMsg');
+    if (!modal || !box || !inp) return;
+    inp.value = customBackendURL || (backendState.mode === 'custom' ? backendState.origin : '');
+    if (msg) { msg.textContent = ''; msg.style.color = '#94a3b8'; }
+    const dotCls = backendState.mode === 'offline' ? 'warn' : 'ok';
+    const modeLabel = backendState.mode === 'local' ? t('backendLocal') : (backendState.mode === 'custom' ? t('backendCustom') : t('backendOffline'));
+    let polLine = '';
+    if (backendState.policy) {
+      const p = backendState.policy;
+      const caps = [p.enable_http !== false ? 'HTTP' : null, p.enable_tcp !== false ? 'TCP' : null, p.enable_udp !== false ? 'UDP' : null].filter(Boolean).join(' / ');
+      polLine = `<div style="font-family:var(--mono);font-size:11px;color:#94a3b8;">Relay: ${escapeHtml(caps || 'none')} · Origin: ${escapeHtml(backendState.origin)}</div>`;
+    } else if (backendState.origin) {
+      polLine = `<div style="font-family:var(--mono);font-size:11px;color:#94a3b8;">Origin: ${escapeHtml(backendState.origin)}</div>`;
+    }
+    box.innerHTML = `<span class="auth-status-badge ${dotCls}">${escapeHtml(modeLabel)}</span>${polLine}`;
+    modal.classList.add('open');
+  }
+
   function authHeaders() {
     return authToken ? { Authorization: 'Bearer ' + authToken } : {};
   }
@@ -99,7 +238,9 @@
     if (u.startsWith(location.origin + '/') || u.startsWith('/') || u.startsWith('blob:') || u.startsWith('data:')) {
       return u;
     }
-    let out = '/api/fetch?url=' + encodeURIComponent(u);
+    const base = activeBackendOrigin();
+    if (!base) return u;
+    let out = base + '/api/fetch?url=' + encodeURIComponent(u);
     if (authState.enabled && authToken) {
       out += '&access_token=' + encodeURIComponent(authToken);
     }
@@ -181,7 +322,10 @@
         outBtn.onclick = async () => {
           authToken = '';
           try { localStorage.removeItem('wasmany_auth_token'); } catch (_) {}
-          try { await fetch('./api/auth/logout', { method: 'POST' }); } catch (_) {}
+          try {
+            const lo = apiURL('/api/auth/logout');
+            if (lo) await fetch(lo, { method: 'POST' });
+          } catch (_) {}
           await refreshAuthStatus();
           broadcastAuthTokenToWorkers();
           modal.classList.remove('open');
@@ -198,7 +342,8 @@
       b.className = 'auth-provider-btn';
       b.innerHTML = `<span>${escapeHtml(p.name || p.id)}</span><span class="auth-provider-type">${escapeHtml(p.type || 'oidc')}</span>`;
       b.onclick = () => {
-        const loginURL = './api/auth/login/' + encodeURIComponent(p.id);
+        const loginURL = apiURL('/api/auth/login/' + encodeURIComponent(p.id));
+        if (!loginURL) return;
         const w = 520, h = 660;
         const left = Math.max(0, Math.round((screen.width - w) / 2));
         const top = Math.max(0, Math.round((screen.height - h) / 2));
@@ -213,8 +358,14 @@
   }
 
   async function refreshAuthStatus() {
+    const statusURL = apiURL('/api/auth/status');
+    if (!statusURL) {
+      authState = { enabled: false, providers: [], authenticated: false, relayAllowed: true, relayReason: '', user: null };
+      renderAuthUI();
+      return;
+    }
     try {
-      const resp = await fetch('./api/auth/status', { headers: authHeaders() });
+      const resp = await fetch(statusURL, { headers: authHeaders() });
       if (resp.ok) {
         authState = await resp.json();
         if (authState.enabled && !authState.authenticated && authToken) {
@@ -785,8 +936,8 @@
             surfaceWidth: this.surfaceWidth,
             surfaceHeight: this.surfaceHeight,
             options: {
-              proxyPrefix: location.origin + '/api/fetch?url=',
-              origin: location.origin,
+              proxyPrefix: activeBackendOrigin() ? (activeBackendOrigin() + '/api/fetch?url=') : '',
+              origin: activeBackendOrigin(),
               authToken,
               processArgs,
               rewrites,
@@ -1841,7 +1992,7 @@
     window.addEventListener('message', async (ev) => {
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
-      if (data.type === 'wasmany-auth' && ev.origin === location.origin) {
+      if (data.type === 'wasmany-auth' && (ev.origin === location.origin || (activeBackendOrigin() && ev.origin === activeBackendOrigin()))) {
         if (data.ok && data.token) {
           authToken = data.token;
           try { localStorage.setItem('wasmany_auth_token', authToken); } catch (_) {}
@@ -1888,6 +2039,7 @@
     document.getElementById('btnLang').onclick = () => {
       lang = lang === 'zh' ? 'en' : 'zh';
       applyI18n();
+      renderBackendUI();
     };
 
     const fileInput = document.getElementById('fileInput');
@@ -1918,15 +2070,133 @@
     const btnCloseAuth = document.getElementById('btnCloseAuth');
     if (btnCloseAuth) btnCloseAuth.onclick = () => document.getElementById('authModal').classList.remove('open');
 
+    // Show "<- Home" link when Studio is served under /studio/ (GitHub Pages / homepage mode)
+    const homeLink = document.getElementById('btnHomeLink');
+    if (homeLink && /\/studio(\/|$)/.test(location.pathname)) {
+      homeLink.style.display = 'inline-flex';
+    }
+
+    // Wire Backend / Relay settings modal
+    const btnCloseBackend = document.getElementById('btnCloseBackend');
+    if (btnCloseBackend) btnCloseBackend.onclick = () => document.getElementById('backendModal').classList.remove('open');
+    const btnSaveBackend = document.getElementById('btnSaveBackend');
+    if (btnSaveBackend) {
+      btnSaveBackend.onclick = async () => {
+        const inp = document.getElementById('backendUrlInput');
+        const msg = document.getElementById('backendTestMsg');
+        const raw = (inp ? inp.value : '').trim();
+        if (!raw) {
+          customBackendURL = '';
+          try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
+          backendState = backendState.sameOriginAvailable
+            ? { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: backendState.policy }
+            : { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+          renderBackendUI();
+          await refreshAuthStatus();
+          if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+          openBackendModal();
+          return;
+        }
+        if (msg) { msg.textContent = t('backendTesting'); msg.style.color = '#94a3b8'; }
+        const res = await probeBackend(raw);
+        if (!res.ok) {
+          if (msg) { msg.textContent = t('backendErrReach') + ' (' + res.error + ')'; msg.style.color = '#f87171'; }
+          return;
+        }
+        customBackendURL = res.origin;
+        try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+        backendState = {
+          mode: res.origin === location.origin ? 'local' : 'custom',
+          origin: res.origin,
+          sameOriginAvailable: backendState.sameOriginAvailable,
+          policy: res.policy,
+        };
+        renderBackendUI();
+        await refreshAuthStatus();
+        openBackendModal();
+        if (msg) { msg.textContent = t('backendSavedOk'); msg.style.color = '#34d399'; }
+      };
+    }
+    const btnClearBackend = document.getElementById('btnClearBackend');
+    if (btnClearBackend) {
+      btnClearBackend.onclick = async () => {
+        customBackendURL = '';
+        try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
+        backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
+        renderBackendUI();
+        await refreshAuthStatus();
+        openBackendModal();
+        const msg = document.getElementById('backendTestMsg');
+        if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+      };
+    }
+
+    // Detect backend: ?backend= query param -> saved custom backend -> same-origin /healthz -> serverless offline mode
+    const qp = new URLSearchParams(location.search);
+    const qpBackend = normalizeBackendOrigin(qp.get('backend') || '');
+    if (qpBackend) {
+      customBackendURL = qpBackend;
+      try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+    }
+    const localProbe = await probeBackend(location.origin);
+    backendState.sameOriginAvailable = localProbe.ok;
+    if (customBackendURL) {
+      const customProbe = await probeBackend(customBackendURL);
+      if (customProbe.ok) {
+        backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy };
+      } else if (localProbe.ok) {
+        backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+      } else {
+        backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+      }
+    } else if (localProbe.ok) {
+      backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+    } else {
+      backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+    }
+    renderBackendUI();
+
     await refreshAuthStatus();
-    try {
-      const resp = await fetch('./api/catalog');
-      if (resp.ok) catalog = await resp.json();
-    } catch (_) {}
+    const catalogURL = apiURL('/api/catalog');
+    if (catalogURL) {
+      try {
+        const resp = await fetch(catalogURL);
+        if (resp.ok) catalog = await resp.json();
+      } catch (_) {}
+    }
 
     applyI18n();
+    renderBackendUI();
 
-    const qp = new URLSearchParams(location.search);
+    // Pick up local file handed off from Homepage dropzone via IndexedDB (?handoff=1)
+    if (qp.get('handoff') === '1' && typeof indexedDB !== 'undefined') {
+      try {
+        const handed = await new Promise((resolve) => {
+          const req = indexedDB.open('wasmany_handoff', 1);
+          req.onupgradeneeded = () => { req.result.createObjectStore('files'); };
+          req.onerror = () => resolve(null);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction('files', 'readwrite');
+            const store = tx.objectStore('files');
+            const g = store.get('pending');
+            g.onsuccess = () => {
+              const val = g.result || null;
+              if (val) store.delete('pending');
+              tx.oncomplete = () => { db.close(); resolve(val); };
+            };
+            g.onerror = () => { db.close(); resolve(null); };
+          };
+        });
+        if (handed && handed.bytes) {
+          const f = new File([handed.bytes], handed.name || 'app.apk');
+          const platform = f.name.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
+          addInstance({ name: f.name, platform, file: f });
+          try { history.replaceState(null, '', location.pathname + (qpBackend ? '?backend=' + encodeURIComponent(qpBackend) : '')); } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
     const auto = qp.get('autolaunch') || catalog.autoLaunch || '';
     const apps = catalog.apps || [];
     if (auto === 'dual') {

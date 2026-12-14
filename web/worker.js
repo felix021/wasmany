@@ -122,18 +122,38 @@ async function ensureRuntimeReady(runtimeBase, arm64Mode) {
     });
     globalThis.__wasmanySQLite = createWasmAnySQLiteBridge(SQL);
 
+    const fetchWasmBytes = async (file) => {
+      const qs = '?v=' + Date.now();
+      const r1 = await fetch(base + file + qs);
+      if (r1.ok) {
+        const ct = (r1.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('text/html')) {
+          return { resp: r1, buf: null };
+        }
+      }
+      // Static-host fallback: fetch pre-gzipped .wasm.gz and inflate in-browser via DecompressionStream
+      const r2 = await fetch(base + file + '.gz' + qs);
+      if (!r2.ok) throw new Error('Failed to load ' + file + ' (' + r1.status + ' / gz ' + r2.status + ')');
+      if (typeof DecompressionStream === 'function' && r2.body) {
+        const ds = new DecompressionStream('gzip');
+        const inflated = new Response(r2.body.pipeThrough(ds));
+        return { resp: null, buf: await inflated.arrayBuffer() };
+      }
+      return { resp: null, buf: await r2.arrayBuffer() };
+    };
+
     const go = new Go();
     let result;
-    const wasmURL = base + 'wasmany.wasm?v=' + Date.now();
-    if (WebAssembly.instantiateStreaming) {
+    const wasmLoaded = await fetchWasmBytes('wasmany.wasm');
+    if (wasmLoaded.resp && WebAssembly.instantiateStreaming) {
       try {
-        result = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
+        result = await WebAssembly.instantiateStreaming(wasmLoaded.resp.clone(), go.importObject);
       } catch (_) {
-        const buf = await (await fetch(wasmURL)).arrayBuffer();
+        const buf = await wasmLoaded.resp.arrayBuffer();
         result = await WebAssembly.instantiate(buf, go.importObject);
       }
     } else {
-      const buf = await (await fetch(wasmURL)).arrayBuffer();
+      const buf = wasmLoaded.buf || (await wasmLoaded.resp.arrayBuffer());
       result = await WebAssembly.instantiate(buf, go.importObject);
     }
     // Initialize zero-copy C++ Tier-1 + Tier-2 ARM64->Wasm DBT engine sharing Go's WebAssembly.Memory
@@ -142,8 +162,9 @@ async function ensureRuntimeReady(runtimeBase, arm64Mode) {
     const mode = arm64Mode || 'dbt';
     if (mode !== 'go' && goMem && typeof initWasmAnyArm64Engine === 'function') {
       try {
-        const coreURL = base + 'arm64_core.wasm?v=' + Date.now();
-        await initWasmAnyArm64Engine(goMem, coreURL, {
+        const coreLoaded = await fetchWasmBytes('arm64_core.wasm');
+        const coreBytes = coreLoaded.buf || (await coreLoaded.resp.arrayBuffer());
+        await initWasmAnyArm64Engine(goMem, coreBytes, {
           mode,
           onCompileError: (pc, err) => {
             self.postMessage({ type: 'log', line: '[arm64-dbt] compile skip 0x' + pc.toString(16) + ': ' + String(err) });

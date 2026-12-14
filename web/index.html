@@ -17,6 +17,7 @@
     </div>
 
     <div class="toolbar">
+      <a class="btn btn-ghost" id="btnHomeLink" href="../" style="display:none;" data-i18n="homeLink">← 主页</a>
       <div id="catalogButtons" class="toolbar"></div>
       <label class="btn btn-primary" for="fileInput" id="btnUploadLabel">
         <span>+</span>
@@ -24,6 +25,7 @@
       </label>
       <input id="fileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
       <button class="btn" id="btnCopyAllDiag" data-i18n="copyDiag">复制诊断日志</button>
+      <div id="backendSlot" class="auth-slot"></div>
       <div id="authSlot" class="auth-slot" style="display:none;"></div>
       <button class="btn" id="btnLang">EN</button>
     </div>
@@ -32,8 +34,9 @@
   <main class="stage-wrap">
     <div class="empty-drop" id="emptyState">
       <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器运行</h2>
-      <p data-i18n="emptyDesc">每个应用实例在独立 Web Worker 内运行（统一引擎约 3.9MB gzip），支持同页同时打开多个 iOS 与 Android 应用，内置硬件加速视频播放与全屏交互式 WebView。</p>
+      <p data-i18n="emptyDesc">每个应用实例在独立 Web Worker 内运行（统一引擎约 4MB gzip），支持同页同时打开多个 iOS 与 Android 应用，内置 60 FPS WebGL2 图形加速、视频播放与交互式 WebView。</p>
       <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
+      <div id="emptyBackendHint" style="margin-top:16px;font-size:12px;color:#94a3b8;display:none;line-height:1.6;"></div>
     </div>
     <div class="devices-grid" id="devicesGrid"></div>
   </main>
@@ -48,6 +51,32 @@
       <div id="authAccountPanel" style="display:none;" class="auth-account-panel"></div>
       <div id="authProviderList" class="auth-provider-list"></div>
       <div id="authError" style="font-size:12px;color:#f87171;display:none;"></div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="backendModal">
+    <div class="modal-card" style="max-width:500px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong data-i18n="backendModalTitle">网络后端设置（自建 wasmany-server）</strong>
+        <button class="btn btn-sm btn-ghost" id="btnCloseBackend">&times;</button>
+      </div>
+      <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;" data-i18n="backendModalDesc">
+        WasmAny 默认在浏览器内完全离线运行（安装包零上传）。如需让应用访问非 CORS 接口或真实 TCP / UDP Socket，可自建轻量 Go 后端并在此填入服务地址。
+      </div>
+      <div id="backendStatusBox" class="auth-account-panel"></div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <label for="backendUrlInput" style="font-size:12px;color:#cbd5e1;font-weight:600;" data-i18n="backendUrlLabel">后端地址（留空表示纯前端离线模式）</label>
+        <input id="backendUrlInput" type="url" placeholder="http://127.0.0.1:8080 or https://relay.example.com"
+          style="width:100%;padding:9px 11px;border-radius:9px;border:1px solid rgba(148,163,184,0.28);background:#020617;color:#f8fafc;font-family:var(--mono);font-size:12.5px;outline:none;" />
+      </div>
+      <div id="backendTestMsg" style="font-size:12px;min-height:18px;color:#94a3b8;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary btn-sm" id="btnSaveBackend" data-i18n="backendSaveBtn">测试并保存</button>
+          <button class="btn btn-sm" id="btnClearBackend" data-i18n="backendOfflineBtn">切换离线模式</button>
+        </div>
+        <a class="btn btn-sm btn-ghost" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" style="color:#38bdf8;" data-i18n="backendDocLink">查看自建后端文档 →</a>
+      </div>
     </div>
   </div>
 

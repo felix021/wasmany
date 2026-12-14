@@ -1068,7 +1068,21 @@ func (am *AuthManager) publicProviders() []map[string]string {
 	return out
 }
 
+func setAuthCORS(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
 func (am *AuthManager) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if setAuthCORS(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	resp := map[string]any{
@@ -1094,6 +1108,9 @@ func (am *AuthManager) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (am *AuthManager) handleMe(w http.ResponseWriter, r *http.Request) {
+	if setAuthCORS(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if !am.Enabled {

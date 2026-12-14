@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WasmAny — Run iOS (.ipa) &amp; Android (.apk) Natively in Your Browser</title>
+  <meta name="description" content="Lightweight clean-room WebAssembly runtime running both iOS (.ipa) and Android (.apk) apps natively in the browser with C++ ARM64 DBT JIT and 60 FPS WebGL2." />
+  <style>
+    :root {
+      --bg: #070b14;
+      --bg-card: rgba(15, 23, 42, 0.78);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(56, 189, 248, 0.42);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #34d399;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background:
+        radial-gradient(ellipse 80% 50% at 50% -10%, rgba(56, 189, 248, 0.14), transparent 60%),
+        radial-gradient(ellipse 60% 40% at 85% 15%, rgba(129, 140, 248, 0.12), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .nav {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(14px);
+      background: rgba(7, 11, 20, 0.8);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1120px; margin: 0 auto; padding: 14px 20px;
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; color: #fff; text-decoration: none; }
+    .brand:hover { text-decoration: none; }
+    .brand-logo {
+      width: 32px; height: 32px; border-radius: 9px;
+      background: linear-gradient(135deg, #2563eb, #38bdf8);
+      display: grid; place-items: center; font-size: 16px; font-weight: 900; color: #fff;
+      box-shadow: 0 4px 16px rgba(56, 189, 248, 0.35);
+    }
+    .nav-links { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .nav-link { color: var(--muted); font-size: 13.5px; font-weight: 600; }
+    .nav-link:hover { color: #fff; text-decoration: none; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      padding: 9px 16px; border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.72); color: #f8fafc;
+      font-size: 13.5px; font-weight: 600; cursor: pointer;
+      transition: all 0.16s ease; text-decoration: none;
+    }
+    .btn:hover { border-color: var(--border-hi); background: rgba(30, 41, 59, 0.95); text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, #2563eb, #4f46e5);
+      border-color: rgba(129, 140, 248, 0.55);
+      box-shadow: 0 6px 22px rgba(37, 99, 235, 0.35);
+    }
+    .btn-primary:hover { background: linear-gradient(135deg, #1d4ed8, #4338ca); }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+
+    .hero {
+      padding: 68px 0 48px;
+      text-align: center;
+    }
+    .badge-row { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 600;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #bae6fd;
+    }
+    .pill-green { background: rgba(52, 211, 153, 0.1); border-color: rgba(52, 211, 153, 0.3); color: #a7f3d0; }
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 54px);
+      font-weight: 850; letter-spacing: -0.025em; line-height: 1.12;
+      margin-bottom: 16px;
+      background: linear-gradient(180deg, #ffffff 10%, #bae6fd 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .hero p {
+      max-width: 720px; margin: 0 auto 28px;
+      color: var(--muted); font-size: clamp(15px, 2vw, 17.5px);
+    }
+    .hero-cta { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-bottom: 34px; }
+
+    /* Instant Dropzone */
+    .drop-card {
+      max-width: 740px; margin: 0 auto;
+      padding: 30px 24px; border-radius: 20px;
+      border: 2px dashed rgba(56, 189, 248, 0.36);
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.88), rgba(11, 18, 34, 0.92));
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      transition: all 0.18s ease;
+    }
+    .drop-card.drag-over {
+      border-color: #38bdf8;
+      background: rgba(14, 116, 144, 0.18);
+      transform: scale(1.01);
+    }
+    .drop-title { font-size: 17px; font-weight: 700; margin-bottom: 6px; }
+    .drop-sub { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+    .drop-note {
+      margin-top: 14px; font-size: 12px; color: #64748b;
+      display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
+    }
+
+    .section { padding: 44px 0; }
+    .section-title { font-size: 24px; font-weight: 800; margin-bottom: 8px; }
+    .section-sub { color: var(--muted); font-size: 14.5px; margin-bottom: 24px; }
+
+    .grid {
+      display: grid; gap: 16px;
+      grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px;
+    }
+    .card h3 { font-size: 15.5px; font-weight: 700; margin-bottom: 7px; color: #f8fafc; }
+    .card p { font-size: 13.5px; color: var(--muted); }
+    .card-tag {
+      display: inline-block; margin-bottom: 10px;
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      padding: 2px 8px; border-radius: 6px;
+      background: rgba(56, 189, 248, 0.12); color: #7dd3fc;
+    }
+
+    .backend-box {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.9), rgba(9, 14, 28, 0.95));
+      border: 1px solid var(--border);
+      border-radius: 18px; padding: 26px;
+      display: grid; gap: 22px;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      align-items: start;
+    }
+    pre {
+      background: #020617; border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 12px; padding: 14px 16px;
+      font-family: var(--mono); font-size: 12.5px; color: #e2e8f0;
+      overflow-x: auto; line-height: 1.55;
+    }
+    .step-list { list-style: none; display: flex; flex-direction: column; gap: 10px; font-size: 13.5px; color: #cbd5e1; }
+    .step-list li { display: flex; gap: 9px; }
+    .step-num {
+      width: 22px; height: 22px; border-radius: 999px; flex-shrink: 0;
+      background: rgba(56, 189, 248, 0.16); color: #38bdf8;
+      font-size: 12px; font-weight: 700; display: grid; place-items: center;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 40px; padding: 26px 0 36px;
+      color: #64748b; font-size: 13px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="./">
+        <span class="brand-logo">W</span>
+        <span>WasmAny</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="#features" data-i18n="navFeatures">核心能力</a>
+        <a class="nav-link" href="#self-host" data-i18n="navSelfHost">自建后端</a>
+        <a class="nav-link" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" data-i18n="navDocs">部署文档</a>
+        <a class="nav-link" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener">GitHub</a>
+        <button class="btn btn-sm" id="btnLang">EN</button>
+        <a class="btn btn-primary btn-sm" href="./studio/" data-i18n="navLaunch">打开 Demo 工作台 →</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="badge-row">
+        <span class="pill">iOS (.ipa) + Android (.apk)</span>
+        <span class="pill">C++ ARM64 → Wasm DBT JIT</span>
+        <span class="pill pill-green">60 FPS WebGL2 / Metal / GLES3</span>
+      </div>
+      <h1 data-i18n="heroTitle">在浏览器里原生运行 iOS 与 Android 应用</h1>
+      <p data-i18n="heroDesc">
+        WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传你的 .ipa 或 .apk，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="./studio/" data-i18n="ctaStudio">立即打开无后端 Demo 工作台 →</a>
+        <a class="btn" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" data-i18n="ctaBackendDoc">阅读自建后端文档</a>
+        <a class="btn" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener">★ GitHub</a>
+      </div>
+
+      <div class="drop-card" id="heroDrop">
+        <div class="drop-title" data-i18n="dropTitle">拖放或选择你的 .ipa / .apk，直接本地运行</div>
+        <div class="drop-sub" data-i18n="dropSub">所有解析、二进制翻译与渲染均在你的浏览器 Web Worker 内完成，安装包绝不会上传到任何服务器。</div>
+        <label class="btn btn-primary" for="heroFileInput" style="cursor:pointer;">
+          <span>+</span>
+          <span data-i18n="dropBtn">选择本地 .ipa / .apk</span>
+        </label>
+        <input id="heroFileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" hidden />
+        <div class="drop-note">
+          <span data-i18n="dropPrivacy">🔒 100% 纯前端离线执行 · 隐私零上传</span>
+          <span>·</span>
+          <a href="./studio/" data-i18n="dropOpenEmpty">或直接进入工作台同页多开</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <h2 class="section-title" data-i18n="featTitle">单一引擎，双端原生执行</h2>
+      <p class="section-sub" data-i18n="featSub">无需模拟器或云手机，把 iOS 与 Android 的指令集、系统框架与图形管线直接带进现代浏览器和移动端 WebView。</p>
+      <div class="grid">
+        <div class="card">
+          <span class="card-tag">ARM64 DBT JIT</span>
+          <h3 data-i18n="f1Title">C++ 动态二进制翻译引擎</h3>
+          <p data-i18n="f1Desc">约 34 KB 独立 C++ Tier-1 解释器 + Tier-2 ARM64→Wasm 动态二进制翻译器，与 Go 运行时零拷贝共享内存，含标量浮点与 NEON SIMD 向量加速，交给 V8 / WebKit JIT 编译为真机机器码。</p>
+        </div>
+        <div class="card">
+          <span class="card-tag">WebGL2 · Metal · GLES3</span>
+          <h3 data-i18n="f2Title">60 FPS 硬件图形与音频加速</h3>
+          <p data-i18n="f2Desc">零拷贝二进制 GPU 命令流直驱 Worker OffscreenCanvas WebGL2、2D Canvas 与 Web Audio。原生桥接 Android NDK（NativeActivity / EGL / GLESv3 / OpenSL ES）、Java GLSurfaceView 与 iOS Metal（MSL→GLSL ES 3.00）。</p>
+        </div>
+        <div class="card">
+          <span class="card-tag">Multi-DEX · Mach-O · ELF</span>
+          <h3 data-i18n="f3Title">完整双端系统运行时</h3>
+          <p data-i18n="f3Desc">iOS 支持 Mach-O、Objective-C 运行时、UIKit/WebKit/CoreGraphics；Android 支持 Multi-DEX Dalvik、64 位 ARM64 ELF `.so`、JNI、pthread/epoll/ALooper 与全屏交互式 WebView。</p>
+        </div>
+        <div class="card">
+          <span class="card-tag">Zero-Backend + Optional Relay</span>
+          <h3 data-i18n="f4Title">无后端开箱即用，自建后端无缝扩展</h3>
+          <p data-i18n="f4Desc">静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="self-host">
+      <h2 class="section-title" data-i18n="shTitle">自建后端解锁完整网络能力</h2>
+      <p class="section-sub" data-i18n="shSub">静态 Demo 站默认离线运行。只需一条命令启动你自己的 wasmany-server，即可为应用提供受 NetPolicy 与 OAuth 白名单保护的 HTTP(S) / TCP / UDP 中继。</p>
+      <div class="backend-box">
+        <div>
+          <ol class="step-list">
+            <li><span class="step-num">1</span><span data-i18n="shS1">在本机或自己的服务器上编译运行零依赖 Go 后端 <code>wasmany-server</code>（默认已开启跨域 CORS 支持）。</span></li>
+            <li><span class="step-num">2</span><span data-i18n="shS2">打开 <a href="./studio/">WasmAny Studio</a>，点击顶部「后端 / Relay」按钮，填入你的后端地址（如 <code>http://127.0.0.1:8080</code> 或 <code>https://relay.example.com</code>）。</span></li>
+            <li><span class="step-num">3</span><span data-i18n="shS3">支持通过 <code>-net-policy</code> 配置精细的 CIDR / 端口防 SSRF 策略，以及 <code>-auth-config</code> 开启 OAuth2 / OIDC 登录白名单。</span></li>
+          </ol>
+          <div style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap;">
+            <a class="btn btn-primary btn-sm" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" data-i18n="shDocBtn">查看完整自建后端文档 →</a>
+            <a class="btn btn-sm" href="./studio/" data-i18n="shTryBtn">前往工作台配置后端</a>
+          </div>
+        </div>
+        <div>
+          <pre><code># 1. Clone &amp; build (Go 1.24+, zero external deps)
+git clone https://github.com/felix021/wasmany.git
+cd wasmany
+go build -o bin/wasmany-server ./cmd/wasmany-server
+
+# 2. Start your own HTTP / TCP / UDP relay backend
+./bin/wasmany-server -addr 127.0.0.1:8080
+
+# 3. Connect directly from this static site:
+# https://wasmany.felix021.com/studio/?backend=http://127.0.0.1:8080</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>WasmAny · Open Source Clean-Room WebAssembly Runtime</div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;">
+        <a href="./studio/">Demo Studio</a>
+        <a href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" data-i18n="footSelfHost">自建后端文档</a>
+        <a href="https://github.com/felix021/wasmany/blob/main/docs/graphics-acceleration-design.md" target="_blank" rel="noopener" data-i18n="footGfx">图形加速架构</a>
+        <a href="https://github.com/felix021/wasmany" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+  (() => {
+    const I18N = {
+      zh: {
+        navFeatures: '核心能力', navSelfHost: '自建后端', navDocs: '部署文档', navLaunch: '打开 Demo 工作台 →',
+        heroTitle: '在浏览器里原生运行 iOS 与 Android 应用',
+        heroDesc: 'WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传你的 .ipa 或 .apk，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。',
+        ctaStudio: '立即打开无后端 Demo 工作台 →', ctaBackendDoc: '阅读自建后端文档',
+        dropTitle: '拖放或选择你的 .ipa / .apk，直接本地运行',
+        dropSub: '所有解析、二进制翻译与渲染均在你的浏览器 Web Worker 内完成，安装包绝不会上传到任何服务器。',
+        dropBtn: '选择本地 .ipa / .apk',
+        dropPrivacy: '🔒 100% 纯前端离线执行 · 隐私零上传',
+        dropOpenEmpty: '或直接进入工作台同页多开',
+        featTitle: '单一引擎，双端原生执行',
+        featSub: '无需模拟器或云手机，把 iOS 与 Android 的指令集、系统框架与图形管线直接带进现代浏览器和移动端 WebView。',
+        f1Title: 'C++ 动态二进制翻译引擎',
+        f1Desc: '约 34 KB 独立 C++ Tier-1 解释器 + Tier-2 ARM64→Wasm 动态二进制翻译器，与 Go 运行时零拷贝共享内存，含标量浮点与 NEON SIMD 向量加速，交给 V8 / WebKit JIT 编译为真机机器码。',
+        f2Title: '60 FPS 硬件图形与音频加速',
+        f2Desc: '零拷贝二进制 GPU 命令流直驱 Worker OffscreenCanvas WebGL2、2D Canvas 与 Web Audio。原生桥接 Android NDK（NativeActivity / EGL / GLESv3 / OpenSL ES）、Java GLSurfaceView 与 iOS Metal（MSL→GLSL ES 3.00）。',
+        f3Title: '完整双端系统运行时',
+        f3Desc: 'iOS 支持 Mach-O、Objective-C 运行时、UIKit/WebKit/CoreGraphics；Android 支持 Multi-DEX Dalvik、64 位 ARM64 ELF .so、JNI、pthread/epoll/ALooper 与全屏交互式 WebView。',
+        f4Title: '无后端开箱即用，自建后端无缝扩展',
+        f4Desc: '静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。',
+        shTitle: '自建后端解锁完整网络能力',
+        shSub: '静态 Demo 站默认离线运行。只需一条命令启动你自己的 wasmany-server，即可为应用提供受 NetPolicy 与 OAuth 白名单保护的 HTTP(S) / TCP / UDP 中继。',
+        shDocBtn: '查看完整自建后端文档 →', shTryBtn: '前往工作台配置后端',
+        footSelfHost: '自建后端文档', footGfx: '图形加速架构',
+      },
+      en: {
+        navFeatures: 'Features', navSelfHost: 'Self-Host Backend', navDocs: 'Backend Docs', navLaunch: 'Open Studio →',
+        heroTitle: 'Run iOS & Android Apps Natively in Your Browser',
+        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~4 MB gzipped) with zero VM images and zero cloud streaming. Drop your own .ipa or .apk to run locally at 60 FPS WebGL2 — and optionally connect a self-hosted backend for full HTTP / TCP / UDP networking.',
+        ctaStudio: 'Launch Serverless Demo Studio →', ctaBackendDoc: 'Self-Host Backend Guide',
+        dropTitle: 'Drop or pick an .ipa / .apk to run locally right now',
+        dropSub: 'All parsing, binary translation, and WebGL2 rendering run strictly inside your browser Web Worker — your files are never uploaded anywhere.',
+        dropBtn: 'Choose Local .ipa / .apk',
+        dropPrivacy: '🔒 100% Client-Side Offline Execution · Zero Upload',
+        dropOpenEmpty: 'or open empty Studio for side-by-side multi-app',
+        featTitle: 'One Engine, Native Dual-Platform Execution',
+        featSub: 'Bring ARM64 execution, mobile OS frameworks, and hardware-accelerated 3D/2D graphics directly into desktop browsers and mobile WebViews.',
+        f1Title: 'C++ ARM64 Dynamic Binary Translator',
+        f1Desc: 'Compact ~34 KB freestanding C++ Tier-1 interpreter + Tier-2 ARM64-to-Wasm DBT sharing Go linear memory with zero copies, complete with scalar FP and NEON SIMD acceleration compiled to native machine code by V8 / WebKit JIT.',
+        f2Title: '60 FPS WebGL2, Metal & OpenGL ES',
+        f2Desc: 'Zero-copy binary GPU command streams drive OffscreenCanvas WebGL2, 2D Canvas, and Web Audio in Workers — bridging Android NDK (NativeActivity / EGL / GLESv3 / OpenSL ES), Java GLSurfaceView, and iOS Metal (MSL to GLSL ES 3.00).',
+        f3Title: 'Complete Mobile OS Runtime',
+        f3Desc: 'iOS Mach-O, Objective-C runtime, UIKit/WebKit/CoreGraphics alongside Android Multi-DEX Dalvik, 64-bit ARM64 ELF .so, JNI, pthread/epoll/ALooper, SQLite, and interactive WebView IPC.',
+        f4Title: 'Zero-Backend Demo + Optional Self-Hosted Relay',
+        f4Desc: 'Works completely offline on static hosting. Need non-CORS HTTP or raw TCP/UDP sockets? Run the zero-dependency Go backend and point the Studio UI at your own server URL.',
+        shTitle: 'Self-Host the Backend for Full Networking',
+        shSub: 'This static demo runs offline by default. Start your own wasmany-server in one command to unlock NetPolicy-guarded HTTP(S), TCP, and UDP relay.',
+        shDocBtn: 'Read Self-Hosting Guide →', shTryBtn: 'Configure Backend in Studio',
+        footSelfHost: 'Self-Host Guide', footGfx: 'Graphics Architecture',
+      },
+    };
+
+    let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    const applyLang = () => {
+      const dict = I18N[lang] || I18N.en;
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+      for (const el of document.querySelectorAll('[data-i18n]')) {
+        const k = el.getAttribute('data-i18n');
+        if (dict[k]) el.textContent = dict[k];
+      }
+      document.getElementById('btnLang').textContent = lang === 'zh' ? 'EN' : '中文';
+    };
+    document.getElementById('btnLang').onclick = () => { lang = lang === 'zh' ? 'en' : 'zh'; applyLang(); };
+    applyLang();
+
+    // Store dropped/selected package locally in IndexedDB and hand off cleanly to ./studio/?handoff=1
+    async function handoffFileToStudio(file) {
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open('wasmany_handoff', 1);
+        req.onupgradeneeded = () => { req.result.createObjectStore('files'); };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction('files', 'readwrite');
+          tx.objectStore('files').put({ name: file.name, bytes: buf, ts: Date.now() }, 'pending');
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => { db.close(); reject(tx.error); };
+        };
+      });
+      location.href = './studio/?handoff=1';
+    }
+
+    const input = document.getElementById('heroFileInput');
+    input.onchange = () => {
+      if (input.files && input.files[0]) handoffFileToStudio(input.files[0]);
+    };
+    const drop = document.getElementById('heroDrop');
+    drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('drag-over'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('drag-over'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      drop.classList.remove('drag-over');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handoffFileToStudio(f);
+    });
+  })();
+  </script>
+</body>
+</html>
