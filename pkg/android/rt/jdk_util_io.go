@@ -431,6 +431,7 @@ func (e *Env) RegisterJDKUtilIO() {
 	}
 	listClasses := []string{
 		"Ljava/util/AbstractCollection;", "Ljava/util/AbstractList;", "Ljava/util/AbstractQueue;",
+		"Ljava/util/Set;", "Ljava/util/AbstractSet;",
 		"Ljava/util/ArrayList;", "Ljava/util/LinkedList;", "Ljava/util/Vector;",
 		"Ljava/util/Stack;", "Ljava/util/concurrent/CopyOnWriteArrayList;",
 		"Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;", "Ljava/util/TreeSet;",

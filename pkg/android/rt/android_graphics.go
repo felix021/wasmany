@@ -1710,6 +1710,9 @@ func (e *Env) registerCanvas2DAndViews() {
 		getPaint(s).TextSize = a[0].Float()
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getTextSize", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.FloatVal(getPaint(s).TextSize), nil
+	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setTextAlign", "(Landroid/graphics/Paint$Align;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if a[0].Ref != nil {
 			if al, ok := a[0].Ref.Data.(uint8); ok {

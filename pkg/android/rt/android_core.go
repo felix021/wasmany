@@ -189,6 +189,47 @@ func (e *Env) RegisterAndroidCore() {
 		m, _ := self.Data.(map[int32]*vm.Object)
 		return vm.IntVal(int32(len(m))), nil
 	})
+	v.RegisterHostClass("Landroid/util/SparseIntArray;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/util/SparseIntArray;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = make(map[int32]int32)
+		return vm.NullVal(), nil
+	})
+	for _, m := range []string{"put", "append"} {
+		v.RegisterNative("Landroid/util/SparseIntArray;", m, "(II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			mp, _ := self.Data.(map[int32]int32)
+			if mp == nil {
+				mp = make(map[int32]int32)
+				self.Data = mp
+			}
+			mp[args[0].Int()] = args[1].Int()
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Landroid/util/SparseIntArray;", "get", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		mp, _ := self.Data.(map[int32]int32)
+		return vm.IntVal(mp[args[0].Int()]), nil
+	})
+	v.RegisterNative("Landroid/util/SparseIntArray;", "get", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		mp, _ := self.Data.(map[int32]int32)
+		if val, ok := mp[args[0].Int()]; ok {
+			return vm.IntVal(val), nil
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Landroid/util/SparseIntArray;", "delete", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if mp, _ := self.Data.(map[int32]int32); mp != nil {
+			delete(mp, args[0].Int())
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseIntArray;", "clear", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = make(map[int32]int32)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseIntArray;", "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		mp, _ := self.Data.(map[int32]int32)
+		return vm.IntVal(int32(len(mp))), nil
+	})
 	v.RegisterHostClass("Landroid/util/TypedValue;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/util/TypedValue;", "applyDimension", "(IFLandroid/util/DisplayMetrics;)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.FloatVal(args[1].Float() * 2.75), nil
@@ -201,6 +242,74 @@ func (e *Env) RegisterAndroidCore() {
 			return vm.BoolVal(true), nil
 		}
 		return vm.BoolVal(len(v.GoString(args[0].Ref)) == 0), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "indexOf", "(Ljava/lang/CharSequence;CI)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := v.GoString(args[0].Ref)
+		ch := rune(args[1].Int())
+		start := int(args[2].Int())
+		if start < 0 {
+			start = 0
+		}
+		if start >= len(s) {
+			return vm.IntVal(-1), nil
+		}
+		idx := strings.IndexRune(s[start:], ch)
+		if idx < 0 {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(start + idx)), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "indexOf", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(strings.Index(v.GoString(args[0].Ref), v.GoString(args[1].Ref)))), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "indexOf", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := v.GoString(args[0].Ref)
+		sub := v.GoString(args[1].Ref)
+		start := int(args[2].Int())
+		if start < 0 {
+			start = 0
+		}
+		if start > len(s) {
+			return vm.IntVal(-1), nil
+		}
+		idx := strings.Index(s[start:], sub)
+		if idx < 0 {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(start + idx)), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "lastIndexOf", "(Ljava/lang/CharSequence;C)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(strings.LastIndex(v.GoString(args[0].Ref), string(rune(args[1].Int()))))), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "lastIndexOf", "(Ljava/lang/CharSequence;CI)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := v.GoString(args[0].Ref)
+		last := int(args[2].Int())
+		if last >= len(s) {
+			last = len(s) - 1
+		}
+		if last < 0 {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(strings.LastIndex(s[:last+1], string(rune(args[1].Int()))))), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "lastIndexOf", "(Ljava/lang/CharSequence;CII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := v.GoString(args[0].Ref)
+		start := int(args[2].Int())
+		last := int(args[3].Int())
+		if start < 0 {
+			start = 0
+		}
+		if last >= len(s) {
+			last = len(s) - 1
+		}
+		if start > last {
+			return vm.IntVal(-1), nil
+		}
+		idx := strings.LastIndex(s[start:last+1], string(rune(args[1].Int())))
+		if idx < 0 {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(start + idx)), nil
 	})
 	v.RegisterNative("Landroid/text/TextUtils;", "equals", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		a, b := args[0].Ref, args[1].Ref
@@ -700,6 +809,16 @@ func (e *Env) RegisterAndroidCore() {
 	})
 	v.RegisterNative("Landroid/os/Bundle;", "getSerializable", "(Ljava/lang/String;)Ljava/io/Serializable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return getBundle(self)[v.GoString(args[0].Ref)], nil
+	})
+	v.RegisterNative("Landroid/os/Bundle;", "getParcelable", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return getBundle(self)[v.GoString(args[0].Ref)], nil
+	})
+	v.RegisterNative("Landroid/os/Bundle;", "getParcelable", "(Ljava/lang/String;)Landroid/os/Parcelable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return getBundle(self)[v.GoString(args[0].Ref)], nil
+	})
+	v.RegisterNative("Landroid/os/Bundle;", "putParcelable", "(Ljava/lang/String;Landroid/os/Parcelable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getBundle(self)[v.GoString(args[0].Ref)] = args[1]
+		return vm.NullVal(), nil
 	})
 
 	// android.os.Looper, Handler, Message, HandlerThread
@@ -1240,6 +1359,13 @@ func (e *Env) RegisterAndroidCore() {
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+	})
+	v.RegisterNative("Landroid/content/Intent;", "getStringArrayListExtra", "(Ljava/lang/String;)Ljava/util/ArrayList;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+	})
+	v.RegisterNative("Landroid/content/Intent;", "putStringArrayListExtra", "(Ljava/lang/String;Ljava/util/ArrayList;)Landroid/content/Intent;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getIntent(self).extras[v.GoString(args[0].Ref)] = args[1]
+		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getBooleanExtra", "(Ljava/lang/String;Z)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if val, ok := getIntent(self).extras[v.GoString(args[0].Ref)]; ok {
@@ -2469,6 +2595,86 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/graphics/Color;", "rgb", "(III)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := uint32(0xFF000000) | (uint32(args[0].Int())&0xff)<<16 | (uint32(args[1].Int())&0xff)<<8 | (uint32(args[2].Int()) & 0xff)
 		return vm.IntVal(int32(c)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Color;", "alpha", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32((uint32(args[0].Int()) >> 24) & 0xff)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Color;", "red", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32((uint32(args[0].Int()) >> 16) & 0xff)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Color;", "green", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32((uint32(args[0].Int()) >> 8) & 0xff)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Color;", "blue", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(uint32(args[0].Int()) & 0xff)), nil
+	})
+	v.RegisterNative("Landroid/os/Process;", "getElapsedCpuTime", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(150), nil
+	})
+	type b64OutState struct {
+		out   *vm.Object
+		flags int32
+		buf   []byte
+	}
+	v.RegisterHostClass("Landroid/util/Base64OutputStream;", "Ljava/io/FilterOutputStream;")
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "<init>", "(Ljava/io/OutputStream;I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = &b64OutState{out: args[0].Ref, flags: args[1].Int()}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "<init>", "(Ljava/io/OutputStream;IZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = &b64OutState{out: args[0].Ref, flags: args[1].Int()}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "write", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*b64OutState); ok {
+			st.buf = append(st.buf, byte(args[0].Int()))
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "write", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*b64OutState); ok && args[0].Ref != nil {
+			off, ln := int(args[1].Int()), int(args[2].Int())
+			src := args[0].Ref.ArrByte
+			if off >= 0 && ln > 0 && off+ln <= len(src) {
+				for i := 0; i < ln; i++ {
+					st.buf = append(st.buf, byte(src[off+i]))
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	flushB64Out := func(v *vm.VM, st *b64OutState, closeOut bool) *vm.Object {
+		if st == nil {
+			return nil
+		}
+		if len(st.buf) > 0 && st.out != nil {
+			enc := base64.StdEncoding
+			if (st.flags & 8) != 0 { // URL_SAFE
+				enc = base64.URLEncoding
+			}
+			if (st.flags & 1) != 0 { // NO_PADDING
+				enc = enc.WithPadding(base64.NoPadding)
+			}
+			outStr := enc.EncodeToString(st.buf)
+			st.buf = nil
+			arr := v.NewByteArray([]byte(outStr))
+			if _, exc := v.CallVirtual(st.out, "write", "([BII)V", vm.RefVal(arr), vm.IntVal(0), vm.IntVal(int32(len(outStr)))); exc != nil {
+				return exc
+			}
+		}
+		if closeOut && st.out != nil {
+			_, exc := v.CallVirtual(st.out, "close", "()V")
+			return exc
+		}
+		return nil
+	}
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "flush", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*b64OutState)
+		return vm.NullVal(), flushB64Out(v, st, false)
+	})
+	v.RegisterNative("Landroid/util/Base64OutputStream;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*b64OutState)
+		return vm.NullVal(), flushB64Out(v, st, true)
 	})
 	v.RegisterHostClass("Landroid/graphics/Typeface;", "Ljava/lang/Object;")
 	v.RegisterStaticField("Landroid/graphics/Typeface;", "DEFAULT", "Landroid/graphics/Typeface;", vm.RefVal(v.NewObjectWithData("Landroid/graphics/Typeface;", "sans")))

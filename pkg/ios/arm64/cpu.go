@@ -4705,6 +4705,10 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 	}
 
+	if c.execCrypto(ins) {
+		return nil
+	}
+
 	return fmt.Errorf("unhandled FPSIMD ins=0x%08x", ins)
 }
 

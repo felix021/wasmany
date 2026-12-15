@@ -52,10 +52,15 @@ func (e *Env) RegisterMediaAndMisc() {
 
 	// WebKit
 	rt.RegisterHostClass("WKWebViewConfiguration", "NSObject")
+	rt.RegisterHostClass("WKWebsiteDataStore", "NSObject")
+	rt.RegisterHostClass("WKPreferences", "NSObject")
+	rt.RegisterHostClass("WKWebpagePreferences", "NSObject")
 	rt.RegisterHostClass("WKUserContentController", "NSObject")
 	rt.RegisterHostClass("WKUserScript", "NSObject")
 	rt.RegisterHostClass("WKContentWorld", "NSObject")
 	rt.RegisterHostClass("WKNavigation", "NSObject")
+	rt.RegisterHostClass("WKScriptMessage", "NSObject")
+	rt.RegisterHostClass("WKURLSchemeTask", "NSObject")
 	rt.RegisterHostClass("WKWebView", "UIView")
 
 	// Other system frameworks
@@ -332,7 +337,50 @@ func (e *Env) RegisterMediaAndMisc() {
 		rt.CPU.X[0] = carrierObj
 	})
 
-	// WKWebView
+	// WKWebView & WebKit configuration / custom URL scheme handler support
+	defaultDataStore := rt.AllocHostObj("WKWebsiteDataStore", nil)
+	rt.AddClassMethod("WKWebsiteDataStore", "defaultDataStore", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = defaultDataStore
+	})
+	rt.AddClassMethod("WKWebsiteDataStore", "nonPersistentDataStore", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("WKWebsiteDataStore", nil)
+	})
+	rt.AddMethod("WKWebsiteDataStore", "httpCookieStore", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("NSObject", nil)
+	})
+	rt.AddMethod("WKPreferences", "setJavaScriptEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKPreferences", "setJavaScriptCanOpenWindowsAutomatically:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKPreferences", "setFraudulentWebsiteWarningEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKPreferences", "setElementFullscreenEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKWebpagePreferences", "setAllowsContentJavaScript:", func(rt *objc.Runtime, self uint64, sel string) {})
+
+	schemeHandlers := map[uint64]map[string]uint64{} // configPtr -> scheme -> handlerPtr
+	type schemeTaskData struct {
+		req  uint64
+		body []byte
+	}
+	rt.AddMethod("WKURLSchemeTask", "request", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if td, ok := ho.Data.(*schemeTaskData); ok {
+				rt.CPU.X[0] = td.req
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKURLSchemeTask", "didReceiveResponse:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKURLSchemeTask", "didReceiveData:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if td, ok := ho.Data.(*schemeTaskData); ok {
+				if b := e.ReadNSData(rt.CPU.X[2]); len(b) > 0 {
+					td.body = append(td.body, b...)
+				}
+			}
+		}
+	})
+	rt.AddMethod("WKURLSchemeTask", "didFinish", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKURLSchemeTask", "didFailWithError:", func(rt *objc.Runtime, self uint64, sel string) {})
+
 	rt.AddMethod("WKWebViewConfiguration", "userContentController", func(rt *objc.Runtime, self uint64, sel string) {
 		ho := rt.EnsureHostObj(self)
 		if ho.Props["ucc"] == 0 {
@@ -340,17 +388,65 @@ func (e *Env) RegisterMediaAndMisc() {
 		}
 		rt.CPU.X[0] = ho.Props["ucc"]
 	})
+	rt.AddMethod("WKWebViewConfiguration", "preferences", func(rt *objc.Runtime, self uint64, sel string) {
+		ho := rt.EnsureHostObj(self)
+		if ho.Props["prefs"] == 0 {
+			ho.Props["prefs"] = rt.AllocHostObj("WKPreferences", nil)
+		}
+		rt.CPU.X[0] = ho.Props["prefs"]
+	})
+	rt.AddMethod("WKWebViewConfiguration", "defaultWebpagePreferences", func(rt *objc.Runtime, self uint64, sel string) {
+		ho := rt.EnsureHostObj(self)
+		if ho.Props["pagePrefs"] == 0 {
+			ho.Props["pagePrefs"] = rt.AllocHostObj("WKWebpagePreferences", nil)
+		}
+		rt.CPU.X[0] = ho.Props["pagePrefs"]
+	})
+	rt.AddMethod("WKWebViewConfiguration", "websiteDataStore", func(rt *objc.Runtime, self uint64, sel string) {
+		ho := rt.EnsureHostObj(self)
+		if ho.Props["dataStore"] == 0 {
+			ho.Props["dataStore"] = defaultDataStore
+		}
+		rt.CPU.X[0] = ho.Props["dataStore"]
+	})
+	rt.AddMethod("WKWebViewConfiguration", "setWebsiteDataStore:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Props["dataStore"] = rt.CPU.X[2]
+	})
+	rt.AddMethod("WKWebViewConfiguration", "setURLSchemeHandler:forURLScheme:", func(rt *objc.Runtime, self uint64, sel string) {
+		handler := rt.CPU.X[2]
+		scheme := strings.ToLower(rt.GoString(rt.CPU.X[3]))
+		if scheme != "" && handler != 0 {
+			if schemeHandlers[self] == nil {
+				schemeHandlers[self] = map[string]uint64{}
+			}
+			schemeHandlers[self][scheme] = handler
+			rt.Log("[web] WKWebViewConfiguration setURLSchemeHandler(%s://)", scheme)
+		}
+	})
 	for _, s := range []string{
 		"setAllowsInlineMediaPlayback:", "setMediaTypesRequiringUserActionForPlayback:",
 		"setUserContentController:", "setPreferences:", "setAllowsPictureInPictureMediaPlayback:",
+		"setDefaultWebpagePreferences:", "setApplicationNameForUserAgent:",
+		"setSuppressesIncrementalRendering:", "setLimitsNavigationsToAppBoundDomains:",
+		"setDataDetectorTypes:",
 	} {
 		rt.AddMethod("WKWebViewConfiguration", s, func(rt *objc.Runtime, self uint64, sel string) {})
 	}
 	rt.AddMethod("WKUserContentController", "addUserScript:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:name:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:contentWorld:name:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKUserContentController", "removeScriptMessageHandlerForName:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKUserScript", "initWithSource:injectionTime:forMainFrameOnly:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("WKUserScript", "initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddClassMethod("WKContentWorld", "pageWorld", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("WKContentWorld", nil)
+	})
+	rt.AddClassMethod("WKContentWorld", "defaultClientWorld", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("WKContentWorld", nil)
 	})
 
 	rt.AddMethod("WKWebView", "initWithFrame:configuration:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -386,6 +482,10 @@ func (e *Env) RegisterMediaAndMisc() {
 		rt.CPU.X[0] = rt.AllocHostObj("UIScrollView", nil)
 	})
 	rt.AddMethod("WKWebView", "setOpaque:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKWebView", "setAllowsLinkPreview:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKWebView", "setAllowsBackForwardNavigationGestures:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKWebView", "setCustomUserAgent:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKWebView", "setInspectable:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "loadRequest:", func(rt *objc.Runtime, self uint64, sel string) {
 		req := rt.CPU.X[2]
 		u := ""
@@ -398,6 +498,21 @@ func (e *Env) RegisterMediaAndMisc() {
 		if strings.HasPrefix(u, "file://") {
 			if b, ok := e.VFS.ReadFile(strings.TrimPrefix(u, "file://")); ok {
 				vn.WebHTML = string(b)
+			}
+		} else if idx := strings.Index(u, "://"); idx > 0 {
+			scheme := strings.ToLower(u[:idx])
+			cfg := rt.EnsureHostObj(self).Props["configuration"]
+			if m := schemeHandlers[cfg]; m != nil {
+				if handler := m[scheme]; handler != 0 {
+					td := &schemeTaskData{req: req}
+					task := rt.AllocHostObj("WKURLSchemeTask", td)
+					rt.CallObjC(handler, "webView:startURLSchemeTask:", self, task)
+					rt.DrainQueues(500)
+					if len(td.body) > 0 {
+						vn.WebHTML = string(td.body)
+						rt.Log("[web] WKURLSchemeHandler(%s://) served %d bytes", scheme, len(td.body))
+					}
+				}
 			}
 		}
 		e.ActiveWebView = self

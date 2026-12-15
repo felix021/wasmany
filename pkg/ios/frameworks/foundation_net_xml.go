@@ -171,6 +171,9 @@ func (e *Env) registerNetworkAndXML() {
 		getReq(self).Timeout = rt.CPU.GetD(0)
 	})
 	rt.AddMethod("NSMutableURLRequest", "setCachePolicy:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("NSURLRequest", "HTTPBodyStream", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 0
+	})
 
 	// NSURLResponse / NSHTTPURLResponse
 	getResp := func(self uint64) *urlRespData {
@@ -182,6 +185,28 @@ func (e *Env) registerNetworkAndXML() {
 		ho.Data = r
 		return r
 	}
+	rt.AddMethod("NSURLResponse", "initWithURL:MIMEType:expectedContentLength:textEncodingName:", func(rt *objc.Runtime, self uint64, sel string) {
+		r := getResp(self)
+		r.URL = rt.CPU.X[2]
+		r.MIMEType = rt.GoString(rt.CPU.X[3])
+		r.Expected = int64(rt.CPU.X[4])
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("NSHTTPURLResponse", "initWithURL:statusCode:HTTPVersion:headerFields:", func(rt *objc.Runtime, self uint64, sel string) {
+		r := getResp(self)
+		r.URL = rt.CPU.X[2]
+		r.StatusCode = int64(rt.CPU.X[3])
+		if hdrsPtr := rt.CPU.X[5]; hdrsPtr != 0 {
+			if ho := rt.HostObjs[hdrsPtr]; ho != nil {
+				if m, ok := ho.Data.(map[string]uint64); ok {
+					for k, v := range m {
+						r.Headers[k] = rt.GoString(v)
+					}
+				}
+			}
+		}
+		rt.CPU.X[0] = self
+	})
 	rt.AddMethod("NSURLResponse", "URL", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = getResp(self).URL
 	})

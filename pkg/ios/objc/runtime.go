@@ -82,8 +82,9 @@ type Runtime struct {
 	Assoc     map[uint64]map[uint64]uint64
 	WeakRefs  map[uint64]uint64
 
-	SymbolHandlers map[string]func(rt *Runtime)
-	DataSymbols    map[string]uint64
+	SymbolHandlers       map[string]func(rt *Runtime)
+	DefaultSwiftMetaFunc func(symName string) (uint64, bool)
+	DataSymbols          map[string]uint64
 	HostImps       map[uint64]MethodFunc
 	HostImpByAddr  map[uint64]*MethodEntry
 
@@ -958,6 +959,13 @@ func (rt *Runtime) handleTrap(cpu *arm64.CPU, pc uint64) error {
 			fn(rt)
 			return nil
 		}
+		if rt.DefaultSwiftMetaFunc != nil && strings.HasPrefix(sym.Name, "_$s") {
+			if meta, ok := rt.DefaultSwiftMetaFunc(sym.Name); ok {
+				cpu.X[0] = meta
+				cpu.X[1] = 0
+				return nil
+			}
+		}
 		if !rt.MissingSymLogged[sym.Name] {
 			rt.MissingSymLogged[sym.Name] = true
 			rt.Log("[UNIMPL-SYM] %s (%s) LR=0x%x X0=0x%x X1=0x%x", sym.Name, sym.LibName, cpu.X[30], cpu.X[0], cpu.X[1])
@@ -1085,6 +1093,13 @@ func (rt *Runtime) tryDynamicProperty(receiver uint64, cls *Class, sel string) b
 func (rt *Runtime) registerCoreObjCSymbols() {
 	rt.RegisterSymbol("_objc_msgSend", func(rt *Runtime) {
 		rt.dispatchMsgSend(rt.CPU.X[0], rt.CPU.X[1], nil)
+	})
+	rt.RegisterSymbol("_objc_msgSendSuper", func(rt *Runtime) {
+		superStruct := rt.CPU.X[0]
+		receiver := rt.Mem.Read64(superStruct)
+		superClsAddr := rt.Mem.Read64(superStruct + 8)
+		rt.CPU.X[0] = receiver
+		rt.dispatchMsgSend(receiver, rt.CPU.X[1], rt.ClassByAddr[superClsAddr])
 	})
 	rt.RegisterSymbol("_objc_msgSendSuper2", func(rt *Runtime) {
 		superStruct := rt.CPU.X[0]
@@ -1404,6 +1419,326 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		p := rt.CPU.X[0]
 		if p != 0 {
 			rt.CPU.X[0] = rt.Mem.Read64(p + 8)
+		}
+	})
+
+	// Dynamic Objective-C class creation & introspection (used by Rust objc2/tao/wry, Swift, React Native, etc.)
+	ivarByHandle := map[uint64]*IvarEntry{}
+	methodByHandle := map[uint64]*MethodEntry{}
+	protoByName := map[string]uint64{}
+	rt.RegisterSymbol("_objc_allocateClassPair", func(rt *Runtime) {
+		superAddr := rt.CPU.X[0]
+		name := rt.Mem.ReadCString(rt.CPU.X[1])
+		if name == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if _, exists := rt.Classes[name]; exists {
+			rt.CPU.X[0] = 0
+			return
+		}
+		superName := "NSObject"
+		if sc := rt.ClassByAddr[superAddr]; sc != nil {
+			superName = sc.Name
+		}
+		cls := rt.RegisterHostClass(name, superName)
+		cls.IsHost = false
+		if sc := rt.ClassByAddr[superAddr]; sc != nil {
+			cls.Super = sc
+			if cls.InstanceSize < sc.InstanceSize {
+				cls.InstanceSize = sc.InstanceSize
+			}
+		}
+		if cls.InstanceSize < 16 {
+			cls.InstanceSize = 16
+		}
+		rt.CPU.X[0] = cls.Addr
+	})
+	rt.RegisterSymbol("_objc_registerClassPair", func(rt *Runtime) {
+		if cls := rt.ClassByAddr[rt.CPU.X[0]]; cls != nil {
+			rt.Classes[cls.Name] = cls
+			rt.ClassByAddr[cls.Addr] = cls
+			if cls.MetaAddr != 0 {
+				if mc := rt.ClassByAddr[cls.MetaAddr]; mc != nil {
+					rt.ClassByAddr[cls.MetaAddr] = mc
+				}
+			}
+		}
+	})
+	rt.RegisterSymbol("_objc_disposeClassPair", func(rt *Runtime) {
+		if cls := rt.ClassByAddr[rt.CPU.X[0]]; cls != nil {
+			delete(rt.Classes, cls.Name)
+		}
+	})
+	rt.RegisterSymbol("_class_addMethod", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		sel := rt.SelectorName(rt.CPU.X[1])
+		imp := rt.CPU.X[2]
+		types := rt.Mem.ReadCString(rt.CPU.X[3])
+		if cls == nil || sel == "" || imp == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if _, exists := cls.Methods[sel]; exists {
+			rt.CPU.X[0] = 0
+			return
+		}
+		cls.Methods[sel] = &MethodEntry{Name: sel, Types: types, GuestIMP: imp}
+		rt.CPU.X[0] = 1
+	})
+	rt.RegisterSymbol("_class_replaceMethod", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		sel := rt.SelectorName(rt.CPU.X[1])
+		imp := rt.CPU.X[2]
+		types := rt.Mem.ReadCString(rt.CPU.X[3])
+		if cls == nil || sel == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		var prev uint64
+		if old := cls.Methods[sel]; old != nil {
+			if old.GuestIMP != 0 {
+				prev = old.GuestIMP
+			} else {
+				prev = old.HostAddr
+			}
+		}
+		cls.Methods[sel] = &MethodEntry{Name: sel, Types: types, GuestIMP: imp}
+		rt.CPU.X[0] = prev
+	})
+	rt.RegisterSymbol("_class_addIvar", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		name := rt.Mem.ReadCString(rt.CPU.X[1])
+		size := rt.CPU.X[2]
+		log2Align := rt.CPU.X[3]
+		typ := rt.Mem.ReadCString(rt.CPU.X[4])
+		if cls == nil || name == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if cls.Ivars == nil {
+			cls.Ivars = map[string]*IvarEntry{}
+		}
+		align := uint64(1)
+		if log2Align < 16 {
+			align = uint64(1) << log2Align
+		}
+		if align < 1 {
+			align = 1
+		}
+		off := cls.InstanceSize
+		if off < 8 {
+			off = 8
+		}
+		if rem := off % align; rem != 0 {
+			off += align - rem
+		}
+		if size == 0 {
+			size = 8
+		}
+		cls.Ivars[name] = &IvarEntry{Name: name, Type: typ, Offset: off}
+		cls.InstanceSize = off + size
+		rt.CPU.X[0] = 1
+	})
+	rt.RegisterSymbol("_class_getInstanceVariable", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		name := rt.Mem.ReadCString(rt.CPU.X[1])
+		for cur := cls; cur != nil; cur = cur.Super {
+			if iv, ok := cur.Ivars[name]; ok {
+				h := rt.Mem.Calloc(1, 32)
+				rt.Mem.Write64(h, iv.Offset)
+				ivarByHandle[h] = iv
+				rt.CPU.X[0] = h
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_ivar_getOffset", func(rt *Runtime) {
+		if iv, ok := ivarByHandle[rt.CPU.X[0]]; ok {
+			rt.CPU.X[0] = iv.Offset
+			return
+		}
+		if rt.CPU.X[0] != 0 {
+			rt.CPU.X[0] = rt.Mem.Read64(rt.CPU.X[0])
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_ivar_getName", func(rt *Runtime) {
+		if iv, ok := ivarByHandle[rt.CPU.X[0]]; ok {
+			rt.CPU.X[0] = rt.Mem.AllocCString(iv.Name)
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_ivar_getTypeEncoding", func(rt *Runtime) {
+		if iv, ok := ivarByHandle[rt.CPU.X[0]]; ok {
+			rt.CPU.X[0] = rt.Mem.AllocCString(iv.Type)
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_class_addProtocol", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		proto := rt.CPU.X[1]
+		if cls != nil && proto != 0 {
+			pname := rt.Mem.ReadCString(rt.Mem.Read64(proto + 8))
+			if pname != "" {
+				cls.Protocols = append(cls.Protocols, pname)
+			}
+		}
+		rt.CPU.X[0] = 1
+	})
+	rt.RegisterSymbol("_objc_getProtocol", func(rt *Runtime) {
+		name := rt.Mem.ReadCString(rt.CPU.X[0])
+		if name == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if p, ok := protoByName[name]; ok {
+			rt.CPU.X[0] = p
+			return
+		}
+		p := rt.Mem.Calloc(1, 32)
+		rt.Mem.Write64(p+8, rt.Mem.AllocCString(name))
+		protoByName[name] = p
+		rt.CPU.X[0] = p
+	})
+	rt.RegisterSymbol("_class_conformsToProtocol", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		proto := rt.CPU.X[1]
+		if cls == nil || proto == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		pname := rt.Mem.ReadCString(rt.Mem.Read64(proto + 8))
+		for cur := cls; cur != nil; cur = cur.Super {
+			for _, pr := range cur.Protocols {
+				if pr == pname {
+					rt.CPU.X[0] = 1
+					return
+				}
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_class_respondsToSelector", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		sel := rt.SelectorName(rt.CPU.X[1])
+		if cls != nil && sel != "" && rt.LookupMethod(cls, sel) != nil {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_class_getInstanceSize", func(rt *Runtime) {
+		if cls := rt.ClassByAddr[rt.CPU.X[0]]; cls != nil {
+			rt.CPU.X[0] = cls.InstanceSize
+		} else {
+			rt.CPU.X[0] = 16
+		}
+	})
+	rt.RegisterSymbol("_class_getName", func(rt *Runtime) {
+		if cls := rt.ClassByAddr[rt.CPU.X[0]]; cls != nil {
+			rt.CPU.X[0] = rt.Mem.AllocCString(cls.Name)
+		} else {
+			rt.CPU.X[0] = rt.Mem.AllocCString("nil")
+		}
+	})
+	rt.RegisterSymbol("_sel_getName", func(rt *Runtime) {
+		rt.CPU.X[0] = rt.Mem.AllocCString(rt.SelectorName(rt.CPU.X[0]))
+	})
+	rt.RegisterSymbol("_object_getClass", func(rt *Runtime) {
+		obj := rt.CPU.X[0]
+		if obj == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if cls, ok := rt.ClassByAddr[obj]; ok && !cls.IsMeta && cls.MetaAddr != 0 {
+			rt.CPU.X[0] = cls.MetaAddr
+			return
+		}
+		if cls := rt.GetObjectClass(obj); cls != nil {
+			rt.CPU.X[0] = cls.Addr
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_object_getClassName", func(rt *Runtime) {
+		if cls := rt.GetObjectClass(rt.CPU.X[0]); cls != nil {
+			rt.CPU.X[0] = rt.Mem.AllocCString(cls.Name)
+		} else {
+			rt.CPU.X[0] = rt.Mem.AllocCString("nil")
+		}
+	})
+	rt.RegisterSymbol("_objc_getMetaClass", func(rt *Runtime) {
+		name := rt.Mem.ReadCString(rt.CPU.X[0])
+		if cls := rt.Classes[name]; cls != nil {
+			rt.CPU.X[0] = cls.MetaAddr
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_class_getInstanceMethod", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		sel := rt.SelectorName(rt.CPU.X[1])
+		if cls != nil && sel != "" {
+			if m := rt.LookupMethod(cls, sel); m != nil {
+				h := rt.Mem.Calloc(1, 24)
+				methodByHandle[h] = m
+				rt.CPU.X[0] = h
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_class_getClassMethod", func(rt *Runtime) {
+		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		sel := rt.SelectorName(rt.CPU.X[1])
+		if cls != nil && sel != "" {
+			if mc := rt.ClassByAddr[cls.MetaAddr]; mc != nil {
+				if m := rt.LookupMethod(mc, sel); m != nil {
+					h := rt.Mem.Calloc(1, 24)
+					methodByHandle[h] = m
+					rt.CPU.X[0] = h
+					return
+				}
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_method_getImplementation", func(rt *Runtime) {
+		if m, ok := methodByHandle[rt.CPU.X[0]]; ok {
+			if m.GuestIMP != 0 {
+				rt.CPU.X[0] = m.GuestIMP
+			} else {
+				rt.CPU.X[0] = m.HostAddr
+			}
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_method_setImplementation", func(rt *Runtime) {
+		if m, ok := methodByHandle[rt.CPU.X[0]]; ok {
+			old := m.GuestIMP
+			if old == 0 {
+				old = m.HostAddr
+			}
+			m.GuestIMP = rt.CPU.X[1]
+			m.HostIMP = nil
+			rt.CPU.X[0] = old
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_method_exchangeImplementations", func(rt *Runtime) {
+		m1, ok1 := methodByHandle[rt.CPU.X[0]]
+		m2, ok2 := methodByHandle[rt.CPU.X[1]]
+		if ok1 && ok2 {
+			m1.GuestIMP, m2.GuestIMP = m2.GuestIMP, m1.GuestIMP
+			m1.HostIMP, m2.HostIMP = m2.HostIMP, m1.HostIMP
+			m1.HostAddr, m2.HostAddr = m2.HostAddr, m1.HostAddr
 		}
 	})
 }

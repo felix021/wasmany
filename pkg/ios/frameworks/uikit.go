@@ -582,6 +582,9 @@ func (e *Env) registerUIKitClasses() {
 			e.OnUIUpdate()
 		}
 		rt.CPU.X[0] = 0
+		// On real iOS, UIApplicationMain never returns to main() (frameworks like Rust tao/wry
+		// put unreachable!() immediately after UIApplicationMain). Jump cleanly to Call's stopPC.
+		rt.CPU.X[30] = 0x7FFF_00000
 	}
 	rt.RegisterSymbol("_UIApplicationMain", func(rt *objc.Runtime) {
 		runUIApplicationMain(rt, rt.GoString(rt.CPU.X[3]))
@@ -651,11 +654,39 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = 0
 	})
 
-	// UIApplication
-	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.App == 0 {
-			e.App = rt.AllocHostObj("UIApplication", nil)
+	rt.AddClassMethod("UIView", "layerClass", func(rt *objc.Runtime, self uint64, sel string) {
+		if cls := rt.Classes["CALayer"]; cls != nil {
+			rt.CPU.X[0] = cls.Addr
+		} else {
+			rt.CPU.X[0] = 0
 		}
+	})
+	rt.AddMethod("UIView", "setMultipleTouchEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "setNeedsDisplay", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScreen", "coordinateSpace", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIView", "contentScaleFactor", func(rt *objc.Runtime, self uint64, sel string) {
+		_, _, scale := e.screenSize()
+		rt.CPU.SetD(0, scale)
+	})
+	rt.AddMethod("UIView", "setContentScaleFactor:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "convertRect:toCoordinateSpace:", func(rt *objc.Runtime, self uint64, sel string) {
+		// Preserves CGRect passed in D0..D3 as the converted rect.
+	})
+	rt.AddMethod("UIView", "convertRect:fromCoordinateSpace:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIWindow", "screen", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.CallObjC(rt.Classes["UIScreen"].Addr, "mainScreen")
+	})
+	rt.AddMethod("UIApplication", "supportsMultipleScenes", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("UIViewController", "setNeedsStatusBarAppearanceUpdate", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setNeedsUpdateOfHomeIndicatorAutoHidden", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setNeedsUpdateOfScreenEdgesDeferringSystemGestures", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddClassMethod("UIViewController", "attemptRotationToDeviceOrientation", func(rt *objc.Runtime, self uint64, sel string) {})
+	// UIApplication (returns nil before UIApplicationMain, matching real iOS)
+	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = e.App
 	})
 	rt.AddMethod("UIApplication", "delegate", func(rt *objc.Runtime, self uint64, sel string) {

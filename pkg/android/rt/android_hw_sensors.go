@@ -1076,6 +1076,9 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.RefVal(cc), nil
 	})
 	v.RegisterNative("Landroid/hardware/camera2/CameraCharacteristics;", "get", "(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self == nil || len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), nil
+		}
 		camId, _ := self.Data.(string)
 		key, _ := args[0].Ref.Data.(string)
 		switch key {

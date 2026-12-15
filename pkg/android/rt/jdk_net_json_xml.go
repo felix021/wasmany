@@ -88,9 +88,17 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterHostClass("Ljavax/net/ssl/SSLSocketFactory;", "Ljavax/net/SocketFactory;")
 	v.RegisterHostClass("Ljavax/net/ssl/TrustManager;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljavax/net/ssl/X509TrustManager;", "Ljava/lang/Object;", "Ljavax/net/ssl/TrustManager;")
-	v.RegisterNative("Ljavax/net/ssl/X509TrustManager;", "getAcceptedIssuers", "()[Ljava/security/cert/X509Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewArray("[Ljava/security/cert/X509Certificate;", 0)), nil
-	})
+	v.RegisterHostClass("Ljavax/net/ssl/X509ExtendedTrustManager;", "Ljava/lang/Object;", "Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/TrustManager;")
+	for _, tmCls := range []string{"Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/X509ExtendedTrustManager;"} {
+		v.RegisterNative(tmCls, "getAcceptedIssuers", "()[Ljava/security/cert/X509Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(v.NewArray("[Ljava/security/cert/X509Certificate;", 0)), nil
+		})
+		for _, m := range []string{"checkClientTrusted", "checkServerTrusted"} {
+			v.RegisterNative(tmCls, m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				return vm.NullVal(), nil
+			})
+		}
+	}
 	v.RegisterHostClass("Ljava/util/logging/Logger;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/util/logging/Logger;", "getLogger", "(Ljava/lang/String;)Ljava/util/logging/Logger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljava/util/logging/Logger;")), nil
@@ -112,7 +120,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljavax/net/ssl/TrustManagerFactory;", "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljavax/net/ssl/TrustManager;", 1)
-		arr.ArrRef[0] = v.NewObject("Ljavax/net/ssl/X509TrustManager;")
+		arr.ArrRef[0] = v.NewObject("Ljavax/net/ssl/X509ExtendedTrustManager;")
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterHostClass("Ljavax/net/ssl/SSLContext;", "Ljava/lang/Object;")
@@ -489,6 +497,17 @@ func (e *Env) registerNetAndOkHttp() {
 			}
 		}
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getHeaderFields", "()Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		jm := &javaMap{}
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			for k, val := range cs.resp.Headers {
+				lst := v.NewObjectWithData("Ljava/util/ArrayList;", &javaList{items: []*vm.Object{v.NewString(val)}})
+				jm.entries = append(jm.entries, javaMapEntry{key: v.NewString(k), val: lst})
+			}
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/HashMap;", jm)), nil
 	})
 	for _, m := range []string{"setConnectTimeout", "setReadTimeout", "setDoInput", "setDoOutput", "setUseCaches", "setInstanceFollowRedirects", "disconnect", "setSSLSocketFactory", "setHostnameVerifier"} {
 		v.RegisterNative("Ljava/net/URLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

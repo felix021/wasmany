@@ -1952,6 +1952,13 @@ func (e *Env) registerPrimitives() {
 	v.RegisterNative("Ljava/lang/Integer;", "toString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(strconv.FormatInt(int64(args[0].Int()), 10))), nil
 	})
+	v.RegisterNative("Ljava/lang/Integer;", "toString", "(II)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		radix := int(args[1].Int())
+		if radix < 2 || radix > 36 {
+			radix = 10
+		}
+		return vm.RefVal(v.NewString(strconv.FormatInt(int64(args[0].Int()), radix))), nil
+	})
 	v.RegisterNative("Ljava/lang/Integer;", "toHexString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(strconv.FormatUint(uint64(uint32(args[0].Int())), 16))), nil
 	})
@@ -2249,6 +2256,12 @@ func (e *Env) registerPrimitives() {
 	})
 	v.RegisterNative("Ljava/lang/Float;", "floatToRawIntBits", "(F)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(int32(math.Float32bits(args[0].Float()))), nil
+	})
+	v.RegisterNative("Ljava/lang/Float;", "isNaN", "(F)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsNaN(float64(args[0].Float()))), nil
+	})
+	v.RegisterNative("Ljava/lang/Float;", "isInfinite", "(F)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsInf(float64(args[0].Float()), 0)), nil
 	})
 
 	v.RegisterHostClass("Ljava/lang/Double;", "Ljava/lang/Number;", "Ljava/lang/Comparable;")
