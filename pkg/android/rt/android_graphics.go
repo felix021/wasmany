@@ -694,6 +694,20 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.IntVal(0), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getShort", "(I)S", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+2 <= len(raw) {
+			var u uint16
+			if lit {
+				u = binary.LittleEndian.Uint16(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint16(raw[idx:])
+			}
+			return vm.IntVal(int32(int16(u))), nil
+		}
+		return vm.IntVal(0), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "getInt", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
@@ -704,6 +718,20 @@ func (e *Env) registerNIOGameBuffers() {
 				u = binary.BigEndian.Uint32(raw[*pos:])
 			}
 			*pos += 4
+			return vm.IntVal(int32(u)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getInt", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+4 <= len(raw) {
+			var u uint32
+			if lit {
+				u = binary.LittleEndian.Uint32(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint32(raw[idx:])
+			}
 			return vm.IntVal(int32(u)), nil
 		}
 		return vm.IntVal(0), nil
@@ -722,6 +750,20 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.LongVal(0), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getLong", "(I)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+8 <= len(raw) {
+			var u uint64
+			if lit {
+				u = binary.LittleEndian.Uint64(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint64(raw[idx:])
+			}
+			return vm.LongVal(int64(u)), nil
+		}
+		return vm.LongVal(0), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "getFloat", "()F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
@@ -736,6 +778,20 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.FloatVal(0), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getFloat", "(I)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+4 <= len(raw) {
+			var u uint32
+			if lit {
+				u = binary.LittleEndian.Uint32(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint32(raw[idx:])
+			}
+			return vm.FloatVal(math.Float32frombits(u)), nil
+		}
+		return vm.FloatVal(0), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "getDouble", "()D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
@@ -746,6 +802,20 @@ func (e *Env) registerNIOGameBuffers() {
 				u = binary.BigEndian.Uint64(raw[*pos:])
 			}
 			*pos += 8
+			return vm.DoubleVal(math.Float64frombits(u)), nil
+		}
+		return vm.DoubleVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getDouble", "(I)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+8 <= len(raw) {
+			var u uint64
+			if lit {
+				u = binary.LittleEndian.Uint64(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint64(raw[idx:])
+			}
 			return vm.DoubleVal(math.Float64frombits(u)), nil
 		}
 		return vm.DoubleVal(0), nil
@@ -796,6 +866,18 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putShort", "(IS)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+2 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint16(raw[idx:], uint16(args[1].Int()))
+			} else {
+				binary.BigEndian.PutUint16(raw[idx:], uint16(args[1].Int()))
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "putInt", "(I)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
@@ -805,6 +887,18 @@ func (e *Env) registerNIOGameBuffers() {
 				binary.BigEndian.PutUint32(raw[*pos:], uint32(args[0].Int()))
 			}
 			*pos += 4
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putInt", "(II)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+4 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint32(raw[idx:], uint32(args[1].Int()))
+			} else {
+				binary.BigEndian.PutUint32(raw[idx:], uint32(args[1].Int()))
+			}
 		}
 		return vm.RefVal(self), nil
 	})
@@ -820,6 +914,18 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putLong", "(IJ)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+8 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint64(raw[idx:], uint64(args[1].Long()))
+			} else {
+				binary.BigEndian.PutUint64(raw[idx:], uint64(args[1].Long()))
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "putFloat", "(F)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
@@ -832,6 +938,18 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putFloat", "(IF)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+4 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint32(raw[idx:], math.Float32bits(args[1].Float()))
+			} else {
+				binary.BigEndian.PutUint32(raw[idx:], math.Float32bits(args[1].Float()))
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "putDouble", "(D)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, lit := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
@@ -841,6 +959,18 @@ func (e *Env) registerNIOGameBuffers() {
 				binary.BigEndian.PutUint64(raw[*pos:], math.Float64bits(args[0].Double()))
 			}
 			*pos += 8
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putDouble", "(ID)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+8 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint64(raw[idx:], math.Float64bits(args[1].Double()))
+			} else {
+				binary.BigEndian.PutUint64(raw[idx:], math.Float64bits(args[1].Double()))
+			}
 		}
 		return vm.RefVal(self), nil
 	})

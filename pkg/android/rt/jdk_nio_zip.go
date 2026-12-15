@@ -71,6 +71,37 @@ func (r *rafState) syncToVFS(e *Env) {
 	}
 }
 
+// rafOutWriter adapts a shared *rafState to io.Writer / Flush / io.Closer so
+// FileOutputStream(raf.getFD()) and BufferedOutputStream(fos) write directly
+// at r.pos, advance r.pos, and flush back to VFS.
+type rafOutWriter struct {
+	r *rafState
+	e *Env
+}
+
+func (w *rafOutWriter) Write(p []byte) (int, error) {
+	if w.r == nil {
+		return len(p), nil
+	}
+	w.r.writeAt(w.e, w.r.pos, p)
+	w.r.pos += int64(len(p))
+	return len(p), nil
+}
+
+func (w *rafOutWriter) Flush() error {
+	if w.r != nil {
+		w.r.syncToVFS(w.e)
+	}
+	return nil
+}
+
+func (w *rafOutWriter) Close() error {
+	if w.r != nil {
+		w.r.syncToVFS(w.e)
+	}
+	return nil
+}
+
 type byteBuf struct {
 	arr   *vm.Object
 	pos   int

@@ -1072,6 +1072,57 @@ func (e *Env) RegisterJDKUtilIO() {
 		self.Data = m
 		return m
 	}
+	v.RegisterHostClass("Ljava/util/Dictionary;", "Ljava/lang/Object;")
+	v.RegisterNative("Ljava/util/Dictionary;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, ok := self.Data.(*javaMap); !ok {
+			self.Data = &javaMap{}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getMap(self).put(v, args[0].Ref, args[1].Ref)), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		val, _ := getMap(self).get(v, args[0].Ref)
+		return vm.RefVal(val), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getMap(self).remove(v, args[0].Ref)), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m := getMap(self)
+		m.mu.RLock()
+		n := len(m.entries)
+		m.mu.RUnlock()
+		return vm.IntVal(int32(n)), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "isEmpty", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m := getMap(self)
+		m.mu.RLock()
+		empty := len(m.entries) == 0
+		m.mu.RUnlock()
+		return vm.BoolVal(empty), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "keys", "()Ljava/util/Enumeration;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m := getMap(self)
+		m.mu.RLock()
+		items := make([]*vm.Object, len(m.entries))
+		for i, ent := range m.entries {
+			items[i] = ent.key
+		}
+		m.mu.RUnlock()
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/SimpleIterator;", &javaIter{items: items})), nil
+	})
+	v.RegisterNative("Ljava/util/Dictionary;", "elements", "()Ljava/util/Enumeration;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m := getMap(self)
+		m.mu.RLock()
+		items := make([]*vm.Object, len(m.entries))
+		for i, ent := range m.entries {
+			items[i] = ent.val
+		}
+		m.mu.RUnlock()
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/SimpleIterator;", &javaIter{items: items})), nil
+	})
 	mapClasses := []string{
 		"Ljava/util/AbstractMap;", "Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;",
 		"Ljava/util/Hashtable;", "Ljava/util/TreeMap;", "Ljava/util/concurrent/ConcurrentHashMap;",
@@ -1079,8 +1130,10 @@ func (e *Env) RegisterJDKUtilIO() {
 	}
 	for _, cls := range mapClasses {
 		super := "Ljava/util/AbstractMap;"
-		if cls == "Ljava/util/AbstractMap;" || cls == "Ljava/util/Hashtable;" {
+		if cls == "Ljava/util/AbstractMap;" {
 			super = "Ljava/lang/Object;"
+		} else if cls == "Ljava/util/Hashtable;" {
+			super = "Ljava/util/Dictionary;"
 		} else if cls == "Ljava/util/LinkedHashMap;" {
 			super = "Ljava/util/HashMap;"
 		}
@@ -3922,16 +3975,54 @@ func (e *Env) registerJavaIO() {
 		e.VFS.RegisterSyncer(p, func() { flushOS(os) })
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Ljava/io/FileOutputStream;", "<init>", "(Ljava/io/FileDescriptor;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		fd := args[0].Ref
+		if fd == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "FileDescriptor is null")
+		}
+		if rafObj := fd.GetField("_rafOwner").Ref; rafObj != nil {
+			if r, ok := rafObj.Data.(*rafState); ok && r != nil {
+				self.Data = &rafOutWriter{r: r, e: e}
+				self.SetField("_rafOwner", vm.RefVal(rafObj))
+				return vm.NullVal(), nil
+			}
+		}
+		if outObj := fd.GetField("_outStream").Ref; outObj != nil {
+			if w, ok := outObj.Data.(io.Writer); ok && w != nil {
+				self.Data = w
+				return vm.NullVal(), nil
+			}
+			if os, ok := outObj.Data.(*outStream); ok && os != nil {
+				self.Data = os
+				return vm.NullVal(), nil
+			}
+		}
+		if p, ok := fd.Data.(string); ok && p != "" {
+			os := &outStream{path: p}
+			self.Data = os
+			e.VFS.RegisterSyncer(p, func() { flushOS(os) })
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Ljava/io/FileOutputStream;", "getFD", "()Ljava/io/FileDescriptor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := ""
 		fd := v.NewObjectWithData("Ljava/io/FileDescriptor;", p)
-		if os, ok := self.Data.(*outStream); ok && os != nil {
+		if w, ok := self.Data.(*rafOutWriter); ok && w != nil && w.r != nil {
+			fd.Data = w.r.path
+			if rafObj := self.GetField("_rafOwner").Ref; rafObj != nil {
+				fd.SetField("_rafOwner", vm.RefVal(rafObj))
+			}
+			fd.SetField("_outStream", vm.RefVal(self))
+		} else if os, ok := self.Data.(*outStream); ok && os != nil {
 			fd.Data = os.path
 			fd.SetField("_outStream", vm.RefVal(self))
 		}
 		return vm.RefVal(fd), nil
 	})
 	v.RegisterNative("Ljava/io/FileOutputStream;", "getChannel", "()Ljava/nio/channels/FileChannel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if w, ok := self.Data.(*rafOutWriter); ok && w != nil && w.r != nil {
+			return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileChannel;", w.r)), nil
+		}
 		p := ""
 		var b []byte
 		if os, ok := self.Data.(*outStream); ok && os != nil {
@@ -3948,7 +4039,9 @@ func (e *Env) registerJavaIO() {
 			}
 		}
 		if ref := self.GetField("_outStream").Ref; ref != nil {
-			if os, ok := ref.Data.(*outStream); ok && os != nil {
+			if fl, ok := ref.Data.(interface{ Flush() error }); ok {
+				_ = fl.Flush()
+			} else if os, ok := ref.Data.(*outStream); ok && os != nil {
 				flushOS(os)
 			}
 		}
