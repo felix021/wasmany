@@ -174,9 +174,9 @@
           <span class="os-win-title" data-help="title">Help</span>
         </div>
         <div class="os-win-controls">
-          <button class="os-win-btn" data-help-win="min" title="Minimize">−</button>
-          <button class="os-win-btn" data-help-win="max" title="Maximize">□</button>
-          <button class="os-win-btn os-win-btn-close" data-help-win="close" title="Close">&times;</button>
+          <button class="os-win-btn" data-help-win="min" title="Minimize">${window.__wasmanyWM ? window.__wasmanyWM.icons.min : '−'}</button>
+          <button class="os-win-btn" data-help-win="max" title="Maximize">${window.__wasmanyWM ? window.__wasmanyWM.icons.max : '□'}</button>
+          <button class="os-win-btn os-win-btn-close" data-help-win="close" title="Close">${window.__wasmanyWM ? window.__wasmanyWM.icons.close : '&times;'}</button>
         </div>
       </div>
       <div class="os-tool-body help-body" data-help="body"></div>

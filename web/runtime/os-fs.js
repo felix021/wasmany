@@ -968,9 +968,9 @@
           <span class="os-viewer-meta">${fmtSize(curBytes.byteLength)}</span>
         </div>
         <div class="os-win-controls">
-          <button class="os-win-btn" data-vw="min" title="${escHtml(ft('winMin'))}">—</button>
-          <button class="os-win-btn" data-vw="max" title="${escHtml(ft('winMax'))}">□</button>
-          <button class="os-win-btn os-win-btn-close" data-vw="close" title="${escHtml(ft('winClose'))}">&times;</button>
+          <button class="os-win-btn" data-vw="min" title="${escHtml(ft('winMin'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.min : '−'}</button>
+          <button class="os-win-btn" data-vw="max" title="${escHtml(ft('winMax'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.max : '□'}</button>
+          <button class="os-win-btn os-win-btn-close" data-vw="close" title="${escHtml(ft('winClose'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.close : '&times;'}</button>
         </div>
       </div>
       <div class="os-viewer-toolbar" data-vw="toolbar"></div>
@@ -1551,9 +1551,9 @@
           <span class="os-win-title" data-fm="title"></span>
         </div>
         <div class="os-win-controls">
-          <button class="os-win-btn" data-fmw="min" title="${escHtml(ft('winMin'))}">—</button>
-          <button class="os-win-btn" data-fmw="max" title="${escHtml(ft('winMax'))}">□</button>
-          <button class="os-win-btn os-win-btn-close" data-fmw="close" title="${escHtml(ft('winClose'))}">&times;</button>
+          <button class="os-win-btn" data-fmw="min" title="${escHtml(ft('winMin'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.min : '−'}</button>
+          <button class="os-win-btn" data-fmw="max" title="${escHtml(ft('winMax'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.max : '□'}</button>
+          <button class="os-win-btn os-win-btn-close" data-fmw="close" title="${escHtml(ft('winClose'))}">${window.__wasmanyWM ? window.__wasmanyWM.icons.close : '&times;'}</button>
         </div>
       </div>
       <div class="fm-shell">

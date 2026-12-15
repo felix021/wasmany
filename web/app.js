@@ -36,6 +36,10 @@
       navOpenSim: '在模拟浏览器打开',
       simBrowserDone: '完成',
       simBrowserLoading: '正在加载页面…',
+      simMore: '更多操作',
+      simMenuReload: '↻ 刷新',
+      simMenuCopy: '📋 拷贝地址',
+      simMenuOpenBrowser: '🧭 在浏览器里打开',
       simStoreTitleIOS: '模拟 App Store 商店页',
       simStoreTitleAnd: '模拟 Google Play 商店页',
       simExternalFallback: '外部页面预览',
@@ -74,6 +78,7 @@
       arrangeCascade: '❐ 层叠',
       desktopInstall: '安装应用',
       desktopFiles: '文件管理器',
+      desktopBrowser: '浏览器',
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
       desktopBackend: '网络后端',
@@ -149,6 +154,10 @@
       navOpenSim: 'Open in Simulated Browser',
       simBrowserDone: 'Done',
       simBrowserLoading: 'Loading page…',
+      simMore: 'More Actions',
+      simMenuReload: '↻ Reload',
+      simMenuCopy: '📋 Copy URL',
+      simMenuOpenBrowser: '🧭 Open in Browser',
       simStoreTitleIOS: 'Simulated App Store Sheet',
       simStoreTitleAnd: 'Simulated Google Play Page',
       simExternalFallback: 'External Page Preview',
@@ -187,6 +196,7 @@
       arrangeCascade: '❐ Cascade',
       desktopInstall: 'Install App',
       desktopFiles: 'File Manager',
+      desktopBrowser: 'Browser',
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
       desktopBackend: 'Backend',
@@ -408,14 +418,38 @@
     }
   }
 
-  function openBackendModal() {
-    const modal = document.getElementById('backendModal');
+  let backendWinRegistered = false;
+
+  function closeBackendWindow() {
+    const win = document.getElementById('osBackendWindow');
+    if (win) win.style.display = 'none';
+    if (backendWinRegistered && window.__wasmanyWM) {
+      window.__wasmanyWM.unregisterWindow('os-backend');
+      backendWinRegistered = false;
+    }
+  }
+
+  function openBackendModal(preserveMsg = false) {
+    const win = document.getElementById('osBackendWindow');
     const box = document.getElementById('backendStatusBox');
     const inp = document.getElementById('backendUrlInput');
     const msg = document.getElementById('backendTestMsg');
-    if (!modal || !box || !inp) return;
+    if (!win || !box || !inp) return;
+    const grid = document.getElementById('devicesGrid');
+    if (grid && win.parentElement !== grid) grid.appendChild(win);
+
+    const icons = window.__wasmanyWM ? window.__wasmanyWM.icons : null;
+    if (icons) {
+      const bMin = document.getElementById('btnMinBackend');
+      const bMax = document.getElementById('btnMaxBackend');
+      const bCls = document.getElementById('btnCloseBackend');
+      if (bMin) bMin.innerHTML = icons.min;
+      if (bMax) bMax.innerHTML = icons.max;
+      if (bCls) bCls.innerHTML = icons.close;
+    }
+
     inp.value = customBackendURL || (backendState.mode === 'custom' ? backendState.origin : '');
-    if (msg) { msg.textContent = ''; msg.style.color = '#94a3b8'; }
+    if (msg && !preserveMsg) { msg.textContent = ''; msg.style.color = '#94a3b8'; }
     const dotCls = backendState.mode === 'offline' ? 'warn' : 'ok';
     const modeLabel = backendState.mode === 'local' ? t('backendLocal') : (backendState.mode === 'custom' ? t('backendCustom') : t('backendOffline'));
     let polLine = '';
@@ -427,7 +461,29 @@
       polLine = `<div style="font-family:var(--mono);font-size:11px;color:#94a3b8;">Origin: ${escapeHtml(backendState.origin)}</div>`;
     }
     box.innerHTML = `<span class="auth-status-badge ${dotCls}">${escapeHtml(modeLabel)}</span>${polLine}`;
-    modal.classList.add('open');
+    win.style.display = 'flex';
+    if (window.__wasmanyWM) {
+      if (!backendWinRegistered) {
+        backendWinRegistered = true;
+        const w = Math.min(540, Math.max(380, window.innerWidth - 120));
+        const h = 390;
+        window.__wasmanyWM.registerWindow({
+          id: 'os-backend',
+          el: win,
+          title: t('backendModalTitle'),
+          platform: 'tool',
+          width: w,
+          height: h,
+          minWidth: 360,
+          minHeight: 310,
+          x: Math.max(116, Math.round((window.innerWidth - w) / 2)),
+          y: Math.max(40, Math.round((window.innerHeight - h - 52) / 2)),
+        });
+      } else {
+        window.__wasmanyWM.updateWindowTitle('os-backend', t('backendModalTitle'), 'tool');
+        window.__wasmanyWM.restoreWindow('os-backend');
+      }
+    }
   }
 
   function authHeaders() {
@@ -726,9 +782,9 @@
               <button class="os-win-btn" data-action="mute" style="display:none;" title="Mute / Unmute">🔊</button>
               <button class="os-win-btn" data-action="info">${INFO_ICON_SVG}</button>
               <button class="os-win-btn" data-action="settings">${SETTINGS_ICON_SVG}</button>
-              <button class="os-win-btn" data-action="minimize">—</button>
-              <button class="os-win-btn" data-action="maximize">□</button>
-              <button class="os-win-btn os-win-btn-close" data-action="close">&times;</button>
+              <button class="os-win-btn" data-action="minimize">${window.__wasmanyWM ? window.__wasmanyWM.icons.min : '−'}</button>
+              <button class="os-win-btn" data-action="maximize">${window.__wasmanyWM ? window.__wasmanyWM.icons.max : '□'}</button>
+              <button class="os-win-btn os-win-btn-close" data-action="close">${window.__wasmanyWM ? window.__wasmanyWM.icons.close : '&times;'}</button>
             </div>
           </div>
 
@@ -785,6 +841,10 @@
               <button class="sim-nav-btn" data-sim="back" disabled title="Back"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
               <button class="sim-nav-btn" data-sim="reload" title="Reload"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
               <div class="sim-addr" data-sim="addr">about:blank</div>
+              <div class="sim-more-wrap">
+                <button class="sim-nav-btn" data-sim="more" title="More"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+                <div class="sim-more-menu" data-sim="moreMenu" style="display:none;"></div>
+              </div>
               <button class="sim-done-btn" data-sim="done"></button>
             </div>
             <div class="sim-browser-progress" data-sim="progress"></div>
@@ -833,11 +893,14 @@
       this.elSimBack = card.querySelector('[data-sim="back"]');
       this.elSimReload = card.querySelector('[data-sim="reload"]');
       this.elSimAddr = card.querySelector('[data-sim="addr"]');
+      this.elSimMore = card.querySelector('[data-sim="more"]');
+      this.elSimMoreMenu = card.querySelector('[data-sim="moreMenu"]');
       this.elSimDone = card.querySelector('[data-sim="done"]');
       this.elSimProgress = card.querySelector('[data-sim="progress"]');
       this.elSimBody = card.querySelector('[data-sim="body"]');
       this.elNavPrompt = card.querySelector('[data-role="navPrompt"]');
       this.elDialog = card.querySelector('[data-role="dialogBackdrop"]');
+      this.currentSimUrl = '';
 
       this.elSimDone.onclick = () => this.closeSimBrowser();
       this.elSimBack.onclick = () => {
@@ -847,10 +910,41 @@
         }
       };
       this.elSimReload.onclick = () => {
-        if (this.simHistIdx >= 0 && this.simHistory[this.simHistIdx]) {
-          this.loadSimBrowserURL(this.simHistory[this.simHistIdx], false);
-        }
+        const u = this.currentSimUrl || (this.simHistIdx >= 0 ? this.simHistory[this.simHistIdx] : '');
+        if (u) this.loadSimBrowserURL(u, false);
       };
+      if (this.elSimMore && this.elSimMoreMenu) {
+        this.elSimMore.onclick = (e) => {
+          e.stopPropagation();
+          const isOpen = this.elSimMoreMenu.style.display === 'flex';
+          if (isOpen) { this.elSimMoreMenu.style.display = 'none'; return; }
+          const curUrl = this.currentSimUrl || (this.simHistIdx >= 0 ? this.simHistory[this.simHistIdx] : '');
+          this.elSimMoreMenu.innerHTML = `
+            <button class="sim-menu-item" data-sm="reload">${escapeHtml(t('simMenuReload'))}</button>
+            <button class="sim-menu-item" data-sm="copy" ${curUrl ? '' : 'disabled'}>${escapeHtml(t('simMenuCopy'))}</button>
+            <button class="sim-menu-item" data-sm="browser" ${curUrl ? '' : 'disabled'}>${escapeHtml(t('simMenuOpenBrowser'))}</button>
+          `;
+          this.elSimMoreMenu.querySelector('[data-sm="reload"]').onclick = (ev) => {
+            ev.stopPropagation();
+            this.elSimMoreMenu.style.display = 'none';
+            if (curUrl) this.loadSimBrowserURL(curUrl, false);
+          };
+          this.elSimMoreMenu.querySelector('[data-sm="copy"]').onclick = (ev) => {
+            ev.stopPropagation();
+            if (curUrl) copyTextWithFeedback(curUrl, ev.currentTarget);
+            setTimeout(() => { this.elSimMoreMenu.style.display = 'none'; }, 700);
+          };
+          this.elSimMoreMenu.querySelector('[data-sm="browser"]').onclick = (ev) => {
+            ev.stopPropagation();
+            this.elSimMoreMenu.style.display = 'none';
+            if (curUrl && window.__wasmanyBrowser) window.__wasmanyBrowser.open(curUrl);
+          };
+          this.elSimMoreMenu.style.display = 'flex';
+        };
+        this.elSimBrowser.addEventListener('click', () => {
+          if (this.elSimMoreMenu) this.elSimMoreMenu.style.display = 'none';
+        });
+      }
       this.elAnomaly = card.querySelector('[data-role="anomalyPanel"]');
       this.elToast = card.querySelector('[data-role="toast"]');
       this.elConsole = card.querySelector('[data-role="console"]');
@@ -2512,6 +2606,51 @@
       const ctrl = document.createElement('div');
       ctrl.style.display = 'flex';
       ctrl.style.gap = '6px';
+      ctrl.style.alignItems = 'center';
+      if (mode === 'web') {
+        const moreWrap = document.createElement('div');
+        moreWrap.className = 'sim-more-wrap';
+        const moreBtn = document.createElement('button');
+        moreBtn.className = 'btn btn-sm';
+        moreBtn.title = t('simMore');
+        moreBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>';
+        const moreMenu = document.createElement('div');
+        moreMenu.className = 'sim-more-menu dark';
+        moreMenu.style.display = 'none';
+        moreBtn.onclick = (e) => {
+          e.stopPropagation();
+          if (moreMenu.style.display === 'flex') { moreMenu.style.display = 'none'; return; }
+          const ovUrl = ov.webUrl || '';
+          moreMenu.innerHTML = `
+            <button class="sim-menu-item" data-ovm="reload">${escapeHtml(t('simMenuReload'))}</button>
+            <button class="sim-menu-item" data-ovm="copy" ${ovUrl ? '' : 'disabled'}>${escapeHtml(t('simMenuCopy'))}</button>
+            <button class="sim-menu-item" data-ovm="browser" ${ovUrl ? '' : 'disabled'}>${escapeHtml(t('simMenuOpenBrowser'))}</button>
+          `;
+          moreMenu.querySelector('[data-ovm="reload"]').onclick = (ev) => {
+            ev.stopPropagation();
+            moreMenu.style.display = 'none';
+            const ifr = body.querySelector('iframe');
+            if (ifr) {
+              if (ov.webHtml) ifr.srcdoc = prepareIframeHTML(ov.webHtml, this.id, false, ovUrl);
+              else if (ovUrl) ifr.src = proxyURL(ovUrl);
+            }
+          };
+          moreMenu.querySelector('[data-ovm="copy"]').onclick = (ev) => {
+            ev.stopPropagation();
+            if (ovUrl) copyTextWithFeedback(ovUrl, ev.currentTarget);
+            setTimeout(() => { moreMenu.style.display = 'none'; }, 700);
+          };
+          moreMenu.querySelector('[data-ovm="browser"]').onclick = (ev) => {
+            ev.stopPropagation();
+            moreMenu.style.display = 'none';
+            if (ovUrl && window.__wasmanyBrowser) window.__wasmanyBrowser.open(ovUrl);
+          };
+          moreMenu.style.display = 'flex';
+        };
+        this.elOverlay.addEventListener('click', () => { moreMenu.style.display = 'none'; });
+        moreWrap.append(moreBtn, moreMenu);
+        ctrl.appendChild(moreWrap);
+      }
       const btnDismiss = document.createElement('button');
       btnDismiss.className = 'btn btn-sm';
       btnDismiss.dataset.action = 'dismiss-overlay';
@@ -2795,6 +2934,7 @@
         this.simHistIdx = this.simHistory.length - 1;
       }
       this.elSimBack.disabled = this.simHistIdx <= 0;
+      this.currentSimUrl = url;
       this.elSimAddr.textContent = url;
       this.elSimProgress.classList.add('loading');
 
@@ -2811,6 +2951,7 @@
         const resp = await fetch(proxyURL(url), { headers: authHeaders() });
         const finalUrl = resp.headers.get('X-Final-URL') || url;
         const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+        this.currentSimUrl = finalUrl;
         this.elSimAddr.textContent = finalUrl;
         this.appendLog(`[sim-browser] ${resp.status} ${finalUrl} (${ct})`);
 
@@ -2989,6 +3130,7 @@
     // Wire OS desktop icons, bottom bar, Launchpad, & /Applications persistent app store
     const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
     bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
+    bindClick('deskIconBrowser', () => window.__wasmanyBrowser && window.__wasmanyBrowser.open());
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
@@ -3236,6 +3378,7 @@
       const quickItems = [
         { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
+        { glyph: '🧭', label: t('desktopBrowser'), fn: () => { setLaunchpadOpen(false); window.__wasmanyBrowser && window.__wasmanyBrowser.open(); } },
         { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
         { glyph: '🔗', label: t('desktopTailscale'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTailscale && window.__wasmanyTailscale.open(); } },
         { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
@@ -3337,9 +3480,13 @@
     const btnCloseAuth = document.getElementById('btnCloseAuth');
     if (btnCloseAuth) btnCloseAuth.onclick = () => document.getElementById('authModal').classList.remove('open');
 
-    // Wire Backend / Relay settings modal
+    // Wire Backend / Relay standard OS window
+    const btnMinBackend = document.getElementById('btnMinBackend');
+    if (btnMinBackend) btnMinBackend.onclick = () => window.__wasmanyWM && window.__wasmanyWM.minimizeWindow('os-backend');
+    const btnMaxBackend = document.getElementById('btnMaxBackend');
+    if (btnMaxBackend) btnMaxBackend.onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize('os-backend');
     const btnCloseBackend = document.getElementById('btnCloseBackend');
-    if (btnCloseBackend) btnCloseBackend.onclick = () => document.getElementById('backendModal').classList.remove('open');
+    if (btnCloseBackend) btnCloseBackend.onclick = () => closeBackendWindow();
     const btnSaveBackend = document.getElementById('btnSaveBackend');
     if (btnSaveBackend) {
       btnSaveBackend.onclick = async () => {
@@ -3355,7 +3502,7 @@
           renderBackendUI();
           await refreshAuthStatus();
           if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
-          openBackendModal();
+          openBackendModal(true);
           return;
         }
         if (msg) { msg.textContent = t('backendTesting'); msg.style.color = '#94a3b8'; }
@@ -3375,8 +3522,8 @@
         renderBackendUI();
         await refreshAuthStatus();
         if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
-        openBackendModal();
         if (msg) { msg.textContent = t('backendSavedOk'); msg.style.color = '#34d399'; }
+        openBackendModal(true);
       };
     }
     const btnClearBackend = document.getElementById('btnClearBackend');
@@ -3388,9 +3535,9 @@
         renderBackendUI();
         await refreshAuthStatus();
         if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
-        openBackendModal();
         const msg = document.getElementById('backendTestMsg');
         if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+        openBackendModal(true);
       };
     }
 

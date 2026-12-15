@@ -1,0 +1,631 @@
+// WasmAny Browser OS — Built-in Multi-Window & Multi-Tab Web Browser
+(function () {
+  'use strict';
+
+  const BR_I18N = {
+    zh: {
+      appTitle: '浏览器',
+      newTab: '新标签页',
+      newTabTitle: '新建标签页',
+      newWinTitle: '新建浏览器窗口',
+      back: '后退',
+      forward: '前进',
+      reload: '刷新',
+      home: '主页',
+      more: '更多操作',
+      addrPh: '输入网址（支持 https://、域名、100.x Tailnet IP）或搜索词…',
+      modeRelay: '代理',
+      modeDirect: '直连',
+      modeRelayTitle: '通过 wasmany-server /api/fetch 中继（绕过 X-Frame-Options，支持 Tailnet 内网）',
+      modeDirectTitle: '浏览器 iframe 直接加载（无需后端）',
+      menuReload: '↻ 刷新当前页',
+      menuCopy: '📋 拷贝地址',
+      menuNewWin: '🪟 新建浏览器窗口',
+      menuOpenHost: '↗ 在宿主浏览器中打开',
+      copied: '✓ 已拷贝地址',
+      loading: '正在加载页面…',
+      welcomeTitle: 'WasmAny OS 内置浏览器',
+      welcomeSub: '支持多窗口与多标签页浏览；连接自建后端与 Tailscale 后，可直接访问 Tailnet 内网服务（100.x.y.z / *.ts.net）。',
+      searchBtn: '前往 / 搜索',
+      quickLinks: '快捷入口',
+      errTitle: '无法在内嵌视图中加载此页面',
+      errHint: '目标站点可能禁止被 iframe 嵌入或未连接网络后端。你可以切换到代理模式，或直接在宿主浏览器新标签页打开。',
+      btnSwitchRelay: '切换代理重试',
+      btnSwitchDirect: '切换直连重试',
+      btnOpenHost: '↗ 在宿主浏览器打开',
+    },
+    en: {
+      appTitle: 'Browser',
+      newTab: 'New Tab',
+      newTabTitle: 'New Tab',
+      newWinTitle: 'New Browser Window',
+      back: 'Back',
+      forward: 'Forward',
+      reload: 'Reload',
+      home: 'Home',
+      more: 'More Actions',
+      addrPh: 'Enter URL (https://, domain, 100.x Tailnet IP) or search…',
+      modeRelay: 'Relay',
+      modeDirect: 'Direct',
+      modeRelayTitle: 'Load via wasmany-server /api/fetch (bypasses X-Frame-Options & routes Tailnet)',
+      modeDirectTitle: 'Load directly in iframe (no backend needed)',
+      menuReload: '↻ Reload Page',
+      menuCopy: '📋 Copy URL',
+      menuNewWin: '🪟 New Browser Window',
+      menuOpenHost: '↗ Open in Host Browser',
+      copied: '✓ URL Copied',
+      loading: 'Loading page…',
+      welcomeTitle: 'WasmAny OS Browser',
+      welcomeSub: 'Multi-window, multi-tab browser. Connect a self-hosted backend and Tailscale to browse private Tailnet services (100.x.y.z / *.ts.net).',
+      searchBtn: 'Go / Search',
+      quickLinks: 'Quick Links',
+      errTitle: 'Could not load page in embedded view',
+      errHint: 'The target site may block iframe embedding or require a connected backend relay. Try toggling Relay/Direct mode or opening it in your host browser.',
+      btnSwitchRelay: 'Retry via Relay',
+      btnSwitchDirect: 'Retry Direct',
+      btnOpenHost: '↗ Open in Host Browser',
+    },
+  };
+
+  const bt = (k) => {
+    const l = window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'zh';
+    return (BR_I18N[l] || BR_I18N.en)[k] || k;
+  };
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function hasBackend() {
+    return Boolean(window.__wasmanyStudio && typeof window.__wasmanyStudio.apiURL === 'function' && window.__wasmanyStudio.apiURL('/api/fetch'));
+  }
+
+  function proxyFetchURL(u) {
+    if (!window.__wasmanyStudio || typeof window.__wasmanyStudio.apiURL !== 'function') return '';
+    const base = window.__wasmanyStudio.apiURL('/api/fetch');
+    if (!base) return '';
+    return base + '?url=' + encodeURIComponent(u);
+  }
+
+  function authHeaders() {
+    if (window.__wasmanyStudio && typeof window.__wasmanyStudio.authHeaders === 'function') {
+      return window.__wasmanyStudio.authHeaders();
+    }
+    return {};
+  }
+
+  function normalizeAddress(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s === 'about:newtab' || s === 'about:blank') return 'about:newtab';
+    if (/^https?:\/\//i.test(s)) return s;
+    // Domain, localhost, or IPv4(:port)
+    if (!/\s/.test(s) && (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/.*)?$/i.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(s))) {
+      const proto = /^(localhost|127\.|10\.|192\.168\.|100\.)/i.test(s) ? 'http://' : 'https://';
+      return proto + s;
+    }
+    return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
+  }
+
+  function hostLabel(url) {
+    if (!url || url === 'about:newtab') return bt('newTab');
+    try { return new URL(url).hostname || url; } catch (_) { return url; }
+  }
+
+  function buildRelayedHTML(html, baseUrl, winId, tabId) {
+    const mode = window.__wasmanyTheme ? window.__wasmanyTheme.getTheme() : 'dark';
+    const baseTag = `<base href="${esc(baseUrl)}" target="_self">`;
+    const shim = `<meta name="color-scheme" content="${mode}"><script>(function(){
+      var W=${JSON.stringify(winId)}, T=${JSON.stringify(tabId)}, B=${JSON.stringify(baseUrl)};
+      function nav(u, nt){ try { var abs=new URL(u, B).href; parent.postMessage({__wasmanyBrowserNav:{winId:W,tabId:T,url:abs,newTab:!!nt}}, '*'); } catch(e){} }
+      document.addEventListener('click', function(e){
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var h = a.getAttribute('href') || '';
+        if (!h || h.startsWith('#') || /^javascript:/i.test(h)) return;
+        e.preventDefault();
+        nav(h, a.target === '_blank' || e.metaKey || e.ctrlKey);
+      }, true);
+      window.open = function(u){ if (u) nav(u, true); return null; };
+    })();</script>`;
+    const inject = baseTag + shim;
+    if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + inject);
+    if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + '<head>' + inject + '</head>');
+    return inject + html;
+  }
+
+  let winSeq = 1;
+  let tabSeq = 1;
+  const browserWindows = new Map();
+  let lastFocusedWinId = null;
+
+  // Listen for in-iframe link navigation events
+  window.addEventListener('message', (ev) => {
+    const d = ev.data && ev.data.__wasmanyBrowserNav;
+    if (!d || !d.winId || !d.url) return;
+    const bw = browserWindows.get(d.winId);
+    if (!bw) return;
+    if (d.newTab) {
+      bw.createTab(d.url, true);
+    } else {
+      bw.navigateTab(d.tabId || bw.activeTabId, d.url, true);
+    }
+  });
+
+  class BrowserWindow {
+    constructor(initialUrl) {
+      this.id = 'os-browser-' + winSeq++;
+      this.tabs = [];
+      this.activeTabId = null;
+      this.menuOpen = false;
+      this.el = this.buildDOM();
+      const grid = document.getElementById('devicesGrid');
+      if (grid) grid.appendChild(this.el);
+
+      const offset = ((winSeq - 2) % 5) * 28;
+      const w = Math.min(920, Math.max(540, window.innerWidth - 180));
+      const h = Math.min(680, Math.max(440, window.innerHeight - 104));
+      if (window.__wasmanyWM) {
+        window.__wasmanyWM.registerWindow({
+          id: this.id,
+          el: this.el,
+          title: bt('appTitle'),
+          platform: 'tool',
+          dragHandle: this.el.querySelector('[data-br="drag"]'),
+          width: w,
+          height: h,
+          minWidth: 420,
+          minHeight: 340,
+          x: Math.max(112, Math.round((window.innerWidth - w) / 2) + offset),
+          y: Math.max(20, Math.round((window.innerHeight - h - 52) / 2) + offset),
+          onFocus: () => { lastFocusedWinId = this.id; },
+        });
+      }
+      browserWindows.set(this.id, this);
+      lastFocusedWinId = this.id;
+      this.createTab(initialUrl || 'about:newtab', true);
+    }
+
+    buildDOM() {
+      const icons = window.__wasmanyWM ? window.__wasmanyWM.icons : { min: '−', max: '□', close: '&times;' };
+      const el = document.createElement('div');
+      el.className = 'os-window os-tool-window os-browser-window';
+      el.id = this.id;
+      el.innerHTML = `
+        <div class="os-win-titlebar br-tabbar" data-br="drag">
+          <div class="br-tabs-scroll" data-br="tabs"></div>
+          <button class="os-win-btn br-newtab-btn" data-br="newTab" title="${esc(bt('newTabTitle'))}">+</button>
+          <div class="os-win-controls" style="margin-left:auto;">
+            <button class="os-win-btn" data-br="newWin" title="${esc(bt('newWinTitle'))}">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="1.5" y="3" width="6.5" height="6.5" rx="1"/><path d="M4 3V2a.8.8 0 01.8-.8H10a.8.8 0 01.8.8v5.2a.8.8 0 01-.8.8H8"/></svg>
+            </button>
+            <button class="os-win-btn" data-br="min" title="Minimize">${icons.min}</button>
+            <button class="os-win-btn" data-br="max" title="Maximize">${icons.max}</button>
+            <button class="os-win-btn os-win-btn-close" data-br="close" title="Close">${icons.close}</button>
+          </div>
+        </div>
+        <div class="br-navbar">
+          <button class="br-nav-btn" data-br="back" disabled title="${esc(bt('back'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button class="br-nav-btn" data-br="fwd" disabled title="${esc(bt('forward'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+          <button class="br-nav-btn" data-br="reload" title="${esc(bt('reload'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button class="br-nav-btn" data-br="home" title="${esc(bt('home'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          </button>
+          <input class="br-addr-input" data-br="addr" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(bt('addrPh'))}" />
+          <button class="br-mode-btn" data-br="mode"></button>
+          <div class="br-more-wrap">
+            <button class="br-nav-btn" data-br="more" title="${esc(bt('more'))}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+            </button>
+            <div class="br-more-menu" data-br="moreMenu" style="display:none;"></div>
+          </div>
+        </div>
+        <div class="br-progress" data-br="progress"></div>
+        <div class="br-viewport" data-br="viewport"></div>
+      `;
+
+      el.querySelector('[data-br="newTab"]').onclick = () => this.createTab('about:newtab', true);
+      el.querySelector('[data-br="newWin"]').onclick = () => openNewWindow('about:newtab');
+      el.querySelector('[data-br="min"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.minimizeWindow(this.id);
+      el.querySelector('[data-br="max"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize(this.id);
+      el.querySelector('[data-br="close"]').onclick = () => this.close();
+
+      el.querySelector('[data-br="back"]').onclick = () => this.goBack();
+      el.querySelector('[data-br="fwd"]').onclick = () => this.goForward();
+      el.querySelector('[data-br="reload"]').onclick = () => this.reloadActive();
+      el.querySelector('[data-br="home"]').onclick = () => this.navigateTab(this.activeTabId, 'about:newtab', true);
+
+      const addrInp = el.querySelector('[data-br="addr"]');
+      addrInp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const url = normalizeAddress(addrInp.value);
+          this.navigateTab(this.activeTabId, url, true);
+          addrInp.blur();
+        }
+      });
+      addrInp.addEventListener('focus', () => addrInp.select());
+
+      el.querySelector('[data-br="mode"]').onclick = () => {
+        const tab = this.getActiveTab();
+        if (!tab) return;
+        tab.mode = tab.mode === 'relay' ? 'direct' : 'relay';
+        this.syncNavBar();
+        if (tab.url && tab.url !== 'about:newtab') this.navigateTab(tab.id, tab.url, false);
+      };
+
+      const moreBtn = el.querySelector('[data-br="more"]');
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        this.toggleMenu(!this.menuOpen);
+      };
+      el.addEventListener('click', () => { if (this.menuOpen) this.toggleMenu(false); });
+
+      return el;
+    }
+
+    toggleMenu(open) {
+      this.menuOpen = !!open;
+      const menu = this.el.querySelector('[data-br="moreMenu"]');
+      if (!menu) return;
+      if (!this.menuOpen) { menu.style.display = 'none'; return; }
+      const tab = this.getActiveTab();
+      const curUrl = (tab && tab.url && tab.url !== 'about:newtab') ? tab.url : '';
+      menu.innerHTML = `
+        <button class="br-menu-item" data-bm="reload">${esc(bt('menuReload'))}</button>
+        <button class="br-menu-item" data-bm="copy" ${curUrl ? '' : 'disabled'}>${esc(bt('menuCopy'))}</button>
+        <button class="br-menu-item" data-bm="newwin">${esc(bt('menuNewWin'))}</button>
+        <button class="br-menu-item" data-bm="host" ${curUrl ? '' : 'disabled'}>${esc(bt('menuOpenHost'))}</button>
+      `;
+      menu.querySelector('[data-bm="reload"]').onclick = (e) => { e.stopPropagation(); this.toggleMenu(false); this.reloadActive(); };
+      menu.querySelector('[data-bm="copy"]').onclick = (e) => {
+        e.stopPropagation();
+        if (curUrl && navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(curUrl).catch(() => {});
+        const b = e.currentTarget;
+        b.textContent = bt('copied');
+        setTimeout(() => this.toggleMenu(false), 700);
+      };
+      menu.querySelector('[data-bm="newwin"]').onclick = (e) => { e.stopPropagation(); this.toggleMenu(false); openNewWindow(curUrl || 'about:newtab'); };
+      menu.querySelector('[data-bm="host"]').onclick = (e) => {
+        e.stopPropagation();
+        this.toggleMenu(false);
+        if (curUrl) window.open(curUrl, '_blank', 'noopener');
+      };
+      menu.style.display = 'flex';
+    }
+
+    getActiveTab() {
+      return this.tabs.find((t) => t.id === this.activeTabId) || null;
+    }
+
+    createTab(url, activate = true) {
+      const id = 'tab-' + tabSeq++;
+      const pane = document.createElement('div');
+      pane.className = 'br-tab-pane';
+      pane.dataset.tabId = id;
+      this.el.querySelector('[data-br="viewport"]').appendChild(pane);
+
+      const tab = {
+        id,
+        title: bt('newTab'),
+        url: 'about:newtab',
+        history: [],
+        histIdx: -1,
+        loading: false,
+        mode: hasBackend() ? 'relay' : 'direct',
+        pane,
+      };
+      this.tabs.push(tab);
+      if (activate) this.switchTab(id);
+      this.navigateTab(id, url || 'about:newtab', true);
+      return tab;
+    }
+
+    closeTab(tabId) {
+      const idx = this.tabs.findIndex((t) => t.id === tabId);
+      if (idx < 0) return;
+      const [removed] = this.tabs.splice(idx, 1);
+      if (removed && removed.pane) removed.pane.remove();
+      if (this.tabs.length === 0) {
+        this.close();
+        return;
+      }
+      if (this.activeTabId === tabId) {
+        const next = this.tabs[Math.max(0, idx - 1)];
+        this.switchTab(next.id);
+      } else {
+        this.renderTabs();
+      }
+    }
+
+    switchTab(tabId) {
+      this.activeTabId = tabId;
+      for (const t of this.tabs) {
+        t.pane.classList.toggle('active', t.id === tabId);
+      }
+      this.renderTabs();
+      this.syncNavBar();
+      const active = this.getActiveTab();
+      if (active && window.__wasmanyWM) {
+        window.__wasmanyWM.updateWindowTitle(this.id, `${active.title || bt('appTitle')} — ${bt('appTitle')}`, 'tool');
+      }
+    }
+
+    renderTabs() {
+      const wrap = this.el.querySelector('[data-br="tabs"]');
+      if (!wrap) return;
+      wrap.innerHTML = '';
+      for (const t of this.tabs) {
+        const chip = document.createElement('div');
+        chip.className = 'br-tab' + (t.id === this.activeTabId ? ' active' : '');
+        chip.title = t.url === 'about:newtab' ? bt('newTab') : `${t.title}\n${t.url}`;
+        chip.innerHTML = `
+          <span class="br-tab-ico">${t.loading ? '◌' : '🌐'}</span>
+          <span class="br-tab-title">${esc(t.title || hostLabel(t.url))}</span>
+          <button class="br-tab-x" title="Close">&times;</button>
+        `;
+        chip.onclick = (e) => {
+          if (e.target && e.target.closest('.br-tab-x')) return;
+          this.switchTab(t.id);
+        };
+        chip.querySelector('.br-tab-x').onclick = (e) => {
+          e.stopPropagation();
+          this.closeTab(t.id);
+        };
+        wrap.appendChild(chip);
+      }
+    }
+
+    syncNavBar() {
+      const tab = this.getActiveTab();
+      const backBtn = this.el.querySelector('[data-br="back"]');
+      const fwdBtn = this.el.querySelector('[data-br="fwd"]');
+      const addrInp = this.el.querySelector('[data-br="addr"]');
+      const modeBtn = this.el.querySelector('[data-br="mode"]');
+      const prog = this.el.querySelector('[data-br="progress"]');
+      if (!tab) return;
+      if (backBtn) backBtn.disabled = tab.histIdx <= 0;
+      if (fwdBtn) fwdBtn.disabled = tab.histIdx >= tab.history.length - 1;
+      if (addrInp && document.activeElement !== addrInp) {
+        addrInp.value = tab.url === 'about:newtab' ? '' : tab.url;
+        addrInp.placeholder = bt('addrPh');
+      }
+      if (modeBtn) {
+        const isRelay = tab.mode === 'relay';
+        modeBtn.textContent = isRelay ? ('⚡ ' + bt('modeRelay')) : ('🔗 ' + bt('modeDirect'));
+        modeBtn.title = isRelay ? bt('modeRelayTitle') : bt('modeDirectTitle');
+        modeBtn.classList.toggle('relay', isRelay);
+      }
+      if (prog) prog.classList.toggle('loading', !!tab.loading);
+    }
+
+    goBack() {
+      const tab = this.getActiveTab();
+      if (!tab || tab.histIdx <= 0) return;
+      tab.histIdx -= 1;
+      this.navigateTab(tab.id, tab.history[tab.histIdx], false);
+    }
+
+    goForward() {
+      const tab = this.getActiveTab();
+      if (!tab || tab.histIdx >= tab.history.length - 1) return;
+      tab.histIdx += 1;
+      this.navigateTab(tab.id, tab.history[tab.histIdx], false);
+    }
+
+    reloadActive() {
+      const tab = this.getActiveTab();
+      if (!tab) return;
+      this.navigateTab(tab.id, tab.url, false);
+    }
+
+    renderNewTabPage(tab) {
+      tab.title = bt('newTab');
+      tab.loading = false;
+      tab.pane.innerHTML = `
+        <div class="br-home">
+          <div class="br-home-hero">
+            <div class="br-home-logo">🧭</div>
+            <h2>${esc(bt('welcomeTitle'))}</h2>
+            <p>${esc(bt('welcomeSub'))}</p>
+            <form class="br-home-search" data-br="homeForm">
+              <input class="ts-input" type="text" data-br="homeInput" placeholder="${esc(bt('addrPh'))}" />
+              <button class="btn btn-primary btn-sm" type="submit">${esc(bt('searchBtn'))}</button>
+            </form>
+          </div>
+          <div class="br-home-sec">${esc(bt('quickLinks'))}</div>
+          <div class="br-bookmarks">
+            <button class="br-bm" data-bmurl="https://example.com"><span>🌍</span><strong>Example.com</strong><code>example.com</code></button>
+            <button class="br-bm" data-bmurl="https://github.com/felix021/wasmany"><span>📦</span><strong>WasmAny GitHub</strong><code>github.com/felix021/wasmany</code></button>
+            <button class="br-bm" data-bmurl="https://tailscale.com/kb"><span>🔗</span><strong>Tailscale Docs</strong><code>tailscale.com/kb</code></button>
+            <button class="br-bm" data-bmurl="https://httpbin.org/anything"><span>🧪</span><strong>HTTPBin Test</strong><code>httpbin.org/anything</code></button>
+          </div>
+        </div>
+      `;
+      const form = tab.pane.querySelector('[data-br="homeForm"]');
+      const inp = tab.pane.querySelector('[data-br="homeInput"]');
+      if (form && inp) {
+        form.onsubmit = (e) => {
+          e.preventDefault();
+          const u = normalizeAddress(inp.value);
+          if (u !== 'about:newtab') this.navigateTab(tab.id, u, true);
+        };
+      }
+      tab.pane.querySelectorAll('[data-bmurl]').forEach((b) => {
+        b.onclick = () => this.navigateTab(tab.id, b.dataset.bmurl, true);
+      });
+      this.renderTabs();
+      this.syncNavBar();
+    }
+
+    renderErrorPage(tab, url, reason) {
+      tab.loading = false;
+      tab.pane.innerHTML = `
+        <div class="br-err-card">
+          <h3>${esc(bt('errTitle'))}</h3>
+          <code class="br-err-url">${esc(url)}</code>
+          <p>${esc(reason || bt('errHint'))}</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+            ${tab.mode === 'relay'
+              ? `<button class="btn btn-sm" data-brerr="direct">${esc(bt('btnSwitchDirect'))}</button>`
+              : `<button class="btn btn-sm" data-brerr="relay">${esc(bt('btnSwitchRelay'))}</button>`}
+            <button class="btn btn-sm btn-primary" data-brerr="host">${esc(bt('btnOpenHost'))}</button>
+          </div>
+        </div>
+      `;
+      const sw = tab.pane.querySelector('[data-brerr="direct"], [data-brerr="relay"]');
+      if (sw) {
+        sw.onclick = () => {
+          tab.mode = sw.dataset.brerr;
+          this.navigateTab(tab.id, url, false);
+        };
+      }
+      const hb = tab.pane.querySelector('[data-brerr="host"]');
+      if (hb) hb.onclick = () => window.open(url, '_blank', 'noopener');
+      this.renderTabs();
+      this.syncNavBar();
+    }
+
+    async navigateTab(tabId, rawUrl, pushHistory = true) {
+      const tab = this.tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+      const url = normalizeAddress(rawUrl);
+      tab.url = url;
+      if (pushHistory) {
+        tab.history = tab.history.slice(0, tab.histIdx + 1);
+        if (tab.history[tab.histIdx] !== url) {
+          tab.history.push(url);
+          tab.histIdx = tab.history.length - 1;
+        }
+      }
+
+      if (url === 'about:newtab') {
+        this.renderNewTabPage(tab);
+        if (tab.id === this.activeTabId && window.__wasmanyWM) {
+          window.__wasmanyWM.updateWindowTitle(this.id, bt('appTitle'), 'tool');
+        }
+        return;
+      }
+
+      tab.loading = true;
+      tab.title = hostLabel(url);
+      this.renderTabs();
+      this.syncNavBar();
+
+      // Use backend /api/fetch relay when enabled & backend is connected
+      const pUrl = tab.mode === 'relay' ? proxyFetchURL(url) : '';
+      if (pUrl) {
+        tab.pane.innerHTML = `<div class="br-loading"><div class="spinner"></div><span>${esc(bt('loading'))}</span></div>`;
+        try {
+          const resp = await fetch(pUrl, { headers: authHeaders() });
+          const finalUrl = resp.headers.get('X-Final-URL') || url;
+          const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+          tab.url = finalUrl;
+          if (!resp.ok) {
+            this.renderErrorPage(tab, finalUrl, `HTTP ${resp.status} ${resp.statusText}`);
+            return;
+          }
+          if (ct.includes('text/html') || ct.includes('application/xhtml') || ct === '') {
+            const html = await resp.text();
+            const tm = html.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+            tab.title = tm ? tm[1].trim() : hostLabel(finalUrl);
+            const ifr = document.createElement('iframe');
+            ifr.className = 'br-iframe';
+            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+            ifr.srcdoc = buildRelayedHTML(html, finalUrl, this.id, tab.id);
+            tab.pane.innerHTML = '';
+            tab.pane.appendChild(ifr);
+          } else if (ct.startsWith('image/')) {
+            const blobUrl = URL.createObjectURL(await resp.blob());
+            tab.pane.innerHTML = `<div class="br-media"><img src="${blobUrl}" style="max-width:100%;max-height:100%;object-fit:contain;" /></div>`;
+          } else {
+            const txt = await resp.text();
+            tab.pane.innerHTML = `<pre class="br-raw-pre">${esc(txt.slice(0, 120000))}</pre>`;
+          }
+          tab.loading = false;
+          this.renderTabs();
+          this.syncNavBar();
+          if (tab.id === this.activeTabId && window.__wasmanyWM) {
+            window.__wasmanyWM.updateWindowTitle(this.id, `${tab.title} — ${bt('appTitle')}`, 'tool');
+          }
+          return;
+        } catch (err) {
+          this.renderErrorPage(tab, url, String((err && err.message) || err));
+          return;
+        }
+      }
+
+      // Direct iframe mode (pure browser without backend, or user toggled Direct)
+      const ifr = document.createElement('iframe');
+      ifr.className = 'br-iframe';
+      ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+      ifr.src = url;
+      ifr.onload = () => {
+        tab.loading = false;
+        try {
+          if (ifr.contentDocument && ifr.contentDocument.title) tab.title = ifr.contentDocument.title;
+        } catch (_) {}
+        this.renderTabs();
+        this.syncNavBar();
+      };
+      ifr.onerror = () => this.renderErrorPage(tab, url, bt('errHint'));
+      tab.pane.innerHTML = '';
+      tab.pane.appendChild(ifr);
+      setTimeout(() => {
+        if (tab.loading) { tab.loading = false; this.renderTabs(); this.syncNavBar(); }
+      }, 2800);
+    }
+
+    refreshI18n() {
+      this.renderTabs();
+      this.syncNavBar();
+      const tab = this.getActiveTab();
+      if (tab && tab.url === 'about:newtab') this.renderNewTabPage(tab);
+      if (window.__wasmanyWM) {
+        window.__wasmanyWM.updateWindowTitle(this.id, tab && tab.url !== 'about:newtab' ? `${tab.title} — ${bt('appTitle')}` : bt('appTitle'), 'tool');
+      }
+    }
+
+    close() {
+      browserWindows.delete(this.id);
+      if (lastFocusedWinId === this.id) {
+        lastFocusedWinId = [...browserWindows.keys()].pop() || null;
+      }
+      if (window.__wasmanyWM) window.__wasmanyWM.unregisterWindow(this.id);
+      this.el.remove();
+    }
+  }
+
+  function openNewWindow(url) {
+    return new BrowserWindow(url || 'about:newtab');
+  }
+
+  function open(url, opts = {}) {
+    if (opts.newWindow || browserWindows.size === 0) {
+      return openNewWindow(url || 'about:newtab');
+    }
+    const targetWin = (lastFocusedWinId && browserWindows.get(lastFocusedWinId)) || [...browserWindows.values()][0];
+    if (window.__wasmanyWM) window.__wasmanyWM.restoreWindow(targetWin.id);
+    if (url) targetWin.createTab(url, true);
+    return targetWin;
+  }
+
+  if (window.__wasmanyI18n) {
+    window.__wasmanyI18n.onLangChange(() => {
+      for (const bw of browserWindows.values()) bw.refreshI18n();
+    });
+  }
+
+  window.__wasmanyBrowser = {
+    open,
+    openNewWindow,
+    getWindows: () => [...browserWindows.values()],
+    closeAll: () => { for (const bw of [...browserWindows.values()]) bw.close(); },
+  };
+})();

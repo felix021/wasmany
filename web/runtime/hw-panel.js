@@ -842,6 +842,11 @@
         color: #e2e8f0; font-size: 12px;
       }
       .hw-drawer.open { display: flex; }
+      .hw-drawer.open.os-window {
+        position: absolute; bottom: auto; right: auto;
+        max-width: none; max-height: none;
+        border-radius: 14px;
+      }
       .hw-drawer.open.docked {
         position: relative; top: auto; bottom: auto; right: auto;
         width: 348px; min-width: 310px; max-width: 40vw;
@@ -872,15 +877,64 @@
     document.head.appendChild(style);
   }
 
+  let hwWinRegistered = false;
+
   function applyDrawerState() {
     const dr = document.getElementById('hwDrawer');
     const btn = document.getElementById('btnHWPanel');
     const dockBtn = document.getElementById('btnDockHW');
+    const minBtn = document.getElementById('btnMinHW');
+    const maxBtn = document.getElementById('btnMaxHW');
     const effectiveDock = isDocked && window.innerWidth >= 820;
+
     if (dr) {
-      dr.classList.toggle('open', drawerOpen);
-      dr.classList.toggle('docked', effectiveDock);
+      if (drawerOpen && !effectiveDock && window.__wasmanyWM) {
+        // Floating mode => standard draggable & 8-way resizable OS window
+        const grid = document.getElementById('devicesGrid');
+        if (grid && dr.parentElement !== grid) grid.appendChild(dr);
+        dr.classList.remove('docked');
+        dr.classList.add('open');
+        if (!hwWinRegistered) {
+          hwWinRegistered = true;
+          const w = 440;
+          const h = Math.min(660, Math.max(440, window.innerHeight - 96));
+          window.__wasmanyWM.registerWindow({
+            id: 'os-hw-panel',
+            el: dr,
+            title: ht('panelTitle'),
+            platform: 'tool',
+            dragHandle: dr.querySelector('.hw-head'),
+            width: w,
+            height: h,
+            minWidth: 340,
+            minHeight: 380,
+            x: Math.max(116, window.innerWidth - w - 24),
+            y: 22,
+          });
+        } else {
+          window.__wasmanyWM.restoreWindow('os-hw-panel');
+        }
+      } else {
+        // Docked sidebar OR closed => unregister floating OS window cleanly
+        if (hwWinRegistered && window.__wasmanyWM) {
+          window.__wasmanyWM.unregisterWindow('os-hw-panel');
+          hwWinRegistered = false;
+        }
+        dr.classList.remove('os-window', 'os-focused', 'os-minimized', 'os-maximized');
+        dr.querySelectorAll(':scope > .os-resize-handle').forEach((n) => n.remove());
+        dr.style.left = '';
+        dr.style.top = '';
+        dr.style.width = '';
+        dr.style.height = '';
+        dr.style.zIndex = '';
+        const ws = document.getElementById('osWorkspace') || document.body;
+        if (dr.parentElement !== ws) ws.appendChild(dr);
+        dr.classList.toggle('open', drawerOpen);
+        dr.classList.toggle('docked', drawerOpen && effectiveDock);
+      }
     }
+    if (minBtn) minBtn.style.display = (drawerOpen && !effectiveDock) ? 'grid' : 'none';
+    if (maxBtn) maxBtn.style.display = (drawerOpen && !effectiveDock) ? 'grid' : 'none';
     if (btn) btn.classList.toggle('btn-active', drawerOpen);
     if (dockBtn) {
       dockBtn.textContent = effectiveDock ? ('🪟 ' + ht('floatBtn')) : ('📌 ' + ht('dockBtn'));
@@ -909,6 +963,9 @@
     }
     const title = document.getElementById('hwPanelTitle');
     if (title) title.textContent = '🎛 ' + ht('panelTitle');
+    if (hwWinRegistered && window.__wasmanyWM) {
+      window.__wasmanyWM.updateWindowTitle('os-hw-panel', ht('panelTitle'), 'tool');
+    }
     const dockBtn = document.getElementById('btnDockHW');
     const effectiveDock = isDocked && window.innerWidth >= 820;
     if (dockBtn) {
@@ -929,12 +986,15 @@
       const dr = document.createElement('aside');
       dr.id = 'hwDrawer';
       dr.className = 'hw-drawer';
+      const icons = window.__wasmanyWM ? window.__wasmanyWM.icons : { min: '−', max: '□', close: '&times;' };
       dr.innerHTML = `
         <div class="hw-head">
           <strong id="hwPanelTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></strong>
           <div class="hw-head-acts">
             <button class="btn btn-sm btn-ghost" id="btnDockHW"></button>
-            <button class="btn btn-sm btn-ghost" id="btnCloseHW">&times;</button>
+            <button class="os-win-btn" id="btnMinHW" style="display:none;" title="Minimize">${icons.min}</button>
+            <button class="os-win-btn" id="btnMaxHW" style="display:none;" title="Maximize">${icons.max}</button>
+            <button class="os-win-btn os-win-btn-close" id="btnCloseHW">${icons.close}</button>
           </div>
         </div>
         <div class="hw-tabs">
@@ -951,6 +1011,12 @@
       document.getElementById('btnDockHW').addEventListener('click', () => {
         isDocked = !isDocked;
         applyDrawerState();
+      });
+      document.getElementById('btnMinHW').addEventListener('click', () => {
+        if (hwWinRegistered && window.__wasmanyWM) window.__wasmanyWM.minimizeWindow('os-hw-panel');
+      });
+      document.getElementById('btnMaxHW').addEventListener('click', () => {
+        if (hwWinRegistered && window.__wasmanyWM) window.__wasmanyWM.toggleMaximize('os-hw-panel');
       });
       document.getElementById('btnCloseHW').addEventListener('click', () => {
         drawerOpen = false;

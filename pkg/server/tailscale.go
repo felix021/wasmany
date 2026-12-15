@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,6 +77,7 @@ type TailscaleConfig struct {
 	ExtraCIDRs         string  `json:"extraCidrs"`         // comma-separated extra CIDRs to route via Tailscale
 	RouteAllTraffic    bool    `json:"routeAllTraffic"`    // route all app traffic via Tailscale (Exit Node)
 	DERPMode           string  `json:"derpMode"`           // "default" | "append" | "custom_only"
+	CustomDERPURLs     string  `json:"customDerpUrls,omitempty"` // simple shorthand e.g. "https://derp.example.com:6443"
 	DERPMap            DERPMap `json:"derpMap"`
 }
 
@@ -369,6 +371,82 @@ func RenderHeadscaleDERPYAML(dm DERPMap) string {
 	return sb.String()
 }
 
+// ParseSimpleDERPURLs parses one or more shorthand DERP URLs (e.g. "https://derp.example.com:6443"
+// or "https://203.0.113.10:33445") into a normalized Tailscale DERPMap.
+func ParseSimpleDERPURLs(raw string, omitDefault bool) (DERPMap, error) {
+	dm := DERPMap{
+		OmitDefaultRegions: omitDefault,
+		Regions:            map[int]*DERPRegion{},
+	}
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' || r == ';'
+	})
+	rid := 901
+	for _, entry := range fields {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" {
+			return dm, fmt.Errorf("invalid DERP URL %q", entry)
+		}
+		host := u.Hostname()
+		port := 443
+		if pStr := u.Port(); pStr != "" {
+			p, perr := strconv.Atoi(pStr)
+			if perr != nil || p < 1 || p > 65535 {
+				return dm, fmt.Errorf("invalid DERP port in %q", entry)
+			}
+			port = p
+		}
+		q := u.Query()
+		stunPort := 3478
+		if spStr := strings.TrimSpace(q.Get("stun")); spStr != "" {
+			if sp, err := strconv.Atoi(spStr); err == nil && sp >= -1 && sp <= 65535 {
+				stunPort = sp
+			}
+		}
+		ip := net.ParseIP(host)
+		node := DERPNode{
+			Name:     fmt.Sprintf("%da", rid),
+			RegionID: rid,
+			HostName: host,
+			DERPPort: port,
+			STUNPort: stunPort,
+			CertName: strings.TrimSpace(q.Get("cert")),
+		}
+		if ip != nil {
+			if ip.To4() != nil {
+				node.IPv4 = ip.String()
+			} else {
+				node.IPv6 = ip.String()
+			}
+			if node.CertName == "" {
+				node.InsecureForTests = true
+			}
+		}
+		if q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") {
+			node.InsecureForTests = true
+		}
+		code := fmt.Sprintf("custom%d", rid-900)
+		dm.Regions[rid] = &DERPRegion{
+			RegionID:   rid,
+			RegionCode: code,
+			RegionName: fmt.Sprintf("Custom DERP (%s:%d)", host, port),
+			Nodes:      []DERPNode{node},
+		}
+		rid++
+		if rid > 999 {
+			break
+		}
+	}
+	return dm, nil
+}
+
 // UpdateConfig validates and stores a new TailscaleConfig.
 func (m *TailscaleManager) UpdateConfig(next TailscaleConfig) error {
 	if next.EngineMode == "" {
@@ -379,6 +457,16 @@ func (m *TailscaleManager) UpdateConfig(next TailscaleConfig) error {
 	}
 	if next.ControlURL == "" {
 		next.ControlURL = "https://controlplane.tailscale.com"
+	}
+	if strings.TrimSpace(next.CustomDERPURLs) != "" && len(next.DERPMap.Regions) == 0 {
+		if next.DERPMode == "" || next.DERPMode == "default" {
+			next.DERPMode = "append"
+		}
+		parsed, err := ParseSimpleDERPURLs(next.CustomDERPURLs, next.DERPMode == "custom_only")
+		if err != nil {
+			return err
+		}
+		next.DERPMap = parsed
 	}
 	if next.DERPMode == "" {
 		next.DERPMode = "default"
@@ -740,9 +828,7 @@ func (m *TailscaleManager) Connect(ctx context.Context) error {
 	m.authURL = ""
 	mode := cfg.EngineMode
 	if mode == "" || mode == "auto" {
-		if cfg.Socks5Addr != "" {
-			mode = "socks5"
-		} else if m.daemonBin != "" && m.tailscaleBin != "" {
+		if m.daemonBin != "" && m.tailscaleBin != "" {
 			mode = "tailscaled"
 		} else {
 			mode = "socks5"

@@ -203,3 +203,21 @@ func TestTailscaleShouldRoute(t *testing.T) {
 		t.Fatalf("expected public internet traffic not to route when RouteAllTraffic=false")
 	}
 }
+
+func TestParseSimpleDERPURLs(t *testing.T) {
+	dm, err := ParseSimpleDERPURLs("https://derp.example.com:6443, 203.0.113.10:33445?stun=3479", true)
+	if err != nil {
+		t.Fatalf("ParseSimpleDERPURLs failed: %v", err)
+	}
+	if !dm.OmitDefaultRegions || len(dm.Regions) != 2 {
+		t.Fatalf("unexpected derpMap: %+v", dm)
+	}
+	n1 := dm.Regions[901].Nodes[0]
+	if n1.HostName != "derp.example.com" || n1.DERPPort != 6443 || n1.STUNPort != 3478 || n1.InsecureForTests {
+		t.Fatalf("unexpected domain DERP node: %+v", n1)
+	}
+	n2 := dm.Regions[902].Nodes[0]
+	if n2.HostName != "203.0.113.10" || n2.IPv4 != "203.0.113.10" || n2.DERPPort != 33445 || n2.STUNPort != 3479 || !n2.InsecureForTests {
+		t.Fatalf("unexpected IP-DERP node: %+v", n2)
+	}
+}

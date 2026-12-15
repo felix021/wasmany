@@ -102,6 +102,8 @@
       winMin: '最小化',
       winMax: '最大化 / 还原',
       winClose: '关闭',
+      tileRestore: '还原平铺前布局',
+      tileTitle: '平铺窗口',
       noWindows: '桌面就绪',
     },
     en: {
@@ -121,6 +123,8 @@
       winMin: 'Minimize',
       winMax: 'Maximize / Restore',
       winClose: 'Close',
+      tileRestore: 'Restore Pre-Tile Layout',
+      tileTitle: 'Tile Windows',
       noWindows: 'Desktop Ready',
     },
   };
@@ -268,10 +272,32 @@
   }
 
   // ---- 3. Floating Multi-Window Manager ----
+  const WIN_ICONS = {
+    min: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="9.5" x2="9" y2="9.5"/></svg>',
+    max: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>',
+    close: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="3" x2="9" y2="9"/><line x1="9" y1="3" x2="3" y2="9"/></svg>',
+  };
+
   const windows = new Map();
   let topZ = 100;
   let activeWinId = null;
   let cascadeIdx = 0;
+  let isTiled = false;
+  let tileSavedGeom = new Map();
+
+  function clearTiledState() {
+    if (!isTiled) return;
+    isTiled = false;
+    tileSavedGeom.clear();
+    syncTileButtonUI();
+  }
+
+  function syncTileButtonUI() {
+    const btn = document.getElementById('btnArrangeTile');
+    if (!btn) return;
+    btn.classList.toggle('active', isTiled);
+    btn.title = isTiled ? wt('tileRestore') : wt('tileTitle');
+  }
 
   function getDesktopRect() {
     const desk = document.getElementById('osDesktop');
@@ -466,6 +492,7 @@
         if (ev.target && ev.target.closest('button, input, select, a, label')) return;
         ev.preventDefault();
         focusWindow(id);
+        clearTiledState();
         if (w.maximized) {
           // Restore before dragging
           const ratio = (ev.clientX - w.x) / Math.max(1, w.width);
@@ -508,6 +535,7 @@
     }
 
     // Attach 8-direction resize handles (4 edges + 4 corners, transparent at rest)
+    el.querySelectorAll(':scope > .os-resize-handle').forEach((n) => n.remove());
     if (opts.resizable !== false) {
       const dirs = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'];
       for (const dir of dirs) {
@@ -521,6 +549,7 @@
           ev.preventDefault();
           ev.stopPropagation();
           focusWindow(id);
+          clearTiledState();
           w.maximized = false;
           el.classList.remove('os-maximized');
           const startX = ev.clientX;
@@ -606,7 +635,36 @@
 
   function arrangeTile() {
     const vis = [...windows.values()].filter((w) => !w.minimized);
-    if (!vis.length) return;
+    if (!vis.length) {
+      clearTiledState();
+      return;
+    }
+    // Second click restores pre-tile geometry cleanly!
+    if (isTiled && tileSavedGeom.size > 0) {
+      for (const w of windows.values()) {
+        const saved = tileSavedGeom.get(w.id);
+        if (!saved) continue;
+        w.maximized = !!saved.maximized;
+        w.el.classList.toggle('os-maximized', w.maximized);
+        w.x = saved.x;
+        w.y = saved.y;
+        w.width = saved.width;
+        w.height = saved.height;
+        applyWindowGeometry(w, 'arrange');
+      }
+      clearTiledState();
+      return;
+    }
+    tileSavedGeom.clear();
+    for (const w of vis) {
+      tileSavedGeom.set(w.id, {
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        maximized: w.maximized,
+      });
+    }
     const dr = getDesktopRect();
     const pad = 14;
     const cols = vis.length === 1 ? 1 : (vis.length <= 4 ? 2 : 3);
@@ -624,9 +682,12 @@
       w.y = pad + row * (cellH + pad);
       applyWindowGeometry(w, 'arrange');
     });
+    isTiled = true;
+    syncTileButtonUI();
   }
 
   function arrangeCascade() {
+    clearTiledState();
     const vis = [...windows.values()].filter((w) => !w.minimized);
     const dr = getDesktopRect();
     const baseX = dr.width > 900 ? 116 : 16;
@@ -687,10 +748,11 @@
       renderWallpaperPickerBody();
       return;
     }
-    const desk = document.getElementById('osDesktop');
-    if (!desk) return;
+    const host = document.getElementById('devicesGrid') || document.getElementById('osDesktop');
+    if (!host) return;
     const win = document.createElement('div');
     win.className = 'os-tool-win';
+    win.id = 'osWallpaperWindow';
     win.innerHTML = `
       <div class="os-win-titlebar">
         <div class="os-win-title-group">
@@ -698,25 +760,27 @@
           <span class="os-win-title" data-wp="title"></span>
         </div>
         <div class="os-win-controls">
-          <button class="os-win-btn" data-wact="min" title="${wt('winMin')}">—</button>
-          <button class="os-win-btn os-win-btn-close" data-wact="close" title="${wt('winClose')}">&times;</button>
+          <button class="os-win-btn" data-wact="min" title="${wt('winMin')}">${WIN_ICONS.min}</button>
+          <button class="os-win-btn" data-wact="max" title="${wt('winMax')}">${WIN_ICONS.max}</button>
+          <button class="os-win-btn os-win-btn-close" data-wact="close" title="${wt('winClose')}">${WIN_ICONS.close}</button>
         </div>
       </div>
       <div class="os-tool-body" data-wp="body"></div>
     `;
-    desk.appendChild(win);
+    host.appendChild(win);
     wpWinEl = win;
     registerWindow({
       id: 'os-wallpaper',
       el: win,
       title: wt('wallpaperTitle'),
       platform: 'tool',
-      width: 460,
-      height: 360,
+      width: 480,
+      height: 410,
       minWidth: 360,
       minHeight: 300,
     });
     win.querySelector('[data-wact="min"]').onclick = () => minimizeWindow('os-wallpaper');
+    win.querySelector('[data-wact="max"]').onclick = () => toggleMaximize('os-wallpaper');
     win.querySelector('[data-wact="close"]').onclick = () => {
       unregisterWindow('os-wallpaper');
       win.remove();
@@ -757,9 +821,11 @@
   i18nBus.onLangChange(() => {
     renderWallpaperPickerBody();
     renderTaskbarWindows();
+    syncTileButtonUI();
   });
 
   window.__wasmanyWM = {
+    icons: WIN_ICONS,
     registerWindow,
     unregisterWindow,
     focusWindow,
@@ -769,6 +835,7 @@
     updateWindowTitle,
     resizeWindowTo,
     arrangeTile,
+    isTiled: () => isTiled,
     arrangeCascade,
     openWallpaperPicker,
     setWallpaperPreset,

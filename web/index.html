@@ -20,6 +20,10 @@
           <div class="os-desk-glyph">📁</div>
           <span data-i18n="desktopFiles">文件管理器</span>
         </button>
+        <button class="os-desk-icon" id="deskIconBrowser">
+          <div class="os-desk-glyph">🧭</div>
+          <span data-i18n="desktopBrowser">浏览器</span>
+        </button>
         <button class="os-desk-icon" id="deskIconDevices">
           <div class="os-desk-glyph">🎛</div>
           <span data-i18n="desktopDevices">设备管理器</span>
@@ -125,23 +129,29 @@
     </div>
   </div>
 
-  <div class="modal-bg" id="backendModal">
-    <div class="modal-card" style="max-width:500px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong data-i18n="backendModalTitle">网络后端设置（自建 wasmany-server）</strong>
-        <button class="btn btn-sm btn-ghost" id="btnCloseBackend">&times;</button>
+  <div id="osBackendWindow" class="os-window os-tool-window" style="display:none;">
+    <div class="os-win-titlebar" data-drag-handle="1">
+      <div class="os-win-title-group">
+        <span>🌐</span>
+        <span class="os-win-title" data-i18n="backendModalTitle">网络后端设置（自建 wasmany-server）</span>
       </div>
+      <div class="os-win-controls">
+        <button class="os-win-btn" id="btnMinBackend" title="Minimize">−</button>
+        <button class="os-win-btn" id="btnMaxBackend" title="Maximize">□</button>
+        <button class="os-win-btn os-win-btn-close" id="btnCloseBackend" title="Close">&times;</button>
+      </div>
+    </div>
+    <div class="os-tool-body" style="display:flex;flex-direction:column;gap:12px;">
       <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;" data-i18n="backendModalDesc">
         WasmAny 默认在浏览器内完全离线运行（安装包零上传）。如需让应用访问非 CORS 接口或真实 TCP / UDP Socket，可自建轻量 Go 后端并在此填入服务地址。
       </div>
       <div id="backendStatusBox" class="auth-account-panel"></div>
       <div style="display:flex;flex-direction:column;gap:6px;">
         <label for="backendUrlInput" style="font-size:12px;color:#cbd5e1;font-weight:600;" data-i18n="backendUrlLabel">后端地址（留空表示纯前端离线模式）</label>
-        <input id="backendUrlInput" type="url" placeholder="http://127.0.0.1:8080 or https://relay.example.com"
-          style="width:100%;padding:9px 11px;border-radius:9px;border:1px solid rgba(148,163,184,0.28);background:#020617;color:#f8fafc;font-family:var(--mono);font-size:12.5px;outline:none;" />
+        <input id="backendUrlInput" class="ts-input" type="url" placeholder="http://127.0.0.1:8080 or https://relay.example.com" />
       </div>
       <div id="backendTestMsg" style="font-size:12px;min-height:18px;color:#94a3b8;"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;margin-top:auto;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" id="btnSaveBackend" data-i18n="backendSaveBtn">测试并保存</button>
           <button class="btn btn-sm" id="btnClearBackend" data-i18n="backendOfflineBtn">切换离线模式</button>
@@ -160,6 +170,7 @@
   <script src="./app.js"></script>
   <script src="./runtime/hw-panel.js"></script>
   <script src="./runtime/os-tailscale.js"></script>
+  <script src="./runtime/os-browser.js"></script>
   <script src="./runtime/os-help.js"></script>
 </body>
 </html>
