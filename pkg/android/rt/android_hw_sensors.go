@@ -2846,6 +2846,105 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		self.SetField("bottom", args[3])
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/graphics/Rect;", "width", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(self.GetField("right").Int() - self.GetField("left").Int()), nil
+	})
+	v.RegisterNative("Landroid/graphics/Rect;", "height", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(self.GetField("bottom").Int() - self.GetField("top").Int()), nil
+	})
+	v.RegisterHostClass("Landroid/util/Size;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/util/Size;", "<init>", "(II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 2 {
+			self.SetField("mWidth", args[0])
+			self.SetField("mHeight", args[1])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/Size;", "getWidth", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(self.GetField("mWidth").Int()), nil
+	})
+	v.RegisterNative("Landroid/util/Size;", "getHeight", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(self.GetField("mHeight").Int()), nil
+	})
+	v.RegisterNative("Landroid/graphics/Color;", "colorToHSV", "(I[F)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) < 2 || args[1].Ref == nil || len(args[1].Ref.ArrInt) < 3 {
+			return vm.NullVal(), nil
+		}
+		c := uint32(args[0].Int())
+		r := float64((c>>16)&0xff) / 255.0
+		g := float64((c>>8)&0xff) / 255.0
+		b := float64(c&0xff) / 255.0
+		mx := math.Max(r, math.Max(g, b))
+		mn := math.Min(r, math.Min(g, b))
+		d := mx - mn
+		var h, s float64
+		if d > 0 {
+			switch mx {
+			case r:
+				h = 60.0 * math.Mod((g-b)/d, 6.0)
+			case g:
+				h = 60.0 * ((b-r)/d + 2.0)
+			default:
+				h = 60.0 * ((r-g)/d + 4.0)
+			}
+			if h < 0 {
+				h += 360.0
+			}
+		}
+		if mx > 0 {
+			s = d / mx
+		}
+		args[1].Ref.ArrInt[0] = int64(math.Float32bits(float32(h)))
+		args[1].Ref.ArrInt[1] = int64(math.Float32bits(float32(s)))
+		args[1].Ref.ArrInt[2] = int64(math.Float32bits(float32(mx)))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/drawable/Drawable;", "getState", "()[I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st := self.GetField("_state").Ref; st != nil {
+			return vm.RefVal(st), nil
+		}
+		return vm.RefVal(v.NewArray("[I", 0)), nil
+	})
+	v.RegisterNative("Landroid/graphics/drawable/Drawable;", "getLevel", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(self.GetField("_level").Int()), nil
+	})
+	v.RegisterHostClass("Landroid/graphics/PointF;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/graphics/PointF;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/PointF;", "<init>", "(FF)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("x", args[0])
+		self.SetField("y", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/PointF;", "set", "(FF)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("x", args[0])
+		self.SetField("y", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/PointF;", "equals", "(FF)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(self.GetField("x").Float() == args[0].Float() && self.GetField("y").Float() == args[1].Float()), nil
+	})
+	v.RegisterNative("Landroid/graphics/PointF;", "length", "()F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		x := float64(self.GetField("x").Float())
+		y := float64(self.GetField("y").Float())
+		return vm.FloatVal(float32(math.Hypot(x, y))), nil
+	})
+	v.RegisterNative("Landroid/view/Window;", "setSoftInputMode", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Landroid/inputmethodservice/Keyboard;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/inputmethodservice/KeyboardView;", "Landroid/view/View;")
+	v.RegisterNative("Landroid/inputmethodservice/KeyboardView;", "setPreviewEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/inputmethodservice/KeyboardView;", "setOnKeyboardActionListener", "(Landroid/inputmethodservice/KeyboardView$OnKeyboardActionListener;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_kbListener", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/inputmethodservice/KeyboardView;", "getKeyboard", "()Landroid/inputmethodservice/Keyboard;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_keyboard"), nil
+	})
 	v.RegisterNative("Landroid/app/Activity;", "getTitle", "()Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if t := self.GetField("_title").Ref; t != nil {
 			return vm.RefVal(t), nil

@@ -16,6 +16,7 @@ import (
 	"hash/adler32"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
@@ -207,6 +208,59 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v := e.VM
 
 	// ---- java.nio.channels.FileChannel & FileLock ----
+	type fileLockEntry struct {
+		path    string
+		ch      *vm.Object
+		pos     int64
+		size    int64
+		shared  bool
+		valid   bool
+	}
+	var fileLockMu sync.Mutex
+	fileLocksByPath := map[string][]*fileLockEntry{}
+	releaseChannelLocks := func(ch *vm.Object) {
+		fileLockMu.Lock()
+		defer fileLockMu.Unlock()
+		for p, lks := range fileLocksByPath {
+			kept := lks[:0]
+			for _, lk := range lks {
+				if lk.ch == ch {
+					lk.valid = false
+					continue
+				}
+				kept = append(kept, lk)
+			}
+			if len(kept) == 0 {
+				delete(fileLocksByPath, p)
+			} else {
+				fileLocksByPath[p] = kept
+			}
+		}
+	}
+	acquireFileLock := func(ch *vm.Object, pos, size int64, shared bool) *fileLockEntry {
+		r, _ := ch.Data.(*rafState)
+		p := ""
+		if r != nil {
+			p = r.path
+		}
+		fileLockMu.Lock()
+		defer fileLockMu.Unlock()
+		if p != "" {
+			for _, existing := range fileLocksByPath[p] {
+				if !existing.valid || existing.ch == ch {
+					continue
+				}
+				if !shared || !existing.shared {
+					return nil
+				}
+			}
+		}
+		ent := &fileLockEntry{path: p, ch: ch, pos: pos, size: size, shared: shared, valid: true}
+		if p != "" {
+			fileLocksByPath[p] = append(fileLocksByPath[p], ent)
+		}
+		return ent
+	}
 	v.RegisterHostClass("Ljava/nio/channels/Channel;", "Ljava/lang/Object;", "Ljava/io/Closeable;", "Ljava/lang/AutoCloseable;")
 	v.RegisterHostClass("Ljava/nio/channels/ReadableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/Channel;")
 	v.RegisterHostClass("Ljava/nio/channels/WritableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/Channel;")
@@ -215,12 +269,47 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v.RegisterHostClass("Ljava/nio/channels/FileChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/SeekableByteChannel;", "Ljava/nio/channels/ByteChannel;", "Ljava/io/Closeable;")
 	v.RegisterHostClass("Ljava/nio/channels/FileLock;", "Ljava/lang/Object;", "Ljava/lang/AutoCloseable;")
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "isValid", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			fileLockMu.Lock()
+			valid := lk.valid
+			fileLockMu.Unlock()
+			return vm.BoolVal(valid), nil
+		}
 		return vm.BoolVal(true), nil
 	})
+	v.RegisterNative("Ljava/nio/channels/FileLock;", "isShared", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			return vm.BoolVal(lk.shared), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	releaseOneLock := func(self *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			fileLockMu.Lock()
+			lk.valid = false
+			if lk.path != "" {
+				lks := fileLocksByPath[lk.path]
+				kept := lks[:0]
+				for _, x := range lks {
+					if x != lk {
+						kept = append(kept, x)
+					}
+				}
+				if len(kept) == 0 {
+					delete(fileLocksByPath, lk.path)
+				} else {
+					fileLocksByPath[lk.path] = kept
+				}
+			}
+			fileLockMu.Unlock()
+		}
+	}
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "release", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		releaseOneLock(self)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		releaseOneLock(self)
 		return vm.NullVal(), nil
 	})
 
@@ -339,16 +428,35 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_closed", vm.BoolVal(true))
+		releaseChannelLocks(self)
 		if r, ok := self.Data.(*rafState); ok && r != nil {
 			r.syncToVFS(e)
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "tryLock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/nio/channels/FileLock;")), nil
+		var pos, sz int64
+		shared := false
+		if len(args) >= 3 {
+			pos, sz, shared = args[0].Long(), args[1].Long(), args[2].Bool()
+		}
+		ent := acquireFileLock(self, pos, sz, shared)
+		if ent == nil {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileLock;", ent)), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "lock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/nio/channels/FileLock;")), nil
+		var pos, sz int64
+		shared := false
+		if len(args) >= 3 {
+			pos, sz, shared = args[0].Long(), args[1].Long(), args[2].Bool()
+		}
+		ent := acquireFileLock(self, pos, sz, shared)
+		if ent == nil {
+			ent = &fileLockEntry{ch: self, pos: pos, size: sz, shared: shared, valid: true}
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileLock;", ent)), nil
 	})
 	v.RegisterHostClass("Ljava/nio/MappedByteBuffer;", "Ljava/nio/ByteBuffer;")
 	v.RegisterHostClass("Ljava/nio/channels/FileChannel$MapMode;", "Ljava/lang/Object;")
@@ -672,7 +780,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 
 	v.RegisterHostClass("Ljava/util/zip/ZipFile;", "Ljava/lang/Object;", "Ljava/io/Closeable;")
 	openZip := func(p string) (*zip.Reader, error) {
-		b, ok := e.VFS.ReadFile(p)
+		b, ok := e.VFS.ReadFileView(p)
 		if !ok {
 			return nil, io.ErrUnexpectedEOF
 		}

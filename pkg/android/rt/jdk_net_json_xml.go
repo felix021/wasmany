@@ -247,6 +247,9 @@ func (e *Env) registerNetAndOkHttp() {
 			return nil
 		}
 		cs.fetched = true
+		if (cs.method == "" || cs.method == "GET") && (cs.doOutput || cs.reqBody.Len() > 0) {
+			cs.method = "POST"
+		}
 		v.Log("[net] %s %s", cs.method, cs.url)
 		v.YieldGIL(func() {
 			cs.resp = e.HTTPFetch(cs.method, cs.url, cs.headers, cs.reqBody.Bytes())
@@ -315,6 +318,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljava/net/URLConnection;", "getOutputStream", "()Ljava/io/OutputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if cs, ok := self.Data.(*connState); ok {
+			cs.doOutput = true
 			return vm.RefVal(v.NewObjectWithData("Ljava/io/OutputStream;", &cs.reqBody)), nil
 		}
 		return vm.RefVal(v.NewObject("Ljava/io/ByteArrayOutputStream;")), nil
@@ -330,6 +334,11 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	for _, m := range []string{"setReadTimeout", "setConnectTimeout", "setDoInput", "setUseCaches", "setAllowUserInteraction"} {
 		v.RegisterNative("Ljava/net/URLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	for _, m := range []string{"setFixedLengthStreamingMode", "setChunkedStreamingMode"} {
+		v.RegisterNative("Ljava/net/HttpURLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			return vm.NullVal(), nil
 		})
 	}
@@ -1451,10 +1460,13 @@ func (e *Env) registerXMLPull() {
 		return vm.NullVal(), nil
 	})
 	jrPeekVal := func(st *jrState) (any, bool, bool) {
-		if st == nil || !st.ready {
+		if st == nil {
 			return nil, false, false
 		}
 		if len(st.stack) == 0 {
+			if !st.ready {
+				return nil, false, false
+			}
 			return st.root, false, true
 		}
 		top := st.stack[len(st.stack)-1]

@@ -120,15 +120,153 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		}
 	}
 	switch nr {
-	case 25: // fcntl
-		cpu.X[0] = 0
+	case 25: // fcntl(fd, cmd, arg)
+		fd := int32(cpu.X[0])
+		cmd := int32(cpu.X[1])
+		f := r.getFD(fd)
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		switch cmd {
+		case 0, 1030: // F_DUPFD, F_DUPFD_CLOEXEC
+			cpu.X[0] = uint64(int64(r.allocFD(f)))
+		case 3: // F_GETFL
+			f.mu.Lock()
+			fl := f.Flags
+			f.mu.Unlock()
+			cpu.X[0] = uint64(fl)
+		case 4: // F_SETFL
+			f.mu.Lock()
+			f.Flags = int(cpu.X[2])
+			f.mu.Unlock()
+			cpu.X[0] = 0
+		case 5, 6, 7, 36, 37, 38: // F_GETLK, F_SETLK, F_SETLKW, F_OFD_*
+			if errno := r.doFcntlLock(fd, f, cmd, cpu.X[2]); errno != 0 {
+				cpu.X[0] = negErr(int64(errno))
+			} else {
+				cpu.X[0] = 0
+			}
+		default:
+			cpu.X[0] = 0
+		}
 		return nil
 	case 29: // ioctl
 		cpu.X[0] = 0
 		return nil
+	case 32: // flock(fd, operation)
+		fd := int32(cpu.X[0])
+		op := int(cpu.X[1])
+		f := r.getFD(fd)
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		f.mu.Lock()
+		fp := f.Path
+		f.mu.Unlock()
+		if errno := r.ensureLocks().Flock(fd, fp, op, r.closedCh); errno != 0 {
+			cpu.X[0] = negErr(int64(errno))
+			return nil
+		}
+		cpu.X[0] = 0
+		return nil
+	case 34: // mkdirat(dirfd, pathname, mode)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if p == "" {
+			cpu.X[0] = negErr(eINVAL)
+			return nil
+		}
+		if r.Env != nil && r.Env.VFS != nil {
+			r.Env.VFS.MkdirAll(p)
+		}
+		cpu.X[0] = 0
+		return nil
+	case 35: // unlinkat(dirfd, pathname, flags)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		r.fdMu.Lock()
+		if r.symlinks != nil {
+			delete(r.symlinks, path.Clean(p))
+		}
+		r.fdMu.Unlock()
+		if r.Env != nil && r.Env.VFS != nil {
+			if r.Env.VFS.Remove(p) {
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+	case 36: // symlinkat(target, newdirfd, linkpath)
+		target := r.Mem.ReadCString(cpu.X[0])
+		linkpath := resolveAt(int32(cpu.X[1]), r.Mem.ReadCString(cpu.X[2]))
+		if target == "" || linkpath == "" {
+			cpu.X[0] = negErr(eINVAL)
+			return nil
+		}
+		r.fdMu.Lock()
+		if r.symlinks == nil {
+			r.symlinks = make(map[string]string)
+		}
+		r.symlinks[path.Clean(linkpath)] = target
+		r.fdMu.Unlock()
+		cpu.X[0] = 0
+		return nil
+	case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+		oldp := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		newp := resolveAt(int32(cpu.X[2]), r.Mem.ReadCString(cpu.X[3]))
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFile(oldp); ok {
+				_ = r.Env.VFS.WriteFile(newp, data)
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+	case 38, 276: // renameat, renameat2
+		oldp := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		newp := resolveAt(int32(cpu.X[2]), r.Mem.ReadCString(cpu.X[3]))
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFile(oldp); ok {
+				_ = r.Env.VFS.WriteFile(newp, data)
+				r.Env.VFS.Remove(oldp)
+				cpu.X[0] = 0
+				return nil
+			}
+			if ex, isDir := r.Env.VFS.Exists(oldp); ex && isDir {
+				r.Env.VFS.MkdirAll(newp)
+				r.Env.VFS.Remove(oldp)
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+	case 46: // ftruncate(fd, length)
+		f := r.getFD(int32(cpu.X[0]))
+		length := int64(cpu.X[1])
+		if f == nil || length < 0 {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		f.mu.Lock()
+		next := make([]byte, length)
+		copy(next, f.Data)
+		f.Data = next
+		p := f.Path
+		f.mu.Unlock()
+		if p != "" && r.Env != nil && r.Env.VFS != nil {
+			_ = r.Env.VFS.WriteFile(p, next)
+		}
+		cpu.X[0] = 0
+		return nil
+	case 52, 53, 54, 55: // fchmod, fchmodat, fchownat, fchown
+		cpu.X[0] = 0
+		return nil
 	case 43: // statfs(path, buf)
 		p := r.Mem.ReadCString(cpu.X[0])
-		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+		if !r.statfsPathValid(p) {
 			cpu.X[0] = negErr(eNOENT)
 			return nil
 		}
@@ -200,9 +338,13 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 				cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Data: data, Flags: flags}))
 				return nil
 			}
-			if ex, isDir := r.Env.VFS.Exists(p); (ex && isDir) || (flags&oDirectory) != 0 {
+			if ex, isDir := r.Env.VFS.Exists(p); ex && isDir {
 				entries := r.Env.VFS.ListDir(p)
 				cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, IsDir: true, DirEnt: entries, Flags: flags}))
+				return nil
+			}
+			if (flags & oDirectory) != 0 {
+				cpu.X[0] = negErr(eNOENT)
 				return nil
 			}
 			if (flags & oCreat) != 0 {
@@ -220,6 +362,7 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		f := r.fds[fd]
 		delete(r.fds, fd)
 		r.fdMu.Unlock()
+		r.releaseFDLocks(fd)
 		if f != nil {
 			f.mu.Lock()
 			if f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
@@ -252,6 +395,16 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 			binary.LittleEndian.PutUint64(rec[8:16], uint64(f.DirIdx+1))
 			binary.LittleEndian.PutUint16(rec[16:18], uint16(recLen))
 			rec[18] = 8 // DT_REG
+			if r.Env != nil && r.Env.VFS != nil {
+				child := f.Path
+				if !strings.HasSuffix(child, "/") {
+					child += "/"
+				}
+				child += name
+				if ex, isDir := r.Env.VFS.Exists(child); ex && isDir {
+					rec[18] = 4 // DT_DIR
+				}
+			}
 			copy(rec[19:], name)
 			_ = r.Mem.WriteBytes(buf+uint64(written), rec)
 			written += recLen
@@ -371,6 +524,55 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		f.mu.Unlock()
 		_ = r.Mem.WriteBytes(buf, chunk)
 		cpu.X[0] = uint64(count)
+		return nil
+
+	case 68: // pwrite64(fd, buf, count, offset)
+		f := r.getFD(int32(cpu.X[0]))
+		buf, count, off := cpu.X[1], int(cpu.X[2]), int64(cpu.X[3])
+		if f == nil || off < 0 {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		data := r.Mem.ReadBytes(buf, uint64(count))
+		f.mu.Lock()
+		end := int(off) + len(data)
+		if end > len(f.Data) {
+			grown := make([]byte, end)
+			copy(grown, f.Data)
+			f.Data = grown
+		}
+		copy(f.Data[off:], data)
+		p := f.Path
+		snap := append([]byte(nil), f.Data...)
+		f.mu.Unlock()
+		if p != "" && r.Env != nil && r.Env.VFS != nil {
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = uint64(len(data))
+		return nil
+
+	case 82, 83: // fsync, fdatasync
+		if f := r.getFD(int32(cpu.X[0])); f != nil && f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
+			f.mu.Lock()
+			snap := append([]byte(nil), f.Data...)
+			p := f.Path
+			f.mu.Unlock()
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 88: // utimensat(dirfd, pathname, times, flags)
+		if cpu.X[1] != 0 {
+			p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+			if r.Env != nil && r.Env.VFS != nil {
+				if ex, _ := r.Env.VFS.Exists(p); !ex {
+					cpu.X[0] = negErr(eNOENT)
+					return nil
+				}
+			}
+		}
+		cpu.X[0] = 0
 		return nil
 
 	case 78: // readlinkat(dirfd, pathname, buf, bufsiz)
@@ -562,11 +764,21 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 	case 222: // mmap(addr, length, prot, flags, fd, offset)
 		reqAddr := cpu.X[0]
 		length := cpu.X[1]
+		prot := uint32(cpu.X[2])
 		flags := uint32(cpu.X[3])
+		fd := int32(cpu.X[4])
 		if length == 0 {
 			length = 4096
 		}
 		alignedLen := (length + 4095) &^ 4095
+		if fd < 0 && (prot == 0 || alignedLen > 64<<20) {
+			if (flags&0x10) != 0 && reqAddr != 0 {
+				cpu.X[0] = reqAddr
+			} else {
+				cpu.X[0] = r.Mem.ReserveVirtual(alignedLen)
+			}
+			return nil
+		}
 		var ptr uint64
 		if (flags&0x10) != 0 && reqAddr != 0 { // MAP_FIXED
 			if dst, ok := r.Mem.Slice(reqAddr, length); ok {
@@ -580,9 +792,12 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 			}
 		} else {
 			raw := r.Mem.Calloc(1, alignedLen+4096)
+			if raw == 0 {
+				cpu.X[0] = negErr(12) // ENOMEM
+				return nil
+			}
 			ptr = (raw + 4095) &^ 4095
 		}
-		fd := int32(cpu.X[4])
 		off := int64(cpu.X[5])
 		if fd >= 0 {
 			if f := r.getFD(fd); f != nil {
@@ -600,8 +815,12 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = ptr
 		return nil
 	case 226: // mprotect(addr, len, prot)
-		if (cpu.X[2] & 2) != 0 { // PROT_WRITE
-			r.Mem.SetWritable(cpu.X[0], cpu.X[1])
+		addr, length, prot := cpu.X[0], cpu.X[1], uint32(cpu.X[2])
+		if (prot&3) != 0 && length > 0 && length <= 64<<20 {
+			r.Mem.EnsureMapped(addr, length)
+		}
+		if (prot & 2) != 0 { // PROT_WRITE
+			r.Mem.SetWritable(addr, length)
 		}
 		cpu.X[0] = 0
 		return nil
@@ -815,6 +1034,31 @@ func (r *Runtime) statTimesForPath(p string) (aSec uint64, aNsec uint32, bSec ui
 	return
 }
 
+// statfsPathValid checks whether path p exists on the emulated Android filesystem.
+func (r *Runtime) statfsPathValid(p string) bool {
+	if p == "" {
+		return false
+	}
+	if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+		return false
+	}
+	cp := path.Clean(p)
+	if r.Env != nil && r.Env.VFS != nil {
+		if ex, _ := r.Env.VFS.Exists(cp); ex {
+			return true
+		}
+	}
+	switch cp {
+	case "/", "/system", "/system/bin", "/system/lib64", "/system/etc", "/system/framework",
+		"/vendor", "/product", "/system_ext", "/odm", "/apex", "/etc",
+		"/data", "/data/data", "/data/user", "/data/user/0", "/data/app",
+		"/storage", "/storage/emulated", "/storage/emulated/0", "/sdcard",
+		"/proc", "/sys", "/dev", "/tmp":
+		return true
+	}
+	return false
+}
+
 // writeAArch64Statfs writes a realistic Linux AArch64 120-byte struct statfs for path p.
 func (r *Runtime) writeAArch64Statfs(buf uint64, p string) {
 	if buf == 0 {
@@ -825,17 +1069,28 @@ func (r *Runtime) writeAArch64Statfs(buf uint64, p string) {
 	var fType uint64 = 0xf2f52010 // F2FS_SUPER_MAGIC (/data default)
 	var blocks uint64 = 32 * 1024 * 1024
 	var bfree uint64 = 18 * 1024 * 1024
+	var fsid0 uint32 = 0x3a7b9104
+	var fsid1 uint32 = 0x5c2e8812
+	var fFlags uint64 = 0x1026 // ST_VALID | ST_NOATIME | ST_NOSUID | ST_NODEV
 	switch {
 	case cp == "/sys" || strings.HasPrefix(cp, "/sys/"):
 		fType, blocks, bfree = 0x62656572, 0, 0 // SYSFS_MAGIC
+		fsid0, fsid1, fFlags = 0x00000014, 0x00000000, 0x102e // ST_VALID|ST_NOATIME|ST_NOSUID|ST_NODEV|ST_NOEXEC
 	case cp == "/proc" || strings.HasPrefix(cp, "/proc/"):
 		fType, blocks, bfree = 0x9fa0, 0, 0 // PROC_SUPER_MAGIC
+		fsid0, fsid1, fFlags = 0x00000004, 0x00000000, 0x102e
 	case cp == "/dev" || strings.HasPrefix(cp, "/dev/"):
 		fType, blocks, bfree = 0x01021994, 1024*1024, 1020*1024 // TMPFS_MAGIC
-	case cp == "/system" || strings.HasPrefix(cp, "/system/") || cp == "/etc" || strings.HasPrefix(cp, "/etc/") || cp == "/vendor" || strings.HasPrefix(cp, "/vendor/") || cp == "/product" || strings.HasPrefix(cp, "/product/") || cp == "/system_ext" || strings.HasPrefix(cp, "/system_ext/") || cp == "/odm" || strings.HasPrefix(cp, "/odm/") || cp == "/apex" || strings.HasPrefix(cp, "/apex/") || cp == "/":
-		fType, blocks, bfree = 0xef53, 2*1024*1024, 256*1024 // EXT4_SUPER_MAGIC
+		fsid0, fsid1, fFlags = 0x00000015, 0x00000000, 0x1022 // ST_VALID|ST_NOSUID|ST_NOATIME
+	case cp == "/system" || strings.HasPrefix(cp, "/system/") || cp == "/etc" || strings.HasPrefix(cp, "/etc/") || cp == "/product" || strings.HasPrefix(cp, "/product/") || cp == "/system_ext" || strings.HasPrefix(cp, "/system_ext/") || cp == "/odm" || strings.HasPrefix(cp, "/odm/") || cp == "/apex" || strings.HasPrefix(cp, "/apex/") || cp == "/":
+		fType, blocks, bfree = 0xef53, 2*1024*1024, 256*1024 // EXT4_SUPER_MAGIC (read-only system partition)
+		fsid0, fsid1, fFlags = 0x7142a101, 0x19d0f201, 0x1021 // ST_VALID | ST_NOATIME | ST_RDONLY
+	case cp == "/vendor" || strings.HasPrefix(cp, "/vendor/"):
+		fType, blocks, bfree = 0xef53, 512*1024, 64*1024 // EXT4_SUPER_MAGIC (read-only vendor partition)
+		fsid0, fsid1, fFlags = 0x7142a102, 0x19d0f202, 0x1021 // ST_VALID | ST_NOATIME | ST_RDONLY
 	case cp == "/storage" || strings.HasPrefix(cp, "/storage/") || cp == "/sdcard" || strings.HasPrefix(cp, "/sdcard/"):
 		fType, blocks, bfree = 0x65735546, 32*1024*1024, 18*1024*1024 // FUSE_SUPER_MAGIC
+		fsid0, fsid1, fFlags = 0x4b12c305, 0x8921a405, 0x102e // ST_VALID|ST_NOSUID|ST_NODEV|ST_NOEXEC|ST_NOATIME
 	}
 	r.Mem.Write64(buf+0, fType)          // f_type
 	r.Mem.Write64(buf+8, 4096)           // f_bsize
@@ -844,11 +1099,11 @@ func (r *Runtime) writeAArch64Statfs(buf uint64, p string) {
 	r.Mem.Write64(buf+32, bfree)         // f_bavail
 	r.Mem.Write64(buf+40, 8*1024*1024)   // f_files
 	r.Mem.Write64(buf+48, 7*1024*1024)   // f_ffree
-	r.Mem.Write32(buf+56, 0x3a7b9104)    // f_fsid[0]
-	r.Mem.Write32(buf+60, 0x5c2e8812)    // f_fsid[1]
+	r.Mem.Write32(buf+56, fsid0)         // f_fsid[0]
+	r.Mem.Write32(buf+60, fsid1)         // f_fsid[1]
 	r.Mem.Write64(buf+64, 255)           // f_namelen
 	r.Mem.Write64(buf+72, 4096)          // f_frsize
-	r.Mem.Write64(buf+80, 0x1020)        // f_flags (ST_VALID | ST_NOATIME)
+	r.Mem.Write64(buf+80, fFlags)        // f_flags
 }
 
 // resolveReadlink resolves Linux /proc symlinks (/proc/self/exe, /proc/<pid>/exe,
@@ -880,6 +1135,14 @@ func isAppWritableAndroidPath(pkg, p string) bool {
 
 func (r *Runtime) resolveReadlink(p string) (string, bool) {
 	p = path.Clean(p)
+	r.fdMu.Lock()
+	if r.symlinks != nil {
+		if target, ok := r.symlinks[p]; ok {
+			r.fdMu.Unlock()
+			return target, true
+		}
+	}
+	r.fdMu.Unlock()
 	switch p {
 	case "/system/lib64/libc.so":
 		return "/apex/com.android.runtime/lib64/bionic/libc.so", true

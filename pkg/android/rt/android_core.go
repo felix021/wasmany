@@ -2169,55 +2169,195 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterHostClass("Landroid/content/res/TypedArray;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/content/res/Resources$Theme;", "Ljava/lang/Object;")
 	themeObj := v.NewObject("Landroid/content/res/Resources$Theme;")
+	type typedArrayState struct {
+		attrs   []int64
+		xmlByID map[uint32]dex.XMLAttr
+		xmlByNm map[string]dex.XMLAttr
+		indices []int
+	}
 	newTypedArray := func(args []vm.Val) *vm.Object {
-		var attrs []int64
+		st := &typedArrayState{}
+		var xmlAttrs map[string]dex.XMLAttr
 		for _, a := range args {
-			if a.Ref != nil && a.Ref.ArrInt != nil {
-				attrs = a.Ref.ArrInt
-				break
+			if a.Ref == nil {
+				continue
+			}
+			if a.Ref.ArrInt != nil && st.attrs == nil {
+				st.attrs = a.Ref.ArrInt
+			} else if xm, ok := a.Ref.Data.(map[string]dex.XMLAttr); ok && xmlAttrs == nil {
+				xmlAttrs = xm
 			}
 		}
-		return v.NewObjectWithData("Landroid/content/res/TypedArray;", attrs)
-	}
-	typedAttrName := func(self *vm.Object, idx int) (uint32, string) {
-		attrs, _ := self.Data.([]int64)
-		if idx < 0 || idx >= len(attrs) {
-			return 0, ""
+		if len(xmlAttrs) > 0 {
+			st.xmlByID = make(map[uint32]dex.XMLAttr, len(xmlAttrs))
+			st.xmlByNm = xmlAttrs
+			for _, xa := range xmlAttrs {
+				if xa.ResID != 0 {
+					st.xmlByID[xa.ResID] = xa
+				}
+			}
+			for i, rawID := range st.attrs {
+				id := uint32(rawID)
+				if _, ok := st.xmlByID[id]; ok {
+					st.indices = append(st.indices, i)
+					continue
+				}
+				if e.ResTable != nil {
+					if ent, ok := e.ResTable.ByID[id]; ok && ent.Name != "" {
+						if _, ok2 := st.xmlByNm[ent.Name]; ok2 {
+							st.indices = append(st.indices, i)
+						}
+					}
+				}
+			}
 		}
-		id := uint32(attrs[idx])
+		return v.NewObjectWithData("Landroid/content/res/TypedArray;", st)
+	}
+	typedAttrLookup := func(self *vm.Object, idx int) (uint32, string, dex.XMLAttr, bool) {
+		st, _ := self.Data.(*typedArrayState)
+		if st == nil || idx < 0 || idx >= len(st.attrs) {
+			return 0, "", dex.XMLAttr{}, false
+		}
+		id := uint32(st.attrs[idx])
+		name := ""
 		if e.ResTable != nil {
 			if ent, ok := e.ResTable.ByID[id]; ok {
-				return id, ent.Name
+				name = ent.Name
 			}
 		}
-		return id, ""
+		if xa, ok := st.xmlByID[id]; ok {
+			return id, name, xa, true
+		}
+		if name != "" {
+			if xa, ok := st.xmlByNm[name]; ok {
+				return id, name, xa, true
+			}
+		}
+		return id, name, dex.XMLAttr{}, false
 	}
 	v.RegisterNative("Landroid/content/res/TypedArray;", "hasValue", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		id, name := typedAttrName(self, int(args[0].Int()))
-		if name == "windowActionBar" || name == "windowNoTitle" || id == 0x01010056 {
+		id, name, _, found := typedAttrLookup(self, int(args[0].Int()))
+		if found || name == "windowActionBar" || name == "windowNoTitle" || id == 0x01010056 {
 			return vm.BoolVal(true), nil
 		}
 		return vm.BoolVal(false), nil
 	})
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getBoolean", "(IZ)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		id, name := typedAttrName(self, int(args[0].Int()))
+		id, name, xa, found := typedAttrLookup(self, int(args[0].Int()))
+		if found {
+			return vm.BoolVal(xa.Data != 0), nil
+		}
 		if name == "windowNoTitle" || id == 0x01010056 {
 			return vm.BoolVal(true), nil
 		}
 		return args[1], nil
 	})
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getInt", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getInteger", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getColor", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getInt", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			return vm.IntVal(int32(xa.Data)), nil
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getInteger", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			return vm.IntVal(int32(xa.Data)), nil
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getColor", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			if xa.DataType >= 0x1c && xa.DataType <= 0x1f {
+				return vm.IntVal(int32(xa.Data)), nil
+			}
+			if xa.DataType == 0x01 && e.ResTable != nil {
+				if ent, ok := e.ResTable.ByID[xa.Data]; ok && ent.DataType >= 0x1c && ent.DataType <= 0x1f {
+					return vm.IntVal(int32(ent.Data)), nil
+				}
+			}
+		}
+		return args[1], nil
+	})
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getDimension", "(IF)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getDimensionPixelSize", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getDimensionPixelOffset", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getResourceId", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getResourceId", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found && xa.DataType == 0x01 && xa.Data != 0 {
+			return vm.IntVal(int32(xa.Data)), nil
+		}
+		return args[1], nil
+	})
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getFloat", "(IF)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return args[1], nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getText", "(I)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getString", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			if xa.RawValue != "" {
+				return vm.RefVal(v.NewString(xa.RawValue)), nil
+			}
+			if xa.DataType == 0x01 && e.ResTable != nil {
+				if ent, ok := e.ResTable.ByID[xa.Data]; ok && ent.StrVal != "" {
+					return vm.RefVal(v.NewString(ent.StrVal)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getText", "(I)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			if xa.RawValue != "" {
+				return vm.RefVal(v.NewString(xa.RawValue)), nil
+			}
+			if xa.DataType == 0x01 && e.ResTable != nil {
+				if ent, ok := e.ResTable.ByID[xa.Data]; ok && ent.StrVal != "" {
+					return vm.RefVal(v.NewString(ent.StrVal)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/content/res/TypedArray;", "getDrawable", "(I)Landroid/graphics/drawable/Drawable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Landroid/content/res/TypedArray;", "getIndexCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(0), nil })
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getColorStateList", "(I)Landroid/content/res/ColorStateList;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		c := int32(-1)
+		if _, _, xa, found := typedAttrLookup(self, int(args[0].Int())); found {
+			if xa.DataType >= 0x1c && xa.DataType <= 0x1f {
+				c = int32(xa.Data)
+			}
+		}
+		o := v.NewObject("Landroid/content/res/ColorStateList;")
+		o.SetField("_color", vm.IntVal(c))
+		return vm.RefVal(o), nil
+	})
+	v.RegisterNative("Landroid/content/res/Resources;", "getResourceEntryName", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if e.ResTable != nil {
+			if ent, ok := e.ResTable.ByID[uint32(args[0].Int())]; ok && ent.Name != "" {
+				return vm.RefVal(v.NewString(ent.Name)), nil
+			}
+		}
+		return vm.RefVal(v.NewString(fmt.Sprintf("res_%x", uint32(args[0].Int())))), nil
+	})
+	v.RegisterNative("Landroid/content/Context;", "getDrawable", "(I)Landroid/graphics/drawable/Drawable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		d := v.NewObject("Landroid/graphics/drawable/ColorDrawable;")
+		if len(args) > 0 {
+			d.SetField("_resId", args[0])
+		}
+		return vm.RefVal(d), nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getResources", "()Landroid/content/res/Resources;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(resObj), nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getIndexCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*typedArrayState)
+		if st == nil {
+			return vm.IntVal(0), nil
+		}
+		return vm.IntVal(int32(len(st.indices))), nil
+	})
+	v.RegisterNative("Landroid/content/res/TypedArray;", "getIndex", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*typedArrayState)
+		i := int(args[0].Int())
+		if st != nil && i >= 0 && i < len(st.indices) {
+			return vm.IntVal(int32(st.indices[i])), nil
+		}
+		return vm.IntVal(0), nil
+	})
 	v.RegisterNative("Landroid/content/res/TypedArray;", "recycle", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/content/res/TypedArray;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/content/res/Resources$Theme;", "obtainStyledAttributes", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2372,6 +2512,16 @@ func (e *Env) RegisterAndroidCore() {
 		al := v.NewObject("Ljava/util/ArrayList;")
 		_, _ = v.CallVirtual(al, "<init>", "()V")
 		return vm.RefVal(al), nil
+	})
+	v.RegisterNative("Landroid/view/inputmethod/InputMethodManager;", "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/view/inputmethod/InputMethodManager;", "showSoftInput", "(Landroid/view/View;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterHostClass("Landroid/support/v4/content/ContextCompat;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/support/v4/content/ContextCompat;", "checkSelfPermission", "(Landroid/content/Context;Ljava/lang/String;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "startActivity", "(Landroid/content/Intent;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if id := getIntent(args[0].Ref); id != nil {

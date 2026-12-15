@@ -440,8 +440,10 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
     postBootStatus('Mounting app package…');
 
     // Start Go runtime loop (non-blocking)
-    go.run(result.instance).catch((err) => {
-      self.postMessage({ type: 'log', line: '[worker] Go runtime exited: ' + String(err) });
+    go.run(result.instance).then(() => {
+      self.postMessage({ type: 'log', line: '[worker-error] Go Wasm runtime exited unexpectedly (possible panic or OOM)' });
+    }).catch((err) => {
+      self.postMessage({ type: 'log', line: '[worker-error] Go runtime exited: ' + String(err) });
     });
 
     // Wait briefly for globalThis.WasmAny registration
@@ -522,6 +524,11 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
+      case 'setViewText': {
+        const snap = WasmAny.setViewText ? await WasmAny.setViewText(msg.id, msg.text || '') : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
       case 'selectSegment': {
         const snap = await WasmAny.selectSegment(msg.id, msg.index);
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
@@ -589,7 +596,7 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'webInterceptRequest': {
-        const res = await WasmAny.webInterceptRequest(msg.url || '', msg.method || 'GET', msg.headersJSON || '');
+        const res = await WasmAny.webInterceptRequest(msg.url || '', msg.method || 'GET', msg.headersJSON || '', msg.bodyBase64 || '');
         self.postMessage({ type: 'resp', reqId, ok: true, data: res });
         break;
       }

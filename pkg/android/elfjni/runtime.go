@@ -81,6 +81,7 @@ type Runtime struct {
 	traps        map[uint64]TrapFunc
 	trapNames    map[uint64]string
 	symTramp     map[string]uint64
+	hostSyms     map[string]uint64
 	unimplLogged map[string]bool
 
 	// Bionic / POSIX / Threading state
@@ -90,6 +91,8 @@ type Runtime struct {
 	fdMu        sync.Mutex
 	nextFD      int32
 	fds         map[int32]*VFSFile
+	fileLocks   *fileLockTable
+	symlinks    map[string]string
 
 	thMu       sync.Mutex
 	nextTid    uint64
@@ -195,6 +198,7 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 		traps:         make(map[uint64]TrapFunc),
 		trapNames:     make(map[uint64]string),
 		symTramp:      make(map[string]uint64),
+		hostSyms:      make(map[string]uint64),
 		unimplLogged:  make(map[string]bool),
 		traceTraps:    os.Getenv("WASMANY_TRACE_TRAPS") != "",
 		nextFD:        10,
@@ -387,7 +391,13 @@ func (r *Runtime) OpenVFSFile(p string, flags int) int32 {
 	if wantsWrite && !isAppWritableAndroidPath(r.Env.PkgName, p) {
 		return -1
 	}
-	data, ok := r.Env.VFS.ReadFile(p)
+	var data []byte
+	var ok bool
+	if wantsWrite {
+		data, ok = r.Env.VFS.ReadFile(p)
+	} else {
+		data, ok = r.Env.VFS.ReadFileView(p)
+	}
 	if !ok {
 		if (flags & 0x40) != 0 { // O_CREAT
 			_ = r.Env.VFS.WriteFile(p, []byte{})

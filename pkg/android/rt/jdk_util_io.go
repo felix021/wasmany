@@ -56,7 +56,7 @@ type vfsFileReader struct {
 }
 
 func (r *vfsFileReader) Read(p []byte) (int, error) {
-	b, ok := r.vfs.ReadFile(r.path)
+	b, ok := r.vfs.ReadFileView(r.path)
 	if !ok || r.pos >= len(b) {
 		return 0, io.EOF
 	}
@@ -66,7 +66,7 @@ func (r *vfsFileReader) Read(p []byte) (int, error) {
 }
 
 func (r *vfsFileReader) Len() int {
-	b, ok := r.vfs.ReadFile(r.path)
+	b, ok := r.vfs.ReadFileView(r.path)
 	if !ok || r.pos >= len(b) {
 		return 0
 	}
@@ -2680,17 +2680,23 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.NullVal(), nil
 	})
-	bgPoolThread := v.NewObject("Ljava/lang/Thread;")
-	bgPoolThread.SetField("name", vm.RefVal(v.NewString("pool-worker")))
+	var poolWorkerSeq int64
+	newPoolThread := func() *vm.Object {
+		poolWorkerSeq++
+		th := v.NewObject("Ljava/lang/Thread;")
+		th.SetField("name", vm.RefVal(v.NewString(fmt.Sprintf("pool-worker-%d", poolWorkerSeq))))
+		return th
+	}
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "execute", "(Ljava/lang/Runnable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r := args[0].Ref
 		if r != nil {
 			pool := self
 			pool.SetField("_active", vm.IntVal(pool.GetField("_active").Int()+1))
 			pool.SetField("_tasks", vm.LongVal(pool.GetField("_tasks").Long()+1))
+			workerThread := newPoolThread()
 			runTask := func() {
 				prev := e.ActiveThread
-				e.ActiveThread = bgPoolThread
+				e.ActiveThread = workerThread
 				defer func() {
 					e.ActiveThread = prev
 					cur := pool.GetField("_active").Int() - 1
@@ -2734,7 +2740,7 @@ func (e *Env) RegisterJDKUtilIO() {
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "get", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if !self.GetField("_done").Bool() {
 			prev := e.ActiveThread
-			e.ActiveThread = bgPoolThread
+			e.ActiveThread = newPoolThread()
 			_, _ = v.CallVirtual(self, "run", "()V")
 			e.ActiveThread = prev
 		}
@@ -2751,9 +2757,10 @@ func (e *Env) RegisterJDKUtilIO() {
 		return self.GetField("_done"), nil
 	})
 	runOnBg := func(fn func()) {
+		workerThread := newPoolThread()
 		v.PostBg(0, func() {
 			prev := e.ActiveThread
-			e.ActiveThread = bgPoolThread
+			e.ActiveThread = workerThread
 			defer func() { e.ActiveThread = prev }()
 			fn()
 		})
@@ -2801,7 +2808,7 @@ func (e *Env) RegisterJDKUtilIO() {
 	invokeAllImpl := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var futures []*vm.Object
 		prev := e.ActiveThread
-		e.ActiveThread = bgPoolThread
+		e.ActiveThread = newPoolThread()
 		defer func() { e.ActiveThread = prev }()
 		for _, c := range readListItems(v, args[0].Ref) {
 			ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
@@ -2838,7 +2845,7 @@ func (e *Env) RegisterJDKUtilIO() {
 					return
 				}
 				prev := e.ActiveThread
-				e.ActiveThread = bgPoolThread
+				e.ActiveThread = newPoolThread()
 				defer func() { e.ActiveThread = prev }()
 				_, _ = v.CallVirtual(task, "run", "()V")
 			})
@@ -2855,7 +2862,7 @@ func (e *Env) RegisterJDKUtilIO() {
 					return
 				}
 				prev := e.ActiveThread
-				e.ActiveThread = bgPoolThread
+				e.ActiveThread = newPoolThread()
 				defer func() { e.ActiveThread = prev }()
 				_, _ = v.CallVirtual(task, "run", "()V")
 			})
@@ -3629,7 +3636,7 @@ func (e *Env) registerJavaIO() {
 	})
 	v.RegisterNative("Ljava/io/FileInputStream;", "<init>", "(Ljava/io/File;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := filePath(args[0].Ref)
-		if _, ok := e.VFS.ReadFile(p); !ok {
+		if _, ok := e.VFS.ReadFileView(p); !ok {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", p)
 		}
 		self.SetField("_path", vm.RefVal(v.NewString(p)))
@@ -3638,7 +3645,7 @@ func (e *Env) registerJavaIO() {
 	})
 	v.RegisterNative("Ljava/io/FileInputStream;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := e.VFS.Norm(v.GoString(args[0].Ref))
-		if _, ok := e.VFS.ReadFile(p); !ok {
+		if _, ok := e.VFS.ReadFileView(p); !ok {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", p)
 		}
 		self.SetField("_path", vm.RefVal(v.NewString(p)))
@@ -3660,7 +3667,7 @@ func (e *Env) registerJavaIO() {
 	})
 	v.RegisterNative("Ljava/io/FileInputStream;", "getChannel", "()Ljava/nio/channels/FileChannel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := v.GoString(self.GetField("_path").Ref)
-		b, _ := e.VFS.ReadFile(p)
+		b, _ := e.VFS.ReadFileView(p)
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileChannel;", &rafState{path: p, buf: b})), nil
 	})
 	v.RegisterNative("Ljava/io/BufferedInputStream;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -4327,7 +4334,7 @@ func (e *Env) registerJavaIO() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/io/FileReader;", "<init>", "(Ljava/io/File;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		b, ok := e.VFS.ReadFile(filePath(args[0].Ref))
+		b, ok := e.VFS.ReadFileView(filePath(args[0].Ref))
 		if !ok {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", filePath(args[0].Ref))
 		}
@@ -4336,7 +4343,7 @@ func (e *Env) registerJavaIO() {
 	})
 	v.RegisterNative("Ljava/io/FileReader;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := v.GoString(args[0].Ref)
-		b, ok := e.VFS.ReadFile(p)
+		b, ok := e.VFS.ReadFileView(p)
 		if !ok {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", p)
 		}
@@ -4364,8 +4371,43 @@ func (e *Env) registerJavaIO() {
 		line = strings.TrimRight(line, "\r\n")
 		return vm.RefVal(v.NewString(line)), nil
 	})
-	v.RegisterNative("Ljava/io/Reader;", "read", "([CII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ljava/io/BufferedReader;", "read", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		br, ok := self.Data.(*bufio.Reader)
+		if !ok || br == nil {
+			return vm.IntVal(-1), nil
+		}
+		r, _, err := br.ReadRune()
+		if err != nil {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(r)), nil
+	})
+	v.RegisterNative("Ljava/io/Reader;", "read", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if br, ok := self.Data.(*bufio.Reader); ok && br != nil {
+			r, _, err := br.ReadRune()
+			if err != nil {
+				return vm.IntVal(-1), nil
+			}
+			return vm.IntVal(int32(r)), nil
+		}
 		r := getIS(self)
+		if r == nil {
+			return vm.IntVal(-1), nil
+		}
+		var b [1]byte
+		n, err := r.Read(b[:])
+		if n == 0 && err != nil {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(int32(b[0])), nil
+	})
+	v.RegisterNative("Ljava/io/Reader;", "read", "([CII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var r io.Reader
+		if br, ok := self.Data.(*bufio.Reader); ok && br != nil {
+			r = br
+		} else {
+			r = getIS(self)
+		}
 		arr := args[0].Ref
 		off, ln := int(args[1].Int()), int(args[2].Int())
 		if r == nil || arr == nil || ln <= 0 {
@@ -4642,20 +4684,42 @@ func (e *Env) registerJavaIO() {
 	v.RegisterHostClass("Ljava/io/RandomAccessFile;", "Ljava/lang/Object;", "Ljava/io/Closeable;", "Ljava/io/AutoCloseable;", "Ljava/io/DataInput;", "Ljava/io/DataOutput;")
 	v.RegisterNative("Ljava/io/RandomAccessFile;", "<init>", "(Ljava/io/File;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := filePath(args[0].Ref)
-		b, _ := e.VFS.ReadFile(p)
+		mode := ""
+		if len(args) > 1 {
+			mode = v.GoString(args[1].Ref)
+		}
+		var b []byte
+		if strings.Contains(mode, "w") {
+			b, _ = e.VFS.ReadFile(p)
+		} else {
+			b, _ = e.VFS.ReadFileView(p)
+		}
 		e.NoteOpenedMediaFile(p, b)
 		r := &rafState{path: p, buf: b}
 		self.Data = r
-		e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })
+		if strings.Contains(mode, "w") {
+			e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/io/RandomAccessFile;", "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := e.VFS.Norm(v.GoString(args[0].Ref))
-		b, _ := e.VFS.ReadFile(p)
+		mode := ""
+		if len(args) > 1 {
+			mode = v.GoString(args[1].Ref)
+		}
+		var b []byte
+		if strings.Contains(mode, "w") {
+			b, _ = e.VFS.ReadFile(p)
+		} else {
+			b, _ = e.VFS.ReadFileView(p)
+		}
 		e.NoteOpenedMediaFile(p, b)
 		r := &rafState{path: p, buf: b}
 		self.Data = r
-		e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })
+		if strings.Contains(mode, "w") {
+			e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/io/RandomAccessFile;", "seek", "(J)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -4997,6 +5061,8 @@ func (e *Env) registerJavaIO() {
 	v.RegisterHostClass("Ljava/nio/file/Paths;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/nio/file/Path;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/nio/file/Files;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/nio/file/FileSystemException;", "Ljava/io/IOException;")
+	v.RegisterHostClass("Ljava/nio/file/NoSuchFileException;", "Ljava/nio/file/FileSystemException;")
 	v.RegisterHostClass("Ljava/nio/file/LinkOption;", "Ljava/lang/Enum;")
 	noFollow := v.NewObject("Ljava/nio/file/LinkOption;")
 	noFollow.SetField("name", vm.RefVal(v.NewString("NOFOLLOW_LINKS")))
@@ -5022,7 +5088,7 @@ func (e *Env) registerJavaIO() {
 			devMaj, devMin, uid, gid, ownerName = 253, 1, 0, 0, "root"
 		case cp == "/storage" || strings.HasPrefix(cp, "/storage/") || cp == "/sdcard" || strings.HasPrefix(cp, "/sdcard/"):
 			devMaj, devMin, uid, gid, ownerName = 0, 65, 0, 1028, "root"
-		case cp == "/data" || cp == "/data/data" || cp == "/data/user" || cp == "/data/user/0" || cp == "/data/app" || cp == "/data/local" || cp == "/data/local/tmp":
+		case cp == "/data" || cp == "/data/data" || cp == "/data/user" || cp == "/data/user/0" || cp == "/data/app" || strings.HasPrefix(cp, "/data/app/") || cp == "/data/local" || cp == "/data/local/tmp":
 			devMaj, devMin, uid, gid, ownerName = 253, 2, 1000, 1000, "system"
 		default:
 			devMaj, devMin, uid, gid, ownerName = 253, 2, 10214, 10214, "u0_a214"
@@ -5123,6 +5189,9 @@ func (e *Env) registerJavaIO() {
 		if args[0].Ref != nil {
 			p, _ = args[0].Ref.Data.(string)
 		}
+		if ex, _ := e.VFS.Exists(p); !ex {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/file/NoSuchFileException;", p)
+		}
 		_, _, _, _, _, owner := nioStatMeta(p)
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/file/attribute/UserPrincipal;", owner)), nil
 	})
@@ -5131,10 +5200,15 @@ func (e *Env) registerJavaIO() {
 		if args[0].Ref != nil {
 			p, _ = args[0].Ref.Data.(string)
 		}
+		if ex, _ := e.VFS.Exists(p); !ex {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/file/NoSuchFileException;", p)
+		}
 		attr := v.GoString(args[1].Ref)
 		devMaj, devMin, uid, gid, ino, owner := nioStatMeta(p)
 		stDev := (uint64(devMaj) << 8) | uint64(devMin)
 		switch attr {
+		case "fileKey", "basic:fileKey", "unix:fileKey":
+			return vm.RefVal(v.NewString(fmt.Sprintf("(dev=%x,ino=%d)", stDev, ino))), nil
 		case "unix:ino", "ino":
 			o := v.NewObject("Ljava/lang/Long;")
 			o.SetField("value", vm.LongVal(int64(ino)))
@@ -5164,12 +5238,18 @@ func (e *Env) registerJavaIO() {
 		if args[0].Ref != nil {
 			p, _ = args[0].Ref.Data.(string)
 		}
+		if ex, _ := e.VFS.Exists(p); !ex {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/file/NoSuchFileException;", p)
+		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/file/attribute/PosixFileAttributes;", p)), nil
 	})
 	v.RegisterNative("Ljava/nio/file/Files;", "readAttributes", "(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := ""
 		if args[0].Ref != nil {
 			p, _ = args[0].Ref.Data.(string)
+		}
+		if ex, _ := e.VFS.Exists(p); !ex {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/file/NoSuchFileException;", p)
 		}
 		devMaj, devMin, uid, gid, ino, owner := nioStatMeta(p)
 		stDev := (uint64(devMaj) << 8) | uint64(devMin)
@@ -5191,6 +5271,7 @@ func (e *Env) registerJavaIO() {
 		putInt("gid", int32(gid))
 		putInt("mode", 0040755)
 		putLong("size", 4096)
+		_, _ = v.CallVirtual(m, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(v.NewString("fileKey")), vm.RefVal(v.NewString(fmt.Sprintf("(dev=%x,ino=%d)", stDev, ino))))
 		_, _ = v.CallVirtual(m, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(v.NewString("owner")), vm.RefVal(v.NewObjectWithData("Ljava/nio/file/attribute/UserPrincipal;", owner)))
 		return vm.RefVal(m), nil
 	})

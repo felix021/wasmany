@@ -173,6 +173,7 @@
       ctxInstall: '安装 .ipa / .apk',
       ctxBrowser: '打开浏览器',
       ctxTerminal: '打开终端',
+      ctxWabo: '打开 Wabo 助手',
       ctxWallpaper: '更换桌面背景',
     },
     en: {
@@ -212,6 +213,7 @@
       ctxInstall: 'Install .ipa / .apk',
       ctxBrowser: 'Open Browser',
       ctxTerminal: 'Open Terminal',
+      ctxWabo: 'Open Wabo Agent',
       ctxWallpaper: 'Change Wallpaper',
     },
     fr: {
@@ -225,7 +227,7 @@
       ctxSnapGrid: 'Aligner sur la grille', ctxFreeOverlap: 'Placement libre', ctxTidyGrid: 'Ranger sur la grille',
       ctxAlignTitle: 'Alignement', ctxAlignLeft: 'À gauche', ctxAlignRight: 'À droite', ctxAlignTop: 'En haut', ctxAlignBottom: 'En bas',
       ctxSizeTitle: 'Taille des icônes', ctxSizeSm: 'Petites', ctxSizeMd: 'Moyennes', ctxSizeLg: 'Grandes (noms longs)',
-      ctxInstall: 'Installer .ipa / .apk', ctxBrowser: 'Ouvrir le navigateur', ctxTerminal: 'Ouvrir le terminal', ctxWallpaper: 'Changer le fond',
+      ctxInstall: 'Installer .ipa / .apk', ctxBrowser: 'Ouvrir le navigateur', ctxTerminal: 'Ouvrir le terminal', ctxWabo: 'Ouvrir Agent Wabo', ctxWallpaper: 'Changer le fond',
     },
     es: {
       wallpaperTitle: 'Fondo de pantalla', wallpaperDesc: 'Elige un tema integrado o sube una imagen local como fondo de escritorio de WasmAny OS.',
@@ -238,7 +240,7 @@
       ctxSnapGrid: 'Ajustar a cuadrícula', ctxFreeOverlap: 'Colocación libre', ctxTidyGrid: 'Ordenar en cuadrícula',
       ctxAlignTitle: 'Alinear iconos', ctxAlignLeft: 'Izquierda', ctxAlignRight: 'Derecha', ctxAlignTop: 'Arriba', ctxAlignBottom: 'Abajo',
       ctxSizeTitle: 'Tamaño de iconos', ctxSizeSm: 'Pequeños', ctxSizeMd: 'Medianos', ctxSizeLg: 'Grandes (nombres largos)',
-      ctxInstall: 'Instalar .ipa / .apk', ctxBrowser: 'Abrir navegador', ctxTerminal: 'Abrir terminal', ctxWallpaper: 'Cambiar fondo',
+      ctxInstall: 'Instalar .ipa / .apk', ctxBrowser: 'Abrir navegador', ctxTerminal: 'Abrir terminal', ctxWabo: 'Abrir Agente Wabo', ctxWallpaper: 'Cambiar fondo',
     },
     ru: {
       wallpaperTitle: 'Обои рабочего стола', wallpaperDesc: 'Выберите встроенную тему или загрузите локальное изображение для рабочего стола WasmAny OS.',
@@ -251,7 +253,7 @@
       ctxSnapGrid: 'Привязка к сетке', ctxFreeOverlap: 'Свободное размещение', ctxTidyGrid: 'Упорядочить по сетке',
       ctxAlignTitle: 'Выравнивание', ctxAlignLeft: 'По левому краю', ctxAlignRight: 'По правому краю', ctxAlignTop: 'По верхнему краю', ctxAlignBottom: 'По нижнему краю',
       ctxSizeTitle: 'Размер значков', ctxSizeSm: 'Мелкие', ctxSizeMd: 'Средние', ctxSizeLg: 'Крупные (длинные имена)',
-      ctxInstall: 'Установить .ipa / .apk', ctxBrowser: 'Открыть браузер', ctxTerminal: 'Открыть терминал', ctxWallpaper: 'Сменить обои',
+      ctxInstall: 'Установить .ipa / .apk', ctxBrowser: 'Открыть браузер', ctxTerminal: 'Открыть терминал', ctxWabo: 'Открыть Агент Wabo', ctxWallpaper: 'Сменить обои',
     },
   };
   const wt = (k) => (WM_I18N[i18nBus.getLang()] || WM_I18N.en)[k] || k;
@@ -1192,6 +1194,7 @@
       }, '📲'),
       mkItem(wt('ctxBrowser'), false, () => window.__wasmanyBrowser && window.__wasmanyBrowser.open(), '🧭'),
       mkItem(wt('ctxTerminal'), false, () => window.__wasmanyTerminal && window.__wasmanyTerminal.open(), '>_'),
+      mkItem(wt('ctxWabo'), false, () => window.__wasmanyAgent && window.__wasmanyAgent.open(), '🤖'),
       mkItem(wt('ctxWallpaper'), false, () => openWallpaperPicker(), '🖼')
     );
 
@@ -1212,7 +1215,7 @@
     if (desk && !desk.dataset.ctxBound) {
       desk.dataset.ctxBound = '1';
       desk.addEventListener('contextmenu', (ev) => {
-        if (ev.target && ev.target.closest('.os-window, .os-menubar, .os-launchpad-panel')) return;
+        if (ev.target && ev.target.closest('.os-window, .os-menubar, .os-launchpad-panel, .os-desk-app-wrap, .os-lp-app, .os-cc-popover, .os-ctx-menu')) return;
         ev.preventDefault();
         openDesktopContextMenu(ev.clientX, ev.clientY);
       });

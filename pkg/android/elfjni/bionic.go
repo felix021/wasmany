@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/felix021/wasmany/pkg/hwsim"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
 	"github.com/felix021/wasmany/pkg/ios/mem"
 )
@@ -44,9 +43,10 @@ func (r *Runtime) setErrno(cpu *arm64.CPU, e int32) {
 
 func (r *Runtime) regSym(name string, fn TrapFunc) {
 	addr := r.allocTrap(name, fn)
-	r.mu.Lock()
+	r.trapMu.Lock()
 	r.symTramp[name] = addr
-	r.mu.Unlock()
+	r.hostSyms[name] = addr
+	r.trapMu.Unlock()
 }
 
 func (r *Runtime) allocFD(f *VFSFile) int32 {
@@ -133,6 +133,7 @@ func (r *Runtime) initBionic() {
 	r.regSym("mmap", func(cpu *arm64.CPU) error {
 		reqAddr := cpu.X[0]
 		length := cpu.X[1]
+		prot := uint32(cpu.X[2])
 		flags := uint32(cpu.X[3])
 		fd := int32(cpu.X[4])
 		offset := int64(cpu.X[5])
@@ -143,6 +144,17 @@ func (r *Runtime) initBionic() {
 		}
 		alignedLen := (length + 4095) &^ 4095
 		var aligned uint64
+		// Virtual-only reservation for PROT_NONE or huge anonymous address cages (e.g. Dart VM / V8 4-8 GB heap cages).
+		// Sub-ranges are committed on demand via MAP_FIXED mmap or mprotect(PROT_READ|PROT_WRITE).
+		if fd < 0 && (prot == 0 || alignedLen > 64<<20) {
+			if (flags&0x10) != 0 && reqAddr != 0 {
+				aligned = reqAddr
+			} else {
+				aligned = r.Mem.ReserveVirtual(alignedLen)
+			}
+			cpu.X[0] = aligned
+			return nil
+		}
 		if (flags&0x10) != 0 && reqAddr != 0 { // MAP_FIXED
 			if dst, ok := r.Mem.Slice(reqAddr, length); ok {
 				for i := range dst {
@@ -155,6 +167,11 @@ func (r *Runtime) initBionic() {
 			}
 		} else {
 			raw := r.Mem.Calloc(1, alignedLen+4096)
+			if raw == 0 {
+				r.setErrno(cpu, errENOMEM)
+				cpu.X[0] = ^uint64(0)
+				return nil
+			}
 			aligned = (raw + 4095) &^ 4095
 		}
 		if fd >= 0 {
@@ -176,8 +193,12 @@ func (r *Runtime) initBionic() {
 		return nil
 	})
 	r.regSym("mprotect", func(cpu *arm64.CPU) error {
-		if (cpu.X[2] & 2) != 0 { // PROT_WRITE
-			r.Mem.SetWritable(cpu.X[0], cpu.X[1])
+		addr, length, prot := cpu.X[0], cpu.X[1], uint32(cpu.X[2])
+		if (prot&3) != 0 && length > 0 && length <= 64<<20 {
+			r.Mem.EnsureMapped(addr, length)
+		}
+		if (prot & 2) != 0 { // PROT_WRITE
+			r.Mem.SetWritable(addr, length)
 		}
 		cpu.X[0] = 0
 		return nil
@@ -565,16 +586,18 @@ func (r *Runtime) initBionic() {
 		var data []byte
 		if r.Env != nil && r.Env.VFS != nil {
 			np := r.Env.VFS.Norm(p)
-			if existing, ok := r.Env.VFS.ReadFile(np); ok {
-				if strings.Contains(mode, "w") {
-					_ = r.Env.VFS.WriteFile(np, []byte{})
-					data = []byte{}
-				} else {
-					data = existing
-				}
+			if strings.Contains(mode, "w") {
+				_ = r.Env.VFS.WriteFile(np, []byte{})
+				data = []byte{}
 			} else if flags == 0 {
-				cpu.X[0] = 0
-				return nil
+				existing, ok := r.Env.VFS.ReadFileView(np)
+				if !ok {
+					cpu.X[0] = 0
+					return nil
+				}
+				data = existing
+			} else if existing, ok := r.Env.VFS.ReadFile(np); ok {
+				data = existing
 			} else {
 				_ = r.Env.VFS.WriteFile(np, []byte{})
 				data = []byte{}
@@ -642,10 +665,15 @@ func (r *Runtime) initBionic() {
 		fd, f := getFILE(cpu.X[0])
 		if f != nil {
 			f.mu.Lock()
-			p, d := f.Path, append([]byte(nil), f.Data...)
+			p := f.Path
+			writable := (f.Flags & 3) != 0
+			var d []byte
+			if writable && p != "" && r.Env != nil && r.Env.VFS != nil {
+				d = append([]byte(nil), f.Data...)
+			}
 			f.Closed = true
 			f.mu.Unlock()
-			if p != "" && r.Env != nil && r.Env.VFS != nil && (f.Flags&3) != 0 {
+			if writable && p != "" && r.Env != nil && r.Env.VFS != nil {
 				_ = r.Env.VFS.WriteFile(p, d)
 			}
 			r.CloseFD(fd)
@@ -3031,6 +3059,63 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = uint64(len(s))
 		return nil
 	})
+	// Itanium C++ ABI thread-safe static-local guard variables
+	var cxaGuardMu sync.Mutex
+	cxaGuardCond := sync.NewCond(&cxaGuardMu)
+	cxaGuardBusy := make(map[uint64]bool)
+	r.regSym("__cxa_guard_acquire", func(cpu *arm64.CPU) error {
+		addr := cpu.X[0]
+		if addr == 0 {
+			cpu.X[0] = 0
+			return nil
+		}
+		cxaGuardMu.Lock()
+		for {
+			if (r.Mem.Read8(addr) & 1) != 0 {
+				cxaGuardMu.Unlock()
+				cpu.X[0] = 0
+				return nil
+			}
+			if !cxaGuardBusy[addr] {
+				cxaGuardBusy[addr] = true
+				cxaGuardMu.Unlock()
+				cpu.X[0] = 1
+				return nil
+			}
+			select {
+			case <-r.closedCh:
+				cxaGuardMu.Unlock()
+				cpu.X[0] = 0
+				return nil
+			default:
+			}
+			cxaGuardCond.Wait()
+		}
+	})
+	r.regSym("__cxa_guard_release", func(cpu *arm64.CPU) error {
+		addr := cpu.X[0]
+		if addr != 0 {
+			cxaGuardMu.Lock()
+			r.Mem.Write8(addr, 1)
+			delete(cxaGuardBusy, addr)
+			cxaGuardCond.Broadcast()
+			cxaGuardMu.Unlock()
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("__cxa_guard_abort", func(cpu *arm64.CPU) error {
+		addr := cpu.X[0]
+		if addr != 0 {
+			cxaGuardMu.Lock()
+			delete(cxaGuardBusy, addr)
+			cxaGuardCond.Broadcast()
+			cxaGuardMu.Unlock()
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+
 	r.regSym("pthread_once", func(cpu *arm64.CPU) error {
 		oncePtr, initFn := cpu.X[0], cpu.X[1]
 		r.pthOnceMu.Lock()
@@ -3624,6 +3709,7 @@ func (r *Runtime) initBionicFS() {
 		f := r.fds[fd]
 		delete(r.fds, fd)
 		r.fdMu.Unlock()
+		r.releaseFDLocks(fd)
 		if f != nil {
 			f.mu.Lock()
 			f.Closed = true
@@ -4024,7 +4110,7 @@ func (r *Runtime) initBionicFS() {
 	})
 	statfsFn := func(cpu *arm64.CPU) error {
 		p := normPath(r.Mem.ReadCString(cpu.X[0]))
-		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+		if !r.statfsPathValid(p) {
 			r.setErrno(cpu, errENOENT)
 			cpu.X[0] = ^uint64(0)
 			return nil
@@ -4147,11 +4233,81 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = ^uint64(0)
 		return nil
 	})
-	r.regSym("link", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("symlink", func(cpu *arm64.CPU) error {
+		target := r.Mem.ReadCString(cpu.X[0])
+		linkpath := normPath(r.Mem.ReadCString(cpu.X[1]))
+		if target == "" || linkpath == "" {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		r.fdMu.Lock()
+		if r.symlinks == nil {
+			r.symlinks = make(map[string]string)
+		}
+		r.symlinks[linkpath] = target
+		r.fdMu.Unlock()
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("link", func(cpu *arm64.CPU) error {
+		oldp := normPath(r.Mem.ReadCString(cpu.X[0]))
+		newp := normPath(r.Mem.ReadCString(cpu.X[1]))
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFile(oldp); ok {
+				_ = r.Env.VFS.WriteFile(newp, data)
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		r.setErrno(cpu, errENOENT)
+		cpu.X[0] = ^uint64(0)
+		return nil
+	})
 	r.regSym("chmod", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
-	r.regSym("fsync", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
-	r.regSym("fdatasync", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
-	r.regSym("flock", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("fchmod", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("fsync", func(cpu *arm64.CPU) error {
+		if f := r.getFD(int32(cpu.X[0])); f != nil && f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
+			f.mu.Lock()
+			snap := append([]byte(nil), f.Data...)
+			p := f.Path
+			f.mu.Unlock()
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("fdatasync", func(cpu *arm64.CPU) error {
+		if f := r.getFD(int32(cpu.X[0])); f != nil && f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
+			f.mu.Lock()
+			snap := append([]byte(nil), f.Data...)
+			p := f.Path
+			f.mu.Unlock()
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("flock", func(cpu *arm64.CPU) error {
+		fd := int32(cpu.X[0])
+		op := int(cpu.X[1])
+		f := r.getFD(fd)
+		if f == nil {
+			r.setErrno(cpu, errEBADF)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		f.mu.Lock()
+		fp := f.Path
+		f.mu.Unlock()
+		if errno := r.ensureLocks().Flock(fd, fp, op, r.closedCh); errno != 0 {
+			r.setErrno(cpu, errno)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		cpu.X[0] = 0
+		return nil
+	})
 	r.regSym("getcwd", func(cpu *arm64.CPU) error {
 		buf, sz := cpu.X[0], cpu.X[1]
 		cwd := r.Env.VFS.DataDir
@@ -4643,9 +4799,11 @@ func (r *Runtime) initBionicFS() {
 			}
 			f.mu.Unlock()
 			cpu.X[0] = 0
-		case 5: // F_GETLK: report F_UNLCK (2) in struct flock->l_type
-			if argPtr := cpu.X[2]; argPtr != 0 {
-				r.Mem.Write16(argPtr, 2) // F_UNLCK
+		case 5, 6, 7, 36, 37, 38: // F_GETLK, F_SETLK, F_SETLKW, F_OFD_*
+			if errno := r.doFcntlLock(fd, f, int32(cmd), cpu.X[2]); errno != 0 {
+				r.setErrno(cpu, errno)
+				cpu.X[0] = ^uint64(0)
+				return nil
 			}
 			cpu.X[0] = 0
 		default:

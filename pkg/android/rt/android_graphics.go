@@ -179,11 +179,14 @@ func (e *Env) TickVSync(tsMs float64) {
 		e.NativeVSyncHook(tsMs)
 	}
 
-	// 2. Fire queued Java Choreographer.FrameCallback instances
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
+
+	// 2. Fire queued Java Choreographer.FrameCallback instances (use System.nanoTime() epoch!)
 	if len(e.ChoreographerCbs) > 0 {
 		cbs := append([]*vm.Object(nil), e.ChoreographerCbs...)
 		e.ChoreographerCbs = e.ChoreographerCbs[:0]
-		nanos := int64(tsMs * 1e6)
+		nanos := time.Now().UnixNano()
 		for _, cb := range cbs {
 			_, _ = e.VM.CallVirtual(cb, "doFrame", "(J)V", vm.LongVal(nanos))
 		}
@@ -218,6 +221,8 @@ func (e *Env) DispatchTouch(action, pointerID int32, x, y float32) {
 	if e.NativeTouchHook != nil {
 		e.NativeTouchHook(action, pointerID, x, y)
 	}
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	me := e.VM.NewObjectWithData("Landroid/view/MotionEvent;", &motionEventData{
 		Action:    action,
 		PointerID: pointerID,

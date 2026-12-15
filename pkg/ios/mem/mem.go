@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -30,9 +31,10 @@ type Region struct {
 }
 
 type Memory struct {
-	mu       sync.Mutex
-	AtomicMu sync.Mutex
+	mu        sync.Mutex
+	AtomicMu  sync.Mutex
 	Regions   []*Region
+	regionGen atomic.Uint32
 	heap      *Region
 	heapData  []byte
 	stack     *Region
@@ -69,11 +71,30 @@ func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := &Region{Start: start, Data: data, Name: name}
-	m.Regions = append(m.Regions, r)
+	next := make([]*Region, len(m.Regions)+1)
+	copy(next, m.Regions)
+	next[len(m.Regions)] = r
+	m.Regions = next
 	if start == ImageBase && m.image == nil {
 		m.image = r
 	}
+	m.regionGen.Add(1)
 	return r
+}
+
+// RegionGen returns a monotonically increasing generation counter bumped whenever
+// mapped regions or their RO protection bounds change.
+func (m *Memory) RegionGen() uint32 {
+	return m.regionGen.Load()
+}
+
+// SnapshotRegions returns a consistent snapshot of all mapped regions under lock.
+func (m *Memory) SnapshotRegions() (gen uint32, regions []*Region) {
+	m.mu.Lock()
+	gen = m.regionGen.Load()
+	regions = m.Regions
+	m.mu.Unlock()
+	return gen, regions
 }
 
 func (m *Memory) StackTop() uint64 {
@@ -108,6 +129,9 @@ func (m *Memory) Malloc(size uint64) uint64 {
 	if size == 0 {
 		size = 16
 	}
+	if size > 256<<20 {
+		return 0
+	}
 	aligned := (size + 15) &^ 15
 	if bucket := m.freeList[aligned]; len(bucket) > 0 {
 		ptr := bucket[len(bucket)-1]
@@ -120,11 +144,15 @@ func (m *Memory) Malloc(size uint64) uint64 {
 		pageLen := (aligned + 4095) &^ 4095
 		ptr := (m.largePtr + 4095) &^ 4095
 		m.largePtr = ptr + pageLen + 0x1000
-		m.Regions = append(m.Regions, &Region{
+		next := make([]*Region, len(m.Regions)+1)
+		copy(next, m.Regions)
+		next[len(m.Regions)] = &Region{
 			Start: ptr,
 			Data:  make([]byte, pageLen),
 			Name:  "large-alloc",
-		})
+		}
+		m.Regions = next
+		m.regionGen.Add(1)
 		m.allocs[ptr] = pageLen
 		return ptr
 	}
@@ -176,7 +204,11 @@ func (m *Memory) Free(ptr uint64) {
 		if ptr >= LargeBase {
 			for i, r := range m.Regions {
 				if r.Start == ptr && r.Name == "large-alloc" {
-					m.Regions = append(m.Regions[:i], m.Regions[i+1:]...)
+					next := make([]*Region, 0, len(m.Regions)-1)
+					next = append(next, m.Regions[:i]...)
+					next = append(next, m.Regions[i+1:]...)
+					m.Regions = next
+					m.regionGen.Add(1)
 					break
 				}
 			}
@@ -188,6 +220,38 @@ func (m *Memory) Free(ptr uint64) {
 }
 
 // Unmap releases a large on-demand allocation or mmap region by base address.
+// ReserveVirtual reserves a page-aligned guest virtual address range without backing physical RAM.
+// Sub-ranges can later be committed on demand via Map (MAP_FIXED) or EnsureMapped (mprotect).
+func (m *Memory) ReserveVirtual(size uint64) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if size == 0 {
+		size = 4096
+	}
+	pageLen := (size + 4095) &^ 4095
+	align := uint64(4096)
+	if pageLen >= 1<<20 {
+		align = 64 * 1024
+	}
+	ptr := (m.largePtr + align - 1) &^ (align - 1)
+	m.largePtr = ptr + pageLen + 0x1000
+	return ptr
+}
+
+// EnsureMapped commits zero-initialized physical backing for [addr, addr+size) if not yet mapped.
+func (m *Memory) EnsureMapped(addr, size uint64) bool {
+	if addr == 0 || size == 0 || size > 64<<20 {
+		return false
+	}
+	if _, ok := m.Slice(addr, size); ok {
+		return true
+	}
+	start := addr &^ 4095
+	end := (addr + size + 4095) &^ 4095
+	m.Map(start, make([]byte, end-start), "mmap-commit")
+	return true
+}
+
 func (m *Memory) Unmap(ptr uint64) {
 	if ptr < LargeBase {
 		return
@@ -196,7 +260,11 @@ func (m *Memory) Unmap(ptr uint64) {
 	delete(m.allocs, ptr)
 	for i, r := range m.Regions {
 		if ptr >= r.Start && ptr < r.Start+uint64(len(r.Data)) && (r.Name == "large-alloc" || r.Name == "mmap-fixed") {
-			m.Regions = append(m.Regions[:i], m.Regions[i+1:]...)
+			next := make([]*Region, 0, len(m.Regions)-1)
+			next = append(next, m.Regions[:i]...)
+			next = append(next, m.Regions[i+1:]...)
+			m.Regions = next
+			m.regionGen.Add(1)
 			break
 		}
 	}
@@ -229,7 +297,10 @@ func (m *Memory) find(addr uint64) (*Region, uint64) {
 	if addr >= StackBase && addr < StackBase+StackSize {
 		return m.stack, addr - StackBase
 	}
-	for _, r := range m.Regions {
+	m.mu.Lock()
+	regions := m.Regions
+	m.mu.Unlock()
+	for _, r := range regions {
 		if addr >= r.Start && addr < r.Start+uint64(len(r.Data)) {
 			return r, addr - r.Start
 		}
@@ -274,6 +345,7 @@ func (m *Memory) SetWritable(addr, length uint64) {
 			} else if off := addr - rStart; off < r.ROEnd {
 				r.ROEnd = off
 			}
+			m.regionGen.Add(1)
 		}
 	}
 }

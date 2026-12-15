@@ -15,6 +15,7 @@ type LoadedELF struct {
 	Base      uint64
 	End       uint64
 	Symbols   map[string]uint64
+	Needed    []string
 	InitFuncs []uint64
 }
 
@@ -374,7 +375,8 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 
 	// Recursively load bundled DT_NEEDED shared library dependencies from the APK
 	// before resolving relocations (e.g., libsherpa-onnx-jni.so -> libonnxruntime.so, libc++_shared.so).
-	if len(neededOffs) > 0 && len(strtab) > 0 && r.Env != nil {
+	var neededDeps []string
+	if len(neededOffs) > 0 && len(strtab) > 0 {
 		for _, noff := range neededOffs {
 			dep := readCStringFromSlice(strtab, noff)
 			if !strings.HasSuffix(dep, ".so") {
@@ -382,6 +384,10 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 			}
 			depName := strings.TrimSuffix(strings.TrimPrefix(dep, "lib"), ".so")
 			if depName == "" || depName == name {
+				continue
+			}
+			neededDeps = append(neededDeps, depName)
+			if r.Env == nil {
 				continue
 			}
 			r.mu.Lock()
@@ -406,6 +412,7 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		Base:    base,
 		End:     base + span,
 		Symbols: make(map[string]uint64),
+		Needed:  neededDeps,
 	}
 
 	// Determine dynamic symbol count from DT_HASH (exact nchain), DT_GNU_HASH, or symtab..strtab span.
@@ -521,6 +528,43 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		if s.Shndx != uint16(elf.SHN_UNDEF) {
 			return bias + s.Value, s.Name
 		}
+		// Android Bionic linker resolution order:
+		// 1. Direct & transitive DT_NEEDED shared libraries
+		if len(neededDeps) > 0 {
+			r.mu.Lock()
+			visited := make(map[string]bool, len(neededDeps))
+			queue := append([]string(nil), neededDeps...)
+			var foundVA uint64
+			for len(queue) > 0 {
+				dep := queue[0]
+				queue = queue[1:]
+				if visited[dep] {
+					continue
+				}
+				visited[dep] = true
+				if depMod, ok := r.LoadedLibs[dep]; ok && depMod != nil {
+					if va, ok := depMod.Symbols[s.Name]; ok {
+						foundVA = va
+						break
+					}
+					for _, sub := range depMod.Needed {
+						if !visited[sub] {
+							queue = append(queue, sub)
+						}
+					}
+				}
+			}
+			r.mu.Unlock()
+			if foundVA != 0 {
+				return foundVA, s.Name
+			}
+		}
+		// 2. Host-provided Bionic / libc++abi / NDK runtime symbols (prevents unrelated
+		//    RTLD_LOCAL JNI libraries that statically link libc++abi from hijacking runtime symbols).
+		if va, ok := r.lookupHostSym(s.Name); ok {
+			return va, s.Name
+		}
+		// 3. Global exports from previously loaded libraries
 		if va, ok := r.ExportSyms[s.Name]; ok {
 			return va, s.Name
 		}
@@ -815,6 +859,28 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 	return nil
 }
 
+// lookupHostSym checks only explicitly registered host Bionic/libc/NDK runtime symbols
+// (not auto-generated unimplemented stubs).
+func (r *Runtime) lookupHostSym(name string) (uint64, bool) {
+	switch name {
+	case "environ":
+		return r.environAddr, true
+	case "stderr":
+		return r.stderrAddr, true
+	case "__sF":
+		return r.sFAddr, true
+	}
+	r.trapMu.RLock()
+	addr, ok := r.hostSyms[name]
+	if !ok {
+		if idx := strings.IndexByte(name, '@'); idx >= 0 {
+			addr, ok = r.hostSyms[name[:idx]]
+		}
+	}
+	r.trapMu.RUnlock()
+	return addr, ok
+}
+
 // resolveImport returns a guest address (data VA or trampoline VA) for an external symbol.
 func (r *Runtime) resolveImport(name string) uint64 {
 	// Data symbols
@@ -836,6 +902,17 @@ func (r *Runtime) resolveImport(name string) uint64 {
 		if addr, ok := r.symTramp[clean]; ok {
 			return addr
 		}
+	}
+	if strings.HasPrefix(clean, "_ZTH") {
+		// Itanium C++ ABI thread_local dynamic-init hook (weak symbol; no-op when uninitialized)
+		addr := r.allocTrap(name, func(cpu *arm64.CPU) error {
+			cpu.X[0] = 0
+			return nil
+		})
+		r.trapMu.Lock()
+		r.symTramp[name] = addr
+		r.trapMu.Unlock()
+		return addr
 	}
 	// Allocate an unimplemented stub trampoline so traps identify the symbol name!
 	addr := r.allocTrap(name, func(cpu *arm64.CPU) error {

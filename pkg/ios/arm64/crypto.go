@@ -269,6 +269,33 @@ func (c *CPU) execCrypto(ins uint32) bool {
 		}
 	}
 
+	// PMULL / PMULL2 (8x8->16 carryless polynomial multiply): 0 Q 0 01110 00 1 Rm 111000 Rn Rd
+	if (ins & 0xbfe0fc00) == 0x0e20e000 {
+		q := (ins >> 30) & 1
+		rm := (ins >> 16) & 0x1f
+		aw := c.V[rn][q]
+		bw := c.V[rm][q]
+		var lo, hi uint64
+		for lane := uint(0); lane < 8; lane++ {
+			a := (aw >> (lane * 8)) & 0xff
+			b := (bw >> (lane * 8)) & 0xff
+			var p uint64
+			for bit := uint(0); bit < 8; bit++ {
+				if ((b >> bit) & 1) != 0 {
+					p ^= a << bit
+				}
+			}
+			bp := lane * 16
+			if bp < 64 {
+				lo |= (p & 0xffff) << bp
+			} else {
+				hi |= (p & 0xffff) << (bp - 64)
+			}
+		}
+		c.V[rd] = [2]uint64{lo, hi}
+		return true
+	}
+
 	// PMULL / PMULL2 (64x64->128 carryless polynomial multiply): 0 Q 0 01110 11 1 Rm 111000 Rn Rd
 	if (ins & 0xbfe0fc00) == 0x0ee0e000 {
 		q := (ins >> 30) & 1

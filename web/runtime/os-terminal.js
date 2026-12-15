@@ -94,10 +94,11 @@
 
   function normPath(p, cwd) {
     let s = String(p || '').trim();
-    if (!s) return cwd || '/Shared';
-    if (s === '~') return '/Shared';
-    if (s.startsWith('~/')) s = '/Shared/' + s.slice(2);
-    if (!s.startsWith('/')) s = (cwd || '/Shared').replace(/\/+$/, '') + '/' + s;
+    if (!s) return cwd || '/Home';
+    if (s === '~' || s === '/home/wasmany') return '/Home';
+    if (s.startsWith('~/')) s = '/Home/' + s.slice(2);
+    else if (s.startsWith('/home/wasmany/')) s = '/Home/' + s.slice('/home/wasmany/'.length);
+    if (!s.startsWith('/')) s = (cwd || '/Home').replace(/\/+$/, '') + '/' + s;
     const parts = s.split('/').filter((x) => x && x !== '.');
     const out = [];
     for (const part of parts) {
@@ -359,11 +360,13 @@
   async function snapshotOSTreeIntoEmFS(FS, extraNetPaths) {
     const preFiles = new Map(); // path -> { len, sig }
     const preDirs = new Set([
-      '/', '/bin', '/usr', '/usr/bin', '/Shared', '/Shared/Downloads', '/Shared/Files',
-      '/Shared/Documents', '/Shared/Pictures', '/Applications', '/mnt', '/etc', '/tmp', '/home', '/home/wasmany',
+      '/', '/bin', '/usr', '/usr/bin', '/Home', '/Home/.agents', '/Home/.agents/skills', '/Home/.agents/sessions',
+      '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures',
+      '/Applications', '/mnt', '/etc', '/tmp', '/home',
     ]);
 
     for (const d of preDirs) ensureEmDir(FS, d);
+    try { FS.symlink('/Home', '/home/wasmany'); } catch (_) {}
 
     // Populate real Unix /bin & /usr/bin binaries + ALL BusyBox applet symlinks
     const enc = new TextEncoder();
@@ -399,7 +402,7 @@
     writeSys('/etc/os-release', 'NAME="WasmAny OS"\nVERSION="1.0"\nID=wasmany\nPRETTY_NAME="WasmAny Browser OS (WebAssembly)"\n');
     writeSys('/etc/hostname', 'wasmany-os\n');
     writeSys('/etc/shells', '/bin/sh\n/bin/ash\n/bin/bash\n/bin/zsh\n');
-    writeSys('/etc/passwd', 'wasmany:x:1000:1000:WasmAny User:/Shared:/bin/bash\nroot:x:0:0:root:/root:/bin/sh\n');
+    writeSys('/etc/passwd', 'wasmany:x:1000:1000:WasmAny User:/Home:/bin/bash\nroot:x:0:0:root:/root:/bin/sh\n');
 
     const fsApi = window.__wasmanyFS;
     if (fsApi && typeof fsApi.osListDir === 'function') {
@@ -433,8 +436,10 @@
           }
         }
       };
+      await walk('/Home', 0);
       await walk('/Shared', 0);
       await walk('/Applications', 0);
+      await walk('/tmp', 0);
 
       // Mount /mnt/<name> directory entries for any active SMB/NFS mounts
       const netMounts = typeof fsApi.listNetMounts === 'function' ? await fsApi.listNetMounts() : [];
@@ -521,16 +526,21 @@
         }
       }
     };
+    walkEm('/Home');
     walkEm('/Shared');
     walkEm('/Applications');
+    walkEm('/tmp');
     if (snap.netMap && snap.netMap.size > 0) walkEm('/mnt');
 
+    const isPersistRoot = (p) => (
+      p.startsWith('/Home/') || p.startsWith('/Shared/') || p.startsWith('/Applications/') || p.startsWith('/tmp/')
+    );
     let changed = false;
 
     // 1. New directories
     for (const d of postDirs) {
       if (snap.preDirs.has(d)) continue;
-      if (d.startsWith('/Shared/') || d.startsWith('/Applications/')) {
+      if (isPersistRoot(d)) {
         await fsApi.osMkdir(d);
         changed = true;
       } else if (d.startsWith('/mnt/')) {
@@ -548,7 +558,7 @@
       if (prev && prev.skipWriteback) continue;
       const sig = quickSig(data);
       if (prev && prev.len === data.length && prev.sig === sig) continue;
-      if (p.startsWith('/Shared/') || p.startsWith('/Applications/')) {
+      if (isPersistRoot(p)) {
         await fsApi.osWriteFile(p, data);
         changed = true;
       } else if (p.startsWith('/mnt/')) {
@@ -564,7 +574,7 @@
     for (const [p, prev] of snap.preFiles.entries()) {
       if (prev.sys || prev.skipWriteback) continue;
       if (!postFiles.has(p)) {
-        if (p.startsWith('/Shared/') || p.startsWith('/Applications/')) {
+        if (isPersistRoot(p)) {
           await fsApi.osDelete(p);
           changed = true;
         } else if (prev.netMountId && prev.netRel) {
@@ -573,9 +583,14 @@
         }
       }
     }
+    const protectedDirs = new Set([
+      '/Home', '/Home/.agents', '/Home/.agents/skills', '/Home/.agents/sessions',
+      '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures',
+      '/Applications', '/tmp', '/mnt',
+    ]);
     for (const d of snap.preDirs) {
-      if (d === '/Shared' || d === '/Shared/Downloads' || d === '/Shared/Files' || d === '/Shared/Documents' || d === '/Shared/Pictures' || d === '/Applications' || d === '/mnt') continue;
-      if (!postDirs.has(d) && (d.startsWith('/Shared/') || d.startsWith('/Applications/'))) {
+      if (protectedDirs.has(d)) continue;
+      if (!postDirs.has(d) && isPersistRoot(d)) {
         await fsApi.osDelete(d);
         changed = true;
       }
@@ -720,8 +735,19 @@
     };
     const flushTok = () => {
       flushSeg();
-      if (inTok) { tokens.push(cur); cur = ''; inTok = false; }
+      if (inTok) {
+        let tok = cur;
+        if (!wasQuoted && (tok === '~' || tok.startsWith('~/'))) {
+          const home = (env && env.HOME) || '/Home';
+          tok = tok === '~' ? home : home + tok.slice(1);
+        }
+        tokens.push(tok);
+        cur = '';
+        inTok = false;
+        wasQuoted = false;
+      }
     };
+    let wasQuoted = false;
     for (let i = 0; i < str.length; i++) {
       const ch = str[i];
       if (q === "'") {
@@ -747,7 +773,7 @@
       }
       if (ch === "'" || ch === '"') {
         flushSeg();
-        q = ch; segQuote = ch; inTok = true; continue;
+        q = ch; segQuote = ch; inTok = true; wasQuoted = true; continue;
       }
       if (/\s/.test(ch)) {
         flushTok(); continue;
@@ -820,6 +846,7 @@
       '    mount            List OS shared mounts + SMB/NFS /mnt/* shares',
       '    ps / kill <id>   List or stop running Android/iOS app instances',
       '    curl <url>       Fetch HTTP/HTTPS (routes via wasmany-server & Tailscale if connected)',
+      '    ping [-c N] <h>  Ping host via wasmany-server (ICMP / TCP RTT & Tailscale routing)',
       '    open <file>      Open file in OS Viewer / Markdown / Media previewer',
       '    edit <file>      Open file in OS text editor',
       '    tailscale        Open Tailscale / DERP manager window',
@@ -894,8 +921,23 @@
       res = { code: 0, stdout: buildTruecolorShowcase(), stderr: '' };
     } else if (cmd === 'pwd') {
       res = { code: 0, stdout: tab.cwd + '\n', stderr: '' };
+    } else if (cmd === 'echo') {
+      let noNewline = false;
+      let interpEsc = false;
+      let idx = 0;
+      while (idx < args.length && /^-[neE]+$/.test(args[idx])) {
+        if (args[idx].includes('n')) noNewline = true;
+        if (args[idx].includes('e')) interpEsc = true;
+        if (args[idx].includes('E')) interpEsc = false;
+        idx++;
+      }
+      let txt = args.slice(idx).join(' ');
+      if (interpEsc) {
+        txt = txt.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r').replace(/\\033|\\e|\\x1b/g, '\x1b').replace(/\\\\/g, '\\');
+      }
+      res = { code: 0, stdout: txt + (noNewline ? '' : '\n'), stderr: '' };
     } else if (cmd === 'cd') {
-      const target = normPath(args[0] || '/Shared', tab.cwd);
+      const target = normPath(args[0] || (tab.env && tab.env.HOME) || '/Home', tab.cwd);
       const ok = await checkDirExists(target);
       if (!ok) {
         res = { code: 1, stdout: '', stderr: `cd: ${target}: No such directory\n` };
@@ -903,6 +945,359 @@
         tab.cwd = target;
         tab.env.PWD = target;
         res = { code: 0, stdout: '', stderr: '' };
+      }
+    } else if (cmd === 'mkdir' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      let parents = false;
+      let verbose = false;
+      const targets = [];
+      for (const a of args) {
+        if (a.startsWith('-') && a.length > 1) {
+          if (a.includes('p')) parents = true;
+          if (a.includes('v')) verbose = true;
+        } else {
+          targets.push(a);
+        }
+      }
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'mkdir: missing operand\n' };
+      } else {
+        let out = '';
+        let err = '';
+        let code = 0;
+        for (const t of targets) {
+          const full = normPath(t, tab.cwd);
+          if (full.startsWith('/mnt/')) {
+            const mm = /^\/mnt\/([^/]+)(\/.+)$/.exec(full);
+            const mounts = fsApi.listNetMounts ? await fsApi.listNetMounts() : [];
+            const found = mm && mounts.find((x) => x.name === mm[1]);
+            if (!found) { err += `mkdir: cannot create directory '${t}': No such mount\n`; code = 1; continue; }
+            try { await fsApi.mkdirNet(found.id, mm[2]); if (verbose) out += `mkdir: created directory '${t}'\n`; }
+            catch (e) { err += `mkdir: ${t}: ${(e && e.message) || e}\n`; code = 1; }
+            continue;
+          }
+          const st = await fsApi.osStat(full);
+          if (st) {
+            if (!parents || !st.isDir) {
+              err += `mkdir: cannot create directory '${t}': File exists\n`;
+              code = 1;
+            }
+            continue;
+          }
+          if (!parents) {
+            const par = full.slice(0, full.lastIndexOf('/')) || '/';
+            const parOk = await checkDirExists(par);
+            if (!parOk) {
+              err += `mkdir: cannot create directory '${t}': No such file or directory\n`;
+              code = 1;
+              continue;
+            }
+          }
+          await fsApi.osMkdir(full);
+          if (verbose) out += `mkdir: created directory '${t}'\n`;
+        }
+        res = { code, stdout: out, stderr: err };
+      }
+    } else if (cmd === 'rmdir' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const parents = args.some((a) => a === '-p' || a === '--parents');
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'rmdir: missing operand\n' };
+      } else {
+        let err = '';
+        let code = 0;
+        for (const t of targets) {
+          let cur = normPath(t, tab.cwd);
+          try {
+            await fsApi.osRmdir(cur);
+            if (parents) {
+              while (true) {
+                cur = cur.slice(0, cur.lastIndexOf('/')) || '/';
+                if (cur === '/' || cur === '/Home' || cur === '/Shared' || cur === '/Applications' || cur === '/tmp') break;
+                try { await fsApi.osRmdir(cur); } catch (_) { break; }
+              }
+            }
+          } catch (e) {
+            err += ((e && e.message) || String(e)) + '\n';
+            code = 1;
+          }
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'touch' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'touch: missing file operand\n' };
+      } else {
+        let err = '';
+        let code = 0;
+        for (const t of targets) {
+          const full = normPath(t, tab.cwd);
+          try {
+            if (full.startsWith('/mnt/')) {
+              const prev = await readAnyPathBytes(full);
+              if (!prev) await writeAnyPathBytes(full, new Uint8Array(0));
+            } else {
+              await fsApi.osTouch(full);
+            }
+          } catch (e) {
+            err += `touch: ${t}: ${(e && e.message) || e}\n`;
+            code = 1;
+          }
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'rm' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      let recursive = false;
+      let force = false;
+      let removeDir = false;
+      const targets = [];
+      for (const a of args) {
+        if (a.startsWith('-') && a.length > 1) {
+          if (a.includes('r') || a.includes('R')) recursive = true;
+          if (a.includes('f')) force = true;
+          if (a.includes('d')) removeDir = true;
+        } else {
+          targets.push(a);
+        }
+      }
+      if (!targets.length) {
+        res = { code: force ? 0 : 1, stdout: '', stderr: force ? '' : 'rm: missing operand\n' };
+      } else {
+        let err = '';
+        let code = 0;
+        for (const t of targets) {
+          const full = normPath(t, tab.cwd);
+          if (full.startsWith('/mnt/')) {
+            const mm = /^\/mnt\/([^/]+)(\/.+)$/.exec(full);
+            const mounts = fsApi.listNetMounts ? await fsApi.listNetMounts() : [];
+            const found = mm && mounts.find((x) => x.name === mm[1]);
+            if (!found) { if (!force) { err += `rm: cannot remove '${t}': No such mount\n`; code = 1; } continue; }
+            try { await fsApi.deleteNet(found.id, mm[2]); } catch (e) { if (!force) { err += `rm: ${t}: ${(e && e.message) || e}\n`; code = 1; } }
+            continue;
+          }
+          const st = await fsApi.osStat(full);
+          if (!st) {
+            if (!force) { err += `rm: cannot remove '${t}': No such file or directory\n`; code = 1; }
+            continue;
+          }
+          if (st.isDir && !recursive) {
+            if (removeDir) {
+              try { await fsApi.osRmdir(full); } catch (e) { err += ((e && e.message) || e) + '\n'; code = 1; }
+            } else {
+              err += `rm: cannot remove '${t}': Is a directory\n`;
+              code = 1;
+            }
+            continue;
+          }
+          await fsApi.osDelete(full);
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'cp' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      let recursive = false;
+      const targets = [];
+      for (const a of args) {
+        if (a.startsWith('-') && a.length > 1) {
+          if (a.includes('r') || a.includes('R') || a.includes('a')) recursive = true;
+        } else targets.push(a);
+      }
+      if (targets.length < 2) {
+        res = { code: 1, stdout: '', stderr: 'cp: missing destination file operand\n' };
+      } else {
+        const dst = normPath(targets[targets.length - 1], tab.cwd);
+        let err = '';
+        let code = 0;
+        for (const s of targets.slice(0, -1)) {
+          try { await fsApi.osCopy(normPath(s, tab.cwd), dst, recursive); }
+          catch (e) { err += ((e && e.message) || String(e)) + '\n'; code = 1; }
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'mv' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (targets.length < 2) {
+        res = { code: 1, stdout: '', stderr: 'mv: missing destination file operand\n' };
+      } else {
+        const dst = normPath(targets[targets.length - 1], tab.cwd);
+        let err = '';
+        let code = 0;
+        for (const s of targets.slice(0, -1)) {
+          try { await fsApi.osRename(normPath(s, tab.cwd), dst); }
+          catch (e) { err += ((e && e.message) || String(e)) + '\n'; code = 1; }
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'ln' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const isSym = args.some((a) => a.startsWith('-') && a.includes('s'));
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (targets.length < 2) {
+        res = { code: 1, stdout: '', stderr: 'ln: missing file operand\n' };
+      } else {
+        const src = targets[0];
+        const dst = normPath(targets[1], tab.cwd);
+        try {
+          if (isSym) await fsApi.osSymlink(src, dst);
+          else await fsApi.osCopy(normPath(src, tab.cwd), dst, false);
+          res = { code: 0, stdout: '', stderr: '' };
+        } catch (e) {
+          res = { code: 1, stdout: '', stderr: `ln: ${(e && e.message) || e}\n` };
+        }
+      }
+    } else if (cmd === 'readlink' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const canon = args.some((a) => a === '-f' || a === '-e' || a === '-m');
+      const target = args.find((a) => !a.startsWith('-'));
+      if (!target) {
+        res = { code: 1, stdout: '', stderr: 'readlink: missing operand\n' };
+      } else {
+        const full = normPath(target, tab.cwd);
+        if (canon) {
+          const rp = await fsApi.osRealpath(full);
+          res = { code: 0, stdout: rp + '\n', stderr: '' };
+        } else {
+          const lk = await fsApi.osReadlink(full);
+          res = lk !== null ? { code: 0, stdout: lk + '\n', stderr: '' } : { code: 1, stdout: '', stderr: '' };
+        }
+      }
+    } else if (cmd === 'realpath' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'realpath: missing operand\n' };
+      } else {
+        const outs = [];
+        for (const t of targets) outs.push(await fsApi.osRealpath(normPath(t, tab.cwd)));
+        res = { code: 0, stdout: outs.join('\n') + '\n', stderr: '' };
+      }
+    } else if (cmd === 'chmod' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      if (args.length < 2) {
+        res = { code: 1, stdout: '', stderr: 'chmod: missing operand\n' };
+      } else {
+        const modeArg = args[0];
+        let err = '';
+        let code = 0;
+        for (const t of args.slice(1)) {
+          const full = normPath(t, tab.cwd);
+          const st = await fsApi.osStat(full);
+          if (!st) { err += `chmod: cannot access '${t}': No such file or directory\n`; code = 1; continue; }
+          let nextMode = st.mode;
+          if (/^[0-7]{3,4}$/.test(modeArg)) nextMode = parseInt(modeArg, 8);
+          else if (modeArg.includes('+x')) nextMode |= 0o111;
+          else if (modeArg.includes('-x')) nextMode &= ~0o111;
+          else if (modeArg.includes('+w')) nextMode |= 0o222;
+          else if (modeArg.includes('-w')) nextMode &= ~0o222;
+          await fsApi.osChmod(full, nextMode);
+        }
+        res = { code, stdout: '', stderr: err };
+      }
+    } else if (cmd === 'truncate' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      let sz = 0;
+      const targets = [];
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '-s' && i + 1 < args.length) sz = Number(args[++i]) || 0;
+        else if (args[i].startsWith('-s')) sz = Number(args[i].slice(2)) || 0;
+        else if (!args[i].startsWith('-')) targets.push(args[i]);
+      }
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'truncate: missing file operand\n' };
+      } else {
+        for (const t of targets) await fsApi.osTruncate(normPath(t, tab.cwd), sz);
+        res = { code: 0, stdout: '', stderr: '' };
+      }
+    } else if (cmd === 'stat' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      const targets = args.filter((a) => !a.startsWith('-'));
+      if (!targets.length) {
+        res = { code: 1, stdout: '', stderr: 'stat: missing operand\n' };
+      } else {
+        const blocks = [];
+        let err = '';
+        let code = 0;
+        for (const t of targets) {
+          const full = normPath(t, tab.cwd);
+          const st = await fsApi.osStat(full);
+          if (!st) { err += `stat: cannot stat '${t}': No such file or directory\n`; code = 1; continue; }
+          const kind = st.isSymlink ? 'symbolic link' : (st.isDir ? 'directory' : 'regular file');
+          const modeOct = '0' + st.mode.toString(8).padStart(3, '0');
+          blocks.push(
+            `  File: ${st.path}${st.isSymlink ? ` -> ${st.symlinkTarget}` : ''}\n` +
+            `  Size: ${st.size}\tType: ${kind}\n` +
+            `Access: (${modeOct})\tUid: ( 1000/ wasmany)\tGid: ( 1000/ wasmany)\n` +
+            `Modify: ${new Date(st.mtime).toISOString()}`
+          );
+        }
+        res = { code, stdout: blocks.length ? blocks.join('\n') + '\n' : '', stderr: err };
+      }
+    } else if (cmd === 'flock' && window.__wasmanyFS) {
+      const fsApi = window.__wasmanyFS;
+      if (args.includes('--list') || args.includes('-l')) {
+        const locks = fsApi.osFlockList ? fsApi.osFlockList() : [];
+        const txt = locks.length
+          ? locks.map((x) => `${x.mode.toUpperCase().padEnd(3)}  ${x.ownerId.padEnd(18)}  ${x.path}`).join('\n') + '\n'
+          : '(no active file locks)\n';
+        res = { code: 0, stdout: txt, stderr: '' };
+      } else {
+        let mode = 'ex';
+        let nonBlock = false;
+        let timeoutMs = 5000;
+        let fileArg = null;
+        let innerCmd = null;
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i];
+          if (!fileArg && a.startsWith('-')) {
+            if (a === '-s' || a === '--shared') mode = 'sh';
+            else if (a === '-x' || a === '-e' || a === '--exclusive') mode = 'ex';
+            else if (a === '-u' || a === '--unlock') mode = 'un';
+            else if (a === '-n' || a === '--nonblock') nonBlock = true;
+            else if ((a === '-w' || a === '--timeout') && i + 1 < args.length) timeoutMs = Math.max(0, Number(args[++i]) * 1000);
+            else if (a === '-sn' || a === '-ns') { mode = 'sh'; nonBlock = true; }
+            else if (a === '-xn' || a === '-nx') { mode = 'ex'; nonBlock = true; }
+          } else if (!fileArg) {
+            fileArg = a;
+          } else if (a === '-c' && i + 1 < args.length) {
+            innerCmd = args.slice(i + 1).join(' ');
+            break;
+          } else {
+            innerCmd = args.slice(i).join(' ');
+            break;
+          }
+        }
+        if (!fileArg) {
+          res = { code: 1, stdout: '', stderr: 'usage: flock [-s|-x|-u] [-n] [-w sec] <file> [-c <command> | <cmd> ...]\n       flock --list\n' };
+        } else {
+          const lockPath = normPath(fileArg, tab.cwd);
+          if (!(await fsApi.osExists(lockPath))) {
+            await fsApi.osTouch(lockPath);
+          }
+          const ownerId = `term:${tab.id || 'headless'}:${Date.now()}`;
+          const opStr = nonBlock ? `${mode}-nb` : mode;
+          if (mode === 'un') {
+            await fsApi.osFlock(lockPath, 'un', `term:${tab.id || 'headless'}`);
+            res = { code: 0, stdout: '', stderr: '' };
+          } else {
+            const lk = await fsApi.osFlock(lockPath, opStr, innerCmd ? ownerId : `term:${tab.id || 'headless'}`, timeoutMs);
+            if (!lk.ok) {
+              res = { code: 1, stdout: '', stderr: (lk.error || 'flock: lock conflict') + '\n' };
+            } else if (innerCmd) {
+              try {
+                res = await runCommandLine(tab, innerCmd);
+              } finally {
+                await fsApi.osFlock(lockPath, 'un', ownerId);
+              }
+            } else {
+              res = { code: 0, stdout: '', stderr: '' };
+            }
+          }
+        }
       }
     } else if (cmd === 'export') {
       if (!args.length) {
@@ -997,6 +1392,52 @@
           window.__wasmanyFS.openFileViewer({ name, path: target, bytes, scope: { type: 'shared', path: target } });
         }
         res = { code: 0, stdout: `Opened ${target} in OS Viewer.\n`, stderr: '' };
+      }
+    } else if (cmd === 'ping') {
+      let count = 4;
+      let timeout = 3;
+      let host = '';
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-c' && i + 1 < args.length) { count = Math.max(1, Math.min(10, Number(args[++i]) || 4)); }
+        else if (a === '-W' && i + 1 < args.length) { timeout = Math.max(1, Math.min(10, Number(args[++i]) || 3)); }
+        else if (!a.startsWith('-') && !host) { host = a; }
+      }
+      if (!host) {
+        res = { code: 1, stdout: '', stderr: 'usage: ping [-c count] [-W timeout] <host>\n' };
+      } else {
+        const relay = window.__wasmanyStudio && window.__wasmanyStudio.apiURL ? window.__wasmanyStudio.apiURL('/api/ping') : '';
+        if (!relay) {
+          res = { code: 1, stdout: '', stderr: 'ping: network backend offline — connect wasmany-server (Control Center → Network) to forward ping.\n' };
+        } else {
+          try {
+            const hdrs = window.__wasmanyStudio && window.__wasmanyStudio.authHeaders ? window.__wasmanyStudio.authHeaders() : {};
+            const r = await fetch(`${relay}?host=${encodeURIComponent(host)}&count=${count}&timeout=${timeout}`, { headers: hdrs });
+            if (!r.ok) {
+              const errTxt = await r.text().catch(() => '');
+              res = { code: 1, stdout: '', stderr: `ping: HTTP ${r.status} ${errTxt.trim()}\n` };
+            } else {
+              const d = await r.json();
+              const routeTag = d.viaTailscale ? 'tailscale/' + d.method : d.method;
+              const lines = [`PING ${d.host} (${d.ip || d.host}) via wasmany-server [${routeTag}]:`];
+              for (const h of (d.results || [])) {
+                if (h.ok) {
+                  lines.push(`64 bytes from ${d.ip || d.host}: seq=${h.seq} ttl=${h.ttl || 64} time=\x1b[38;2;74;222;128m${Number(h.rttMs).toFixed(2)} ms\x1b[0m`);
+                } else {
+                  lines.push(`\x1b[38;2;248;113;113mRequest timeout for seq=${h.seq}${h.error ? ' (' + h.error + ')' : ''}\x1b[0m`);
+                }
+              }
+              lines.push(`--- ${d.host} ping statistics ---`);
+              lines.push(`${d.sent} packets transmitted, ${d.received} received, ${Number(d.lossPct || 0).toFixed(0)}% packet loss`);
+              if (d.received > 0) {
+                lines.push(`rtt min/avg/max = ${Number(d.minMs).toFixed(2)}/${Number(d.avgMs).toFixed(2)}/${Number(d.maxMs).toFixed(2)} ms`);
+              }
+              res = { code: d.received > 0 ? 0 : 1, stdout: lines.join('\n') + '\n', stderr: '' };
+            }
+          } catch (e) {
+            res = { code: 1, stdout: '', stderr: `ping: ${(e && e.message) || e}\n` };
+          }
+        }
       }
     } else if (cmd === 'curl') {
       const targetUrl = args.find((a) => /^https?:\/\//i.test(a));
@@ -1098,7 +1539,7 @@
   }
 
   async function checkDirExists(dirPath) {
-    if (dirPath === '/' || dirPath === '/bin' || dirPath === '/usr' || dirPath === '/usr/bin' || dirPath === '/Shared' || dirPath === '/Applications' || dirPath === '/mnt' || dirPath === '/etc' || dirPath === '/tmp' || dirPath === '/home' || dirPath === '/home/wasmany') return true;
+    if (dirPath === '/' || dirPath === '/bin' || dirPath === '/usr' || dirPath === '/usr/bin' || dirPath === '/Home' || dirPath === '/Shared' || dirPath === '/Applications' || dirPath === '/mnt' || dirPath === '/etc' || dirPath === '/tmp' || dirPath === '/home' || dirPath === '/home/wasmany') return true;
     const fsApi = window.__wasmanyFS;
     if (!fsApi) return false;
     if (dirPath.startsWith('/mnt/')) {
@@ -1106,6 +1547,10 @@
       if (!m) return false;
       const mounts = await fsApi.listNetMounts();
       return mounts.some((x) => x.name === m[1]);
+    }
+    if (typeof fsApi.osStat === 'function') {
+      const st = await fsApi.osStat(dirPath);
+      if (st) return Boolean(st.isDir);
     }
     const parent = dirPath.slice(0, dirPath.lastIndexOf('/')) || '/';
     const base = dirPath.slice(dirPath.lastIndexOf('/') + 1);
@@ -1158,11 +1603,11 @@
     return {
       id: 'ttab-' + (nextTabSeq++),
       shell: sh,
-      cwd: '/Shared',
+      cwd: '/Home',
       env: {
         USER: 'wasmany',
-        HOME: '/Shared',
-        PWD: '/Shared',
+        HOME: '/Home',
+        PWD: '/Home',
         SHELL: '/bin/' + (sh === 'busybox' ? 'sh' : sh),
         TERM: 'xterm-256color',
         COLORTERM: 'truecolor',
@@ -1443,8 +1888,8 @@
         const builtinSet = new Set([
           ...BUSYBOX_APPLETS,
           'busybox', 'sh', 'ash', 'bash', 'zsh', 'cd', 'pwd', 'export', 'unset', 'env',
-          'alias', 'unalias', 'history', 'clear', 'help', 'colorcheck', 'neofetch',
-          'mount', 'umount', 'ps', 'kill', 'curl', 'open', 'edit', 'tailscale', 'exit',
+          'alias', 'unalias', 'history', 'clear', 'help', 'colorcheck', 'neofetch', 'flock', 'truncate',
+          'mount', 'umount', 'ps', 'kill', 'curl', 'ping', 'open', 'edit', 'tailscale', 'exit',
           ...Object.keys(tab.aliases || {}),
         ]);
         // Also include executables from /bin and /usr/bin in VFS if available
@@ -1475,6 +1920,7 @@
       }
 
       // Path / file completion (supports ~, /, ./, ../, subdirectories, mounted SMB/NFS, spaces)
+      const homeDir = (tab.env && tab.env.HOME) || '/Home';
       let workToken = unquoted;
       let tildePrefix = '';
       if (workToken === '~') {
@@ -1483,7 +1929,7 @@
       }
       if (workToken.startsWith('~/')) {
         tildePrefix = '~/';
-        workToken = '/Shared/' + workToken.slice(2);
+        workToken = homeDir + '/' + workToken.slice(2);
       }
       const slash = workToken.lastIndexOf('/');
       const rawDir = slash >= 0 ? (workToken.slice(0, slash) || '/') : '';
@@ -1493,24 +1939,43 @@
       let entries = [];
       if (window.__wasmanyFS && window.__wasmanyFS.osListDir) {
         try {
-          entries = (await window.__wasmanyFS.osListDir(dirPart)) || [];
+          if (dirPart.startsWith('/mnt/')) {
+            const mm = /^\/mnt\/([^/]+)(\/.*)?$/.exec(dirPart);
+            const mounts = window.__wasmanyFS.listNetMounts ? await window.__wasmanyFS.listNetMounts() : [];
+            const found = mm && mounts.find((x) => x.name === mm[1]);
+            if (found) entries = (await window.__wasmanyFS.listNetDir(found.id, mm[2] || '/')) || [];
+          } else {
+            entries = (await window.__wasmanyFS.osListDir(dirPart)) || [];
+          }
         } catch (_) {
           entries = [];
         }
       }
-      // Also include virtual /bin busybox symlinks when completing inside /bin
-      if (dirPart === '/bin') {
-        const have = new Set(entries.map((e) => e.name));
-        for (const a of ['busybox', 'sh', 'ash', 'bash', 'zsh', ...BUSYBOX_APPLETS]) {
-          if (!have.has(a)) entries.push({ name: a, isDir: false });
+      // Merge virtual root & system directories so completing from / or /mnt or /bin always works
+      const haveNames = new Set(entries.map((e) => e && e.name));
+      if (dirPart === '/') {
+        for (const d of ['Home', 'Shared', 'Applications', 'tmp', 'mnt', 'bin', 'usr', 'etc']) {
+          if (!haveNames.has(d)) entries.push({ name: d, isDir: true });
+        }
+      } else if (dirPart === '/mnt' && window.__wasmanyFS && window.__wasmanyFS.listNetMounts) {
+        try {
+          const mounts = await window.__wasmanyFS.listNetMounts();
+          for (const m of (mounts || [])) {
+            if (m && m.name && !haveNames.has(m.name)) entries.push({ name: m.name, isDir: true });
+          }
+        } catch (_) {}
+      } else if (dirPart === '/bin' || dirPart === '/usr/bin') {
+        for (const a of ['busybox', 'sh', 'ash', 'bash', 'zsh', 'flock', 'truncate', ...BUSYBOX_APPLETS]) {
+          if (!haveNames.has(a)) entries.push({ name: a, isDir: false });
         }
       }
       const matches = entries
         .filter((e) => e && e.name && e.name.startsWith(prefix) && (prefix.startsWith('.') || !e.name.startsWith('.')))
         .sort((a, b) => a.name.localeCompare(b.name));
 
+      const homePrefixLen = homeDir.length + 1;
       const basePrefix = tildePrefix
-        ? tildePrefix + (slash >= 8 ? workToken.slice(8, slash + 1) : '')
+        ? tildePrefix + (slash >= homePrefixLen ? workToken.slice(homePrefixLen, slash + 1) : '')
         : (slash >= 0 ? unquoted.slice(0, slash + 1) : '');
 
       if (matches.length === 1) {
@@ -1532,6 +1997,7 @@
           renderTabOutput(tab);
         }
       }
+      if (tab.inputEl) tab.inputEl.focus();
     };
 
     const addTab = (shell) => {
@@ -1584,8 +2050,9 @@
             tab.histIdx = tab.history.length;
             tab.inputEl.value = '';
           }
-        } else if (e.key === 'Tab') {
+        } else if (e.key === 'Tab' || e.code === 'Tab' || e.keyCode === 9) {
           e.preventDefault();
+          e.stopPropagation();
           await handleTabComplete(tab);
         } else if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
           e.preventDefault();
@@ -1703,9 +2170,21 @@
     return createTerminalWindow(opts || {});
   }
 
+  async function execHeadless(command, opts) {
+    const tab = createTabState((opts && opts.shell) || 'bash');
+    if (opts && opts.cwd) {
+      tab.cwd = normPath(opts.cwd, '/Home');
+      tab.env.PWD = tab.cwd;
+    }
+    if (opts && opts.env) Object.assign(tab.env, opts.env);
+    const r = await runCommandLine(tab, String(command || ''));
+    return { code: r.code, stdout: r.stdout || '', stderr: r.stderr || '', cwd: tab.cwd };
+  }
+
   window.__wasmanyTerminal = {
     open,
     openNewWindow: (opts) => createTerminalWindow(opts || {}),
+    execHeadless,
     runWasmBinary,
     renderAnsiToHtml,
     ensureWasmEngine,

@@ -626,6 +626,18 @@ func (e *Env) RegisterJDKLang() {
 			self.Data = sb
 			return vm.NullVal(), nil
 		})
+		v.RegisterNative(cls, "setCharAt", "(IC)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			idx := int(args[0].Int())
+			ch := rune(args[1].Int() & 0xffff)
+			sb := getSB(self)
+			rs := []rune(sb.String())
+			if idx >= 0 && idx < len(rs) {
+				rs[idx] = ch
+				sb.Reset()
+				sb.WriteString(string(rs))
+			}
+			return vm.NullVal(), nil
+		})
 		v.RegisterNative(cls, "append", "(Ljava/lang/String;)"+cls, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if args[0].Ref == nil {
 				getSB(self).WriteString("null")
@@ -1327,7 +1339,12 @@ func (e *Env) RegisterJDKLang() {
 		if ns <= 0 {
 			return vm.NullVal(), nil
 		}
-		ms := (ns + 999_999) / 1_000_000
+		var ms int64
+		if ns > math.MaxInt64-999_999 {
+			ms = 5000
+		} else {
+			ms = (ns + 999_999) / 1_000_000
+		}
 		return doPark(v, ms)
 	})
 	v.RegisterNative("Ljava/util/concurrent/locks/LockSupport;", "parkUntil", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1352,31 +1369,39 @@ func (e *Env) RegisterJDKLang() {
 		return vm.NullVal(), nil
 	})
 
-	// java.lang.ThreadLocal
+	// java.lang.ThreadLocal (per-thread map keyed by active Thread object)
 	v.RegisterHostClass("Ljava/lang/ThreadLocal;", "Ljava/lang/Object;")
+	getTLMap := func(self *vm.Object) map[*vm.Object]vm.Val {
+		if m, ok := self.Data.(map[*vm.Object]vm.Val); ok && m != nil {
+			return m
+		}
+		m := make(map[*vm.Object]vm.Val)
+		self.Data = m
+		return m
+	}
 	v.RegisterNative("Ljava/lang/ThreadLocal;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = make(map[*vm.Object]vm.Val)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/lang/ThreadLocal;", "get", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if self.GetField("_set").Bool() {
-			return self.GetField("_val"), nil
+		th := curThreadObj()
+		m := getTLMap(self)
+		if val, ok := m[th]; ok {
+			return val, nil
 		}
 		val, exc := v.CallVirtual(self, "initialValue", "()Ljava/lang/Object;")
 		if exc != nil {
 			return vm.NullVal(), exc
 		}
-		self.SetField("_val", val)
-		self.SetField("_set", vm.BoolVal(true))
+		getTLMap(self)[th] = val
 		return val, nil
 	})
 	v.RegisterNative("Ljava/lang/ThreadLocal;", "set", "(Ljava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.SetField("_val", args[0])
-		self.SetField("_set", vm.BoolVal(true))
+		getTLMap(self)[curThreadObj()] = args[0]
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/lang/ThreadLocal;", "remove", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.SetField("_val", vm.NullVal())
-		self.SetField("_set", vm.BoolVal(false))
+		delete(getTLMap(self), curThreadObj())
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/lang/ThreadLocal;", "initialValue", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2316,6 +2341,18 @@ func (e *Env) registerPrimitives() {
 		}
 		return 0
 	}
+	v.RegisterNative("Ljava/lang/Double;", "isNaN", "(D)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsNaN(args[0].Double())), nil
+	})
+	v.RegisterNative("Ljava/lang/Double;", "isNaN", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsNaN(self.GetField("value").Double())), nil
+	})
+	v.RegisterNative("Ljava/lang/Double;", "isInfinite", "(D)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsInf(args[0].Double(), 0)), nil
+	})
+	v.RegisterNative("Ljava/lang/Double;", "isInfinite", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(math.IsInf(self.GetField("value").Double(), 0)), nil
+	})
 	v.RegisterNative("Ljava/lang/Double;", "compare", "(DD)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(cmpDouble(args[0].Double(), args[1].Double())), nil
 	})

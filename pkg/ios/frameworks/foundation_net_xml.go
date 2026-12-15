@@ -198,7 +198,12 @@ func (e *Env) registerNetworkAndXML() {
 		r.StatusCode = int64(rt.CPU.X[3])
 		if hdrsPtr := rt.CPU.X[5]; hdrsPtr != 0 {
 			if ho := rt.HostObjs[hdrsPtr]; ho != nil {
-				if m, ok := ho.Data.(map[string]uint64); ok {
+				switch m := ho.Data.(type) {
+				case *nsDictData:
+					for k, v := range m.Vals {
+						r.Headers[k] = rt.GoString(v)
+					}
+				case map[string]uint64:
 					for k, v := range m {
 						r.Headers[k] = rt.GoString(v)
 					}

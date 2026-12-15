@@ -31,4 +31,20 @@ func TestMemoryBoundaryNoWraparoundAndLargeUnmap(t *testing.T) {
 	if _, ok := m.Slice(p, 16); ok {
 		t.Fatalf("expected unmapped large region to be inaccessible")
 	}
+
+	// Virtual-only reservation (e.g. Dart VM 8 GiB compressed-pointer cage on 32-bit Wasm) + on-demand commit
+	base := m.ReserveVirtual(8 << 30)
+	if base < LargeBase {
+		t.Fatalf("ReserveVirtual(8GiB) returned 0x%x < LargeBase", base)
+	}
+	if _, ok := m.Slice(base+0x10000, 4096); ok {
+		t.Fatalf("expected reserved virtual range to not be physically committed yet")
+	}
+	if !m.EnsureMapped(base+0x10000, 65536) {
+		t.Fatalf("EnsureMapped failed")
+	}
+	m.Write64(base+0x10000, 0xcafebabe12345678)
+	if got := m.Read64(base + 0x10000); got != 0xcafebabe12345678 {
+		t.Fatalf("Read64 after EnsureMapped = 0x%x", got)
+	}
 }

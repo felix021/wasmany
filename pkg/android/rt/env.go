@@ -532,8 +532,9 @@ type Env struct {
 	locationRegs   []locationReg
 	lastLocDeliver time.Time
 
-	// Internal SQLite tracking
-	sqlMu sync.Mutex
+	// Internal SQLite & Drawable URI cache
+	sqlMu            sync.Mutex
+	drawableURICache map[string]string
 }
 
 type ActivityPresentation struct {
@@ -1107,10 +1108,14 @@ func defaultHTTPFetch(method, targetURL string, headers map[string]string, body 
 		return HTTPResponse{Err: err}
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+	timeout := 30 * time.Second
 	for k, val := range headers {
 		req.Header.Set(k, val)
+		if strings.EqualFold(k, "X-Accept-Response-Streaming") && strings.EqualFold(strings.TrimSpace(val), "true") {
+			timeout = 3 * time.Second
+		}
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HTTPResponse{Err: err}

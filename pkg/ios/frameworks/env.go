@@ -55,8 +55,14 @@ type Env struct {
 	OnOpenURL   func(url string)
 	OnPlayVideo func(url string, playerPtr uint64)
 	OnLoadWeb   func(url string, html string, baseURL string, webViewPtr uint64)
+	OnEvalJS    func(script string)
 	OnLog       func(line string)
 	OnNeedVSync func()
+
+	// WKWebView scheme handlers & user content controllers
+	wkSchemeHandlers map[uint64]map[string]uint64
+	wkUserContent    map[uint64]*wkUserContentData
+	webIpcMu         sync.Mutex
 
 	// Hardware Graphics & Audio Backends
 	GLES          *gpu.GLESContext
@@ -90,6 +96,8 @@ type Env struct {
 	MainQueueAddr uint64
 	NextQueueID   uint64
 	Timers        []*NSTimerData
+	PumpThreads   func(maxRounds int)
+	RunLoopReady  func()
 }
 
 type NSTimerData struct {

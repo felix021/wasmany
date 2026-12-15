@@ -141,6 +141,7 @@ func (v *VM) SpawnThread(fn func()) bool {
 		v.bgGids.Store(gid, struct{}{})
 		v.LockGIL()
 		defer func() {
+			v.ReleaseMonitorsFor(gid)
 			v.bgGids.Delete(gid)
 			atomic.AddInt32(&v.runnableBg, -1)
 			atomic.AddInt32(&v.activeBg, -1)
@@ -253,7 +254,34 @@ func (v *VM) MonitorExit(obj *Object) {
 	m.mu.Unlock()
 }
 
-// WaitMonitor blocks the current Java thread on obj's monitor while releasing both obj's monitor and the VM GIL.
+// ReleaseMonitorsFor releases any Java object monitors still owned by gid (e.g. on thread exit).
+func (v *VM) ReleaseMonitorsFor(gid int64) {
+	if v == nil || gid == 0 {
+		return
+	}
+	v.monMu.Lock()
+	mons := make([]*objMonitor, 0, len(v.monitors))
+	for _, m := range v.monitors {
+		mons = append(mons, m)
+	}
+	v.monMu.Unlock()
+	for _, m := range mons {
+		m.mu.Lock()
+		if m.owner == gid {
+			m.depth = 0
+			m.owner = 0
+			if len(m.lockWaiters) > 0 {
+				w := m.lockWaiters[0]
+				m.lockWaiters = m.lockWaiters[1:]
+				select {
+				case w <- struct{}{}:
+				default:
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
+}
 // Returns true if woken because the VM was closed.
 func (v *VM) WaitMonitor(obj *Object, timeoutMs int64) bool {
 	if v == nil || obj == nil {

@@ -175,7 +175,12 @@
         const sentHi = u32[(cpuPtr + OFF_SENTINEL + 4) >> 2];
         const effProfile = enableDBT ? profilePtr : 0;
 
+        let transitions = 0;
+        let zeroProgressHits = 0;
         for (;;) {
+          if (++transitions > 50000) {
+            return EXIT_STEP_BUDGET;
+          }
           syncViews();
           const curSteps = readU64Num(cpuPtr + OFF_STEPS);
           const rem = targetSteps - curSteps;
@@ -197,12 +202,36 @@
             stats.tier2Calls++;
             reason = jitFn(cpuPtr, memPtr, BigInt(rem)) >>> 0;
             syncViews();
-            stats.tier2Steps += readU64Num(cpuPtr + OFF_STEPS) - curSteps;
+            const delta = readU64Num(cpuPtr + OFF_STEPS) - curSteps;
+            stats.tier2Steps += delta;
+            const afterLo = u32[(cpuPtr + OFF_PC) >> 2];
+            const afterHi = u32[(cpuPtr + OFF_PC + 4) >> 2];
+            if (delta === 0 && afterLo === pcLo && afterHi === pcHi && (reason === EXIT_CONTINUE || reason === EXIT_COMPILED_PC || reason === EXIT_HOT_PC)) {
+              jitCache.delete(pcKey);
+              coreMark(profilePtr, readU64Big(cpuPtr + OFF_PC), PROF_BLACKLISTED);
+              stats.blacklistedBlocks++;
+              if (opts.onCompileError) opts.onCompileError(pcKey, 'zero-progress tier2 bailout');
+              // Execute in Tier-1 immediately so we make forward progress
+              reason = coreRun(cpuPtr, memPtr, 0, BigInt(1)) >>> 0;
+              syncViews();
+              stats.tier1Steps += readU64Num(cpuPtr + OFF_STEPS) - curSteps;
+            }
           } else {
             stats.tier1Calls++;
             reason = coreRun(cpuPtr, memPtr, effProfile, BigInt(rem)) >>> 0;
             syncViews();
-            stats.tier1Steps += readU64Num(cpuPtr + OFF_STEPS) - curSteps;
+            const delta = readU64Num(cpuPtr + OFF_STEPS) - curSteps;
+            stats.tier1Steps += delta;
+            if (delta === 0 && (reason === EXIT_CONTINUE || reason === EXIT_COMPILED_PC || reason === EXIT_HOT_PC)) {
+              if (++zeroProgressHits > 8) {
+                coreMark(profilePtr, readU64Big(cpuPtr + OFF_PC), PROF_BLACKLISTED);
+                jitCache.delete(pcKey);
+                reason = coreRun(cpuPtr, memPtr, 0, BigInt(1)) >>> 0;
+                zeroProgressHits = 0;
+              }
+            } else {
+              zeroProgressHits = 0;
+            }
           }
 
           if (reason === EXIT_CONTINUE) {

@@ -2304,6 +2304,21 @@ struct Interp {
             uint32_t u = (ins >> 29) & 1u;
             uint32_t size = (ins >> 22) & 3u;
             uint32_t opcode = (ins >> 12) & 0xfu;
+            if (u == 0u && opcode == 0xeu && size == 3u) {
+                // PMULL / PMULL2 (64x64 -> 128 carryless polynomial multiply)
+                uint64_t a = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                uint64_t b = q ? cpu->v_hi[rm] : cpu->v_lo[rm];
+                uint64_t lo = 0, hi = 0;
+                for (uint32_t i = 0; i < 64u; i++) {
+                    if ((b >> i) & 1ULL) {
+                        lo ^= a << i;
+                        if (i > 0u) hi ^= a >> (64u - i);
+                    }
+                }
+                cpu->v_lo[rd] = lo;
+                cpu->v_hi[rd] = hi;
+                return 0;
+            }
             if (size <= 2u) {
                 uint32_t esize = 8u << size;
                 uint32_t dstEsize = esize * 2u;
@@ -2345,6 +2360,17 @@ struct Interp {
                         case 0x8u: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) + sext(an, esize) * sext(bn, esize)) : (dw + an * bn); break;
                         case 0xau: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) - sext(an, esize) * sext(bn, esize)) : (dw - an * bn); break;
                         case 0xcu: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) * sext(bn, esize)) : (an * bn); break;
+                        case 0xeu:
+                            if (u == 0u && size == 0u) {
+                                uint64_t p = 0;
+                                for (uint32_t bit = 0; bit < 8u; bit++) {
+                                    if ((bn >> bit) & 1ULL) p ^= (an << bit);
+                                }
+                                r = p;
+                            } else {
+                                ok = false;
+                            }
+                            break;
                         default: ok = false; break;
                     }
                     if (!ok) break;

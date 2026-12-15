@@ -119,6 +119,12 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 	pc := uint32(0)
 	var lastRes Val
 	var lastExc *Object
+	var enteredMonitors []*Object
+	defer func() {
+		for i := len(enteredMonitors) - 1; i >= 0; i-- {
+			v.MonitorExit(enteredMonitors[i])
+		}
+	}()
 
 	handleExc := func(throwPC uint32, exc *Object) bool {
 		if exc == nil {
@@ -310,14 +316,21 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		// --- monitors ---
 		case 0x1d: // monitor-enter (11x)
 			reg := (w0 >> 8) & 0xff
-			if regs[reg].Ref != nil {
-				v.MonitorEnter(regs[reg].Ref)
+			if obj := regs[reg].Ref; obj != nil {
+				v.MonitorEnter(obj)
+				enteredMonitors = append(enteredMonitors, obj)
 			}
 			pc++
 		case 0x1e: // monitor-exit (11x)
 			reg := (w0 >> 8) & 0xff
-			if regs[reg].Ref != nil {
-				v.MonitorExit(regs[reg].Ref)
+			if obj := regs[reg].Ref; obj != nil {
+				v.MonitorExit(obj)
+				for i := len(enteredMonitors) - 1; i >= 0; i-- {
+					if enteredMonitors[i] == obj {
+						enteredMonitors = append(enteredMonitors[:i], enteredMonitors[i+1:]...)
+						break
+					}
+				}
 			}
 			pc++
 

@@ -83,6 +83,24 @@
       desktopFiles: '文件管理器',
       desktopBrowser: '浏览器',
       desktopTerminal: '终端',
+      desktopWabo: 'Wabo 助手',
+      askWaboBtn: '🤖 Wabo 排障',
+      appCtxOpen: '打开应用',
+      appCtxInfo: '应用详情',
+      appCtxRename: '重命名',
+      appCtxDelete: '卸载删除',
+      ccTitle: '控制中心',
+      ccToday: '今天',
+      ccNetwork: '网络后端',
+      ccOnline: '已开启',
+      ccOffline: '离线模式',
+      ccTailscale: 'Tailscale',
+      ccConnected: '已连接',
+      ccDisconnected: '未连接',
+      ccAppearance: '色彩模式',
+      ccDark: '暗色',
+      ccLight: '亮色',
+      ccLanguage: '语言',
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
       desktopBackend: '网络后端',
@@ -124,14 +142,15 @@
       cloneCreate: '开启独立分身',
       renamePrompt: '输入新的应用名称：',
       uninstallConfirm: '确定要从 /Applications 卸载「{name}」及其数据吗？',
-      installWinTitle: '安装应用 (.ipa / .apk)',
-      installDesc: '支持直接安装未修改的 iOS (.ipa) 与 Android (.apk) 安装包。所有文件 100% 留在本地浏览器沙箱（/Applications）中执行，不会上传到任何服务器；重复安装支持一键开启独立分身。',
-      installDropTitle: '将 .ipa 或 .apk 文件拖放到此处',
-      installDropSub: '支持同时拖入多个安装包，或点击下方按钮从本机选择',
-      installPickBtn: '📂 选择 .ipa / .apk 文件',
-      installUrlLabel: '或输入直链 URL 下载安装（支持 .ipa / .apk / .apks / .xapk）',
-      installUrlPlaceholder: 'https://example.com/releases/app.apk 或 .ipa',
-      installUrlBtn: '⬇ 下载并安装',
+      installWinTitle: '安装应用',
+      installDesc: '仅在本地浏览器沙箱运行，不上传服务器；重复安装可开分身。',
+      installDropTitle: '拖放安装包到此处',
+      installDropSub: '支持 .ipa / .apk / .apks / .xapk 或多包目录',
+      installPickBtn: '📂 选择文件',
+      installPickDirBtn: '📁 Split APK 目录',
+      installUrlLabel: '或从直链 URL 安装',
+      installUrlPlaceholder: 'https://example.com/app.apk 或 .ipa',
+      installUrlBtn: '⬇ 安装',
       installUrlDownloading: '正在下载安装包…',
       installUrlInvalid: '请输入有效的 http:// 或 https:// 安装包地址',
       installUrlCorsHint: '下载失败（可能是目标站点未开放 CORS）。请开启「网络后端」后重试。',
@@ -219,6 +238,24 @@
       desktopFiles: 'File Manager',
       desktopBrowser: 'Browser',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Wabo Agent',
+      askWaboBtn: '🤖 Ask Wabo',
+      appCtxOpen: 'Open',
+      appCtxInfo: 'App Info',
+      appCtxRename: 'Rename',
+      appCtxDelete: 'Uninstall',
+      ccTitle: 'Control Center',
+      ccToday: 'Today',
+      ccNetwork: 'Network',
+      ccOnline: 'Online',
+      ccOffline: 'Offline',
+      ccTailscale: 'Tailscale',
+      ccConnected: 'Connected',
+      ccDisconnected: 'Disconnected',
+      ccAppearance: 'Appearance',
+      ccDark: 'Dark',
+      ccLight: 'Light',
+      ccLanguage: 'Language',
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
       desktopBackend: 'Backend',
@@ -260,14 +297,15 @@
       cloneCreate: 'Create Clone',
       renamePrompt: 'Enter new application name:',
       uninstallConfirm: 'Uninstall "{name}" and remove it from /Applications?',
-      installWinTitle: 'Install App (.ipa / .apk)',
-      installDesc: 'Install unmodified iOS (.ipa) and Android (.apk) packages. Files run 100% locally in WebAssembly inside your browser (/Applications) and are never uploaded. Duplicate packages offer independent multi-instance clones.',
-      installDropTitle: 'Drop .ipa or .apk files here',
-      installDropSub: 'Supports multiple packages at once, or click below to browse local files',
-      installPickBtn: '📂 Choose .ipa / .apk File',
-      installUrlLabel: 'Or download & install from URL (.ipa / .apk / .apks / .xapk)',
-      installUrlPlaceholder: 'https://example.com/releases/app.apk or .ipa',
-      installUrlBtn: '⬇ Download & Install',
+      installWinTitle: 'Install App',
+      installDesc: 'Runs 100% locally in your browser sandbox — never uploaded. Duplicates can launch as clones.',
+      installDropTitle: 'Drop packages here',
+      installDropSub: 'Supports .ipa / .apk / .apks / .xapk or split APK folders',
+      installPickBtn: '📂 Choose Files',
+      installPickDirBtn: '📁 Split APK Folder',
+      installUrlLabel: 'Or install from direct URL',
+      installUrlPlaceholder: 'https://example.com/app.apk or .ipa',
+      installUrlBtn: '⬇ Install',
       installUrlDownloading: 'Downloading package…',
       installUrlInvalid: 'Please enter a valid http:// or https:// package URL',
       installUrlCorsHint: 'Download failed (target may block browser CORS). Enable Network Backend and retry.',
@@ -304,6 +342,11 @@
       desktopFiles: 'Fichiers',
       desktopBrowser: 'Navigateur',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Agent Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Ouvrir', appCtxInfo: 'Détails', appCtxRename: 'Renommer', appCtxDelete: 'Supprimer',
+      ccTitle: 'Centre de contrôle', ccToday: 'Aujourd’hui', ccNetwork: 'Réseau', ccOnline: 'En ligne', ccOffline: 'Hors ligne',
+      ccTailscale: 'Tailscale', ccConnected: 'Connecté', ccDisconnected: 'Déconnecté', ccAppearance: 'Apparence', ccDark: 'Sombre', ccLight: 'Clair', ccLanguage: 'Langue',
       desktopWallpaper: 'Fond d’écran',
       desktopDevices: 'Appareils',
       desktopBackend: 'Serveur',
@@ -331,14 +374,15 @@
       cloneCreate: 'Créer un clone',
       renamePrompt: 'Nouveau nom de l’application :',
       uninstallConfirm: 'Désinstaller « {name} » de /Applications ?',
-      installWinTitle: 'Installer une application (.ipa / .apk)',
-      installDesc: 'Installez des paquets iOS (.ipa) et Android (.apk) 100% localement dans votre navigateur (/Applications), sans aucun envoi serveur.',
-      installDropTitle: 'Glissez-déposez des fichiers .ipa ou .apk ici',
-      installDropSub: 'Ou cliquez ci-dessous pour parcourir vos fichiers locaux',
-      installPickBtn: '📂 Choisir .ipa / .apk',
-      installUrlLabel: 'Ou télécharger depuis une URL (.ipa / .apk / .apks / .xapk)',
+      installWinTitle: 'Installer une app',
+      installDesc: '100% local dans le navigateur, sans envoi serveur.',
+      installDropTitle: 'Déposez vos paquets ici',
+      installDropSub: '.ipa / .apk / .apks / .xapk ou dossier Split APK',
+      installPickBtn: '📂 Fichiers',
+      installPickDirBtn: '📁 Dossier Split APK',
+      installUrlLabel: 'Ou installer depuis une URL',
       installUrlPlaceholder: 'https://example.com/app.apk ou .ipa',
-      installUrlBtn: '⬇ Télécharger & Installer',
+      installUrlBtn: '⬇ Installer',
       backendOfflineSwitch: 'Mode hors-ligne (conserve l’URL du backend)',
       backendClearBtn: 'Effacer l’URL',
       installRecentTitle: 'Applications installées',
@@ -373,6 +417,11 @@
       desktopFiles: 'Archivos',
       desktopBrowser: 'Navegador',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Agente Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Abrir', appCtxInfo: 'Detalles', appCtxRename: 'Renombrar', appCtxDelete: 'Eliminar',
+      ccTitle: 'Centro de control', ccToday: 'Hoy', ccNetwork: 'Red', ccOnline: 'En línea', ccOffline: 'Sin conexión',
+      ccTailscale: 'Tailscale', ccConnected: 'Conectado', ccDisconnected: 'Desconectado', ccAppearance: 'Apariencia', ccDark: 'Oscuro', ccLight: 'Claro', ccLanguage: 'Idioma',
       desktopWallpaper: 'Fondo',
       desktopDevices: 'Dispositivos',
       desktopBackend: 'Backend',
@@ -400,14 +449,15 @@
       cloneCreate: 'Crear clon',
       renamePrompt: 'Nuevo nombre de la aplicación:',
       uninstallConfirm: '¿Desinstalar "{name}" de /Applications?',
-      installWinTitle: 'Instalar aplicación (.ipa / .apk)',
-      installDesc: 'Instala paquetes iOS (.ipa) y Android (.apk) 100% localmente en tu navegador (/Applications), sin subir archivos a ningún servidor.',
-      installDropTitle: 'Arrastra y suelta archivos .ipa o .apk aquí',
-      installDropSub: 'O haz clic abajo para elegir archivos locales',
-      installPickBtn: '📂 Elegir .ipa / .apk',
-      installUrlLabel: 'O descargar e instalar desde URL (.ipa / .apk / .apks / .xapk)',
+      installWinTitle: 'Instalar app',
+      installDesc: '100% local en el navegador, sin subir archivos.',
+      installDropTitle: 'Suelta paquetes aquí',
+      installDropSub: '.ipa / .apk / .apks / .xapk o carpeta Split APK',
+      installPickBtn: '📂 Archivos',
+      installPickDirBtn: '📁 Carpeta Split APK',
+      installUrlLabel: 'O instalar desde URL directa',
       installUrlPlaceholder: 'https://example.com/app.apk o .ipa',
-      installUrlBtn: '⬇ Descargar e instalar',
+      installUrlBtn: '⬇ Instalar',
       backendOfflineSwitch: 'Modo sin conexión (conserva la URL guardada)',
       backendClearBtn: 'Borrar URL',
       installRecentTitle: 'Aplicaciones instaladas',
@@ -442,6 +492,11 @@
       desktopFiles: 'Файлы',
       desktopBrowser: 'Браузер',
       desktopTerminal: 'Терминал',
+      desktopWabo: 'Агент Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Открыть', appCtxInfo: 'Сведения', appCtxRename: 'Переименовать', appCtxDelete: 'Удалить',
+      ccTitle: 'Центр управления', ccToday: 'Сегодня', ccNetwork: 'Сеть', ccOnline: 'В сети', ccOffline: 'Офлайн',
+      ccTailscale: 'Tailscale', ccConnected: 'Подключено', ccDisconnected: 'Отключено', ccAppearance: 'Тема', ccDark: 'Тёмная', ccLight: 'Светлая', ccLanguage: 'Язык',
       desktopWallpaper: 'Обои',
       desktopDevices: 'Устройства',
       desktopBackend: 'Бэкенд',
@@ -469,14 +524,15 @@
       cloneCreate: 'Создать клон',
       renamePrompt: 'Новое имя приложения:',
       uninstallConfirm: 'Удалить «{name}» из /Applications?',
-      installWinTitle: 'Установка приложения (.ipa / .apk)',
-      installDesc: 'Устанавливайте пакеты iOS (.ipa) и Android (.apk) 100% локально в браузере (/Applications) без отправки на сервер.',
-      installDropTitle: 'Перетащите файлы .ipa или .apk сюда',
-      installDropSub: 'Или нажмите кнопку ниже, чтобы выбрать файл на диске',
-      installPickBtn: '📂 Выбрать .ipa / .apk',
-      installUrlLabel: 'Или скачать и установить по URL (.ipa / .apk / .apks / .xapk)',
+      installWinTitle: 'Установить приложение',
+      installDesc: '100% локально в браузере, без отправки на сервер.',
+      installDropTitle: 'Перетащите пакеты сюда',
+      installDropSub: '.ipa / .apk / .apks / .xapk или папка Split APK',
+      installPickBtn: '📂 Файлы',
+      installPickDirBtn: '📁 Папка Split APK',
+      installUrlLabel: 'Или установить по прямой ссылке',
       installUrlPlaceholder: 'https://example.com/app.apk или .ipa',
-      installUrlBtn: '⬇ Скачать и установить',
+      installUrlBtn: '⬇ Установить',
       backendOfflineSwitch: 'Автономный режим (сохраняет адрес сервера)',
       backendClearBtn: 'Очистить URL',
       installRecentTitle: 'Установленные приложения',
@@ -1601,6 +1657,10 @@
         this.runtimeStats.arm64Steps = Number(m[2]);
         return;
       }
+      if ((m = line.match(/^\[wasmany\/ios\] Ready \((\d+) ARM64 steps\)/))) {
+        this.runtimeStats.arm64Steps = Number(m[1]);
+        return;
+      }
       // Track deduplicated missing APIs / native symbols
       if ((m = line.match(/^\[(UNIMPL|UNIMPL-SYM|elf-unimpl)\]\s+(.+)$/))) {
         const key = `[${m[1]}] ${m[2].trim()}`;
@@ -1638,9 +1698,11 @@
     hasAndroidVisibleNode(node) {
       if (!node || node.visibility === 8) return false;
       if (node.text && String(node.text).trim()) return true;
-      if (node.imageB64 || node.webHtml || node.webUrl) return true;
+      if (node.imageB64 || node.bgImage || node.srcImage || node.webHtml || node.webUrl) return true;
+      const tag = node.tag || '';
+      const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
       const visibleTags = new Set(['Button', 'EditText', 'ImageView', 'Switch', 'CheckBox', 'SeekBar', 'ProgressBar', 'SurfaceView', 'GLSurfaceView', 'WebView', 'VideoView']);
-      if (visibleTags.has(node.tag)) return true;
+      if (visibleTags.has(shortTag) || shortTag.endsWith('Button') || shortTag.includes('EditText')) return true;
       for (const ch of node.children || []) {
         if (this.hasAndroidVisibleNode(ch)) return true;
       }
@@ -1665,7 +1727,8 @@
       const s = this.snapshot;
       if (!s) return false;
       if (s.platform === 'android' && s.android) {
-        if (s.android.overlay) return true;
+        const ov = s.android.overlay;
+        if (ov && (ov.isModalSheet || (!ov.videoEnded && ov.videoUrl) || ov.webHtml || ov.webUrl)) return true;
         if (s.android.webView && (s.android.webView.html || s.android.webView.url)) return true;
         if (this.findAndroidInlineWeb(s.android.root)) return true;
         return this.hasAndroidVisibleNode(s.android.root);
@@ -1692,7 +1755,8 @@
         return;
       }
       const hasUI = this.hasVisibleUI();
-      const hasExc = this.exceptions.length > 0 || !!this.bootError;
+      const fgExceptions = this.exceptions.filter((x) => !String(x.message || '').startsWith('[elf-thread '));
+      const hasExc = (hasUI ? fgExceptions.length > 0 : this.exceptions.length > 0) || !!this.bootError;
       const isBlankAfterBoot = this.bootCompleted && !hasUI && (hasExc || allowBlankAlert);
 
       // Hide while healthy or still booting without fatal error
@@ -1706,7 +1770,8 @@
       }
 
       const mode = (this.bootError || isBlankAfterBoot) ? 'card' : 'bar';
-      const firstErr = this.bootError || (this.exceptions[0] ? this.exceptions[0].message : '');
+      const activeExcs = (hasUI && fgExceptions.length > 0) ? fgExceptions : this.exceptions;
+      const firstErr = this.bootError || (activeExcs[0] ? activeExcs[0].message : '');
 
       if (mode === 'card') {
         const title = hasExc ? t('anomalyTitleExc') : t('anomalyTitleBlank');
@@ -1766,6 +1831,12 @@
         };
         row.appendChild(logBtn);
 
+        const waboBtn = document.createElement('button');
+        waboBtn.className = 'btn btn-sm';
+        waboBtn.textContent = t('askWaboBtn');
+        waboBtn.onclick = () => window.__wasmanyAgent && window.__wasmanyAgent.debugInstance(this.id);
+        row.appendChild(waboBtn);
+
         const dismissBtn = document.createElement('button');
         dismissBtn.className = 'btn btn-sm btn-ghost';
         dismissBtn.textContent = t('anomalyDismiss');
@@ -1793,6 +1864,12 @@
 
         const acts = document.createElement('div');
         acts.className = 'anomaly-bar-actions';
+
+        const waboBarBtn = document.createElement('button');
+        waboBarBtn.className = 'btn btn-sm';
+        waboBarBtn.textContent = t('askWaboBtn');
+        waboBarBtn.onclick = () => window.__wasmanyAgent && window.__wasmanyAgent.debugInstance(this.id);
+        acts.appendChild(waboBarBtn);
 
         const repBtn = document.createElement('button');
         repBtn.className = 'btn btn-sm btn-primary';
@@ -2272,7 +2349,8 @@
 
         // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
         this.timerHandle = setInterval(() => {
-          if (this.worker && this.pending.size === 0 && !this.fullWebFrame && !this.gpuActiveKind) {
+          const nonVsyncPending = this.pending.size - (this.vsyncInFlight ? 1 : 0);
+          if (this.worker && nonVsyncPending <= 0 && !this.fullWebFrame && !this.gpuActiveKind) {
             this.callWorker('tickTimers').then((sj) => this.applySnapshotJSON(sj)).catch(() => {});
           }
         }, 2000);
@@ -2345,6 +2423,10 @@
 
     // ==================== Native iOS UIKit Renderer ====================
     renderIOSNative(snap) {
+      if (snap.webView && (snap.webView.html || snap.webView.url)) {
+        this.renderFullWebView(snap.webView);
+        return;
+      }
       const inlineWeb = this.findIOSInlineWeb(snap.root);
       const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
       let preservedFrame = null;
@@ -2556,6 +2638,9 @@
 
       const syncVals = wv.jsSyncValues || {};
       const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
+      const wkHandlers = Array.isArray(wv.messageHandlers) ? wv.messageHandlers : [];
+      const wkUserScripts = Array.isArray(wv.userScripts) ? wv.userScripts : [];
+      const customSchemes = Array.isArray(wv.customSchemes) ? wv.customSchemes.map((s) => String(s).toLowerCase()) : [];
       const self = this;
 
       const stripRestrictiveCSP = (html) => {
@@ -2568,6 +2653,13 @@
         if (/^https?:\/\/(tauri\.localhost|ipc\.localhost|appassets\.androidplatform\.net)(\/|$)/i.test(rawUrl)) {
           return rawUrl;
         }
+        const sm = rawUrl.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        if (sm) {
+          const sc = sm[1].toLowerCase();
+          if (sc === 'tauri' || sc === 'ipc' || sc === 'asset' || customSchemes.includes(sc)) {
+            return rawUrl;
+          }
+        }
         if (rawUrl.startsWith('/') && !/^\/(api|apps|runtime|ios|ios-runtime|webview-frame\.html)(\/|$)/i.test(rawUrl)) {
           try {
             return new URL(rawUrl, baseURL).href;
@@ -2576,6 +2668,25 @@
           }
         }
         return null;
+      };
+
+      const encodeBodyBase64 = async (body) => {
+        if (body === undefined || body === null) return '';
+        let bytes;
+        if (typeof body === 'string') {
+          bytes = new TextEncoder().encode(body);
+        } else if (body instanceof ArrayBuffer) {
+          bytes = new Uint8Array(body);
+        } else if (ArrayBuffer.isView(body)) {
+          bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
+          bytes = new Uint8Array(await body.arrayBuffer());
+        } else {
+          bytes = new TextEncoder().encode(String(body));
+        }
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
       };
 
       const installBridge = (w) => {
@@ -2616,7 +2727,34 @@
           }
         }
 
-        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets)
+        // 1b. Expose iOS WKWebView window.webkit.messageHandlers.<name>.postMessage(body)
+        if (wkHandlers.length > 0) {
+          const handlersObj = {};
+          for (const hName of wkHandlers) {
+            handlersObj[hName] = {
+              postMessage(body) {
+                if (hName === 'ipc') self.inFlightWebIpc++;
+                const preview = typeof body === 'string' ? body : JSON.stringify(body);
+                self.appendLog(`[wk-ipc] ${hName}.postMessage(${String(preview || '').slice(0, 140)})`);
+                self.callWorker('webCallJSInterface', {
+                  iface: '__webkit__',
+                  method: hName,
+                  argsJSON: JSON.stringify([body]),
+                }).catch((e) => {
+                  if (hName === 'ipc' && self.inFlightWebIpc > 0) self.inFlightWebIpc--;
+                  self.appendLog(`[wk-ipc-err] ${hName}: ${e.message || e}`);
+                });
+              },
+            };
+          }
+          try {
+            Object.defineProperty(w, 'webkit', { value: { messageHandlers: handlersObj }, configurable: true, writable: true });
+          } catch (_) {
+            w.webkit = { messageHandlers: handlersObj };
+          }
+        }
+
+        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets, tauri://, ipc://)
         if (!w.__wasmanyFetchHooked) {
           const origFetch = w.fetch.bind(w);
           w.fetch = async (input, init) => {
@@ -2637,10 +2775,12 @@
                 Object.assign(hdrObj, hIn);
               }
             }
+            const bodyBase64 = await encodeBodyBase64(init && init.body);
             const resJSON = await self.callWorker('webInterceptRequest', {
               url: targetUrl,
               method,
               headersJSON: JSON.stringify(hdrObj),
+              bodyBase64,
             });
             const r = JSON.parse(resJSON || '{}');
             if (!r.handled) {
@@ -2745,19 +2885,31 @@
           const w = ifr.contentWindow;
           const d = ifr.contentDocument;
           if (!w || !d) return;
+          const runUserScripts = (timing) => {
+            for (const us of wkUserScripts) {
+              if ((us.injectionTime || 0) !== timing || !us.source) continue;
+              try {
+                w.eval(us.source);
+              } catch (ue) {
+                self.appendLog('[wk-userscript-err] ' + String((ue && ue.message) || ue));
+              }
+            }
+          };
           installBridge(w);
           d.open();
           try {
             w.history.replaceState(null, '', urlPath);
           } catch (_) {}
+          runUserScripts(0);
           d.write(stripRestrictiveCSP(wv.html || ''));
           d.close();
           try {
             w.history.replaceState(null, '', urlPath);
           } catch (_) {}
           installBridge(w);
+          runUserScripts(1);
           this.fullWebReady = true;
-          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}])`);
+          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
           const queued = this.pendingEvalScripts.splice(0);
           for (const sc of queued) {
             this.evalInFullWebView(sc);
@@ -2791,6 +2943,7 @@
       const walk = (node, parentEl) => {
         if (!node || node.visibility === 8 || node.visibility === 4) return;
         const tag = node.tag || 'View';
+        const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
         const rn = node.resName || '';
 
         if (node.webHtml || node.webUrl) {
@@ -2811,7 +2964,83 @@
           return;
         }
 
-        if (tag === 'Button' || (tag === 'TextView' && node.clickable)) {
+        const isEditText = shortTag.includes('EditText');
+        const isImageView = shortTag.includes('ImageView') || shortTag.includes('ImageButton');
+        const isButton = !isImageView && !isEditText && (shortTag === 'Button' || shortTag.endsWith('Button'));
+        const isTextView = !isEditText && !isButton && shortTag.includes('TextView');
+
+        if (isEditText) {
+          const inp = document.createElement('input');
+          inp.className = 'and-input';
+          inp.dataset.viewId = String(node.id);
+          const rnLow = rn.toLowerCase();
+          const tagLow = shortTag.toLowerCase();
+          inp.type = (rnLow.includes('pass') || rnLow.includes('pin') || tagLow.includes('secure')) ? 'password' : 'text';
+          inp.placeholder = node.hint || rn || '';
+          inp.value = node.text || '';
+          inp.disabled = node.enabled === false;
+          inp.style.width = '100%';
+          inp.style.padding = '10px 12px';
+          inp.style.borderRadius = '8px';
+          inp.style.border = '1px solid rgba(148,163,184,0.35)';
+          inp.style.background = 'rgba(255,255,255,0.92)';
+          inp.style.color = '#0f172a';
+          inp.style.fontSize = '14px';
+          const syncText = async (refresh) => {
+            const val = inp.value;
+            const sj = await this.callWorker('setViewText', { id: node.id, text: val });
+            if (refresh && sj) {
+              const wasFocused = document.activeElement === inp;
+              const selStart = inp.selectionStart;
+              const selEnd = inp.selectionEnd;
+              this.applySnapshotJSON(sj);
+              if (wasFocused) {
+                const nextInp = this.screenEl.querySelector(`input[data-view-id="${node.id}"]`);
+                if (nextInp) {
+                  nextInp.focus();
+                  if (typeof selStart === 'number') {
+                    try { nextInp.setSelectionRange(selStart, selEnd ?? selStart); } catch {}
+                  }
+                }
+              }
+            }
+          };
+          let debounceTimer = null;
+          inp.oninput = () => {
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => syncText(true), 120);
+          };
+          inp.onchange = () => {
+            if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+            syncText(true);
+          };
+          parentEl.appendChild(inp);
+          return;
+        }
+
+        if (isImageView) {
+          const imgSrc = node.srcImage || node.bgImage;
+          if (!imgSrc) return;
+          const img = document.createElement('img');
+          img.src = imgSrc;
+          img.alt = node.text || rn || '';
+          img.style.maxWidth = '100%';
+          img.style.maxHeight = '320px';
+          img.style.objectFit = 'contain';
+          img.style.display = 'block';
+          img.style.margin = '0 auto';
+          if (node.clickable) {
+            img.style.cursor = 'pointer';
+            img.onclick = async () => {
+              const sj = await this.callWorker('tapView', { id: node.id });
+              this.applySnapshotJSON(sj);
+            };
+          }
+          parentEl.appendChild(img);
+          return;
+        }
+
+        if (isButton || (isTextView && node.clickable)) {
           const el = document.createElement('button');
           const bgName = node.bgResName || '';
           const isChip = rn.startsWith('chip') || bgName.includes('chip');
@@ -2831,7 +3060,8 @@
           return;
         }
 
-        if (tag === 'TextView') {
+        if (isTextView) {
+          if (!node.text && !node.bgImage && !node.bgColor) return;
           const el = document.createElement('div');
           if (rn === 'tvLog' || node.monospace) el.className = 'and-log';
           else {
@@ -2851,12 +3081,30 @@
         const el = document.createElement('div');
         if (node.bgResName === 'primary') el.className = 'and-header ' + (node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v');
         else if (node.bgResName === 'bg_card') { el.className = 'and-card and-ll-v'; el.style.gap = '8px'; }
-        else if (tag === 'LinearLayout') { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        else if (shortTag.includes('LinearLayout')) { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        if (node.bgColor) el.style.backgroundColor = node.bgColor;
+        if (node.bgImage) {
+          el.style.backgroundImage = `url("${node.bgImage}")`;
+          el.style.backgroundSize = 'contain';
+          el.style.backgroundPosition = 'center';
+          el.style.backgroundRepeat = 'no-repeat';
+          el.style.minHeight = '100%';
+          el.style.width = '100%';
+          el.style.flex = '1';
+          if (!node.bgColor) el.style.backgroundColor = '#ffffff';
+        }
         if (node.weight > 0) el.style.flex = '1';
+        if (shortTag.includes('FrameLayout') || shortTag.includes('FitWindows') || shortTag === 'merge') {
+          el.style.display = 'flex';
+          el.style.flexDirection = 'column';
+          el.style.flex = '1';
+          el.style.width = '100%';
+        }
         parentEl.appendChild(el);
         for (const ch of node.children || []) walk(ch, el);
       };
 
+      rootEl.style.minHeight = '100%';
       if (snap.root) walk(snap.root, rootEl);
       this.elScreen.innerHTML = '';
       this.elScreen.appendChild(rootEl);
@@ -2925,7 +3173,8 @@
     }
 
     async renderOverlay(ov) {
-      if (!ov) {
+      const hasMediaOrWeb = ov && (ov.isModalSheet || (!ov.videoEnded && ov.videoUrl) || ov.webHtml || ov.webUrl);
+      if (!hasMediaOrWeb) {
         if (this.lastRenderedOverlayKey !== '') {
           this.lastRenderedOverlayKey = '';
           this.elOverlay.style.display = 'none';
@@ -3475,23 +3724,27 @@
       };
     }
 
-    document.getElementById('btnLang').onclick = (e) => {
-      e.stopPropagation();
-      if (window.__wasmanyI18n && typeof window.__wasmanyI18n.openLangMenu === 'function') {
-        window.__wasmanyI18n.openLangMenu(e.currentTarget);
-      } else if (window.__wasmanyI18n) {
-        window.__wasmanyI18n.cycleLang();
-      } else {
-        lang = lang === 'zh' ? 'en' : 'zh';
-        applyI18n();
-        renderBackendUI();
-      }
-    };
+    const btnLangEl = document.getElementById('btnLang');
+    if (btnLangEl) {
+      btnLangEl.onclick = (e) => {
+        e.stopPropagation();
+        if (window.__wasmanyI18n && typeof window.__wasmanyI18n.openLangMenu === 'function') {
+          window.__wasmanyI18n.openLangMenu(e.currentTarget);
+        } else if (window.__wasmanyI18n) {
+          window.__wasmanyI18n.cycleLang();
+        } else {
+          lang = lang === 'zh' ? 'en' : 'zh';
+          applyI18n();
+          renderBackendUI();
+        }
+      };
+    }
     if (window.__wasmanyI18n) {
       window.__wasmanyI18n.onLangChange((next) => {
         lang = next;
         applyI18n();
         renderBackendUI();
+        if (ccOpen) renderControlCenter();
       });
     }
 
@@ -3500,6 +3753,7 @@
     bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconBrowser', () => window.__wasmanyBrowser && window.__wasmanyBrowser.open());
     bindClick('deskIconTerminal', () => window.__wasmanyTerminal && window.__wasmanyTerminal.open());
+    bindClick('deskIconWabo', () => window.__wasmanyAgent && window.__wasmanyAgent.open());
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
@@ -3615,6 +3869,31 @@
 
     // ---- Standard OS Install App Window (informs formats + drag/drop + choose file + URL download) ----
     let installWinEl = null;
+    function fitInstallWindowToContent() {
+      if (!installWinEl || !document.body.contains(installWinEl)) return;
+      const body = installWinEl.querySelector('[data-inst="body"]');
+      const titlebar = installWinEl.querySelector('.os-win-titlebar');
+      if (!body) return;
+      const maxW = Math.max(380, window.innerWidth - 64);
+      const maxH = Math.max(320, window.innerHeight - 96);
+      const idealW = Math.min(580, maxW);
+      installWinEl.style.width = `${idealW}px`;
+      const prevH = installWinEl.style.height;
+      installWinEl.style.height = 'auto';
+      const neededH = Math.ceil((titlebar ? titlebar.offsetHeight : 38) + body.scrollHeight + 8);
+      const finalH = Math.min(maxH, Math.max(320, neededH));
+      installWinEl.style.height = `${finalH}px`;
+      const curLeft = parseFloat(installWinEl.style.left) || 0;
+      const curTop = parseFloat(installWinEl.style.top) || 0;
+      if (curLeft + idealW > window.innerWidth - 12) {
+        installWinEl.style.left = `${Math.max(16, Math.round((window.innerWidth - idealW) / 2))}px`;
+      }
+      if (curTop + finalH > window.innerHeight - 56) {
+        installWinEl.style.top = `${Math.max(16, Math.round((window.innerHeight - finalH - 52) / 2))}px`;
+      }
+      void prevH;
+    }
+
     async function renderInstallWindowBody() {
       if (!installWinEl) return;
       const titleEl = installWinEl.querySelector('[data-inst="title"]');
@@ -3622,21 +3901,20 @@
       if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('os-install', t('installWinTitle'), 'tool');
       const body = installWinEl.querySelector('[data-inst="body"]');
       if (!body) return;
-      const apps = window.__wasmanyFS ? await window.__wasmanyFS.listInstalledApps() : [];
       body.innerHTML = `
-        <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;">${escapeHtml(t('installDesc'))}</div>
+        <div style="font-size:12.5px;color:#94a3b8;line-height:1.45;">${escapeHtml(t('installDesc'))}</div>
         <div class="os-install-badges">
           <span class="os-install-badge ios">${IOS_ICON_SVG}<span>iOS (.ipa)</span></span>
-          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk / Split APKs / .apks / .xapk)</span></span>
-          <span class="os-install-badge local">🔒 100% Local WebAssembly</span>
+          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk / .apks / .xapk)</span></span>
+          <span class="os-install-badge local">🔒 Local Wasm</span>
         </div>
         <div class="os-install-dropzone" id="osInstallDropzone">
-          <div style="font-size:28px;line-height:1;">📦</div>
+          <div style="font-size:26px;line-height:1;">📦</div>
           <div style="font-size:13.5px;font-weight:700;">${escapeHtml(t('installDropTitle'))}</div>
           <div style="font-size:11.5px;color:#94a3b8;">${escapeHtml(t('installDropSub'))}</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
             <button class="btn btn-primary btn-sm" id="btnInstallChooseFile">${escapeHtml(t('installPickBtn'))}</button>
-            <button class="btn btn-sm" id="btnInstallChooseDir">📂 Split APK Folder</button>
+            <button class="btn btn-sm" id="btnInstallChooseDir">${escapeHtml(t('installPickDirBtn'))}</button>
           </div>
         </div>
         <div class="os-install-url-box">
@@ -3645,22 +3923,7 @@
             <input id="installUrlInput" class="ts-input" type="url" style="flex:1;min-width:0;" placeholder="${escapeHtml(t('installUrlPlaceholder'))}" />
             <button class="btn btn-primary btn-sm" id="btnInstallFromUrl" style="white-space:nowrap;">${escapeHtml(t('installUrlBtn'))}</button>
           </div>
-          <div id="installUrlStatus" style="font-size:11.5px;min-height:16px;margin-top:4px;color:#94a3b8;"></div>
-        </div>
-        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#94a3b8;margin-top:2px;">${escapeHtml(t('installRecentTitle'))} (${apps.length})</div>
-        <div class="os-install-list">
-          ${apps.length === 0
-            ? `<div style="font-size:12px;color:#64748b;padding:8px 2px;">${escapeHtml(t('installEmptyRecent'))}</div>`
-            : apps.map((a, idx) => `
-              <button class="os-install-app-row" data-inst-launch="${idx}">
-                <span class="os-install-app-ico ${a.platform === 'ios' ? 'ios' : 'and'}${a.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(a)}</span>
-                <span style="flex:1;min-width:0;text-align:left;">
-                  <div style="font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}${a.splits && a.splits.length ? ` <span style="font-size:10px;font-weight:600;opacity:0.75;padding:1px 5px;border-radius:4px;border:1px solid rgba(56,189,248,0.4);">+${a.splits.length} splits</span>` : ''}</div>
-                  <div style="font-size:10.5px;color:#94a3b8;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.bundleId || a.originalName || '')}</div>
-                </span>
-                <span class="btn btn-sm">▶</span>
-              </button>
-            `).join('')}
+          <div id="installUrlStatus" style="font-size:11.5px;min-height:14px;margin-top:4px;color:#94a3b8;"></div>
         </div>
       `;
       const pickBtn = body.querySelector('#btnInstallChooseFile');
@@ -3685,15 +3948,9 @@
           dz.classList.remove('over');
           const files = await extractDroppedFiles(e.dataTransfer);
           await handleIncomingPackageFiles(files);
-          renderInstallWindowBody();
         });
       }
-      body.querySelectorAll('[data-inst-launch]').forEach((b) => {
-        b.onclick = () => {
-          const app = apps[Number(b.dataset.instLaunch)];
-          if (app) launchInstalledApp(app);
-        };
-      });
+      requestAnimationFrame(() => fitInstallWindowToContent());
     }
 
     function openInstallWindow() {
@@ -3734,8 +3991,8 @@
       el.querySelector('[data-inst-win="max"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize('os-install');
       el.querySelector('[data-inst-win="close"]').onclick = closeInst;
 
-      const w = Math.min(540, Math.max(400, window.innerWidth - 140));
-      const h = Math.min(490, Math.max(380, window.innerHeight - 130));
+      const w = Math.min(580, Math.max(400, window.innerWidth - 64));
+      const h = Math.min(420, Math.max(340, window.innerHeight - 96));
       if (window.__wasmanyWM) {
         window.__wasmanyWM.registerWindow({
           id: 'os-install',
@@ -4056,6 +4313,132 @@
       }
     }
 
+    // ---- App Context Menu (Right-click & Long-press) + App Details Modal ----
+    let appCtxMenuEl = null;
+    function closeAppContextMenu() {
+      if (appCtxMenuEl) { appCtxMenuEl.remove(); appCtxMenuEl = null; }
+    }
+    document.addEventListener('pointerdown', (ev) => {
+      if (appCtxMenuEl && !appCtxMenuEl.contains(ev.target)) closeAppContextMenu();
+    }, true);
+    window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeAppContextMenu(); });
+
+    function openAppInfoModal(app) {
+      if (!app) return;
+      const old = document.getElementById('osAppInfoModal');
+      if (old) old.remove();
+      const backdrop = document.createElement('div');
+      backdrop.className = 'os-modal-backdrop';
+      backdrop.id = 'osAppInfoModal';
+      const isIOS = app.platform === 'ios';
+      const sizeStr = app.size ? (app.size > 1048576 ? (app.size / 1048576).toFixed(2) + ' MB' : Math.round(app.size / 1024) + ' KB') : '—';
+      const splitsCnt = Array.isArray(app.splits) ? app.splits.length : 0;
+      backdrop.innerHTML = `
+        <div class="os-app-info-card">
+          <div class="os-app-info-hdr">
+            <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}" style="width:44px;height:44px;flex-shrink:0;">${renderAppGlyphInner(app)}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:15px;font-weight:700;">${escapeHtml(app.name)}</div>
+              <div style="font-size:12px;color:var(--muted);font-family:var(--mono);word-break:break-all;">${escapeHtml(app.bundleId || '(unknown)')}</div>
+            </div>
+            <button class="os-win-btn os-win-btn-close" data-info-act="close">&times;</button>
+          </div>
+          <div class="os-app-info-grid">
+            <div><span>Platform</span><strong>${isIOS ? 'iOS (.ipa)' : 'Android (.apk)'}${splitsCnt ? ` (+${splitsCnt} splits)` : ''}</strong></div>
+            <div><span>Size</span><strong>${escapeHtml(sizeStr)}</strong></div>
+            <div><span>SHA-256</span><strong style="font-family:var(--mono);font-size:11px;">${escapeHtml(app.hash ? app.hash.slice(0, 16) + '…' : '—')}</strong></div>
+            <div><span>Path</span><strong style="font-family:var(--mono);font-size:11px;word-break:break-all;">${escapeHtml(app.appDir || '—')}</strong></div>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+            <button class="btn btn-sm" data-info-act="rename">${escapeHtml(t('appCtxRename'))}</button>
+            <button class="btn btn-sm btn-danger" data-info-act="delete">${escapeHtml(t('appCtxDelete'))}</button>
+            <button class="btn btn-sm btn-primary" data-info-act="open">${escapeHtml(t('appCtxOpen'))}</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(backdrop);
+      backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
+      backdrop.querySelector('[data-info-act="close"]').onclick = () => backdrop.remove();
+      backdrop.querySelector('[data-info-act="open"]').onclick = () => { backdrop.remove(); launchInstalledApp(app); };
+      backdrop.querySelector('[data-info-act="rename"]').onclick = () => { backdrop.remove(); promptRenameInstalledApp(app); };
+      backdrop.querySelector('[data-info-act="delete"]').onclick = async () => {
+        if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+          backdrop.remove();
+          await window.__wasmanyFS.uninstallApp(app.appDir);
+        }
+      };
+    }
+
+    function openAppContextMenu(app, clientX, clientY, opts) {
+      closeAppContextMenu();
+      const menu = document.createElement('div');
+      menu.className = 'os-ctx-menu os-app-ctx-menu';
+      const mkItem = (icon, label, fn, danger = false) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'os-ctx-item' + (danger ? ' danger' : '');
+        b.innerHTML = `<span class="os-ctx-ico">${icon}</span><span>${escapeHtml(label)}</span>`;
+        b.onclick = (e) => { e.stopPropagation(); closeAppContextMenu(); fn(); };
+        return b;
+      };
+      const sep = () => { const d = document.createElement('div'); d.className = 'os-ctx-sep'; return d; };
+      menu.append(
+        mkItem('▶', t('appCtxOpen'), () => { if (opts && opts.fromLaunchpad) setLaunchpadOpen(false); launchInstalledApp(app); }),
+        mkItem('ℹ️', t('appCtxInfo'), () => { if (opts && opts.fromLaunchpad) setLaunchpadOpen(false); openAppInfoModal(app); }),
+        sep(),
+        mkItem('✏️', t('appCtxRename'), () => promptRenameInstalledApp(app)),
+        mkItem('🗑', t('appCtxDelete'), async () => {
+          if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+            await window.__wasmanyFS.uninstallApp(app.appDir);
+          }
+        }, true),
+      );
+      document.body.appendChild(menu);
+      const r = menu.getBoundingClientRect();
+      const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - r.width - 8));
+      const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - r.height - 54));
+      menu.style.left = x + 'px';
+      menu.style.top = y + 'px';
+      appCtxMenuEl = menu;
+    }
+
+    function bindAppContextTrigger(el, app, opts) {
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openAppContextMenu(app, e.clientX, e.clientY, opts);
+      });
+      let lpTimer = 0;
+      let startX = 0;
+      let startY = 0;
+      let triggeredLongPress = false;
+      const clearLP = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = 0; } };
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button === 2) return;
+        triggeredLongPress = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        clearLP();
+        lpTimer = setTimeout(() => {
+          lpTimer = 0;
+          triggeredLongPress = true;
+          openAppContextMenu(app, startX, startY, opts);
+        }, 520);
+      });
+      el.addEventListener('pointermove', (e) => {
+        if (lpTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 8) clearLP();
+      });
+      el.addEventListener('pointerup', clearLP);
+      el.addEventListener('pointercancel', clearLP);
+      el.addEventListener('click', (e) => {
+        if (triggeredLongPress) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          triggeredLongPress = false;
+        }
+      }, true);
+    }
+
     async function renderDesktopInstalledApps() {
       const container = document.getElementById('osDesktopApps');
       if (!container || !window.__wasmanyFS) return;
@@ -4077,25 +4460,8 @@
           window.__wasmanyFS.ensureAppIcon(app).catch(() => {});
         }
         btn.onclick = () => launchInstalledApp(app);
-        const acts = document.createElement('div');
-        acts.className = 'os-desk-app-acts';
-        const renBtn = document.createElement('button');
-        renBtn.className = 'os-desk-mini-btn';
-        renBtn.title = t('lpRename');
-        renBtn.textContent = '✎';
-        renBtn.onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
-        const delBtn = document.createElement('button');
-        delBtn.className = 'os-desk-mini-btn danger';
-        delBtn.title = t('lpDelete');
-        delBtn.textContent = '×';
-        delBtn.onclick = async (e) => {
-          e.stopPropagation();
-          if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
-            await window.__wasmanyFS.uninstallApp(app.appDir);
-          }
-        };
-        acts.append(renBtn, delBtn);
-        wrap.append(btn, acts);
+        bindAppContextTrigger(wrap, app, { fromLaunchpad: false });
+        wrap.append(btn);
         container.appendChild(wrap);
       }
       if (window.__wasmanyWM && typeof window.__wasmanyWM.layoutDesktopIcons === 'function') {
@@ -4127,19 +4493,9 @@
             <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(app)}</div>
             <div class="os-lp-app-name" title="${escapeHtml(app.bundleId || app.name)}">${escapeHtml(app.name)}</div>
             <div class="os-lp-app-sub">${escapeHtml(app.bundleId || (app.hash ? app.hash.slice(0, 8) : ''))}</div>
-            <div class="os-lp-app-actions">
-              <button class="os-desk-mini-btn" data-lpact="ren" title="${escapeHtml(t('lpRename'))}">✎</button>
-              <button class="os-desk-mini-btn danger" data-lpact="del" title="${escapeHtml(t('lpDelete'))}">×</button>
-            </div>
           `;
           card.onclick = () => { setLaunchpadOpen(false); launchInstalledApp(app); };
-          card.querySelector('[data-lpact="ren"]').onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
-          card.querySelector('[data-lpact="del"]').onclick = async (e) => {
-            e.stopPropagation();
-            if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
-              await window.__wasmanyFS.uninstallApp(app.appDir);
-            }
-          };
+          bindAppContextTrigger(card, app, { fromLaunchpad: true });
           appsGrid.appendChild(card);
         }
       }
@@ -4149,6 +4505,7 @@
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
         { glyph: '🧭', label: t('desktopBrowser'), fn: () => { setLaunchpadOpen(false); window.__wasmanyBrowser && window.__wasmanyBrowser.open(); } },
         { glyph: '>_', label: t('desktopTerminal'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTerminal && window.__wasmanyTerminal.open(); } },
+        { glyph: '🤖', label: t('desktopWabo'), fn: () => { setLaunchpadOpen(false); window.__wasmanyAgent && window.__wasmanyAgent.open(); } },
         { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
         { glyph: '🔗', label: t('desktopTailscale'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTailscale && window.__wasmanyTailscale.open(); } },
         { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
@@ -4217,6 +4574,7 @@
     window.__wasmanyStudio.setLaunchpadOpen = setLaunchpadOpen;
     window.__wasmanyStudio.apiURL = apiURL;
     window.__wasmanyStudio.hasBackend = () => Boolean(activeBackendOrigin());
+    window.__wasmanyStudio.getBackendMode = () => backendState.mode;
     window.__wasmanyStudio.authHeaders = authHeaders;
     window.__wasmanyStudio.openBackendModal = openBackendModal;
     window.__wasmanyStudio.openInstallWindow = openInstallWindow;
@@ -4231,16 +4589,191 @@
       };
     }
 
-    // Render Build Version + Commit Hash badge in bottom OS bar
-    const buildBadge = document.getElementById('osBuildBadge');
-    const bInfo = window.__WASMANY_BUILD__;
-    if (buildBadge && bInfo && bInfo.version) {
-      const txt = bInfo.commit && bInfo.commit !== 'dev' ? `${bInfo.version} · ${bInfo.commit}` : bInfo.version;
-      buildBadge.textContent = txt;
-      if (bInfo.fullCommit) buildBadge.href = `https://github.com/felix021/wasmany/commit/${bInfo.fullCommit}`;
-      if (bInfo.buildTime) buildBadge.title = `WasmAny ${txt} (${bInfo.buildTime})`;
-      buildBadge.style.display = 'inline-flex';
+    // ---- Bottom-Right Control Center (Clock, Calendar, Theme, Language, Network, Tailscale, Version) ----
+    let ccOpen = false;
+    let ccCalYear = new Date().getFullYear();
+    let ccCalMonth = new Date().getMonth();
+    let ccClockTimer = 0;
+
+    function buildCalendarGridHtml(year, month) {
+      const today = new Date();
+      const firstDay = new Date(year, month, 1).getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const wkLabels = lang === 'zh'
+        ? ['日', '一', '二', '三', '四', '五', '六']
+        : ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+      const cells = wkLabels.map((w) => `<div class="os-cc-cal-wk">${w}</div>`);
+      for (let i = 0; i < firstDay; i++) cells.push('<div class="os-cc-cal-day empty"></div>');
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === today.getDate() && month === today.getMonth() && year === today.getFullYear();
+        cells.push(`<div class="os-cc-cal-day${isToday ? ' today' : ''}">${d}</div>`);
+      }
+      return cells.join('');
     }
+
+    function renderControlCenter() {
+      const pop = document.getElementById('osControlCenter');
+      if (!pop) return;
+      const now = new Date();
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+      const dateStr = now.toLocaleDateString(lang === 'zh' ? 'zh-CN' : (lang === 'fr' ? 'fr-FR' : (lang === 'es' ? 'es-ES' : (lang === 'ru' ? 'ru-RU' : 'en-US'))), {
+        year: 'numeric', month: 'long', day: 'numeric', weekday: 'short',
+      });
+      const calTitle = `${ccCalYear}-${String(ccCalMonth + 1).padStart(2, '0')}`;
+      const isLight = currentThemeMode() === 'light';
+      const netOnline = backendState.mode !== 'offline' && Boolean(activeBackendOrigin());
+      const tsStatus = (window.__wasmanyTailscale && window.__wasmanyTailscale.getStatus) ? window.__wasmanyTailscale.getStatus() : { state: 'disconnected' };
+      const tsConnected = tsStatus.state === 'connected';
+      const tsSub = tsConnected ? (tsStatus.selfIp || t('ccConnected')) : t('ccDisconnected');
+      const bInfo = window.__WASMANY_BUILD__ || {};
+      const verTxt = bInfo.version ? (bInfo.commit && bInfo.commit !== 'dev' ? `${bInfo.version} · ${bInfo.commit}` : bInfo.version) : 'dev';
+      const verHref = bInfo.fullCommit ? `https://github.com/felix021/wasmany/commit/${bInfo.fullCommit}` : 'https://github.com/felix021/wasmany';
+      const langs = [
+        { code: 'zh', label: '中文' },
+        { code: 'en', label: 'EN' },
+        { code: 'fr', label: 'FR' },
+        { code: 'es', label: 'ES' },
+        { code: 'ru', label: 'RU' },
+      ];
+
+      pop.innerHTML = `
+        <div class="os-cc-hero">
+          <div class="os-cc-time" id="osCcTime">${timeStr}</div>
+          <div class="os-cc-date">${escapeHtml(dateStr)}</div>
+        </div>
+        <div class="os-cc-cal">
+          <div class="os-cc-cal-hdr">
+            <button type="button" class="os-cc-cal-nav" data-cc="prevM">‹</button>
+            <span class="os-cc-cal-title">${calTitle}</span>
+            <button type="button" class="os-cc-cal-today" data-cc="today">${escapeHtml(t('ccToday'))}</button>
+            <button type="button" class="os-cc-cal-nav" data-cc="nextM">›</button>
+          </div>
+          <div class="os-cc-cal-grid">${buildCalendarGridHtml(ccCalYear, ccCalMonth)}</div>
+        </div>
+        <div class="os-cc-tiles">
+          <div class="os-cc-tile ${netOnline ? 'on' : ''}" data-cc="netToggle">
+            <div class="os-cc-tile-ico">🌐</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccNetwork'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(netOnline ? t('ccOnline') : t('ccOffline'))}</div>
+            </div>
+            <button type="button" class="os-cc-tile-cfg" data-cc="netCfg" title="Settings">⚙</button>
+          </div>
+          <div class="os-cc-tile ${tsConnected ? 'on' : ''}" data-cc="tsOpen">
+            <div class="os-cc-tile-ico">🔗</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccTailscale'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(tsSub)}</div>
+            </div>
+          </div>
+          <div class="os-cc-tile ${isLight ? 'on' : ''}" data-cc="themeToggle">
+            <div class="os-cc-tile-ico">${isLight ? '☀️' : '🌙'}</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccAppearance'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(isLight ? t('ccLight') : t('ccDark'))}</div>
+            </div>
+          </div>
+          <div class="os-cc-tile" data-cc="openWabo">
+            <div class="os-cc-tile-ico">🤖</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('desktopWabo'))}</div>
+              <div class="os-cc-tile-sub">AI Agent</div>
+            </div>
+          </div>
+        </div>
+        <div class="os-cc-lang-section">
+          <div class="os-cc-sec-lbl">${escapeHtml(t('ccLanguage'))}</div>
+          <div class="os-cc-lang-row">
+            ${langs.map((l) => `<button type="button" class="os-cc-lang-btn${lang === l.code ? ' active' : ''}" data-cc-lang="${l.code}">${l.label}</button>`).join('')}
+          </div>
+        </div>
+        <div class="os-cc-footer">
+          <a class="os-cc-ver-link" id="osBuildBadge" href="${escapeHtml(verHref)}" target="_blank" rel="noopener">WasmAny ${escapeHtml(verTxt)}</a>
+        </div>
+      `;
+
+      pop.querySelector('[data-cc="prevM"]').onclick = () => { ccCalMonth--; if (ccCalMonth < 0) { ccCalMonth = 11; ccCalYear--; } renderControlCenter(); };
+      pop.querySelector('[data-cc="nextM"]').onclick = () => { ccCalMonth++; if (ccCalMonth > 11) { ccCalMonth = 0; ccCalYear++; } renderControlCenter(); };
+      pop.querySelector('[data-cc="today"]').onclick = () => { const d = new Date(); ccCalYear = d.getFullYear(); ccCalMonth = d.getMonth(); renderControlCenter(); };
+      pop.querySelector('[data-cc="netCfg"]').onclick = (e) => { e.stopPropagation(); setControlCenterOpen(false); openBackendModal(); };
+      pop.querySelector('[data-cc="netToggle"]').onclick = () => {
+        if (backendState.mode === 'offline') {
+          if (backendState.customUrl || (typeof DEFAULT_ORIGIN !== 'undefined' && DEFAULT_ORIGIN)) {
+            backendState.mode = backendState.customUrl ? 'custom' : 'same-origin';
+            saveBackendState();
+            renderBackendUI();
+            renderControlCenter();
+          } else {
+            setControlCenterOpen(false);
+            openBackendModal();
+          }
+        } else {
+          backendState.mode = 'offline';
+          saveBackendState();
+          renderBackendUI();
+          renderControlCenter();
+        }
+      };
+      pop.querySelector('[data-cc="tsOpen"]').onclick = () => {
+        setControlCenterOpen(false);
+        window.__wasmanyTailscale && window.__wasmanyTailscale.open();
+      };
+      pop.querySelector('[data-cc="themeToggle"]').onclick = () => {
+        window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme();
+        renderControlCenter();
+      };
+      pop.querySelector('[data-cc="openWabo"]').onclick = () => {
+        setControlCenterOpen(false);
+        window.__wasmanyAgent && window.__wasmanyAgent.open();
+      };
+      pop.querySelectorAll('[data-cc-lang]').forEach((b) => {
+        b.onclick = () => {
+          const nextL = b.dataset.ccLang;
+          if (window.__wasmanyI18n && window.__wasmanyI18n.setLang) window.__wasmanyI18n.setLang(nextL);
+          else { lang = nextL; applyI18n(); renderBackendUI(); }
+          renderControlCenter();
+        };
+      });
+    }
+
+    function setControlCenterOpen(open) {
+      ccOpen = !!open;
+      const pop = document.getElementById('osControlCenter');
+      const btn = document.getElementById('btnControlCenter');
+      if (pop) pop.style.display = ccOpen ? 'flex' : 'none';
+      if (btn) {
+        btn.classList.toggle('active', ccOpen);
+        btn.setAttribute('aria-expanded', ccOpen ? 'true' : 'false');
+      }
+      if (ccClockTimer) { clearInterval(ccClockTimer); ccClockTimer = 0; }
+      if (ccOpen) {
+        const d = new Date();
+        ccCalYear = d.getFullYear();
+        ccCalMonth = d.getMonth();
+        renderControlCenter();
+        ccClockTimer = setInterval(() => {
+          const el = document.getElementById('osCcTime');
+          if (!el) return;
+          const n = new Date();
+          el.textContent = `${String(n.getHours()).padStart(2, '0')}:${String(n.getMinutes()).padStart(2, '0')}:${String(n.getSeconds()).padStart(2, '0')}`;
+        }, 1000);
+      }
+    }
+
+    const ccBtn = document.getElementById('btnControlCenter');
+    if (ccBtn) {
+      ccBtn.onclick = (e) => { e.stopPropagation(); setControlCenterOpen(!ccOpen); };
+    }
+    document.addEventListener('pointerdown', (ev) => {
+      if (!ccOpen) return;
+      const pop = document.getElementById('osControlCenter');
+      const btn = document.getElementById('btnControlCenter');
+      if (pop && !pop.contains(ev.target) && (!btn || !btn.contains(ev.target))) {
+        setControlCenterOpen(false);
+      }
+    });
+    window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && ccOpen) setControlCenterOpen(false); });
+    window.addEventListener('wasmany-tailscale-status', () => { if (ccOpen) renderControlCenter(); });
 
     const fileInput = document.getElementById('fileInput');
     fileInput.onchange = async () => {

@@ -1,10 +1,67 @@
 package frameworks
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
+
+type wkUserScriptData struct {
+	Source        string
+	InjectionTime int64 // 0=AtDocumentStart, 1=AtDocumentEnd
+	MainFrameOnly bool
+}
+
+type wkUserContentData struct {
+	Scripts  []*wkUserScriptData
+	Handlers map[string]uint64
+}
+
+type wkScriptMessageData struct {
+	Name      string
+	Body      uint64
+	WebView   uint64
+	FrameInfo uint64
+}
+
+type wkFrameInfoData struct {
+	MainFrame      bool
+	Request        uint64
+	SecurityOrigin uint64
+}
+
+type wkSecurityOriginData struct {
+	Protocol string
+	Host     string
+	Port     int64
+}
+
+type schemeTaskData struct {
+	req     uint64
+	status  int
+	mime    string
+	headers map[string]string
+	body    []byte
+	done    bool
+}
+
+type UIWebUserScript struct {
+	Source        string `json:"source"`
+	InjectionTime int64  `json:"injectionTime"`
+}
+
+type UIWebViewSnap struct {
+	URL             string            `json:"url"`
+	HTML            string            `json:"html,omitempty"`
+	UserScripts     []UIWebUserScript `json:"userScripts,omitempty"`
+	MessageHandlers []string          `json:"messageHandlers,omitempty"`
+	CustomSchemes   []string          `json:"customSchemes,omitempty"`
+}
 
 type avPlayerData struct {
 	CurrentItem uint64
@@ -60,6 +117,8 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.RegisterHostClass("WKContentWorld", "NSObject")
 	rt.RegisterHostClass("WKNavigation", "NSObject")
 	rt.RegisterHostClass("WKScriptMessage", "NSObject")
+	rt.RegisterHostClass("WKFrameInfo", "NSObject")
+	rt.RegisterHostClass("WKSecurityOrigin", "NSObject")
 	rt.RegisterHostClass("WKURLSchemeTask", "NSObject")
 	rt.RegisterHostClass("WKWebView", "UIView")
 
@@ -354,11 +413,21 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKPreferences", "setElementFullscreenEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebpagePreferences", "setAllowsContentJavaScript:", func(rt *objc.Runtime, self uint64, sel string) {})
 
-	schemeHandlers := map[uint64]map[string]uint64{} // configPtr -> scheme -> handlerPtr
-	type schemeTaskData struct {
-		req  uint64
-		body []byte
+	if e.wkSchemeHandlers == nil {
+		e.wkSchemeHandlers = map[uint64]map[string]uint64{}
 	}
+	if e.wkUserContent == nil {
+		e.wkUserContent = map[uint64]*wkUserContentData{}
+	}
+	getUCCData := func(uccPtr uint64) *wkUserContentData {
+		if d, ok := e.wkUserContent[uccPtr]; ok {
+			return d
+		}
+		d := &wkUserContentData{Handlers: map[string]uint64{}}
+		e.wkUserContent[uccPtr] = d
+		return d
+	}
+
 	rt.AddMethod("WKURLSchemeTask", "request", func(rt *objc.Runtime, self uint64, sel string) {
 		if ho := rt.HostObjs[self]; ho != nil {
 			if td, ok := ho.Data.(*schemeTaskData); ok {
@@ -368,7 +437,31 @@ func (e *Env) RegisterMediaAndMisc() {
 		}
 		rt.CPU.X[0] = 0
 	})
-	rt.AddMethod("WKURLSchemeTask", "didReceiveResponse:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKURLSchemeTask", "didReceiveResponse:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if td, ok := ho.Data.(*schemeTaskData); ok {
+				if respHo := rt.HostObjs[rt.CPU.X[2]]; respHo != nil {
+					if r, ok := respHo.Data.(*urlRespData); ok {
+						if r.StatusCode > 0 {
+							td.status = int(r.StatusCode)
+						}
+						if r.MIMEType != "" {
+							td.mime = r.MIMEType
+						}
+						if td.headers == nil {
+							td.headers = map[string]string{}
+						}
+						for k, v := range r.Headers {
+							td.headers[k] = v
+							if strings.EqualFold(k, "content-type") && td.mime == "" {
+								td.mime = v
+							}
+						}
+					}
+				}
+			}
+		}
+	})
 	rt.AddMethod("WKURLSchemeTask", "didReceiveData:", func(rt *objc.Runtime, self uint64, sel string) {
 		if ho := rt.HostObjs[self]; ho != nil {
 			if td, ok := ho.Data.(*schemeTaskData); ok {
@@ -378,8 +471,111 @@ func (e *Env) RegisterMediaAndMisc() {
 			}
 		}
 	})
-	rt.AddMethod("WKURLSchemeTask", "didFinish", func(rt *objc.Runtime, self uint64, sel string) {})
-	rt.AddMethod("WKURLSchemeTask", "didFailWithError:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKURLSchemeTask", "didFinish", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if td, ok := ho.Data.(*schemeTaskData); ok {
+				td.done = true
+			}
+		}
+	})
+	rt.AddMethod("WKURLSchemeTask", "didFailWithError:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if td, ok := ho.Data.(*schemeTaskData); ok {
+				td.done = true
+			}
+		}
+	})
+
+	rt.AddMethod("WKScriptMessage", "name", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if m, ok := ho.Data.(*wkScriptMessageData); ok {
+				rt.CPU.X[0] = rt.MakeNSString(m.Name)
+				return
+			}
+		}
+		rt.CPU.X[0] = rt.MakeNSString("")
+	})
+	rt.AddMethod("WKScriptMessage", "body", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if m, ok := ho.Data.(*wkScriptMessageData); ok {
+				rt.CPU.X[0] = m.Body
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKScriptMessage", "webView", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if m, ok := ho.Data.(*wkScriptMessageData); ok {
+				rt.CPU.X[0] = m.WebView
+				return
+			}
+		}
+		rt.CPU.X[0] = e.ActiveWebView
+	})
+	rt.AddMethod("WKScriptMessage", "frameInfo", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if m, ok := ho.Data.(*wkScriptMessageData); ok {
+				rt.CPU.X[0] = m.FrameInfo
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKFrameInfo", "isMainFrame", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if fi, ok := ho.Data.(*wkFrameInfoData); ok && fi.MainFrame {
+				rt.CPU.X[0] = 1
+				return
+			}
+		}
+		rt.CPU.X[0] = 1
+	})
+	rt.AddMethod("WKFrameInfo", "request", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if fi, ok := ho.Data.(*wkFrameInfoData); ok {
+				rt.CPU.X[0] = fi.Request
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKFrameInfo", "securityOrigin", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if fi, ok := ho.Data.(*wkFrameInfoData); ok {
+				rt.CPU.X[0] = fi.SecurityOrigin
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKSecurityOrigin", "protocol", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if so, ok := ho.Data.(*wkSecurityOriginData); ok {
+				rt.CPU.X[0] = rt.MakeNSString(so.Protocol)
+				return
+			}
+		}
+		rt.CPU.X[0] = rt.MakeNSString("tauri")
+	})
+	rt.AddMethod("WKSecurityOrigin", "host", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if so, ok := ho.Data.(*wkSecurityOriginData); ok {
+				rt.CPU.X[0] = rt.MakeNSString(so.Host)
+				return
+			}
+		}
+		rt.CPU.X[0] = rt.MakeNSString("localhost")
+	})
+	rt.AddMethod("WKSecurityOrigin", "port", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[self]; ho != nil {
+			if so, ok := ho.Data.(*wkSecurityOriginData); ok {
+				rt.CPU.X[0] = uint64(so.Port)
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
 
 	rt.AddMethod("WKWebViewConfiguration", "userContentController", func(rt *objc.Runtime, self uint64, sel string) {
 		ho := rt.EnsureHostObj(self)
@@ -387,6 +583,9 @@ func (e *Env) RegisterMediaAndMisc() {
 			ho.Props["ucc"] = rt.AllocHostObj("WKUserContentController", nil)
 		}
 		rt.CPU.X[0] = ho.Props["ucc"]
+	})
+	rt.AddMethod("WKWebViewConfiguration", "setUserContentController:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Props["ucc"] = rt.CPU.X[2]
 	})
 	rt.AddMethod("WKWebViewConfiguration", "preferences", func(rt *objc.Runtime, self uint64, sel string) {
 		ho := rt.EnsureHostObj(self)
@@ -416,30 +615,64 @@ func (e *Env) RegisterMediaAndMisc() {
 		handler := rt.CPU.X[2]
 		scheme := strings.ToLower(rt.GoString(rt.CPU.X[3]))
 		if scheme != "" && handler != 0 {
-			if schemeHandlers[self] == nil {
-				schemeHandlers[self] = map[string]uint64{}
+			if e.wkSchemeHandlers[self] == nil {
+				e.wkSchemeHandlers[self] = map[string]uint64{}
 			}
-			schemeHandlers[self][scheme] = handler
+			e.wkSchemeHandlers[self][scheme] = handler
 			rt.Log("[web] WKWebViewConfiguration setURLSchemeHandler(%s://)", scheme)
 		}
 	})
 	for _, s := range []string{
 		"setAllowsInlineMediaPlayback:", "setMediaTypesRequiringUserActionForPlayback:",
-		"setUserContentController:", "setPreferences:", "setAllowsPictureInPictureMediaPlayback:",
+		"setPreferences:", "setAllowsPictureInPictureMediaPlayback:",
 		"setDefaultWebpagePreferences:", "setApplicationNameForUserAgent:",
 		"setSuppressesIncrementalRendering:", "setLimitsNavigationsToAppBoundDomains:",
 		"setDataDetectorTypes:",
 	} {
 		rt.AddMethod("WKWebViewConfiguration", s, func(rt *objc.Runtime, self uint64, sel string) {})
 	}
-	rt.AddMethod("WKUserContentController", "addUserScript:", func(rt *objc.Runtime, self uint64, sel string) {})
-	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:name:", func(rt *objc.Runtime, self uint64, sel string) {})
-	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:contentWorld:name:", func(rt *objc.Runtime, self uint64, sel string) {})
-	rt.AddMethod("WKUserContentController", "removeScriptMessageHandlerForName:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("WKUserContentController", "addUserScript:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.HostObjs[rt.CPU.X[2]]; ho != nil {
+			if sd, ok := ho.Data.(*wkUserScriptData); ok && sd.Source != "" {
+				d := getUCCData(self)
+				d.Scripts = append(d.Scripts, sd)
+			}
+		}
+	})
+	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:name:", func(rt *objc.Runtime, self uint64, sel string) {
+		handler := rt.CPU.X[2]
+		name := rt.GoString(rt.CPU.X[3])
+		if name != "" && handler != 0 {
+			getUCCData(self).Handlers[name] = handler
+			rt.Log("[web] WKUserContentController addScriptMessageHandler(%s)", name)
+		}
+	})
+	rt.AddMethod("WKUserContentController", "addScriptMessageHandler:contentWorld:name:", func(rt *objc.Runtime, self uint64, sel string) {
+		handler := rt.CPU.X[2]
+		name := rt.GoString(rt.CPU.X[4])
+		if name != "" && handler != 0 {
+			getUCCData(self).Handlers[name] = handler
+			rt.Log("[web] WKUserContentController addScriptMessageHandler(%s, world)", name)
+		}
+	})
+	rt.AddMethod("WKUserContentController", "removeScriptMessageHandlerForName:", func(rt *objc.Runtime, self uint64, sel string) {
+		name := rt.GoString(rt.CPU.X[2])
+		delete(getUCCData(self).Handlers, name)
+	})
 	rt.AddMethod("WKUserScript", "initWithSource:injectionTime:forMainFrameOnly:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = &wkUserScriptData{
+			Source:        rt.GoString(rt.CPU.X[2]),
+			InjectionTime: int64(rt.CPU.X[3]),
+			MainFrameOnly: rt.CPU.X[4] != 0,
+		}
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("WKUserScript", "initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = &wkUserScriptData{
+			Source:        rt.GoString(rt.CPU.X[2]),
+			InjectionTime: int64(rt.CPU.X[3]),
+			MainFrameOnly: rt.CPU.X[4] != 0,
+		}
 		rt.CPU.X[0] = self
 	})
 	rt.AddClassMethod("WKContentWorld", "pageWorld", func(rt *objc.Runtime, self uint64, sel string) {
@@ -502,9 +735,9 @@ func (e *Env) RegisterMediaAndMisc() {
 		} else if idx := strings.Index(u, "://"); idx > 0 {
 			scheme := strings.ToLower(u[:idx])
 			cfg := rt.EnsureHostObj(self).Props["configuration"]
-			if m := schemeHandlers[cfg]; m != nil {
+			if m := e.wkSchemeHandlers[cfg]; m != nil {
 				if handler := m[scheme]; handler != 0 {
-					td := &schemeTaskData{req: req}
+					td := &schemeTaskData{req: req, status: 200, headers: map[string]string{}}
 					task := rt.AllocHostObj("WKURLSchemeTask", td)
 					rt.CallObjC(handler, "webView:startURLSchemeTask:", self, task)
 					rt.DrainQueues(500)
@@ -577,6 +810,9 @@ func (e *Env) RegisterMediaAndMisc() {
 				})
 			}
 			return
+		}
+		if jsStr != "" && e.OnEvalJS != nil {
+			e.OnEvalJS(jsStr)
 		}
 		if cb != 0 {
 			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
@@ -655,4 +891,239 @@ func (e *Env) NotifyVideoEnded() {
 			}
 		}
 	}
+}
+
+func (e *Env) activeWebUCC() (uint64, *wkUserContentData) {
+	if e.ActiveWebView == 0 || e.RT == nil {
+		return 0, nil
+	}
+	cfg := e.RT.EnsureHostObj(e.ActiveWebView).Props["configuration"]
+	if cfg == 0 {
+		return 0, nil
+	}
+	ucc := e.RT.EnsureHostObj(cfg).Props["ucc"]
+	if ucc == 0 {
+		return 0, nil
+	}
+	return ucc, e.wkUserContent[ucc]
+}
+
+// ExportActiveWebView returns full interactive WebView metadata when the active WKWebView
+// uses user scripts, script message handlers, or custom URL schemes (e.g. Tauri/Wry/Capacitor).
+func (e *Env) ExportActiveWebView() *UIWebViewSnap {
+	if e.ActiveWebView == 0 || e.RT == nil || e.PresentedVC != 0 {
+		return nil
+	}
+	vn := e.getView(e.ActiveWebView)
+	html := vn.WebHTML
+	if html == "" {
+		html = e.ActiveWebHTML
+	}
+	rawURL := vn.WebURL
+	if rawURL == "" {
+		rawURL = e.ActiveWebURL
+	}
+	if html == "" && rawURL == "" {
+		return nil
+	}
+	_, ucc := e.activeWebUCC()
+	cfg := e.RT.EnsureHostObj(e.ActiveWebView).Props["configuration"]
+	schemesMap := e.wkSchemeHandlers[cfg]
+
+	hasScripts := ucc != nil && len(ucc.Scripts) > 0
+	hasHandlers := ucc != nil && len(ucc.Handlers) > 0
+	hasSchemes := len(schemesMap) > 0
+	if !hasScripts && !hasHandlers && !hasSchemes {
+		return nil
+	}
+	snap := &UIWebViewSnap{
+		URL:  rawURL,
+		HTML: html,
+	}
+	if ucc != nil {
+		for _, sc := range ucc.Scripts {
+			snap.UserScripts = append(snap.UserScripts, UIWebUserScript{
+				Source:        sc.Source,
+				InjectionTime: sc.InjectionTime,
+			})
+		}
+		for name := range ucc.Handlers {
+			snap.MessageHandlers = append(snap.MessageHandlers, name)
+		}
+		sort.Strings(snap.MessageHandlers)
+	}
+	for sc := range schemesMap {
+		snap.CustomSchemes = append(snap.CustomSchemes, sc)
+	}
+	sort.Strings(snap.CustomSchemes)
+	return snap
+}
+
+func (e *Env) goValToNSObj(v any) uint64 {
+	rt := e.RT
+	switch x := v.(type) {
+	case nil:
+		return 0
+	case string:
+		return rt.MakeNSString(x)
+	case bool:
+		if x {
+			return rt.AllocHostObj("NSNumber", float64(1))
+		}
+		return rt.AllocHostObj("NSNumber", float64(0))
+	case float64:
+		return rt.AllocHostObj("NSNumber", x)
+	case []any:
+		arr := make([]uint64, 0, len(x))
+		for _, it := range x {
+			arr = append(arr, e.goValToNSObj(it))
+		}
+		return e.MakeNSArray(arr)
+	case map[string]any:
+		m := make(map[string]uint64, len(x))
+		for k, it := range x {
+			m[k] = e.goValToNSObj(it)
+		}
+		return e.MakeNSDictionary(m)
+	default:
+		return rt.MakeNSString(fmt.Sprint(x))
+	}
+}
+
+// WebInterceptRequest dispatches a custom-scheme fetch from the browser iframe to WKURLSchemeHandler.
+func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]string, body []byte) (int, string, map[string]string, []byte, bool) {
+	e.webIpcMu.Lock()
+	defer e.webIpcMu.Unlock()
+	if e.ActiveWebView == 0 || e.RT == nil {
+		return 0, "", nil, nil, false
+	}
+	idx := strings.Index(rawURL, "://")
+	if idx <= 0 {
+		return 0, "", nil, nil, false
+	}
+	scheme := strings.ToLower(rawURL[:idx])
+	cfg := e.RT.EnsureHostObj(e.ActiveWebView).Props["configuration"]
+	m := e.wkSchemeHandlers[cfg]
+	if m == nil {
+		return 0, "", nil, nil, false
+	}
+	handler := m[scheme]
+	if handler == 0 {
+		return 0, "", nil, nil, false
+	}
+	if method == "" {
+		method = "GET"
+	}
+	hdrCopy := map[string]string{}
+	hasOrigin := false
+	for k, v := range headers {
+		hdrCopy[k] = v
+		if strings.EqualFold(k, "origin") {
+			hasOrigin = true
+		}
+	}
+	if !hasOrigin && e.ActiveWebURL != "" {
+		if pu, err := url.Parse(e.ActiveWebURL); err == nil && pu.Scheme != "" && pu.Host != "" {
+			hdrCopy["Origin"] = pu.Scheme + "://" + pu.Host
+		}
+	}
+	urlObj := e.RT.AllocHostObj("NSURL", rawURL)
+	var bodyObj uint64
+	if len(body) > 0 {
+		bodyObj = e.MakeNSData(body)
+	}
+	req := e.RT.AllocHostObj("NSMutableURLRequest", &urlReqData{
+		URL:     urlObj,
+		Method:  strings.ToUpper(method),
+		Headers: hdrCopy,
+		Body:    bodyObj,
+	})
+	td := &schemeTaskData{req: req, status: 200, headers: map[string]string{}}
+	task := e.RT.AllocHostObj("WKURLSchemeTask", td)
+	e.RT.CallObjC(handler, "webView:startURLSchemeTask:", e.ActiveWebView, task)
+	for i := 0; i < 400 && !td.done; i++ {
+		e.RT.DrainQueues(200)
+		if td.done {
+			break
+		}
+		if e.PumpThreads != nil {
+			e.PumpThreads(4)
+		}
+		e.RT.DrainQueues(200)
+	}
+	if td.status == 0 {
+		td.status = 200
+	}
+	if td.status >= 400 {
+		e.RT.Log("[web] WKURLSchemeHandler(%s %s) -> status=%d mime=%q body=%dB (%q)", method, rawURL, td.status, td.mime, len(td.body), string(td.body))
+	} else {
+		e.RT.Log("[web] WKURLSchemeHandler(%s %s) -> status=%d mime=%q body=%dB", method, rawURL, td.status, td.mime, len(td.body))
+	}
+	return td.status, td.mime, td.headers, td.body, true
+}
+
+// WebCallScriptMessageHandler forwards window.webkit.messageHandlers.<name>.postMessage(body)
+// from the browser iframe to the registered guest WKScriptMessageHandler.
+func (e *Env) WebCallScriptMessageHandler(name string, rawArgsJSON string) (string, error) {
+	e.webIpcMu.Lock()
+	defer e.webIpcMu.Unlock()
+	if e.ActiveWebView == 0 || e.RT == nil {
+		return "", fmt.Errorf("no active WKWebView")
+	}
+	uccPtr, ucc := e.activeWebUCC()
+	if ucc == nil {
+		return "", fmt.Errorf("no WKUserContentController")
+	}
+	handler := ucc.Handlers[name]
+	if handler == 0 {
+		return "", fmt.Errorf("no WKScriptMessageHandler for %q", name)
+	}
+	var rawArgs []json.RawMessage
+	_ = json.Unmarshal([]byte(rawArgsJSON), &rawArgs)
+	var bodyObj uint64
+	if len(rawArgs) > 0 {
+		var val any
+		if err := json.Unmarshal(rawArgs[0], &val); err == nil {
+			bodyObj = e.goValToNSObj(val)
+		} else {
+			bodyObj = e.RT.MakeNSString(string(rawArgs[0]))
+		}
+	}
+	curURL := e.ActiveWebURL
+	if curURL == "" {
+		curURL = "tauri://localhost/"
+	}
+	proto, host := "tauri", "localhost"
+	var port int64
+	if pu, err := url.Parse(curURL); err == nil {
+		if pu.Scheme != "" {
+			proto = pu.Scheme
+		}
+		if pu.Hostname() != "" {
+			host = pu.Hostname()
+		}
+		if ps := pu.Port(); ps != "" {
+			if p, err := strconv.ParseInt(ps, 10, 64); err == nil {
+				port = p
+			}
+		}
+	}
+	urlObj := e.RT.AllocHostObj("NSURL", curURL)
+	reqObj := e.RT.AllocHostObj("NSURLRequest", &urlReqData{URL: urlObj, Method: "GET", Headers: map[string]string{}})
+	secOrigin := e.RT.AllocHostObj("WKSecurityOrigin", &wkSecurityOriginData{Protocol: proto, Host: host, Port: port})
+	frameInfo := e.RT.AllocHostObj("WKFrameInfo", &wkFrameInfoData{MainFrame: true, Request: reqObj, SecurityOrigin: secOrigin})
+	msgObj := e.RT.AllocHostObj("WKScriptMessage", &wkScriptMessageData{
+		Name:      name,
+		Body:      bodyObj,
+		WebView:   e.ActiveWebView,
+		FrameInfo: frameInfo,
+	})
+	e.RT.CallObjC(handler, "userContentController:didReceiveScriptMessage:", uccPtr, msgObj)
+	for i := 0; i < 8; i++ {
+		e.RT.DrainQueues(200)
+		if e.PumpThreads != nil {
+			e.PumpThreads(4)
+		}
+	}
+	return "", nil
 }

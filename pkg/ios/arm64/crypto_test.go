@@ -114,4 +114,16 @@ func TestARM64CryptoSHA256AndAES(t *testing.T) {
 	if gotPT := getV16B(c.V[0]); gotPT != pt {
 		t.Fatalf("AES round-trip mismatch: got=%x want=%x", gotPT, pt)
 	}
+
+	// Verify PMULL 8b->8h (ins=0x0e23e210: pmull v16.8h, v16.8b, v3.8b)
+	c.V[16] = [2]uint64{0x0000000000000305, 0} // lane0=0x05, lane1=0x03
+	c.V[3] = [2]uint64{0x0000000000000703, 0}  // lane0=0x03, lane1=0x07
+	if !c.execCrypto(0x0e23e210) {
+		t.Fatal("PMULL 8b->8h (0x0e23e210) failed")
+	}
+	// 0x05 * 0x03 in GF(2)[x] = (x^2+1)*(x+1) = x^3+x^2+x+1 = 0x0f
+	// 0x03 * 0x07 in GF(2)[x] = (x+1)*(x^2+x+1) = x^3+1 = 0x09
+	if got := c.V[16][0] & 0xffffffff; got != 0x0009000f {
+		t.Fatalf("PMULL 8b->8h got=0x%x want=0x0009000f", got)
+	}
 }

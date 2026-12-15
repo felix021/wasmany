@@ -852,14 +852,28 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 	case "/proc/self/cmdline":
 		return []byte(s.AppPackage() + "\x00"), true
 	case "/proc/self/mountinfo":
+		pkg := s.AppPackage()
+		if pkg == "" {
+			pkg = "com.android.shell"
+		}
+		// Android Zygote creates a slave mount namespace (MS_SLAVE|MS_REC) before forking
+		// every app process, so app /proc/self/mountinfo entries carry master:N propagation tags.
 		return []byte(
-			"19 1 0:4 / /proc rw,relatime shared:1 - proc proc rw,gid=3009,hidepid=2\n" +
-				"20 1 0:20 / /sys rw,seclabel,relatime shared:2 - sysfs sysfs rw\n" +
-				"21 1 0:5 / /dev rw,seclabel,nosuid,relatime shared:3 - tmpfs tmpfs rw,mode=755\n" +
-				"22 1 253:0 / / ro,seclabel,relatime shared:4 - ext4 /dev/block/dm-0 ro\n" +
-				"23 22 253:1 / /vendor ro,seclabel,relatime shared:5 - ext4 /dev/block/dm-1 ro\n" +
-				"24 22 253:2 / /data rw,seclabel,nosuid,nodev,noatime shared:6 - f2fs /dev/block/sda18 rw\n" +
-				"25 22 0:65 / /storage/emulated rw,nosuid,nodev,noexec,noatime shared:7 - fuse /dev/fuse rw,user_id=0,group_id=0\n",
+			"19 1 0:4 / /proc rw,relatime master:1 - proc proc rw,gid=3009,hidepid=2\n" +
+				"20 1 0:20 / /sys rw,seclabel,relatime master:2 - sysfs sysfs rw\n" +
+				"21 1 0:5 / /dev rw,seclabel,nosuid,relatime master:3 - tmpfs tmpfs rw,mode=755\n" +
+				"22 1 253:0 / / ro,seclabel,relatime master:4 - ext4 /dev/block/dm-0 ro\n" +
+				"23 22 253:1 / /system ro,seclabel,relatime master:5 - erofs /dev/block/dm-1 ro\n" +
+				"24 22 253:2 / /system_ext ro,seclabel,relatime master:6 - erofs /dev/block/dm-2 ro\n" +
+				"25 22 253:3 / /product ro,seclabel,relatime master:7 - erofs /dev/block/dm-3 ro\n" +
+				"26 22 253:4 / /vendor ro,seclabel,relatime master:8 - erofs /dev/block/dm-4 ro\n" +
+				"27 22 0:30 / /apex rw,nosuid,nodev,noexec,relatime master:9 - tmpfs tmpfs rw,mode=755\n" +
+				"28 22 253:5 / /data rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"29 28 0:31 / /data/data rw,nosuid,nodev,noexec,relatime master:11 - tmpfs tmpfs rw,seclabel,mode=751\n" +
+				"30 29 253:5 /data/" + pkg + " /data/data/" + pkg + " rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"31 28 0:32 / /data/user/0 rw,nosuid,nodev,noexec,relatime master:12 - tmpfs tmpfs rw,seclabel,mode=751\n" +
+				"32 31 253:5 /user/0/" + pkg + " /data/user/0/" + pkg + " rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"33 22 0:65 / /storage/emulated rw,nosuid,nodev,noexec,noatime master:13 - fuse /dev/fuse rw,user_id=0,group_id=0\n",
 		), true
 	case "/proc/mounts":
 		return []byte(

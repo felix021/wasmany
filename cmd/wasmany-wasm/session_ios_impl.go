@@ -56,6 +56,7 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	}
 	env.OnUIUpdate = s.emitUI
 	env.OnOpenURL = s.emitOpenURL
+	env.OnEvalJS = s.emitEvalJS
 	env.OnNeedVSync = s.emitNeedVSync
 	env.SurfaceWidth = bopts.surfW
 	env.SurfaceHeight = bopts.surfH
@@ -87,6 +88,8 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 		return fmt.Errorf("guest main: %w", err)
 	}
 	rt.Log("[wasmany/ios] Ready (%d ARM64 steps)", rt.CPU.Steps)
+	// Lift boot-time step cap so post-boot interactive IPC (e.g. Tauri bundle decompression) never truncates.
+	rt.CPU.MaxSteps = 0
 	return nil
 }
 
@@ -225,4 +228,18 @@ func (s *appSession) gpuStatsIOS(out map[string]any) {
 		out["c2dFrames"] = s.ios.env.Canvas2D.FrameCount
 		out["audioPackets"] = s.ios.env.Audio.Packets
 	}
+}
+
+func (s *appSession) webInterceptIOS(reqURL, method string, headers map[string]string, body []byte) (int, string, map[string]string, []byte, bool) {
+	if s.ios.env == nil {
+		return 0, "", nil, nil, false
+	}
+	return s.ios.env.WebInterceptRequest(reqURL, method, headers, body)
+}
+
+func (s *appSession) webCallJSInterfaceIOS(iface, meth, rawArgsJSON string) (string, error) {
+	if s.ios.env == nil {
+		return "", fmt.Errorf("iOS runtime not booted")
+	}
+	return s.ios.env.WebCallScriptMessageHandler(meth, rawArgsJSON)
 }

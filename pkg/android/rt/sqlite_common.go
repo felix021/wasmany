@@ -435,6 +435,22 @@ func (e *Env) RegisterSQLite() {
 		}
 		return vm.NullVal(), nil
 	})
+	type sqlStmtState struct {
+		db   sqlDBHandle
+		sql  string
+		args map[int]any
+	}
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteProgram;", "Landroid/database/sqlite/SQLiteClosable;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteStatement;", "Landroid/database/sqlite/SQLiteProgram;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteQuery;", "Landroid/database/sqlite/SQLiteProgram;")
+	v.RegisterNative("Landroid/database/sqlite/SQLiteCursor;", "<init>", "(Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 3 && args[2].Ref != nil {
+			if st, ok := args[2].Ref.Data.(*sqlStmtState); ok {
+				self.Data = st
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "rawQuery", "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		db := getDB(self)
 		if db == nil {
@@ -451,7 +467,45 @@ func (e *Env) RegisterSQLite() {
 		if db == nil || len(args) < 3 {
 			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: &sqlQueryResult{}, pos: -1})), nil
 		}
-		res, err := db.Query(v.GoString(args[1].Ref), strArrToAny(args[2].Ref))
+		sqlStr := v.GoString(args[1].Ref)
+		bindArgs := strArrToAny(args[2].Ref)
+		if args[0].Ref != nil {
+			st := &sqlStmtState{db: db, sql: sqlStr, args: make(map[int]any)}
+			for i, a := range bindArgs {
+				st.args[i+1] = a
+			}
+			qObj := v.NewObjectWithData("Landroid/database/sqlite/SQLiteQuery;", st)
+			editTable := vm.NullVal()
+			if len(args) >= 4 {
+				editTable = args[3]
+			}
+			curVal, _ := v.CallVirtual(args[0].Ref, "newCursor",
+				"(Landroid/database/sqlite/SQLiteDatabase;Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)Landroid/database/Cursor;",
+				vm.RefVal(self), vm.NullVal(), editTable, vm.RefVal(qObj))
+			if len(st.args) > 0 {
+				maxIdx := 0
+				for k := range st.args {
+					if k > maxIdx {
+						maxIdx = k
+					}
+				}
+				ordered := make([]any, 0, maxIdx)
+				for i := 1; i <= maxIdx; i++ {
+					ordered = append(ordered, st.args[i])
+				}
+				bindArgs = ordered
+			}
+			res, err := db.Query(sqlStr, bindArgs)
+			if err != nil {
+				return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
+			}
+			if curVal.Ref != nil {
+				curVal.Ref.Data = &cursorState{res: res, pos: -1}
+				return curVal, nil
+			}
+			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: res, pos: -1})), nil
+		}
+		res, err := db.Query(sqlStr, bindArgs)
 		if err != nil {
 			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
 		}
@@ -681,13 +735,6 @@ func (e *Env) RegisterSQLite() {
 		dbObj := v.NewObjectWithData("Landroid/database/sqlite/SQLiteDatabase;", h)
 		return vm.RefVal(dbObj), nil
 	})
-	v.RegisterHostClass("Landroid/database/sqlite/SQLiteProgram;", "Landroid/database/sqlite/SQLiteClosable;")
-	v.RegisterHostClass("Landroid/database/sqlite/SQLiteStatement;", "Landroid/database/sqlite/SQLiteProgram;")
-	type sqlStmtState struct {
-		db   sqlDBHandle
-		sql  string
-		args map[int]any
-	}
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "compileStatement", "(Ljava/lang/String;)Landroid/database/sqlite/SQLiteStatement;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := &sqlStmtState{db: getDB(self), sql: v.GoString(args[0].Ref), args: make(map[int]any)}
 		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteStatement;", st)), nil

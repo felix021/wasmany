@@ -155,6 +155,12 @@ func (s *appSession) tapViewAndroid(id uint64) {
 	}
 }
 
+func (s *appSession) setViewTextAndroid(id uint64, text string) {
+	if s.android.env != nil {
+		s.android.env.SetViewText(id, text)
+	}
+}
+
 func (s *appSession) tapDialogAndroid(idx int, txt string) {
 	if s.android.env != nil {
 		s.android.env.TapDialogAction(idx, txt)

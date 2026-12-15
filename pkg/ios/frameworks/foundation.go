@@ -436,19 +436,134 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString("kCFRunLoopDefaultMode")})
 	})
 	rt.RegisterSymbol("_CFRunLoopContainsTimer", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	type cfRunLoopObserver struct {
+		activities uint64
+		repeats    bool
+		order      int64
+		cb         uint64
+		info       uint64
+		valid      bool
+	}
+	var cfObservers []*cfRunLoopObserver
+	cfObserverByPtr := map[uint64]*cfRunLoopObserver{}
+	type cfRunLoopSource struct {
+		info    uint64
+		perform uint64
+		valid   bool
+	}
+	cfSources := map[uint64]*cfRunLoopSource{}
+	cfRunLoopStarted := false
+	cfWakePending := false
+	fireCFObservers := func(act uint64) {
+		// Sort observers by ascending order (matching Apple CFRunLoopObserver dispatch order)
+		list := make([]*cfRunLoopObserver, 0, len(cfObservers))
+		for _, obs := range cfObservers {
+			if obs.valid && obs.cb != 0 && (obs.activities&act) != 0 {
+				list = append(list, obs)
+			}
+		}
+		for i := 1; i < len(list); i++ {
+			for j := i; j > 0 && list[j].order < list[j-1].order; j-- {
+				list[j], list[j-1] = list[j-1], list[j]
+			}
+		}
+		for _, obs := range list {
+			if obs.valid && obs.cb != 0 {
+				_, _ = rt.CPU.Call(obs.cb, 0, act, obs.info)
+				if !obs.repeats {
+					obs.valid = false
+				}
+			}
+		}
+	}
+	e.RunLoopReady = func() {
+		if cfRunLoopStarted {
+			return
+		}
+		cfRunLoopStarted = true
+		// Transition from initial active launch pass into Waiting (kCFRunLoopBeforeWaiting = 0x20)
+		fireCFObservers(0x20)
+	}
 	rt.RegisterSymbol("_CFRunLoopObserverCreate", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
+		// CFRunLoopObserverCreate(alloc=X0, activities=X1, repeats=X2, order=X3, callout=X4, context=X5)
+		obsPtr := rt.Mem.Calloc(1, 32)
+		var info uint64
+		if ctxPtr := rt.CPU.X[5]; ctxPtr != 0 {
+			info = rt.Mem.Read64(ctxPtr + 0x08)
+		}
+		obs := &cfRunLoopObserver{
+			activities: rt.CPU.X[1],
+			repeats:    rt.CPU.X[2] != 0,
+			order:      int64(rt.CPU.X[3]),
+			cb:         rt.CPU.X[4],
+			info:       info,
+			valid:      true,
+		}
+		cfObserverByPtr[obsPtr] = obs
+		rt.CPU.X[0] = obsPtr
+	})
+	rt.RegisterSymbol("_CFRunLoopAddObserver", func(rt *objc.Runtime) {
+		if obs, ok := cfObserverByPtr[rt.CPU.X[1]]; ok {
+			for _, existing := range cfObservers {
+				if existing == obs {
+					return
+				}
+			}
+			cfObservers = append(cfObservers, obs)
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopObserverInvalidate", func(rt *objc.Runtime) {
+		if obs, ok := cfObserverByPtr[rt.CPU.X[0]]; ok {
+			obs.valid = false
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopWakeUp", func(rt *objc.Runtime) {
+		if !cfRunLoopStarted || cfWakePending || len(cfObservers) == 0 {
+			return
+		}
+		cfWakePending = true
+		rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+			Fn: func() {
+				cfWakePending = false
+				// Standard Apple CFRunLoop wake cycle: AfterWaiting (0x40) -> BeforeWaiting (0x20)
+				fireCFObservers(0x40)
+				fireCFObservers(0x20)
+			},
+		})
 	})
 	rt.RegisterSymbol("_CFRunLoopSourceCreate", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
+		// CFRunLoopSourceCreate(allocator=X0, order=X1, context=X2)
+		srcPtr := rt.Mem.Calloc(1, 32)
+		ctxPtr := rt.CPU.X[2]
+		if ctxPtr != 0 {
+			info := rt.Mem.Read64(ctxPtr + 0x08)
+			perform := rt.Mem.Read64(ctxPtr + 0x48)
+			cfSources[srcPtr] = &cfRunLoopSource{info: info, perform: perform, valid: true}
+		}
+		rt.CPU.X[0] = srcPtr
+	})
+	rt.RegisterSymbol("_CFRunLoopSourceSignal", func(rt *objc.Runtime) {
+		srcPtr := rt.CPU.X[0]
+		if src, ok := cfSources[srcPtr]; ok && src.valid && src.perform != 0 {
+			fn, info := src.perform, src.info
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+				Fn: func() {
+					_, _ = rt.CPU.Call(fn, info)
+				},
+			})
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopSourceInvalidate", func(rt *objc.Runtime) {
+		if src, ok := cfSources[rt.CPU.X[0]]; ok {
+			src.valid = false
+		}
 	})
 	rt.RegisterSymbol("_CFRunLoopTimerCreate", func(rt *objc.Runtime) {
 		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
 	})
 	for _, sym := range []string{
-		"_CFRunLoopAddObserver", "_CFRunLoopRemoveObserver", "_CFRunLoopObserverInvalidate",
-		"_CFRunLoopAddSource", "_CFRunLoopRemoveSource", "_CFRunLoopSourceInvalidate",
-		"_CFRunLoopSourceSignal", "_CFRunLoopWakeUp", "_CFRunLoopStop",
+		"_CFRunLoopRemoveObserver",
+		"_CFRunLoopAddSource", "_CFRunLoopRemoveSource", "_CFRunLoopStop",
 		"_CFRunLoopAddTimer", "_CFRunLoopRemoveTimer", "_CFRunLoopTimerSetNextFireDate", "_CFRunLoopTimerInvalidate",
 	} {
 		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})

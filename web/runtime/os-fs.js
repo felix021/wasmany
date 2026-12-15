@@ -637,7 +637,7 @@
     if (fsReadyPromise) return fsReadyPromise;
     fsReadyPromise = (async () => {
       await dbLoadAll();
-      const seedDirs = ['/', '/Applications', '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures'];
+      const seedDirs = ['/', '/Home', '/Home/.agents', '/Home/.agents/skills', '/Home/.agents/sessions', '/tmp', '/Applications', '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures'];
       for (const d of seedDirs) {
         if (!memNodes.has(d)) {
           await dbPut({ path: d, isDir: true, bytes: null, mtime: Date.now() });
@@ -663,13 +663,261 @@
     const n = normPath(dirPath);
     const parts = n.split('/').filter(Boolean);
     let cur = '';
+    let created = false;
     for (const part of parts) {
       cur += '/' + part;
       if (!memNodes.has(cur)) {
-        await dbPut({ path: cur, isDir: true, bytes: null, mtime: Date.now() });
+        await dbPut({ path: cur, isDir: true, bytes: null, mode: 0o755, mtime: Date.now() });
+        created = true;
       }
     }
+    if (created) refreshFMIfOpen();
     return n;
+  }
+
+  async function osStat(targetPath) {
+    await ensureFSReady();
+    const n = normPath(targetPath);
+    const node = memNodes.get(n);
+    if (!node) return null;
+    const size = node.isDir ? 4096 : (typeof node.size === 'number' ? node.size : (node.blob ? node.blob.size : (node.bytes ? node.bytes.byteLength : 0)));
+    return {
+      path: node.path,
+      isDir: Boolean(node.isDir),
+      isSymlink: Boolean(node.isSymlink),
+      symlinkTarget: node.symlinkTarget || '',
+      size,
+      mtime: node.mtime || Date.now(),
+      mode: typeof node.mode === 'number' ? node.mode : (node.isSymlink ? 0o777 : (node.isDir ? 0o755 : 0o644)),
+    };
+  }
+
+  async function osExists(targetPath) {
+    await ensureFSReady();
+    return memNodes.has(normPath(targetPath));
+  }
+
+  async function osRmdir(dirPath) {
+    await ensureFSReady();
+    const n = normPath(dirPath);
+    if (n === '/' || n === '/Shared' || n === '/Home' || n === '/Applications' || n === '/tmp') {
+      throw new Error(`rmdir: failed to remove '${n}': Device or resource busy`);
+    }
+    const node = memNodes.get(n);
+    if (!node) throw new Error(`rmdir: failed to remove '${n}': No such file or directory`);
+    if (!node.isDir) throw new Error(`rmdir: failed to remove '${n}': Not a directory`);
+    const children = await osListDir(n);
+    if (children.length > 0) throw new Error(`rmdir: failed to remove '${n}': Directory not empty`);
+    await dbDelete(n);
+    refreshFMIfOpen();
+    return true;
+  }
+
+  async function osTouch(filePath) {
+    await ensureFSReady();
+    const n = normPath(filePath);
+    const existing = memNodes.get(n);
+    if (existing) {
+      await dbPut({ ...existing, mtime: Date.now() });
+      refreshFMIfOpen();
+      return n;
+    }
+    return await osWriteFile(n, new Uint8Array(0));
+  }
+
+  async function osChmod(targetPath, mode) {
+    await ensureFSReady();
+    const n = normPath(targetPath);
+    const existing = memNodes.get(n);
+    if (!existing) throw new Error(`chmod: cannot access '${n}': No such file or directory`);
+    await dbPut({ ...existing, mode: Number(mode) & 0o7777, mtime: Date.now() });
+    return n;
+  }
+
+  async function osTruncate(filePath, size) {
+    await ensureFSReady();
+    const n = normPath(filePath);
+    const sz = Math.max(0, Number(size) || 0);
+    const existing = await osReadFile(n);
+    const next = new Uint8Array(sz);
+    if (existing) next.set(existing.subarray(0, Math.min(existing.length, sz)));
+    return await osWriteFile(n, next);
+  }
+
+  async function osSymlink(target, linkPath) {
+    await ensureFSReady();
+    const n = normPath(linkPath);
+    await osMkdir(parentPath(n));
+    const enc = new TextEncoder().encode(String(target || ''));
+    await dbPut({ path: n, isDir: false, isSymlink: true, symlinkTarget: String(target || ''), bytes: enc, size: enc.byteLength, mode: 0o777, mtime: Date.now() });
+    refreshFMIfOpen();
+    return n;
+  }
+
+  async function osReadlink(targetPath) {
+    await ensureFSReady();
+    const n = normPath(targetPath);
+    const node = memNodes.get(n);
+    if (!node || !node.isSymlink) return null;
+    return node.symlinkTarget || '';
+  }
+
+  async function osRealpath(targetPath) {
+    await ensureFSReady();
+    let cur = normPath(targetPath);
+    for (let depth = 0; depth < 16; depth++) {
+      const node = memNodes.get(cur);
+      if (!node || !node.isSymlink || !node.symlinkTarget) break;
+      const t = node.symlinkTarget;
+      cur = t.startsWith('/') ? normPath(t) : normPath(parentPath(cur) + '/' + t);
+    }
+    return cur;
+  }
+
+  async function osCopy(srcPath, dstPath, recursive = false) {
+    await ensureFSReady();
+    const s = normPath(srcPath);
+    let d = normPath(dstPath);
+    const srcNode = memNodes.get(s);
+    if (!srcNode) throw new Error(`cp: cannot stat '${s}': No such file or directory`);
+    const dstNode = memNodes.get(d);
+    if (dstNode && dstNode.isDir) {
+      d = normPath(d + '/' + baseName(s));
+    }
+    if (srcNode.isDir) {
+      if (!recursive) throw new Error(`cp: -r not specified; omitting directory '${s}'`);
+      await osMkdir(d);
+      const prefix = s === '/' ? '/' : s + '/';
+      const items = [...memNodes.values()].filter((x) => x.path.startsWith(prefix));
+      for (const item of items) {
+        const rel = item.path.slice(prefix.length);
+        const target = normPath(d + '/' + rel);
+        if (item.isDir) {
+          await osMkdir(target);
+        } else if (item.isSymlink) {
+          await osSymlink(item.symlinkTarget || '', target);
+        } else {
+          const bytes = await osReadFile(item.path);
+          await osWriteFile(target, bytes || new Uint8Array(0));
+        }
+      }
+      refreshFMIfOpen();
+      return d;
+    }
+    if (srcNode.isSymlink) {
+      await osSymlink(srcNode.symlinkTarget || '', d);
+      return d;
+    }
+    const bytes = await osReadFile(s);
+    await osWriteFile(d, bytes || new Uint8Array(0));
+    return d;
+  }
+
+  async function osRename(srcPath, dstPath) {
+    await ensureFSReady();
+    const s = normPath(srcPath);
+    let d = normPath(dstPath);
+    const srcNode = memNodes.get(s);
+    if (!srcNode) throw new Error(`mv: cannot stat '${s}': No such file or directory`);
+    const dstNode = memNodes.get(d);
+    if (dstNode && dstNode.isDir && s !== d) {
+      d = normPath(d + '/' + baseName(s));
+    }
+    if (s === d) return d;
+    if (srcNode.isDir) {
+      await osCopy(s, d, true);
+      await osDelete(s);
+    } else if (srcNode.isSymlink) {
+      await osSymlink(srcNode.symlinkTarget || '', d);
+      await osDelete(s);
+    } else {
+      const bytes = await osReadFile(s);
+      await osWriteFile(d, bytes || new Uint8Array(0));
+      await osDelete(s);
+    }
+    refreshFMIfOpen();
+    return d;
+  }
+
+  // ---- Advisory POSIX flock() table for OS Terminal, Agent, and background tasks ----
+  const osFileLocks = new Map(); // normPath -> Map<ownerId, 'sh' | 'ex'>
+  const osLockWaiters = [];
+
+  function notifyLockWaiters() {
+    while (osLockWaiters.length) {
+      const fn = osLockWaiters.shift();
+      try { fn(); } catch (_) {}
+    }
+  }
+
+  async function osFlock(targetPath, op, ownerId = 'default', timeoutMs = 5000) {
+    await ensureFSReady();
+    const key = normPath(targetPath);
+    const mode = String(op || 'ex').toLowerCase();
+    const nonBlock = mode.includes('nb') || mode.includes('nonblock');
+    const isUnlock = mode.startsWith('un');
+    const isShared = mode.startsWith('sh');
+    const want = isShared ? 'sh' : 'ex';
+
+    if (isUnlock) {
+      const m = osFileLocks.get(key);
+      if (m && m.has(ownerId)) {
+        m.delete(ownerId);
+        if (m.size === 0) osFileLocks.delete(key);
+        notifyLockWaiters();
+      }
+      return { ok: true, path: key, mode: 'un' };
+    }
+
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 5000);
+    while (true) {
+      const m = osFileLocks.get(key);
+      let conflict = false;
+      if (m) {
+        for (const [otherOwner, otherMode] of m.entries()) {
+          if (otherOwner === ownerId) continue;
+          if (want === 'ex' || otherMode === 'ex') {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (!conflict) {
+        if (!osFileLocks.has(key)) osFileLocks.set(key, new Map());
+        osFileLocks.get(key).set(ownerId, want);
+        notifyLockWaiters();
+        return { ok: true, path: key, mode: want, ownerId };
+      }
+      if (nonBlock || Date.now() >= deadline) {
+        return { ok: false, errno: 'EWOULDBLOCK', error: `flock: ${key}: Resource temporarily unavailable` };
+      }
+      await new Promise((resolve) => {
+        const rem = Math.max(20, Math.min(250, deadline - Date.now()));
+        const tid = setTimeout(resolve, rem);
+        osLockWaiters.push(() => { clearTimeout(tid); resolve(); });
+      });
+    }
+  }
+
+  function osFlockRelease(ownerId) {
+    let changed = false;
+    for (const [k, m] of osFileLocks.entries()) {
+      if (m.delete(ownerId)) {
+        changed = true;
+        if (m.size === 0) osFileLocks.delete(k);
+      }
+    }
+    if (changed) notifyLockWaiters();
+  }
+
+  function osFlockList() {
+    const out = [];
+    for (const [p, m] of osFileLocks.entries()) {
+      for (const [ownerId, mode] of m.entries()) {
+        out.push({ path: p, ownerId, mode });
+      }
+    }
+    return out;
   }
 
   async function osWriteFile(filePath, bytes, skipBroadcast) {
@@ -2502,6 +2750,8 @@
 
     nav.innerHTML = `
       <div class="fm-nav-sec">${escHtml(ft('secShared'))}</div>
+      <button class="fm-nav-item ${isNavActive('shared', '/Home') ? 'active' : ''}" data-go="shared:/Home">🏠 Home (~)</button>
+      <button class="fm-nav-item ${isNavActive('shared', '/Home/.agents') ? 'active' : ''}" data-go="shared:/Home/.agents">🤖 ~/.agents</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Applications') ? 'active' : ''}" data-go="shared:/Applications">📦 ${escHtml(ft('navApplications'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Downloads') ? 'active' : ''}" data-go="shared:/Shared/Downloads">📥 ${escHtml(ft('navDownloads'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Files') ? 'active' : ''}" data-go="shared:/Shared/Files">📂 ${escHtml(ft('navFiles'))}</button>
@@ -3009,6 +3259,20 @@
   window.__wasmanyFS = {
     ensureFSReady,
     osMkdir,
+    osRmdir,
+    osStat,
+    osExists,
+    osTouch,
+    osChmod,
+    osTruncate,
+    osSymlink,
+    osReadlink,
+    osRealpath,
+    osCopy,
+    osRename,
+    osFlock,
+    osFlockRelease,
+    osFlockList,
     osWriteFile,
     osDelete,
     osListDir,

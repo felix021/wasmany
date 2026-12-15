@@ -173,12 +173,37 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 		method = "GET"
 	}
 	opts.Set("method", method)
-	if viaProxy && authToken != "" {
-		hdrs := js.Global().Get("Object").New()
-		hdrs.Set("Authorization", "Bearer "+authToken)
-		if ct := headers["Content-Type"]; ct != "" && method != "GET" && method != "HEAD" {
-			hdrs.Set("Content-Type", ct)
+	hdrs := js.Global().Get("Object").New()
+	hasHdrs := false
+	if viaProxy {
+		if authToken != "" {
+			hdrs.Set("Authorization", "Bearer "+authToken)
+			hasHdrs = true
 		}
+		if len(headers) > 0 {
+			if jb, jerr := json.Marshal(headers); jerr == nil && len(jb) <= 32768 {
+				hdrs.Set("X-WasmAny-Headers", string(jb))
+				hasHdrs = true
+			}
+			for k, val := range headers {
+				if strings.EqualFold(k, "Content-Type") && val != "" && method != "GET" && method != "HEAD" {
+					hdrs.Set("Content-Type", val)
+					hasHdrs = true
+					break
+				}
+			}
+		}
+	} else if len(headers) > 0 {
+		for k, val := range headers {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			if kl == "" || kl == "host" || kl == "connection" || kl == "content-length" || kl == "user-agent" || kl == "origin" || kl == "referer" || kl == "cookie" || kl == "accept-encoding" || kl == "content-encoding" {
+				continue
+			}
+			hdrs.Set(k, val)
+			hasHdrs = true
+		}
+	}
+	if hasHdrs {
 		opts.Set("headers", hdrs)
 	}
 	if len(body) > 0 && method != "GET" && method != "HEAD" {
@@ -213,9 +238,20 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 	onResp = js.FuncOf(func(this js.Value, args []js.Value) any {
 		resp := args[0]
 		statusCode = resp.Get("status").Int()
-		ct := resp.Get("headers").Call("get", "content-type")
+		hdrObj := resp.Get("headers")
+		if rawHdrs := hdrObj.Call("get", "x-wasmany-resp-headers"); !rawHdrs.IsNull() && !rawHdrs.IsUndefined() {
+			var parsed map[string]string
+			if json.Unmarshal([]byte(rawHdrs.String()), &parsed) == nil {
+				for k, val := range parsed {
+					respHeaders[k] = val
+				}
+			}
+		}
+		ct := hdrObj.Call("get", "content-type")
 		if !ct.IsNull() && !ct.IsUndefined() {
-			respHeaders["Content-Type"] = ct.String()
+			if _, ok := respHeaders["Content-Type"]; !ok {
+				respHeaders["Content-Type"] = ct.String()
+			}
 		}
 		resp.Call("arrayBuffer").Call("then", onBuf, onErr)
 		return nil
@@ -473,6 +509,25 @@ func main() {
 		})
 	}))
 
+	api.Set("setViewText", js.FuncOf(func(this js.Value, args []js.Value) any {
+		id := uint64(args[0].Float())
+		txt := ""
+		if len(args) >= 2 && args[1].Type() == js.TypeString {
+			txt = args[1].String()
+		}
+		return makePromise(func() (any, error) {
+			if sess == nil {
+				return nil, fmt.Errorf("not booted")
+			}
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			if sess.platform != "ios" {
+				sess.setViewTextAndroid(id, txt)
+			}
+			return sess.snapshotJSON(), nil
+		})
+	}))
+
 	api.Set("selectSegment", js.FuncOf(func(this js.Value, args []js.Value) any {
 		id := uint64(args[0].Float())
 		idx := int64(args[1].Int())
@@ -669,6 +724,7 @@ func main() {
 		reqURL := ""
 		method := "GET"
 		headersJSON := ""
+		bodyBase64 := ""
 		if len(args) >= 1 {
 			reqURL = args[0].String()
 		}
@@ -678,15 +734,31 @@ func main() {
 		if len(args) >= 3 && args[2].Type() == js.TypeString {
 			headersJSON = args[2].String()
 		}
+		if len(args) >= 4 && args[3].Type() == js.TypeString {
+			bodyBase64 = args[3].String()
+		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" {
+			if sess == nil {
 				return `{"handled":false}`, nil
 			}
 			var hdrs map[string]string
 			if headersJSON != "" {
 				_ = json.Unmarshal([]byte(headersJSON), &hdrs)
 			}
-			st, mime, respHdrs, data, handled := sess.webInterceptAndroid(reqURL, method, hdrs)
+			var body []byte
+			if bodyBase64 != "" {
+				body, _ = base64.StdEncoding.DecodeString(bodyBase64)
+			}
+			var st int
+			var mime string
+			var respHdrs map[string]string
+			var data []byte
+			var handled bool
+			if sess.platform == "ios" {
+				st, mime, respHdrs, data, handled = sess.webInterceptIOS(reqURL, method, hdrs, body)
+			} else if sess.platform == "android" {
+				st, mime, respHdrs, data, handled = sess.webInterceptAndroid(reqURL, method, hdrs)
+			}
 			out, _ := json.Marshal(map[string]any{
 				"handled":    handled,
 				"status":     st,
@@ -710,7 +782,13 @@ func main() {
 			argsJSON = args[2].String()
 		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" {
+			if sess == nil {
+				return "", fmt.Errorf("not booted")
+			}
+			if sess.platform == "ios" {
+				return sess.webCallJSInterfaceIOS(iface, meth, argsJSON)
+			}
+			if sess.platform != "android" {
 				return "", fmt.Errorf("not booted")
 			}
 			var callArgs []string

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/felix021/wasmany/pkg/ios/arm64"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -276,6 +277,8 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_ldexp", func(rt *objc.Runtime) { rt.CPU.SetD(0, math.Ldexp(rt.CPU.GetD(0), int(int32(rt.CPU.X[0])))) })
 	rt.RegisterSymbol("_ldexpf", func(rt *objc.Runtime) { rt.CPU.SetS(0, float32(math.Ldexp(float64(rt.CPU.GetS(0)), int(int32(rt.CPU.X[0]))))) })
 	rt.RegisterSymbol("_sleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_usleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_nanosleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
 	// Error / Lock / Thread / Atomic
 	rt.RegisterSymbol("___error", func(rt *objc.Runtime) {
@@ -331,36 +334,105 @@ func (e *Env) RegisterLibSystem() {
 		rt.RegisterSymbol(sym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	}
 	type darwinThread struct {
-		tid  uint64
-		fn   uint64
-		arg  uint64
-		done bool
-		ret  uint64
+		tid      uint64
+		fn       uint64
+		arg      uint64
+		started  bool
+		done     bool
+		parked   bool
+		parkCond uint64 // 0=runnable, 1=kqueue, >1=pthread_cond_t addr
+		ret      uint64
+		savedCPU arm64.CPU
 	}
+	const threadStopPC uint64 = 0x7FFF_00008
 	var threadMu sync.Mutex
 	threads := map[uint64]*darwinThread{}
+	var threadOrder []*darwinThread
 	nextTID := uint64(0x2001)
-	workerIdlePolls := 0
-	runDarwinThread := func(th *darwinThread) {
-		if th == nil || th.done || th.fn == 0 {
+	var activeWorker *darwinThread
+
+	stepDarwinThread := func(th *darwinThread, budget uint64) {
+		if th == nil || th.done || th.fn == 0 || activeWorker != nil {
 			return
 		}
-		th.done = true
+		if !th.started {
+			const stackSize = 256 * 1024
+			stackBase := rt.Mem.AllocThreadStack(stackSize)
+			th.savedCPU = *rt.CPU
+			th.savedCPU.X = [31]uint64{}
+			th.savedCPU.V = [32][2]uint64{}
+			th.savedCPU.SP = (stackBase + stackSize - 64) &^ 15
+			th.savedCPU.PC = th.fn
+			th.savedCPU.X[0] = th.arg
+			th.savedCPU.X[30] = threadStopPC
+			th.savedCPU.ThreadID = th.tid
+			th.savedCPU.Steps = 0
+			th.started = true
+		}
+		savedCaller := *rt.CPU
 		prevTID := currentTID
-		prevSteps, prevMax := rt.CPU.Steps, rt.CPU.MaxSteps
+		*rt.CPU = th.savedCPU
+		rt.CPU.MaxSteps = rt.CPU.Steps + budget
+		stepsBefore := rt.CPU.Steps
+		activeWorker = th
 		currentTID = th.tid
-		workerIdlePolls = 0
-		rt.CPU.MaxSteps = prevSteps + 4_000_000
-		defer func() {
-			currentTID = prevTID
-			rt.CPU.MaxSteps = prevMax
-			// Keep main thread's budget healthy when a daemon worker parks cleanly.
-			if rt.CPU.Steps >= prevSteps+4_000_000 {
-				rt.CPU.Steps = prevSteps + 100_000
+		th.parked = false
+		th.parkCond = 0
+
+		_ = rt.CPU.RunUntil(threadStopPC)
+
+		deltaSteps := rt.CPU.Steps - stepsBefore
+		if rt.CPU.PC == threadStopPC {
+			th.done = true
+			th.ret = rt.CPU.X[0]
+		} else {
+			th.savedCPU = *rt.CPU
+		}
+		*rt.CPU = savedCaller
+		rt.CPU.Steps += deltaSteps
+		currentTID = prevTID
+		activeWorker = nil
+	}
+	wakeThreadsForCond := func(cond uint64, all bool) {
+		for _, th := range threadOrder {
+			if th.done || !th.parked {
+				continue
 			}
-		}()
-		if ret, err := rt.CPU.Call(th.fn, th.arg); err == nil {
-			th.ret = ret
+			if cond == 0 || th.parkCond == cond || th.parkCond == 1 {
+				th.parked = false
+				th.parkCond = 0
+				if !all {
+					return
+				}
+			}
+		}
+	}
+	e.PumpThreads = func(maxRounds int) {
+		if activeWorker != nil {
+			return
+		}
+		for round := 0; round < maxRounds; round++ {
+			ran := false
+			for _, th := range threadOrder {
+				if th.done {
+					continue
+				}
+				if th.parked && round == 0 {
+					// Periodically give parked worker threads (e.g. Tokio condvar/kevent workers)
+					// a cooperative wakeup turn to drain newly enqueued lock-free work.
+					th.parked = false
+					th.parkCond = 0
+				}
+				if th.parked {
+					continue
+				}
+				stepDarwinThread(th, 2_000_000)
+				ran = true
+			}
+			rt.DrainQueues(200)
+			if !ran {
+				break
+			}
 		}
 	}
 	rt.RegisterSymbol("_pthread_create", func(rt *objc.Runtime) {
@@ -370,13 +442,14 @@ func (e *Env) RegisterLibSystem() {
 		nextTID++
 		th := &darwinThread{tid: tid, fn: startFn, arg: arg}
 		threads[tid] = th
+		threadOrder = append(threadOrder, th)
 		threadMu.Unlock()
 		if tidPtr != 0 {
 			rt.Mem.Write64(tidPtr, tid)
 		}
 		if startFn != 0 {
 			rt.AsyncQueue = append(rt.AsyncQueue, objc.DispatchTask{Fn: func() {
-				runDarwinThread(th)
+				stepDarwinThread(th, 2_000_000)
 			}})
 		}
 		rt.CPU.X[0] = 0
@@ -386,7 +459,10 @@ func (e *Env) RegisterLibSystem() {
 		threadMu.Lock()
 		th := threads[tid]
 		threadMu.Unlock()
-		runDarwinThread(th)
+		for i := 0; i < 8 && th != nil && !th.done; i++ {
+			th.parked = false
+			stepDarwinThread(th, 4_000_000)
+		}
 		if retPtr != 0 && th != nil {
 			rt.Mem.Write64(retPtr, th.ret)
 		}
@@ -1251,35 +1327,204 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_$sSS10FoundationE8EncodingV4utf8ACvgZ", func(rt *objc.Runtime) {
 		rt.CPU.X[0] = 4 // NSUTF8StringEncoding
 	})
+	decodeSwiftString := func(rt *objc.Runtime, lo, hi uint64) string {
+		if (hi & (1 << 61)) != 0 {
+			// Small Swift String (up to 15 UTF-8 bytes packed in lo[0..7], hi[0..6])
+			n := int((hi >> 56) & 0x0f)
+			if n > 15 {
+				n = 15
+			}
+			var buf [16]byte
+			for i := 0; i < 8; i++ {
+				buf[i] = byte(lo >> (i * 8))
+				buf[8+i] = byte(hi >> (i * 8))
+			}
+			return string(buf[:n])
+		}
+		if hi == 0 {
+			return ""
+		}
+		addr := hi & 0x0000ffffffffffff
+		if (hi&(1<<62)) != 0 || rt.GetHostObj(addr) != nil {
+			return rt.GoString(addr)
+		}
+		n := int(lo & 0x0000ffffffffffff)
+		if n > 0 && n < 1<<20 && addr != 0 {
+			return string(rt.Mem.ReadBytes(addr+32, uint64(n)))
+		}
+		return ""
+	}
+	encodeSwiftString := func(rt *objc.Runtime, s string) (uint64, uint64) {
+		b := []byte(s)
+		isASCII := true
+		for _, c := range b {
+			if c >= 0x80 {
+				isASCII = false
+				break
+			}
+		}
+		if len(b) <= 15 {
+			var lo, hi uint64
+			for i := 0; i < len(b) && i < 8; i++ {
+				lo |= uint64(b[i]) << (i * 8)
+			}
+			for i := 8; i < len(b); i++ {
+				hi |= uint64(b[i]) << ((i - 8) * 8)
+			}
+			tag := uint64(0xA0 | len(b))
+			if isASCII {
+				tag = uint64(0xE0 | len(b))
+			}
+			hi |= tag << 56
+			return lo, hi
+		}
+		buf := rt.Mem.Calloc(1, uint64(len(b))+33)
+		_ = rt.Mem.WriteBytes(buf+32, b)
+		lo := uint64(len(b)) | (1 << 62) // NFC
+		if isASCII {
+			lo |= 1 << 63
+		}
+		hi := buf | (1 << 63) // immortal native UTF-8
+		return lo, hi
+	}
 	rt.RegisterSymbol("_$ss6HasherV5_seedABSi_tcfC", func(rt *objc.Runtime) {
 		if dst := rt.CPU.X[8]; dst != 0 {
-			rt.Mem.Write64(dst, rt.CPU.X[0])
+			seed := rt.CPU.X[0]
+			if seed == 0 {
+				seed = 14695981039346656037
+			}
+			rt.Mem.Write64(dst, seed)
 		}
 	})
-	rt.RegisterSymbol("_$sSS4hash4intoys6HasherVz_tF", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_$sSS4hash4intoys6HasherVz_tF", func(rt *objc.Runtime) {
+		// Method on String (X0=lo, X1=hi) with inout Hasher* in X2 (or X0 when self is in X20)
+		hasherPtr := rt.CPU.X[0]
+		s := decodeSwiftString(rt, rt.CPU.X[20], rt.CPU.X[21])
+		if s == "" && rt.CPU.X[2] != 0 {
+			// Fallback register layout: self=(X0,X1), hasher=X2
+			s = decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1])
+			hasherPtr = rt.CPU.X[2]
+		}
+		if hasherPtr != 0 {
+			h := rt.Mem.Read64(hasherPtr)
+			if h == 0 {
+				h = 14695981039346656037
+			}
+			for i := 0; i < len(s); i++ {
+				h ^= uint64(s[i])
+				h *= 1099511628211
+			}
+			rt.Mem.Write64(hasherPtr, h)
+		}
+	})
 	rt.RegisterSymbol("_$ss6HasherV9_finalizeSiyF", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = 1
+		h := uint64(1)
+		if ptr := rt.CPU.X[20]; ptr != 0 {
+			if v := rt.Mem.Read64(ptr); v != 0 {
+				h = v
+			}
+		}
+		rt.CPU.X[0] = h
 	})
 	rt.RegisterSymbol("_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ", func(rt *objc.Runtime) {
-		// Return a valid allocated dictionary storage buffer (safe non-null placeholder with zero count).
-		st := rt.Mem.Calloc(1, 256)
-		rt.Mem.Write64(st+16, 0)  // _count
-		rt.Mem.Write64(st+24, 16) // _capacity
-		rt.Mem.Write8(st+32, 4)   // _scale (1<<4 = 16 buckets)
+		// Allocate a valid Swift 5 _DictionaryStorage with 64 buckets (scale=6, capacity=48),
+		// proper _rawKeys (+0x30), _rawValues (+0x38), and inline 64-bit hash bitmap (+0x40).
+		const scale = 6
+		const buckets = 1 << scale
+		const capVal = 48
+		st := rt.Mem.Calloc(1, 0x48)
+		rawKeys := rt.Mem.Calloc(buckets, 32)
+		rawVals := rt.Mem.Calloc(buckets, 32)
+		rt.Mem.Write64(st+0x00, rt.CPU.X[20]) // isa
+		rt.Mem.Write64(st+0x10, 0)            // _count
+		rt.Mem.Write64(st+0x18, capVal)       // _capacity
+		rt.Mem.Write8(st+0x20, scale)         // _scale (1<<6 = 64 buckets)
+		rt.Mem.Write64(st+0x28, 1)            // _seed
+		rt.Mem.Write64(st+0x30, rawKeys)      // _rawKeys
+		rt.Mem.Write64(st+0x38, rawVals)      // _rawValues
+		// If original had entries and fits in 64 buckets, preserve its bitmap/keys/values
+		if orig := rt.CPU.X[0]; orig != 0 {
+			origCnt := rt.Mem.Read64(orig + 0x10)
+			origScale := rt.Mem.Read8(orig + 0x20)
+			if origCnt > 0 && origScale <= scale {
+				origBuckets := uint64(1) << origScale
+				origKeys := rt.Mem.Read64(orig + 0x30)
+				origVals := rt.Mem.Read64(orig + 0x38)
+				if origKeys != 0 && origVals != 0 {
+					rt.Mem.Write64(st+0x10, origCnt)
+					rt.Mem.Write64(st+0x40, rt.Mem.Read64(orig+0x40))
+					_ = rt.Mem.WriteBytes(rawKeys, rt.Mem.ReadBytes(origKeys, origBuckets*32))
+					_ = rt.Mem.WriteBytes(rawVals, rt.Mem.ReadBytes(origVals, origBuckets*32))
+				}
+			}
+		}
 		rt.CPU.X[0] = st
 	})
 	rt.RegisterSymbol("_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF", func(rt *objc.Runtime) {
-		// Compare two Swift _StringGuts (X0/X1 vs X2/X3) for equality/less (X4: 0=equal, 1=less).
-		eq := rt.CPU.X[0] == rt.CPU.X[2] && rt.CPU.X[1] == rt.CPU.X[3]
+		// Compare two Swift _StringGuts (X0/X1 vs X2/X3) for equality (X4=0) or less-than (X4=1).
+		s1 := decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1])
+		s2 := decodeSwiftString(rt, rt.CPU.X[2], rt.CPU.X[3])
 		if rt.CPU.X[4] == 0 {
-			if eq {
+			if s1 == s2 {
 				rt.CPU.X[0] = 1
 			} else {
 				rt.CPU.X[0] = 0
 			}
 		} else {
-			rt.CPU.X[0] = 0
+			if s1 < s2 {
+				rt.CPU.X[0] = 1
+			} else {
+				rt.CPU.X[0] = 0
+			}
 		}
+	})
+	rt.RegisterSymbol("_$sSS10FoundationE5bytes8encodingSSSgxh_SSAAE8EncodingVtcSTRzs5UInt8V7ElementRtzlufC", func(rt *objc.Runtime) {
+		// String.init?<S: Sequence>(bytes: S, encoding: String.Encoding) where S.Element == UInt8
+		// X0 = pointer to sequence value (typically Swift [UInt8] whose storage ptr is at *X0).
+		seqPtr := rt.CPU.X[0]
+		var outBytes []byte
+		if seqPtr != 0 {
+			arrStorage := rt.Mem.Read64(seqPtr)
+			if arrStorage != 0 {
+				cnt := rt.Mem.Read64(arrStorage + 0x10)
+				if cnt > 0 && cnt < (4<<20) {
+					outBytes = rt.Mem.ReadBytes(arrStorage+0x20, cnt)
+				}
+			}
+		}
+		lo, hi := encodeSwiftString(rt, string(outBytes))
+		rt.CPU.X[0] = lo
+		rt.CPU.X[1] = hi
+	})
+	rt.RegisterSymbol("_swift_initClassMetadata2", func(rt *objc.Runtime) {
+		// X0 = self metadata, X1 = flags, X2 = numFields, X3 = fieldTypes, X4 = fieldOffsets
+		// Copy superclass vtable entries into any zero slots if superclass exists, return self (X0) & state 0 (X1).
+		selfMeta := rt.CPU.X[0]
+		if selfMeta != 0 {
+			superMeta := rt.Mem.Read64(selfMeta + 8)
+			if superMeta != 0 {
+				supSize := uint64(rt.Mem.Read32(superMeta + 0x38))
+				selfSize := uint64(rt.Mem.Read32(selfMeta + 0x38))
+				limit := supSize
+				if selfSize < limit {
+					limit = selfSize
+				}
+				if limit > 0x50 && limit < 0x2000 {
+					for off := uint64(0x50); off+8 <= limit; off += 8 {
+						if rt.Mem.Read64(selfMeta+off) == 0 {
+							if v := rt.Mem.Read64(superMeta + off); v != 0 {
+								rt.Mem.Write64(selfMeta+off, v)
+							}
+						}
+					}
+				}
+			}
+		}
+		rt.CPU.X[0] = selfMeta
+		rt.CPU.X[1] = 0
+	})
+	rt.RegisterSymbol("_swift_dynamicCastObjCClassUnconditional", func(rt *objc.Runtime) {
+		// Preserves X0 (object pointer).
 	})
 	// Real executable ARM64 stubs for Swift 5 Value Witness Table & Protocol Witness Table slots.
 	swiftNoopFn := rt.Mem.Calloc(1, 16)
@@ -1360,30 +1605,7 @@ func (e *Env) RegisterLibSystem() {
 	}
 	rt.RegisterSymbol("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", func(rt *objc.Runtime) {
 		// Swift String (X0=countAndFlagsOrSmallLo, X1=objectOrSmallHi) -> NSString*
-		lo, hi := rt.CPU.X[0], rt.CPU.X[1]
-		var s string
-		if (hi & (1 << 61)) != 0 {
-			// Small Swift String (up to 15 UTF-8 bytes packed in lo[0..7], hi[0..6]; length in low nibble of hi>>56)
-			n := int((hi >> 56) & 0x0f)
-			if n > 15 {
-				n = 15
-			}
-			var buf [16]byte
-			for i := 0; i < 8; i++ {
-				buf[i] = byte(lo >> (i * 8))
-				buf[8+i] = byte(hi >> (i * 8))
-			}
-			s = string(buf[:n])
-		} else if (hi & (1 << 63)) != 0 {
-			// Bridged NSString tagged pointer
-			s = rt.GoString(hi &^ (uint64(1) << 63))
-		} else if hi != 0 {
-			n := int(lo & 0x0000ffffffffffff)
-			if n > 0 && n < 1<<20 {
-				s = string(rt.Mem.ReadBytes(hi&0x0000ffffffffffff+32, uint64(n)))
-			}
-		}
-		rt.CPU.X[0] = rt.MakeNSString(s)
+		rt.CPU.X[0] = rt.MakeNSString(decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1]))
 	})
 	for _, metaSym := range []string{
 		"_$s10Foundation3URLVMa",
@@ -1429,11 +1651,11 @@ func (e *Env) RegisterLibSystem() {
 		rt.CPU.X[0] = argvArr
 	})
 	rt.RegisterSymbol("_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ", func(rt *objc.Runtime) {
-		// Bridge NSString* (X0) into Swift String (X0=countAndFlags, X1=tagged NSString pointer)
-		ns := rt.CPU.X[0]
-		s := rt.GoString(ns)
-		rt.CPU.X[0] = uint64(len(s))
-		rt.CPU.X[1] = ns | (1 << 63) // tag as bridged NSString object
+		// Bridge NSString* (X0) into native Swift 5 String (works with both Swift stdlib & ObjC bridges)
+		s := rt.GoString(rt.CPU.X[0])
+		lo, hi := encodeSwiftString(rt, s)
+		rt.CPU.X[0] = lo
+		rt.CPU.X[1] = hi
 	})
 
 	// Additional Swift 5 ABI runtime primitives (static/stack objects, exclusivity, CoW, mangled type lookup)
@@ -2006,29 +2228,39 @@ func (e *Env) RegisterLibSystem() {
 	})
 	keventFn := func(rt *objc.Runtime) {
 		rt.CPU.X[0] = 0
-		if currentTID != 1 {
-			workerIdlePolls++
-			if workerIdlePolls >= 4 && rt.CPU.MaxSteps > 0 {
-				rt.CPU.Steps = rt.CPU.MaxSteps
-			}
+		if activeWorker != nil {
+			activeWorker.parked = true
+			activeWorker.parkCond = 1
+			rt.CPU.Steps = rt.CPU.MaxSteps + 1
 		}
 	}
 	rt.RegisterSymbol("_kevent", keventFn)
 	rt.RegisterSymbol("_kevent64", keventFn)
 	condWaitFn := func(rt *objc.Runtime) {
+		condAddr := rt.CPU.X[0]
 		rt.CPU.X[0] = 0
-		if currentTID != 1 {
-			workerIdlePolls++
-			if workerIdlePolls >= 4 && rt.CPU.MaxSteps > 0 {
-				rt.CPU.Steps = rt.CPU.MaxSteps
+		if activeWorker != nil {
+			activeWorker.parked = true
+			activeWorker.parkCond = condAddr
+			if activeWorker.parkCond == 0 {
+				activeWorker.parkCond = 2
 			}
+			rt.CPU.Steps = rt.CPU.MaxSteps + 1
 		}
 	}
 	rt.RegisterSymbol("_pthread_cond_wait", condWaitFn)
 	rt.RegisterSymbol("_pthread_cond_timedwait", condWaitFn)
-	for _, sym := range []string{"_pthread_cond_init", "_pthread_cond_destroy", "_pthread_cond_signal", "_pthread_cond_broadcast"} {
-		rt.RegisterSymbol(sym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
-	}
+	rt.RegisterSymbol("_pthread_cond_timedwait_relative_np", condWaitFn)
+	rt.RegisterSymbol("_pthread_cond_init", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_pthread_cond_destroy", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_pthread_cond_signal", func(rt *objc.Runtime) {
+		wakeThreadsForCond(rt.CPU.X[0], false)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pthread_cond_broadcast", func(rt *objc.Runtime) {
+		wakeThreadsForCond(rt.CPU.X[0], true)
+		rt.CPU.X[0] = 0
+	})
 	rt.RegisterSymbol("_sysconf", func(rt *objc.Runtime) {
 		switch int32(rt.CPU.X[0]) {
 		case 29: // _SC_PAGESIZE
@@ -2063,6 +2295,17 @@ func (e *Env) RegisterLibSystem() {
 		fdMu.Unlock()
 		rt.CPU.X[0] = uint64(int64(newFD))
 	})
+	flockMap := map[string]map[int32]int{} // path -> fd -> LOCK_SH(1)|LOCK_EX(2)
+	releaseDarwinLocks := func(fd int32) {
+		for p, m := range flockMap {
+			if _, ok := m[fd]; ok {
+				delete(m, fd)
+				if len(m) == 0 {
+					delete(flockMap, p)
+				}
+			}
+		}
+	}
 	rt.RegisterSymbol("_close", func(rt *objc.Runtime) {
 		fd := int32(rt.CPU.X[0])
 		fdMu.Lock()
@@ -2070,6 +2313,7 @@ func (e *Env) RegisterLibSystem() {
 			e.VFS.WriteFile(ent.path, ent.data)
 		}
 		delete(fdTable, fd)
+		releaseDarwinLocks(fd)
 		fdMu.Unlock()
 		rt.CPU.X[0] = 0
 	})
@@ -2109,6 +2353,7 @@ func (e *Env) RegisterLibSystem() {
 				ent.pipe.buf = append(ent.pipe.buf, data...)
 			}
 			ent.pipe.mu.Unlock()
+			wakeThreadsForCond(1, true)
 		}
 		if fd == 1 || fd == 2 || (ent != nil && (ent.kind == "stdout" || ent.kind == "stderr")) {
 			s := strings.TrimRight(string(data), "\r\n")
@@ -2187,6 +2432,110 @@ func (e *Env) RegisterLibSystem() {
 		if cmd == 4 && ent != nil { // F_SETFL
 			ent.flags = int32(rt.CPU.X[2])
 		}
+		if (cmd == 7 || cmd == 8 || cmd == 9) && ent != nil && ent.path != "" { // Darwin F_GETLK=7, F_SETLK=8, F_SETLKW=9
+			flPtr := rt.CPU.X[2]
+			if flPtr != 0 {
+				// Darwin struct flock: l_start(0..8), l_len(8..16), l_pid(16..20), l_type(20..22), l_whence(22..24)
+				// Darwin F_RDLCK=1, F_UNLCK=2, F_WRLCK=3
+				ltype := int16(rt.Mem.Read16(flPtr + 20))
+				m := flockMap[ent.path]
+				if cmd == 7 { // F_GETLK
+					conflict := false
+					for otherFD, otherMode := range m {
+						if otherFD == fd {
+							continue
+						}
+						if ltype == 3 || otherMode == 2 {
+							rt.Mem.Write32(flPtr+16, 1000)
+							if otherMode == 2 {
+								rt.Mem.Write16(flPtr+20, 3)
+							} else {
+								rt.Mem.Write16(flPtr+20, 1)
+							}
+							conflict = true
+							break
+						}
+					}
+					if !conflict {
+						rt.Mem.Write16(flPtr+20, 2) // F_UNLCK
+					}
+				} else if ltype == 2 { // F_UNLCK
+					if m != nil {
+						delete(m, fd)
+						if len(m) == 0 {
+							delete(flockMap, ent.path)
+						}
+					}
+				} else {
+					wantMode := 1
+					if ltype == 3 {
+						wantMode = 2
+					}
+					conflict := false
+					for otherFD, otherMode := range m {
+						if otherFD != fd && (wantMode == 2 || otherMode == 2) {
+							conflict = true
+							break
+						}
+					}
+					if conflict {
+						fdMu.Unlock()
+						rt.CPU.X[0] = ^uint64(0)
+						return
+					}
+					if flockMap[ent.path] == nil {
+						flockMap[ent.path] = map[int32]int{}
+					}
+					flockMap[ent.path][fd] = wantMode
+				}
+			}
+		}
+		fdMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_flock", func(rt *objc.Runtime) {
+		fd, op := int32(rt.CPU.X[0]), int(rt.CPU.X[1])
+		mode := op & (1 | 2 | 8)
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent == nil {
+			fdMu.Unlock()
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		p := ent.path
+		if p == "" {
+			fdMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		if mode == 8 { // LOCK_UN
+			if m := flockMap[p]; m != nil {
+				delete(m, fd)
+				if len(m) == 0 {
+					delete(flockMap, p)
+				}
+			}
+			fdMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		if mode != 1 && mode != 2 {
+			fdMu.Unlock()
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		for otherFD, otherMode := range flockMap[p] {
+			if otherFD != fd && (mode == 2 || otherMode == 2) {
+				fdMu.Unlock()
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+		}
+		if flockMap[p] == nil {
+			flockMap[p] = map[int32]int{}
+		}
+		flockMap[p][fd] = mode
 		fdMu.Unlock()
 		rt.CPU.X[0] = 0
 	})

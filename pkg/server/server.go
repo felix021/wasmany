@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -541,9 +543,9 @@ func New(opts Options) (*Instance, error) {
 	handleFetchRelay := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Private-Network", "true")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, *")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Final-URL, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, X-WasmAny-Headers, X-WasmAny-Token, *")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Final-URL, X-WasmAny-Resp-Headers, Content-Type, Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -585,12 +587,14 @@ func New(opts Options) (*Instance, error) {
 		}
 
 		method := r.Method
-		if method != http.MethodGet && method != http.MethodPost && method != http.MethodHead {
+		switch method {
+		case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
+		default:
 			method = http.MethodGet
 		}
 		var bodyReader io.Reader
-		if method == http.MethodPost && r.Body != nil {
-			bodyReader = io.LimitReader(r.Body, 4<<20)
+		if method != http.MethodGet && method != http.MethodHead && r.Body != nil {
+			bodyReader = io.LimitReader(r.Body, 16<<20)
 		}
 		req, err := http.NewRequestWithContext(r.Context(), method, target, bodyReader)
 		if err != nil {
@@ -598,11 +602,32 @@ func New(opts Options) (*Instance, error) {
 			return
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
-		if ct := r.Header.Get("Content-Type"); ct != "" && method == http.MethodPost {
+		if ct := r.Header.Get("Content-Type"); ct != "" && method != http.MethodGet && method != http.MethodHead {
 			req.Header.Set("Content-Type", ct)
 		}
 		if rng := r.Header.Get("Range"); rng != "" {
 			req.Header.Set("Range", rng)
+		}
+		streamingReq := false
+		if rawHdrs := r.Header.Get("X-WasmAny-Headers"); rawHdrs != "" {
+			var extra map[string]string
+			if json.Unmarshal([]byte(rawHdrs), &extra) == nil {
+				for k, val := range extra {
+					kl := strings.ToLower(strings.TrimSpace(k))
+					if kl == "" || kl == "host" || kl == "connection" || kl == "transfer-encoding" || kl == "content-length" || kl == "accept-encoding" {
+						continue
+					}
+					if kl == "x-accept-response-streaming" && strings.EqualFold(strings.TrimSpace(val), "true") {
+						streamingReq = true
+					}
+					req.Header.Set(k, val)
+				}
+			}
+		}
+		if streamingReq {
+			sctx, scancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer scancel()
+			req = req.WithContext(sctx)
 		}
 
 		resp, err := client.Do(req)
@@ -623,10 +648,25 @@ func New(opts Options) (*Instance, error) {
 				w.Header().Set(h, v)
 			}
 		}
+		if len(resp.Header) > 0 {
+			flat := make(map[string]string, len(resp.Header))
+			for k, vals := range resp.Header {
+				if len(vals) > 0 {
+					flat[k] = strings.Join(vals, ", ")
+				}
+			}
+			if jb, jerr := json.Marshal(flat); jerr == nil && len(jb) <= 32768 {
+				w.Header().Set("X-WasmAny-Resp-Headers", string(jb))
+			}
+		}
 		if resp.Request != nil && resp.Request.URL != nil {
 			w.Header().Set("X-Final-URL", resp.Request.URL.String())
 		}
-		w.Header().Set("Cache-Control", "public, max-age=300")
+		if method == http.MethodGet || method == http.MethodHead {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		w.WriteHeader(resp.StatusCode)
 		if method != http.MethodHead {
 			_, _ = io.Copy(w, io.LimitReader(resp.Body, inst.CurrentMaxProxyMB()<<20))
@@ -634,6 +674,298 @@ func New(opts Options) (*Instance, error) {
 	}
 	mux.HandleFunc("/api/fetch", handleFetchRelay)
 	mux.HandleFunc("/api/proxy-fetch", handleFetchRelay)
+
+	// /api/ping: ICMP echo (with automatic TCP connect RTT fallback & Tailscale routing)
+	pingTimeRe := regexp.MustCompile(`time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms`)
+	pingTTLRe := regexp.MustCompile(`(?i)ttl[=:]\s*([0-9]+)`)
+	pingIPRe := regexp.MustCompile(`\(([0-9a-fA-F:.]+)\)`)
+	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-WasmAny-Token, *")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if _, status, msg := authMgr.AuthorizeRelay(r); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		host := strings.TrimSpace(r.URL.Query().Get("host"))
+		if host == "" || strings.ContainsAny(host, " \t\r\n/\\;|&$`\"'") {
+			http.Error(w, "invalid host", http.StatusBadRequest)
+			return
+		}
+		count := 4
+		if cs := r.URL.Query().Get("count"); cs != "" {
+			if n, err := strconv.Atoi(cs); err == nil && n >= 1 {
+				count = n
+			}
+		}
+		if count > 10 {
+			count = 10
+		}
+		timeoutSec := 3
+		if ts := r.URL.Query().Get("timeout"); ts != "" {
+			if n, err := strconv.Atoi(ts); err == nil && n >= 1 {
+				timeoutSec = n
+			}
+		}
+		if timeoutSec > 10 {
+			timeoutSec = 10
+		}
+
+		viaTS := tsMgr != nil && tsMgr.ShouldRoute(host)
+		if !viaTS {
+			pol := inst.CurrentPolicy()
+			if err := pol.checkHostAndPort("tcp", host, 443); err != nil {
+				if err2 := pol.checkHostAndPort("tcp", host, 80); err2 != nil {
+					inst.Audit.Record("ping", host, false, err.Error())
+					http.Error(w, err.Error(), http.StatusForbidden)
+					return
+				}
+			}
+		}
+
+		type pingHop struct {
+			Seq   int     `json:"seq"`
+			OK    bool    `json:"ok"`
+			RttMs float64 `json:"rttMs"`
+			TTL   int     `json:"ttl,omitempty"`
+			Error string  `json:"error,omitempty"`
+		}
+
+		resolvedIP := host
+		if !viaTS {
+			if ips, err := net.DefaultResolver.LookupIPAddr(r.Context(), host); err == nil && len(ips) > 0 {
+				resolvedIP = ips[0].IP.String()
+			}
+		}
+
+		results := make([]pingHop, 0, count)
+		method := "icmp"
+		tcpProbe := func(seq int) pingHop {
+			ports := []string{"443", "80", "22", "8080"}
+			var lastErr error
+			for _, port := range ports {
+				t0 := time.Now()
+				pctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSec)*time.Second)
+				var conn net.Conn
+				var err error
+				addr := net.JoinHostPort(host, port)
+				if viaTS {
+					conn, err = tsMgr.DialContext(pctx, "tcp", addr)
+				} else {
+					var d net.Dialer
+					conn, err = d.DialContext(pctx, "tcp", addr)
+				}
+				cancel()
+				elapsed := float64(time.Since(t0).Microseconds()) / 1000.0
+				if err == nil {
+					_ = conn.Close()
+					return pingHop{Seq: seq, OK: true, RttMs: elapsed, TTL: 64}
+				}
+				if strings.Contains(strings.ToLower(err.Error()), "refused") {
+					return pingHop{Seq: seq, OK: true, RttMs: elapsed, TTL: 64}
+				}
+				lastErr = err
+			}
+			msg := "timeout"
+			if lastErr != nil {
+				msg = lastErr.Error()
+			}
+			return pingHop{Seq: seq, OK: false, Error: msg}
+		}
+
+		useTCP := viaTS
+		if !useTCP {
+			if _, err := exec.LookPath("ping"); err != nil {
+				useTCP = true
+			}
+		}
+		if useTCP {
+			method = "tcp"
+		}
+
+		for seq := 1; seq <= count; seq++ {
+			if !useTCP {
+				pctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSec+1)*time.Second)
+				t0 := time.Now()
+				cmd := exec.CommandContext(pctx, "ping", "-c", "1", "-W", strconv.Itoa(timeoutSec), host)
+				outBytes, err := cmd.CombinedOutput()
+				cancel()
+				outStr := string(outBytes)
+				if m := pingIPRe.FindStringSubmatch(outStr); len(m) == 2 {
+					resolvedIP = m[1]
+				}
+				if err == nil {
+					rtt := float64(time.Since(t0).Microseconds()) / 1000.0
+					if m := pingTimeRe.FindStringSubmatch(outStr); len(m) == 2 {
+						if v, perr := strconv.ParseFloat(m[1], 64); perr == nil {
+							rtt = v
+						}
+					}
+					ttl := 64
+					if m := pingTTLRe.FindStringSubmatch(outStr); len(m) == 2 {
+						if v, perr := strconv.Atoi(m[1]); perr == nil {
+							ttl = v
+						}
+					}
+					results = append(results, pingHop{Seq: seq, OK: true, RttMs: rtt, TTL: ttl})
+					continue
+				}
+				low := strings.ToLower(outStr)
+				if seq == 1 && (strings.Contains(low, "operation not permitted") || strings.Contains(low, "socket:") || strings.Contains(low, "permission denied")) {
+					useTCP = true
+					method = "tcp"
+					results = append(results, tcpProbe(seq))
+					continue
+				}
+				results = append(results, pingHop{Seq: seq, OK: false, Error: "request timed out"})
+			} else {
+				results = append(results, tcpProbe(seq))
+			}
+		}
+
+		received := 0
+		minMs, maxMs, sumMs := 0.0, 0.0, 0.0
+		for _, h := range results {
+			if h.OK {
+				if received == 0 || h.RttMs < minMs {
+					minMs = h.RttMs
+				}
+				if h.RttMs > maxMs {
+					maxMs = h.RttMs
+				}
+				sumMs += h.RttMs
+				received++
+			}
+		}
+		avgMs := 0.0
+		if received > 0 {
+			avgMs = sumMs / float64(received)
+		}
+		lossPct := float64(count-received) * 100.0 / float64(count)
+		inst.Audit.Record("ping", host, received > 0, fmt.Sprintf("%s %d/%d avg=%.1fms", method, received, count, avgMs))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"host":         host,
+			"ip":           resolvedIP,
+			"method":       method,
+			"viaTailscale": viaTS,
+			"results":      results,
+			"sent":         count,
+			"received":     received,
+			"lossPct":      lossPct,
+			"minMs":        minMs,
+			"avgMs":        avgMs,
+			"maxMs":        maxMs,
+		})
+	})
+
+	// Streaming AI API proxy (handles CORS-restricted LLM providers like Anthropic / custom endpoints).
+	mux.HandleFunc("/api/ai/proxy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-WasmAny-Token, *")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, status, msg := authMgr.AuthorizeRelay(r); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		var payload struct {
+			URL     string            `json:"url"`
+			Method  string            `json:"method"`
+			Headers map[string]string `json:"headers"`
+			Body    json.RawMessage   `json:"body"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&payload); err != nil {
+			http.Error(w, "invalid json payload", http.StatusBadRequest)
+			return
+		}
+		target := strings.TrimSpace(payload.URL)
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			http.Error(w, "invalid target url", http.StatusBadRequest)
+			return
+		}
+		dstPort := 80
+		if u.Scheme == "https" {
+			dstPort = 443
+		}
+		if ps := u.Port(); ps != "" {
+			if pv, perr := strconv.Atoi(ps); perr == nil {
+				dstPort = pv
+			}
+		}
+		pol := inst.CurrentPolicy()
+		if !tsMgr.ShouldRoute(u.Hostname()) {
+			if err := pol.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
+				inst.Audit.Record("ai", target, false, err.Error())
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+		}
+		method := strings.ToUpper(strings.TrimSpace(payload.Method))
+		if method == "" {
+			method = http.MethodPost
+		}
+		var reqBody io.Reader
+		if len(payload.Body) > 0 && string(payload.Body) != "null" {
+			reqBody = strings.NewReader(string(payload.Body))
+		}
+		upReq, err := http.NewRequestWithContext(r.Context(), method, target, reqBody)
+		if err != nil {
+			http.Error(w, "bad upstream request", http.StatusBadRequest)
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		for k, v := range payload.Headers {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "host" || lk == "content-length" || lk == "connection" || lk == "transfer-encoding" {
+				continue
+			}
+			upReq.Header.Set(k, v)
+		}
+		resp, err := client.Do(upReq)
+		if err != nil {
+			inst.Audit.Record("ai", target, false, err.Error())
+			http.Error(w, "upstream ai error: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		inst.Audit.Record("ai", target, true, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		if ct := resp.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(resp.StatusCode)
+		fl, canFlush := w.(http.Flusher)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				if canFlush {
+					fl.Flush()
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+	})
 
 	mux.HandleFunc("/api/paste", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
