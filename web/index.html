@@ -151,6 +151,10 @@
         WasmAny 默认在浏览器内完全离线运行（安装包零上传）。如需让应用访问非 CORS 接口或真实 TCP / UDP Socket，可自建轻量 Go 后端并在此填入服务地址。
       </div>
       <div id="backendStatusBox" class="auth-account-panel"></div>
+      <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.22);background:rgba(15,23,42,0.18);cursor:pointer;">
+        <span style="font-size:12.5px;font-weight:600;" data-i18n="backendOfflineSwitch">离线模式（保留下方已保存地址，随时可切回）</span>
+        <input id="backendOfflineToggle" type="checkbox" style="width:16px;height:16px;accent-color:#38bdf8;cursor:pointer;" />
+      </label>
       <div style="display:flex;flex-direction:column;gap:6px;">
         <label for="backendUrlInput" style="font-size:12px;color:#cbd5e1;font-weight:600;" data-i18n="backendUrlLabel">后端地址（留空表示纯前端离线模式）</label>
         <input id="backendUrlInput" class="ts-input" type="url" placeholder="http://127.0.0.1:8080 or https://relay.example.com" />
@@ -159,7 +163,7 @@
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;margin-top:auto;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" id="btnSaveBackend" data-i18n="backendSaveBtn">测试并保存</button>
-          <button class="btn btn-sm" id="btnClearBackend" data-i18n="backendOfflineBtn">切换离线模式</button>
+          <button class="btn btn-sm btn-ghost" id="btnClearBackend" data-i18n="backendClearBtn">清空地址</button>
         </div>
         <a class="btn btn-sm btn-ghost" id="backendDocLink" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" style="color:#38bdf8;" data-i18n="backendDocLink">查看自建后端文档 →</a>
       </div>

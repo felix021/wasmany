@@ -48,6 +48,12 @@ func (e *Env) RegisterAndroidCore() {
 		}
 		return vm.RefVal(v.NewString(v.GoString(args[0].Ref))), nil
 	})
+	v.RegisterNative("Landroid/util/Log;", "println", "(ILjava/lang/String;Ljava/lang/String;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 3 {
+			v.Log("[%s] %s", v.GoString(args[1].Ref), v.GoString(args[2].Ref))
+		}
+		return vm.IntVal(0), nil
+	})
 	v.RegisterNative("Landroid/util/Log;", "isLoggable", "(Ljava/lang/String;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(false), nil
 	})
@@ -1650,6 +1656,20 @@ func (e *Env) RegisterAndroidCore() {
 	})
 	v.RegisterNative("Landroid/content/Context;", "isRestricted", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/content/Context;", "moveSharedPreferencesFrom", "(Landroid/content/Context;Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterHostClass("Landroid/content/UriMatcher;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/content/UriMatcher;", "<init>", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_code", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/content/UriMatcher;", "addURI", "(Ljava/lang/String;Ljava/lang/String;I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/content/UriMatcher;", "match", "(Landroid/net/Uri;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(-1), nil
 	})
 
 	// PackageManager & PackageInfo & ApplicationInfo

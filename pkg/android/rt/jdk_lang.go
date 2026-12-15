@@ -1241,6 +1241,16 @@ func (e *Env) RegisterJDKLang() {
 	v.RegisterNative("Ljava/lang/Thread;", "isAlive", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_alive"), nil
 	})
+	v.RegisterNative("Ljava/lang/Thread;", "getStackTrace", "()[Ljava/lang/StackTraceElement;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr := v.NewArray("[Ljava/lang/StackTraceElement;", 1)
+		ste := v.NewObject("Ljava/lang/StackTraceElement;")
+		ste.SetField("declaringClass", vm.RefVal(v.NewString("android.app.ActivityThread")))
+		ste.SetField("methodName", vm.RefVal(v.NewString("main")))
+		ste.SetField("fileName", vm.RefVal(v.NewString("ActivityThread.java")))
+		ste.SetField("lineNumber", vm.IntVal(1))
+		arr.ArrRef[0] = ste
+		return vm.RefVal(arr), nil
+	})
 	v.RegisterNative("Ljava/lang/Thread;", "join", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if self == nil || !self.GetField("_alive").Bool() {
 			return vm.NullVal(), nil

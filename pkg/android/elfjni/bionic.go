@@ -4323,9 +4323,108 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = uint64(int64(fd))
 		return nil
 	})
+	r.regSym("timerfd_create", func(cpu *arm64.CPU) error {
+		fd := r.allocFD(&VFSFile{Path: "timerfd", Kind: "eventfd", EvVal: 0, Flags: int(cpu.X[1])})
+		cpu.X[0] = uint64(int64(fd))
+		return nil
+	})
+	r.regSym("timerfd_settime", func(cpu *arm64.CPU) error {
+		fd := int32(cpu.X[0])
+		newValPtr := cpu.X[2]
+		oldValPtr := cpu.X[3]
+		f := r.getFD(fd)
+		if f == nil {
+			r.setErrno(cpu, errEBADF)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		if oldValPtr != 0 {
+			if sl, ok := r.Mem.Slice(oldValPtr, 32); ok {
+				for i := range sl {
+					sl[i] = 0
+				}
+			}
+		}
+		if newValPtr != 0 {
+			// struct itimerspec { struct timespec it_interval (0..15); struct timespec it_value (16..31); }
+			valSec := int64(r.Mem.Read64(newValPtr + 16))
+			valNsec := int64(r.Mem.Read64(newValPtr + 24))
+			if valSec > 0 || valNsec > 0 {
+				dur := time.Duration(valSec)*time.Second + time.Duration(valNsec)*time.Nanosecond
+				if (cpu.X[1] & 1) != 0 { // TFD_TIMER_ABSTIME
+					dur = dur - r.monoNow()
+				}
+				if dur < 0 {
+					dur = 0
+				}
+				if dur > 5*time.Second {
+					dur = 5 * time.Second
+				}
+				if dur == 0 {
+					f.mu.Lock()
+					f.EvVal++
+					f.mu.Unlock()
+					r.signalIO()
+				} else {
+					time.AfterFunc(dur, func() {
+						select {
+						case <-r.closedCh:
+							return
+						default:
+						}
+						f.mu.Lock()
+						f.EvVal++
+						f.mu.Unlock()
+						r.signalIO()
+					})
+				}
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("timerfd_gettime", func(cpu *arm64.CPU) error {
+		if currPtr := cpu.X[1]; currPtr != 0 {
+			if sl, ok := r.Mem.Slice(currPtr, 32); ok {
+				for i := range sl {
+					sl[i] = 0
+				}
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("sigprocmask", func(cpu *arm64.CPU) error {
+		if old := cpu.X[2]; old != 0 {
+			r.Mem.Write64(old, 0)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("getpagesize", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 4096
+		return nil
+	})
+	r.regSym("epoll_create", func(cpu *arm64.CPU) error {
+		fd := r.allocFD(&VFSFile{Path: "epoll", Kind: "epoll", EpollMap: make(map[int32]epollEntry)})
+		cpu.X[0] = uint64(int64(fd))
+		return nil
+	})
 	r.regSym("epoll_create1", func(cpu *arm64.CPU) error {
 		fd := r.allocFD(&VFSFile{Path: "epoll", Kind: "epoll", EpollMap: make(map[int32]epollEntry)})
 		cpu.X[0] = uint64(int64(fd))
+		return nil
+	})
+	r.regSym("pthread_setname_np", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("setpriority", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("msync", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
 		return nil
 	})
 	r.regSym("epoll_ctl", func(cpu *arm64.CPU) error {
@@ -4672,6 +4771,32 @@ func (r *Runtime) initBionicFS() {
 		}
 		r.fdMu.Unlock()
 		cpu.X[0] = uint64(int64(newfd))
+		return nil
+	})
+	r.regSym("dup", func(cpu *arm64.CPU) error {
+		oldfd := int32(cpu.X[0])
+		f := r.getFD(oldfd)
+		if f == nil {
+			r.setErrno(cpu, errEBADF)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		newfd := r.allocFD(f)
+		cpu.X[0] = uint64(int64(newfd))
+		return nil
+	})
+	r.regSym("mkdirat", func(cpu *arm64.CPU) error {
+		p := r.Mem.ReadCString(cpu.X[1])
+		if r.Env != nil && r.Env.VFS != nil && p != "" {
+			r.Env.VFS.MkdirAll(p)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("rewinddir", func(cpu *arm64.CPU) error {
+		if dirPtr := cpu.X[0]; dirPtr != 0 {
+			r.Mem.Write64(dirPtr+8, 0)
+		}
 		return nil
 	})
 }

@@ -287,18 +287,51 @@ func (e *Env) RegisterAndroidUIMedia() {
 	v.RegisterHostClass("Landroid/app/FragmentManager;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/app/FragmentTransaction;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/window/OnBackInvokedDispatcher;", "Ljava/lang/Object;")
+	getFragMap := func(fm *vm.Object) map[string]*vm.Object {
+		if fm == nil {
+			return nil
+		}
+		if m, ok := fm.Data.(map[string]*vm.Object); ok && m != nil {
+			return m
+		}
+		m := make(map[string]*vm.Object)
+		fm.Data = m
+		return m
+	}
 	v.RegisterNative("Landroid/app/FragmentManager;", "findFragmentByTag", "(Ljava/lang/String;)Landroid/app/Fragment;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			if f := getFragMap(self)[v.GoString(args[0].Ref)]; f != nil {
+				return vm.RefVal(f), nil
+			}
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/app/FragmentManager;", "beginTransaction", "()Landroid/app/FragmentTransaction;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Landroid/app/FragmentTransaction;")), nil
+		ft := v.NewObject("Landroid/app/FragmentTransaction;")
+		ft.SetField("_fm", vm.RefVal(self))
+		return vm.RefVal(ft), nil
 	})
 	v.RegisterNative("Landroid/app/FragmentManager;", "executePendingTransactions", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(true), nil
 	})
-	v.RegisterNative("Landroid/app/FragmentTransaction;", "add", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	addFragToTx := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		fm := self.GetField("_fm").Ref
+		var frag *vm.Object
+		var tag string
+		if len(args) == 2 && args[0].Ref != nil {
+			frag = args[0].Ref
+			tag = v.GoString(args[1].Ref)
+		} else if len(args) >= 3 && args[1].Ref != nil {
+			frag = args[1].Ref
+			tag = v.GoString(args[2].Ref)
+		}
+		if fm != nil && frag != nil && tag != "" {
+			getFragMap(fm)[tag] = frag
+		}
 		return vm.RefVal(self), nil
-	})
+	}
+	v.RegisterNative("Landroid/app/FragmentTransaction;", "add", "", addFragToTx)
+	v.RegisterNative("Landroid/app/FragmentTransaction;", "replace", "", addFragToTx)
 	v.RegisterNative("Landroid/app/FragmentTransaction;", "commit", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(0), nil
 	})
@@ -306,7 +339,12 @@ func (e *Env) RegisterAndroidUIMedia() {
 		return vm.IntVal(0), nil
 	})
 	v.RegisterNative("Landroid/app/Activity;", "getFragmentManager", "()Landroid/app/FragmentManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Landroid/app/FragmentManager;")), nil
+		fm := self.GetField("_fragMgr").Ref
+		if fm == nil {
+			fm = v.NewObjectWithData("Landroid/app/FragmentManager;", make(map[string]*vm.Object))
+			self.SetField("_fragMgr", vm.RefVal(fm))
+		}
+		return vm.RefVal(fm), nil
 	})
 	v.RegisterNative("Landroid/app/Activity;", "getComponentName", "()Landroid/content/ComponentName;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cn := v.NewObject("Landroid/content/ComponentName;")

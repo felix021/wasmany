@@ -1009,9 +1009,11 @@ func (m *TailscaleManager) Connect(ctx context.Context) error {
 				}
 				if idx := strings.Index(l, "https://"); idx >= 0 {
 					u := strings.Fields(l[idx:])[0]
-					m.authURL = u
-					if m.state == "connecting" {
-						m.state = "needs_login"
+					if m.state != "connected" {
+						m.authURL = u
+						if m.state == "connecting" {
+							m.state = "needs_login"
+						}
 					}
 				}
 			}
@@ -1183,11 +1185,15 @@ func (m *TailscaleManager) Status() TailscaleStatus {
 	}
 	logsCopy := append([]string(nil), m.logs...)
 	peersCopy := append([]TailscalePeer(nil), m.peers...)
+	authURL := m.authURL
+	if m.state == "connected" {
+		authURL = ""
+	}
 	return TailscaleStatus{
 		State:           m.state,
 		Engine:          m.engine,
 		Error:           m.lastErr,
-		AuthURL:         m.authURL,
+		AuthURL:         authURL,
 		SelfIP:          selfIP,
 		SelfIPs:         append([]string(nil), m.selfIPs...),
 		SelfHostName:    m.selfHost,

@@ -128,7 +128,7 @@ func (inst *Instance) CurrentMaxProxyMB() int64 {
 	if v := inst.maxProxyMB.Load(); v > 0 {
 		return v
 	}
-	return 64
+	return 512
 }
 
 // AdminURL returns the bound admin control panel URL if started, or "".
@@ -425,7 +425,7 @@ func serveFSWithPreGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, relP
 // New constructs a configured WasmAny server Instance without binding a socket yet.
 func New(opts Options) (*Instance, error) {
 	if opts.MaxProxyMB <= 0 {
-		opts.MaxProxyMB = 64
+		opts.MaxProxyMB = 512
 	}
 	netPolicy := opts.Policy
 	if netPolicy == nil {

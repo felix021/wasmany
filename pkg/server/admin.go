@@ -387,7 +387,7 @@ func NewAdminHandler(inst *Instance, resolved *adminResolvedConfig) http.Handler
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if err := inst.UpdatePolicy(defaultNetPolicyConfig(), 64, false); err != nil {
+		if err := inst.UpdatePolicy(defaultNetPolicyConfig(), 512, false); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -655,94 +655,265 @@ const adminPanelHTML = `<!doctype html>
 </head>
 <body>
 <header>
-  <h1>WasmAny Server 控制面板 <span id="hdrScheme" class="badge">...</span> <span id="hdrAuth" class="badge">...</span></h1>
+  <h1><span data-i="title">WasmAny Server Admin Panel</span> <span id="hdrScheme" class="badge">...</span> <span id="hdrAuth" class="badge">...</span></h1>
   <div class="row" style="margin:0">
-    <button onclick="refreshAll()">刷新状态</button>
+    <select id="langSel" style="width:auto;padding:6px 10px" onchange="setLang(this.value)">
+      <option value="zh">中文</option>
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+      <option value="fr">Français</option>
+      <option value="es">Español</option>
+      <option value="ru">Русский</option>
+    </select>
+    <button onclick="refreshAll()" data-i="refresh">刷新状态</button>
   </div>
 </header>
 <main>
   <section class="card">
-    <h2>运行概览 <span id="uptimeBadge" class="badge">-</span></h2>
+    <h2><span data-i="overview">运行概览</span> <span id="uptimeBadge" class="badge">-</span></h2>
     <div class="stats">
-      <div class="stat"><div class="k">主服务地址</div><div class="v mono" id="stServerAddr">-</div></div>
-      <div class="stat"><div class="k">控制面板</div><div class="v mono" id="stAdminAddr">-</div></div>
-      <div class="stat"><div class="k">放行 / 拦截</div><div class="v" id="stAuditCounts">0 / 0</div></div>
-      <div class="stat"><div class="k">OAuth / Relay 鉴权</div><div class="v" id="stAuth">-</div></div>
-      <div class="stat"><div class="k">Tailscale 状态</div><div class="v" id="stTS">-</div></div>
+      <div class="stat"><div class="k" data-i="stServer">主服务地址</div><div class="v mono" id="stServerAddr">-</div></div>
+      <div class="stat"><div class="k" data-i="stAdmin">控制面板</div><div class="v mono" id="stAdminAddr">-</div></div>
+      <div class="stat"><div class="k" data-i="stCounts">放行 / 拦截</div><div class="v" id="stAuditCounts">0 / 0</div></div>
+      <div class="stat"><div class="k" data-i="stAuth">OAuth / Relay 鉴权</div><div class="v" id="stAuth">-</div></div>
+      <div class="stat"><div class="k" data-i="stTS">Tailscale 状态</div><div class="v" id="stTS">-</div></div>
     </div>
     <div id="tsRow" class="row" style="display:none">
       <span class="mono" id="tsDetail" style="font-size:12px;color:var(--muted)"></span>
-      <button class="danger" onclick="disconnectTS()">断开 Tailscale</button>
+      <button class="danger" onclick="disconnectTS()" data-i="disconnectTS">断开 Tailscale</button>
     </div>
   </section>
 
   <section class="card">
-    <h2>网络安全策略（实时热生效）</h2>
+    <h2 data-i="policyTitle">网络安全策略（实时热生效）</h2>
     <div class="toggles">
-      <label><input type="checkbox" id="pHTTP"> 启用 HTTP 转发 (/api/fetch)</label>
-      <label><input type="checkbox" id="pTCP"> 启用 TCP 隧道 (/api/net)</label>
-      <label><input type="checkbox" id="pUDP"> 启用 UDP 隧道 (/api/net)</label>
-      <label><input type="checkbox" id="pPriv"> 允许私网 LAN (RFC1918)</label>
-      <label><input type="checkbox" id="pLoop"> 允许回环地址 (127.0.0.1 / ::1)</label>
+      <label><input type="checkbox" id="pHTTP"> <span data-i="enHTTP">启用 HTTP 转发 (/api/fetch)</span></label>
+      <label><input type="checkbox" id="pTCP"> <span data-i="enTCP">启用 TCP 隧道 (/api/net)</span></label>
+      <label><input type="checkbox" id="pUDP"> <span data-i="enUDP">启用 UDP 隧道 (/api/net)</span></label>
+      <label><input type="checkbox" id="pPriv"> <span data-i="alPriv">允许私网 LAN (RFC1918)</span></label>
+      <label><input type="checkbox" id="pLoop"> <span data-i="alLoop">允许回环地址 (127.0.0.1 / ::1)</span></label>
     </div>
     <div class="grid2">
       <div>
-        <label>允许域名白名单 (每行一个或逗号分隔，支持 *.example.com)</label>
-        <textarea id="pAllowHosts" placeholder="留空表示不限制域名白名单"></textarea>
-        <label>拒绝域名黑名单</label>
-        <textarea id="pDenyHosts" placeholder="例如 *.internal"></textarea>
-        <label>允许目标端口 (逗号分隔，留空不限)</label>
+        <label data-i="allowHostsLbl">允许域名白名单 (每行一个或逗号分隔，支持 *.example.com)</label>
+        <textarea id="pAllowHosts" data-ip="allowHostsPh" placeholder="留空表示不限制域名白名单"></textarea>
+        <label data-i="denyHostsLbl">拒绝域名黑名单</label>
+        <textarea id="pDenyHosts" data-ip="denyHostsPh" placeholder="例如 *.internal"></textarea>
+        <label data-i="allowPortsLbl">允许目标端口 (逗号分隔，留空不限)</label>
         <input type="text" id="pAllowPorts" placeholder="80,443,8080">
-        <label>拒绝目标端口 (逗号分隔)</label>
+        <label data-i="denyPortsLbl">拒绝目标端口 (逗号分隔)</label>
         <input type="text" id="pDenyPorts" placeholder="22,25,3306">
       </div>
       <div>
-        <label>允许 CIDR / IP 白名单 (每行一个或逗号分隔)</label>
-        <textarea id="pAllowCIDRs" placeholder="例如 10.20.0.5/32"></textarea>
-        <label>拒绝 CIDR / IP 黑名单 (优先于允许私网)</label>
-        <textarea id="pDenyCIDRs" placeholder="例如 192.168.1.0/24"></textarea>
-        <label>允许 HTTP 方法 (逗号分隔)</label>
+        <label data-i="allowCIDRsLbl">允许 CIDR / IP 白名单 (每行一个或逗号分隔)</label>
+        <textarea id="pAllowCIDRs" data-ip="allowCIDRsPh" placeholder="例如 10.20.0.5/32"></textarea>
+        <label data-i="denyCIDRsLbl">拒绝 CIDR / IP 黑名单 (优先于允许私网)</label>
+        <textarea id="pDenyCIDRs" data-ip="denyCIDRsPh" placeholder="例如 192.168.1.0/24"></textarea>
+        <label data-i="methodsLbl">允许 HTTP 方法 (逗号分隔)</label>
         <input type="text" id="pMethods" placeholder="GET,HEAD,POST,OPTIONS">
-        <label>单次 /api/fetch 响应体积上限 (MB)</label>
-        <input type="number" id="pMaxMB" min="1" max="1024" value="64">
+        <label data-i="maxMBLbl">单次 /api/fetch 响应体积上限 (MB)</label>
+        <input type="number" id="pMaxMB" min="1" max="1024" value="512">
       </div>
     </div>
     <div class="row">
-      <button class="primary" onclick="savePolicy(false)">应用策略</button>
-      <button id="btnSaveFile" style="display:none" onclick="savePolicy(true)">应用并写入策略文件</button>
-      <button onclick="resetPolicy()">恢复默认策略</button>
+      <button class="primary" onclick="savePolicy(false)" data-i="applyBtn">应用策略</button>
+      <button id="btnSaveFile" style="display:none" onclick="savePolicy(true)" data-i="saveFileBtn">应用并写入策略文件</button>
+      <button onclick="resetPolicy()" data-i="resetBtn">恢复默认策略</button>
       <span id="policyMsg" class="msg"></span>
     </div>
   </section>
 
   <section class="card">
-    <h2>策略连通性测试</h2>
+    <h2 data-i="testTitle">策略连通性测试</h2>
     <div class="row" style="margin-top:0">
       <select id="tProto" style="width:110px">
         <option value="http">HTTP</option>
         <option value="tcp">TCP</option>
         <option value="udp">UDP</option>
       </select>
-      <input type="text" id="tTarget" style="flex:1;min-width:220px" placeholder="https://example.com 或 10.0.0.1:443">
-      <button class="primary" onclick="testPolicy()">测试规则</button>
+      <input type="text" id="tTarget" style="flex:1;min-width:220px" data-ip="testPh" placeholder="https://example.com 或 10.0.0.1:443">
+      <button class="primary" onclick="testPolicy()" data-i="testBtn">测试规则</button>
     </div>
     <div id="testResult" class="msg" style="margin:10px 0 0"></div>
   </section>
 
   <section class="card">
     <h2>
-      <span>转发审计日志（最近 200 条）</span>
-      <button onclick="clearAudit()">清空日志</button>
+      <span data-i="auditTitle">转发审计日志（最近 200 条）</span>
+      <button onclick="clearAudit()" data-i="clearAudit">清空日志</button>
     </h2>
     <div style="overflow:auto;max-height:320px">
       <table>
-        <thead><tr><th>时间 (UTC)</th><th>协议</th><th>目标</th><th>结果</th><th>说明</th></tr></thead>
-        <tbody id="auditBody"><tr><td colspan="5" style="color:var(--muted)">暂无记录</td></tr></tbody>
+        <thead><tr><th data-i="colTime">时间 (UTC)</th><th data-i="colProto">协议</th><th data-i="colTarget">目标</th><th data-i="colRes">结果</th><th data-i="colReason">说明</th></tr></thead>
+        <tbody id="auditBody"><tr><td colspan="5" style="color:var(--muted)" data-i="noRecords">暂无记录</td></tr></tbody>
       </table>
     </div>
   </section>
 </main>
 <script>
+const I18N = {
+  zh: {
+    title: 'WasmAny Server 控制面板', refresh: '刷新状态', overview: '运行概览',
+    stServer: '主服务地址', stAdmin: '控制面板', stCounts: '放行 / 拦截', stAuth: 'OAuth / Relay 鉴权', stTS: 'Tailscale 状态',
+    disconnectTS: '断开 Tailscale', policyTitle: '网络安全策略（实时热生效）',
+    enHTTP: '启用 HTTP 转发 (/api/fetch)', enTCP: '启用 TCP 隧道 (/api/net)', enUDP: '启用 UDP 隧道 (/api/net)',
+    alPriv: '允许私网 LAN (RFC1918)', alLoop: '允许回环地址 (127.0.0.1 / ::1)',
+    allowHostsLbl: '允许域名白名单 (每行一个或逗号分隔，支持 *.example.com)', allowHostsPh: '留空表示不限制域名白名单',
+    denyHostsLbl: '拒绝域名黑名单', denyHostsPh: '例如 *.internal',
+    allowPortsLbl: '允许目标端口 (逗号分隔，留空不限)', denyPortsLbl: '拒绝目标端口 (逗号分隔)',
+    allowCIDRsLbl: '允许 CIDR / IP 白名单 (每行一个或逗号分隔)', allowCIDRsPh: '例如 10.20.0.5/32',
+    denyCIDRsLbl: '拒绝 CIDR / IP 黑名单 (优先于允许私网)', denyCIDRsPh: '例如 192.168.1.0/24',
+    methodsLbl: '允许 HTTP 方法 (逗号分隔)', maxMBLbl: '单次 /api/fetch 响应体积上限 (MB)',
+    applyBtn: '应用策略', saveFileBtn: '应用并写入策略文件', resetBtn: '恢复默认策略',
+    testTitle: '策略连通性测试', testPh: 'https://example.com 或 10.0.0.1:443', testBtn: '测试规则',
+    auditTitle: '转发审计日志（最近 200 条）', clearAudit: '清空日志',
+    colTime: '时间 (UTC)', colProto: '协议', colTarget: '目标', colRes: '结果', colReason: '说明', noRecords: '暂无记录',
+    selfSigned: '(自签名)', authOn: 'Basic Auth 已启用', authOff: '无密码 (仅本机)',
+    uptime: '运行 ', enabled: '已启用', disabled: '未启用',
+    allow: '放行', block: '拦截', applied: '已实时生效', appliedSaved: '已生效并写回策略文件',
+    resetOk: '已恢复默认安全策略', loadErr: '加载失败: ', saveErr: '保存失败: ', resetErr: '重置失败: ', testErr: '测试出错: ',
+    testAllow: '✓ 放行: ', testBlock: '✗ 拦截: '
+  },
+  en: {
+    title: 'WasmAny Server Admin Panel', refresh: 'Refresh', overview: 'Overview',
+    stServer: 'Server Address', stAdmin: 'Admin Panel', stCounts: 'Allowed / Blocked', stAuth: 'OAuth / Relay Auth', stTS: 'Tailscale Status',
+    disconnectTS: 'Disconnect Tailscale', policyTitle: 'Network Security Policy (Live Hot-Reload)',
+    enHTTP: 'Enable HTTP Relay (/api/fetch)', enTCP: 'Enable TCP Tunnel (/api/net)', enUDP: 'Enable UDP Tunnel (/api/net)',
+    alPriv: 'Allow Private LAN (RFC1918)', alLoop: 'Allow Loopback (127.0.0.1 / ::1)',
+    allowHostsLbl: 'Allowed Hosts (one per line or comma-separated, supports *.example.com)', allowHostsPh: 'Leave empty for no host allowlist',
+    denyHostsLbl: 'Denied Hosts', denyHostsPh: 'e.g. *.internal',
+    allowPortsLbl: 'Allowed Target Ports (comma-separated, empty = any)', denyPortsLbl: 'Denied Target Ports (comma-separated)',
+    allowCIDRsLbl: 'Allowed CIDRs / IPs (one per line or comma-separated)', allowCIDRsPh: 'e.g. 10.20.0.5/32',
+    denyCIDRsLbl: 'Denied CIDRs / IPs (overrides Allow Private)', denyCIDRsPh: 'e.g. 192.168.1.0/24',
+    methodsLbl: 'Allowed HTTP Methods (comma-separated)', maxMBLbl: 'Max /api/fetch Response Size (MB)',
+    applyBtn: 'Apply Policy', saveFileBtn: 'Apply & Write Policy File', resetBtn: 'Reset Defaults',
+    testTitle: 'Policy Connectivity Tester', testPh: 'https://example.com or 10.0.0.1:443', testBtn: 'Test Rule',
+    auditTitle: 'Relay Audit Log (Last 200)', clearAudit: 'Clear Log',
+    colTime: 'Time (UTC)', colProto: 'Proto', colTarget: 'Target', colRes: 'Result', colReason: 'Reason', noRecords: 'No records yet',
+    selfSigned: '(Self-Signed)', authOn: 'Basic Auth On', authOff: 'No Password (Localhost)',
+    uptime: 'Uptime ', enabled: 'Enabled', disabled: 'Disabled',
+    allow: 'Allowed', block: 'Blocked', applied: 'Applied live', appliedSaved: 'Applied & saved to policy file',
+    resetOk: 'Restored default security policy', loadErr: 'Load failed: ', saveErr: 'Save failed: ', resetErr: 'Reset failed: ', testErr: 'Test error: ',
+    testAllow: '✓ Allowed: ', testBlock: '✗ Blocked: '
+  },
+  ja: {
+    title: 'WasmAny Server 管理パネル', refresh: '更新', overview: '稼働概要',
+    stServer: 'サーバーアドレス', stAdmin: '管理パネル', stCounts: '許可 / 拒否', stAuth: 'OAuth / Relay 認証', stTS: 'Tailscale 状態',
+    disconnectTS: 'Tailscale 切断', policyTitle: 'ネットワークセキュリティポリシー (即時反映)',
+    enHTTP: 'HTTP リレーを有効化 (/api/fetch)', enTCP: 'TCP トンネルを有効化 (/api/net)', enUDP: 'UDP トンネルを有効化 (/api/net)',
+    alPriv: 'プライベート LAN を許可 (RFC1918)', alLoop: 'ループバックを許可 (127.0.0.1 / ::1)',
+    allowHostsLbl: '許可ホスト (改行またはカンマ区切り、*.example.com 可)', allowHostsPh: '空欄でホワイトリスト制限なし',
+    denyHostsLbl: '拒否ホスト', denyHostsPh: '例: *.internal',
+    allowPortsLbl: '許可ポート (カンマ区切り)', denyPortsLbl: '拒否ポート (カンマ区切り)',
+    allowCIDRsLbl: '許可 CIDR / IP', allowCIDRsPh: '例: 10.20.0.5/32',
+    denyCIDRsLbl: '拒否 CIDR / IP (LAN許可より優先)', denyCIDRsPh: '例: 192.168.1.0/24',
+    methodsLbl: '許可 HTTP メソッド', maxMBLbl: '/api/fetch 最大レスポンスサイズ (MB)',
+    applyBtn: 'ポリシーを適用', saveFileBtn: '適用してファイル保存', resetBtn: '初期値に戻す',
+    testTitle: 'ポリシー疎通テスト', testPh: 'https://example.com または 10.0.0.1:443', testBtn: 'ルールをテスト',
+    auditTitle: 'リレー監査ログ (直近 200 件)', clearAudit: 'ログを消去',
+    colTime: '時刻 (UTC)', colProto: 'プロトコル', colTarget: '宛先', colRes: '結果', colReason: '理由', noRecords: '記録なし',
+    selfSigned: '(自己署名)', authOn: 'Basic Auth 有効', authOff: 'パスワードなし (ローカル)',
+    uptime: '稼働 ', enabled: '有効', disabled: '無効',
+    allow: '許可', block: '拒否', applied: '即時反映しました', appliedSaved: '反映しファイルに保存しました',
+    resetOk: 'デフォルトポリシーに戻しました', loadErr: '読込失敗: ', saveErr: '保存失敗: ', resetErr: 'リセット失敗: ', testErr: 'テストエラー: ',
+    testAllow: '✓ 許可: ', testBlock: '✗ 拒否: '
+  },
+  fr: {
+    title: 'Panneau Admin WasmAny Server', refresh: 'Actualiser', overview: 'Aperçu',
+    stServer: 'Adresse Serveur', stAdmin: 'Panneau Admin', stCounts: 'Autorisés / Bloqués', stAuth: 'Auth OAuth / Relay', stTS: 'État Tailscale',
+    disconnectTS: 'Déconnecter Tailscale', policyTitle: 'Politique de sécurité réseau (à chaud)',
+    enHTTP: 'Activer relais HTTP (/api/fetch)', enTCP: 'Activer tunnel TCP (/api/net)', enUDP: 'Activer tunnel UDP (/api/net)',
+    alPriv: 'Autoriser LAN privé (RFC1918)', alLoop: 'Autoriser Loopback (127.0.0.1 / ::1)',
+    allowHostsLbl: 'Hôtes autorisés (ligne ou virgule, *.example.com)', allowHostsPh: 'Vide = aucune liste blanche',
+    denyHostsLbl: 'Hôtes refusés', denyHostsPh: 'ex. *.internal',
+    allowPortsLbl: 'Ports autorisés (virgules)', denyPortsLbl: 'Ports refusés (virgules)',
+    allowCIDRsLbl: 'CIDR / IP autorisés', allowCIDRsPh: 'ex. 10.20.0.5/32',
+    denyCIDRsLbl: 'CIDR / IP refusés', denyCIDRsPh: 'ex. 192.168.1.0/24',
+    methodsLbl: 'Méthodes HTTP autorisées', maxMBLbl: 'Taille max /api/fetch (Mo)',
+    applyBtn: 'Appliquer', saveFileBtn: 'Appliquer & Enregistrer', resetBtn: 'Réinitialiser',
+    testTitle: 'Testeur de règles', testPh: 'https://example.com ou 10.0.0.1:443', testBtn: 'Tester',
+    auditTitle: 'Journal d’audit (200 derniers)', clearAudit: 'Vider',
+    colTime: 'Heure (UTC)', colProto: 'Proto', colTarget: 'Cible', colRes: 'Résultat', colReason: 'Raison', noRecords: 'Aucun événement',
+    selfSigned: '(Auto-signé)', authOn: 'Basic Auth activé', authOff: 'Sans mot de passe (local)',
+    uptime: 'Actif ', enabled: 'Activé', disabled: 'Désactivé',
+    allow: 'Autorisé', block: 'Bloqué', applied: 'Appliqué à chaud', appliedSaved: 'Appliqué et enregistré',
+    resetOk: 'Politique par défaut restaurée', loadErr: 'Erreur chargement: ', saveErr: 'Erreur sauvegarde: ', resetErr: 'Erreur réinit.: ', testErr: 'Erreur test: ',
+    testAllow: '✓ Autorisé: ', testBlock: '✗ Bloqué: '
+  },
+  es: {
+    title: 'Panel Admin WasmAny Server', refresh: 'Actualizar', overview: 'Resumen',
+    stServer: 'Dirección Servidor', stAdmin: 'Panel Admin', stCounts: 'Permitidos / Bloqueados', stAuth: 'Auth OAuth / Relay', stTS: 'Estado Tailscale',
+    disconnectTS: 'Desconectar Tailscale', policyTitle: 'Política de seguridad de red (en vivo)',
+    enHTTP: 'Habilitar relay HTTP (/api/fetch)', enTCP: 'Habilitar túnel TCP (/api/net)', enUDP: 'Habilitar túnel UDP (/api/net)',
+    alPriv: 'Permitir LAN privada (RFC1918)', alLoop: 'Permitir Loopback (127.0.0.1 / ::1)',
+    allowHostsLbl: 'Dominios permitidos (línea o coma, *.example.com)', allowHostsPh: 'Vacío = sin lista blanca',
+    denyHostsLbl: 'Dominios denegados', denyHostsPh: 'ej. *.internal',
+    allowPortsLbl: 'Puertos permitidos (comas)', denyPortsLbl: 'Puertos denegados (comas)',
+    allowCIDRsLbl: 'CIDR / IP permitidos', allowCIDRsPh: 'ej. 10.20.0.5/32',
+    denyCIDRsLbl: 'CIDR / IP denegados', denyCIDRsPh: 'ej. 192.168.1.0/24',
+    methodsLbl: 'Métodos HTTP permitidos', maxMBLbl: 'Tamaño máx. /api/fetch (MB)',
+    applyBtn: 'Aplicar política', saveFileBtn: 'Aplicar y guardar archivo', resetBtn: 'Restaurar valores',
+    testTitle: 'Probador de reglas', testPh: 'https://example.com o 10.0.0.1:443', testBtn: 'Probar regla',
+    auditTitle: 'Registro de auditoría (últimos 200)', clearAudit: 'Limpiar',
+    colTime: 'Hora (UTC)', colProto: 'Proto', colTarget: 'Destino', colRes: 'Resultado', colReason: 'Motivo', noRecords: 'Sin registros',
+    selfSigned: '(Autofirmado)', authOn: 'Basic Auth activo', authOff: 'Sin contraseña (local)',
+    uptime: 'Activo ', enabled: 'Activo', disabled: 'Inactivo',
+    allow: 'Permitido', block: 'Bloqueado', applied: 'Aplicado en vivo', appliedSaved: 'Aplicado y guardado',
+    resetOk: 'Política predeterminada restaurada', loadErr: 'Error al cargar: ', saveErr: 'Error al guardar: ', resetErr: 'Error al restablecer: ', testErr: 'Error de prueba: ',
+    testAllow: '✓ Permitido: ', testBlock: '✗ Bloqueado: '
+  },
+  ru: {
+    title: 'Панель управления WasmAny Server', refresh: 'Обновить', overview: 'Обзор',
+    stServer: 'Адрес сервера', stAdmin: 'Панель админа', stCounts: 'Разрешено / Блок.', stAuth: 'OAuth / Relay Auth', stTS: 'Статус Tailscale',
+    disconnectTS: 'Отключить Tailscale', policyTitle: 'Политика безопасности сети (на лету)',
+    enHTTP: 'Включить HTTP ретранслятор (/api/fetch)', enTCP: 'Включить TCP туннель (/api/net)', enUDP: 'Включить UDP туннель (/api/net)',
+    alPriv: 'Разрешить частную LAN (RFC1918)', alLoop: 'Разрешить Loopback (127.0.0.1 / ::1)',
+    allowHostsLbl: 'Разрешённые домены (построчно или через запятую)', allowHostsPh: 'Пусто = без белого списка',
+    denyHostsLbl: 'Запрещённые домены', denyHostsPh: 'напр. *.internal',
+    allowPortsLbl: 'Разрешённые порты (через запятую)', denyPortsLbl: 'Запрещённые порты (через запятую)',
+    allowCIDRsLbl: 'Разрешённые CIDR / IP', allowCIDRsPh: 'напр. 10.20.0.5/32',
+    denyCIDRsLbl: 'Запрещённые CIDR / IP', denyCIDRsPh: 'напр. 192.168.1.0/24',
+    methodsLbl: 'Разрешённые HTTP методы', maxMBLbl: 'Макс. размер ответа /api/fetch (МБ)',
+    applyBtn: 'Применить', saveFileBtn: 'Применить и сохранить файл', resetBtn: 'Сбросить',
+    testTitle: 'Проверка правил политики', testPh: 'https://example.com или 10.0.0.1:443', testBtn: 'Проверить',
+    auditTitle: 'Журнал аудита (последние 200)', clearAudit: 'Очистить',
+    colTime: 'Время (UTC)', colProto: 'Прот.', colTarget: 'Цель', colRes: 'Итог', colReason: 'Причина', noRecords: 'Нет записей',
+    selfSigned: '(Самоподп.)', authOn: 'Basic Auth вкл.', authOff: 'Без пароля (локально)',
+    uptime: 'Аптайм ', enabled: 'Включено', disabled: 'Выключено',
+    allow: 'Разрешено', block: 'Блокировано', applied: 'Применено на лету', appliedSaved: 'Применено и сохранено в файл',
+    resetOk: 'Политика сброшена по умолчанию', loadErr: 'Ошибка загрузки: ', saveErr: 'Ошибка сохранения: ', resetErr: 'Ошибка сброса: ', testErr: 'Ошибка теста: ',
+    testAllow: '✓ Разрешено: ', testBlock: '✗ Блокировано: '
+  }
+};
+let curLang = (() => {
+  try { const s = localStorage.getItem('wasmany_admin_lang'); if (s && I18N[s]) return s; } catch (_) {}
+  const n = (navigator.language || 'en').toLowerCase();
+  if (n.startsWith('zh')) return 'zh';
+  if (n.startsWith('ja')) return 'ja';
+  if (n.startsWith('fr')) return 'fr';
+  if (n.startsWith('es')) return 'es';
+  if (n.startsWith('ru')) return 'ru';
+  return 'en';
+})();
+const t = k => (I18N[curLang] && I18N[curLang][k]) || I18N.en[k] || k;
+let lastStatus = null, lastAudit = [];
+function applyLang() {
+  document.documentElement.lang = curLang;
+  document.title = t('title');
+  const sel = document.getElementById('langSel');
+  if (sel) sel.value = curLang;
+  document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.getAttribute('data-i')); });
+  document.querySelectorAll('[data-ip]').forEach(el => { el.placeholder = t(el.getAttribute('data-ip')); });
+  if (lastStatus) renderStatus(lastStatus);
+  renderAudit(lastAudit);
+}
+function setLang(l) {
+  if (!I18N[l]) return;
+  curLang = l;
+  try { localStorage.setItem('wasmany_admin_lang', l); } catch (_) {}
+  applyLang();
+}
+
 const splitList = s => (s || '').split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
 const splitPorts = s => splitList(s).map(x => parseInt(x, 10)).filter(n => Number.isFinite(n) && n > 0 && n <= 65535);
 
@@ -766,8 +937,31 @@ function fillPolicy(cfg, maxMB, policyFile) {
   document.getElementById('pAllowPorts').value = (cfg.allow_ports || []).join(',');
   document.getElementById('pDenyPorts').value = (cfg.deny_ports || []).join(',');
   document.getElementById('pMethods').value = (cfg.http_allow_methods || ['GET','HEAD','POST','OPTIONS']).join(',');
-  document.getElementById('pMaxMB').value = maxMB || 64;
+  document.getElementById('pMaxMB').value = maxMB || 512;
   document.getElementById('btnSaveFile').style.display = policyFile ? '' : 'none';
+}
+
+function renderStatus(st) {
+  lastStatus = st;
+  document.getElementById('hdrScheme').textContent = (st.adminScheme || 'http').toUpperCase() + (st.selfSignedTLS ? ' ' + t('selfSigned') : '');
+  document.getElementById('hdrScheme').className = 'badge ' + (st.adminScheme === 'https' ? 'ok' : '');
+  document.getElementById('hdrAuth').textContent = st.basicAuthEnabled ? t('authOn') : t('authOff');
+  document.getElementById('hdrAuth').className = 'badge ' + (st.basicAuthEnabled ? 'ok' : 'warn');
+  document.getElementById('uptimeBadge').textContent = t('uptime') + st.uptimeSeconds + 's';
+  document.getElementById('stServerAddr').textContent = st.serverAddr || '-';
+  document.getElementById('stAdminAddr').textContent = st.adminAddr || '-';
+  document.getElementById('stAuditCounts').textContent = (st.auditTotals?.allowed || 0) + ' / ' + (st.auditTotals?.blocked || 0);
+  document.getElementById('stAuth').textContent = st.authEnabled ? t('enabled') : t('disabled');
+  const ts = st.tailscale || {};
+  document.getElementById('stTS').textContent = ts.state || 'disconnected';
+  const tsRow = document.getElementById('tsRow');
+  if (ts.state && ts.state !== 'disconnected') {
+    tsRow.style.display = '';
+    const detailParts = [ts.selfIp || ts.ip, ts.selfHostName || ts.hostname, ts.state !== 'connected' ? ts.authUrl : ''].filter(Boolean);
+    document.getElementById('tsDetail').textContent = detailParts.join(' · ');
+  } else {
+    tsRow.style.display = 'none';
+  }
 }
 
 async function refreshAll() {
@@ -777,43 +971,27 @@ async function refreshAll() {
       api('/api/admin/policy'),
       api('/api/admin/audit')
     ]);
-    document.getElementById('hdrScheme').textContent = (st.adminScheme || 'http').toUpperCase() + (st.selfSignedTLS ? ' (自签名)' : '');
-    document.getElementById('hdrScheme').className = 'badge ' + (st.adminScheme === 'https' ? 'ok' : '');
-    document.getElementById('hdrAuth').textContent = st.basicAuthEnabled ? 'Basic Auth 已启用' : '无密码 (仅本机)';
-    document.getElementById('hdrAuth').className = 'badge ' + (st.basicAuthEnabled ? 'ok' : 'warn');
-    document.getElementById('uptimeBadge').textContent = '运行 ' + st.uptimeSeconds + 's';
-    document.getElementById('stServerAddr').textContent = st.serverAddr || '-';
-    document.getElementById('stAdminAddr').textContent = st.adminAddr || '-';
-    document.getElementById('stAuditCounts').textContent = (st.auditTotals?.allowed || 0) + ' / ' + (st.auditTotals?.blocked || 0);
-    document.getElementById('stAuth').textContent = st.authEnabled ? '已启用' : '未启用';
-    const ts = st.tailscale || {};
-    document.getElementById('stTS').textContent = ts.state || 'disconnected';
-    const tsRow = document.getElementById('tsRow');
-    if (ts.state && ts.state !== 'disconnected') {
-      tsRow.style.display = '';
-      document.getElementById('tsDetail').textContent = [ts.ip, ts.hostname, ts.authUrl].filter(Boolean).join(' · ');
-    } else {
-      tsRow.style.display = 'none';
-    }
+    renderStatus(st);
     fillPolicy(pol.config || {}, pol.maxProxyMB, pol.policyFile);
     renderAudit(aud.events || []);
   } catch (e) {
     document.getElementById('policyMsg').className = 'msg bad';
-    document.getElementById('policyMsg').textContent = '加载失败: ' + e.message;
+    document.getElementById('policyMsg').textContent = t('loadErr') + e.message;
   }
 }
 
 function renderAudit(events) {
+  lastAudit = events || [];
   const tb = document.getElementById('auditBody');
-  if (!events.length) {
-    tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无记录</td></tr>';
+  if (!lastAudit.length) {
+    tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">' + esc(t('noRecords')) + '</td></tr>';
     return;
   }
-  tb.innerHTML = events.map(ev => '<tr>' +
+  tb.innerHTML = lastAudit.map(ev => '<tr>' +
     '<td class="mono">' + esc(ev.time) + '</td>' +
     '<td>' + esc((ev.proto || '').toUpperCase()) + '</td>' +
     '<td class="mono">' + esc(ev.target) + '</td>' +
-    '<td class="' + (ev.allowed ? 'pill-ok' : 'pill-bad') + '">' + (ev.allowed ? '放行' : '拦截') + '</td>' +
+    '<td class="' + (ev.allowed ? 'pill-ok' : 'pill-bad') + '">' + esc(ev.allowed ? t('allow') : t('block')) + '</td>' +
     '<td>' + esc(ev.reason || '') + '</td></tr>').join('');
 }
 
@@ -839,7 +1017,7 @@ async function savePolicy(saveToFile) {
         deny_ports: splitPorts(document.getElementById('pDenyPorts').value),
         http_allow_methods: splitList(document.getElementById('pMethods').value).map(x => x.toUpperCase())
       },
-      maxProxyMB: parseInt(document.getElementById('pMaxMB').value, 10) || 64,
+      maxProxyMB: parseInt(document.getElementById('pMaxMB').value, 10) || 512,
       saveToFile: !!saveToFile
     };
     const r = await api('/api/admin/policy', {
@@ -848,10 +1026,10 @@ async function savePolicy(saveToFile) {
       body: JSON.stringify(payload)
     });
     msg.className = 'msg ok';
-    msg.textContent = r.saved ? '已生效并写回策略文件' : '已实时生效';
+    msg.textContent = r.saved ? t('appliedSaved') : t('applied');
   } catch (e) {
     msg.className = 'msg bad';
-    msg.textContent = '保存失败: ' + e.message;
+    msg.textContent = t('saveErr') + e.message;
   }
 }
 
@@ -861,10 +1039,10 @@ async function resetPolicy() {
     const r = await api('/api/admin/policy/reset', {method: 'POST'});
     fillPolicy(r.config || {}, r.maxProxyMB, document.getElementById('btnSaveFile').style.display !== 'none');
     msg.className = 'msg ok';
-    msg.textContent = '已恢复默认安全策略';
+    msg.textContent = t('resetOk');
   } catch (e) {
     msg.className = 'msg bad';
-    msg.textContent = '重置失败: ' + e.message;
+    msg.textContent = t('resetErr') + e.message;
   }
 }
 
@@ -880,10 +1058,10 @@ async function testPolicy() {
       })
     });
     el.className = 'msg ' + (r.allowed ? 'ok' : 'bad');
-    el.textContent = (r.allowed ? '✓ 放行: ' : '✗ 拦截: ') + (r.reason || '');
+    el.textContent = (r.allowed ? t('testAllow') : t('testBlock')) + (r.reason || '');
   } catch (e) {
     el.className = 'msg bad';
-    el.textContent = '测试出错: ' + e.message;
+    el.textContent = t('testErr') + e.message;
   }
 }
 
@@ -897,6 +1075,7 @@ async function disconnectTS() {
   refreshAll();
 }
 
+applyLang();
 refreshAll();
 setInterval(() => api('/api/admin/audit').then(a => renderAudit(a.events || [])).catch(() => {}), 5000);
 </script>

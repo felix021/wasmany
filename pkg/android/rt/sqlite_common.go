@@ -446,6 +446,17 @@ func (e *Env) RegisterSQLite() {
 		}
 		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: res, pos: -1})), nil
 	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "rawQueryWithFactory", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		db := getDB(self)
+		if db == nil || len(args) < 3 {
+			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: &sqlQueryResult{}, pos: -1})), nil
+		}
+		res, err := db.Query(v.GoString(args[1].Ref), strArrToAny(args[2].Ref))
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: res, pos: -1})), nil
+	})
 
 	doInsert := func(self *vm.Object, table string, cvObj *vm.Object, conflictAlg int32) (vm.Val, *vm.Object) {
 		db := getDB(self)
@@ -812,5 +823,14 @@ func (e *Env) RegisterSQLite() {
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "setWriteAheadLoggingEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "getDatabaseName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if hs, ok := self.Data.(*helperState); ok && hs != nil && hs.name != "" {
+			return vm.RefVal(v.NewString(hs.name)), nil
+		}
+		return vm.RefVal(v.NewString("app.db")), nil
 	})
 }

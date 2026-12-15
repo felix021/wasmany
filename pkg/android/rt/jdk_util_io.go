@@ -1950,6 +1950,38 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([ZZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr := args[0].Ref
+		val := int64(0)
+		if args[1].Bool() {
+			val = 1
+		}
+		if arr != nil && arr.ArrInt != nil {
+			for i := range arr.ArrInt {
+				arr.ArrInt[i] = val
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "fill", "([ZIIZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr := args[0].Ref
+		from, to := int(args[1].Int()), int(args[2].Int())
+		val := int64(0)
+		if args[3].Bool() {
+			val = 1
+		}
+		if arr != nil && arr.ArrInt != nil {
+			for i := from; i < to && i < len(arr.ArrInt); i++ {
+				if i >= 0 {
+					arr.ArrInt[i] = val
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/EnumMap;", "put", "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getMap(self).put(v, args[0].Ref, args[1].Ref)), nil
+	})
 	v.RegisterNative("Ljava/util/Arrays;", "toString", "([Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref == nil {
 			return vm.RefVal(v.NewString("null")), nil
@@ -4023,6 +4055,13 @@ func (e *Env) registerJavaIO() {
 	})
 	v.RegisterNative("Ljava/io/ByteArrayOutputStream;", "toString", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(getOS(self).buf.String())), nil
+	})
+	v.RegisterNative("Ljava/io/ByteArrayOutputStream;", "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(getOS(self).buf.Len())), nil
+	})
+	v.RegisterNative("Ljava/io/ByteArrayOutputStream;", "reset", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getOS(self).buf.Reset()
+		return vm.NullVal(), nil
 	})
 	// FilterOutputStream & DataOutputStream (big-endian DataOutput over any OutputStream)
 	dosWrite := func(v *vm.VM, self *vm.Object, data []byte) *vm.Object {

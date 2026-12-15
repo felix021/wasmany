@@ -64,6 +64,9 @@
       backendUrlLabel: '后端地址（留空表示纯前端离线模式）',
       backendSaveBtn: '测试并保存',
       backendOfflineBtn: '切换离线模式',
+      backendOfflineSwitch: '离线模式（保留下方已保存地址，随时可切回）',
+      backendClearBtn: '清空地址',
+      backendCleared: '✓ 已清空保存的后端地址',
       backendDocLink: '查看自建后端文档 →',
       backendTesting: '正在探测后端 /healthz …',
       backendSavedOk: '✓ 已连接并保存（新启动或重启实例生效）',
@@ -126,6 +129,13 @@
       installDropTitle: '将 .ipa 或 .apk 文件拖放到此处',
       installDropSub: '支持同时拖入多个安装包，或点击下方按钮从本机选择',
       installPickBtn: '📂 选择 .ipa / .apk 文件',
+      installUrlLabel: '或输入直链 URL 下载安装（支持 .ipa / .apk / .apks / .xapk）',
+      installUrlPlaceholder: 'https://example.com/releases/app.apk 或 .ipa',
+      installUrlBtn: '⬇ 下载并安装',
+      installUrlDownloading: '正在下载安装包…',
+      installUrlInvalid: '请输入有效的 http:// 或 https:// 安装包地址',
+      installUrlCorsHint: '下载失败（可能是目标站点未开放 CORS）。请开启「网络后端」后重试。',
+      installUrlDone: '✓ 下载完成，正在安装…',
       installRecentTitle: '已安装应用（点击直接启动）',
       installEmptyRecent: '尚未安装应用，拖入或选择一个 .ipa / .apk 即可开始。',
     },
@@ -190,6 +200,9 @@
       backendUrlLabel: 'Backend URL (leave empty for pure-browser offline mode)',
       backendSaveBtn: 'Test & Save',
       backendOfflineBtn: 'Use Offline Mode',
+      backendOfflineSwitch: 'Offline Mode (keeps saved backend URL for quick toggle)',
+      backendClearBtn: 'Clear URL',
+      backendCleared: '✓ Saved backend URL cleared',
       backendDocLink: 'Self-Host Backend Docs →',
       backendTesting: 'Probing backend /healthz …',
       backendSavedOk: '✓ Connected and saved (applies to new or restarted apps)',
@@ -252,6 +265,13 @@
       installDropTitle: 'Drop .ipa or .apk files here',
       installDropSub: 'Supports multiple packages at once, or click below to browse local files',
       installPickBtn: '📂 Choose .ipa / .apk File',
+      installUrlLabel: 'Or download & install from URL (.ipa / .apk / .apks / .xapk)',
+      installUrlPlaceholder: 'https://example.com/releases/app.apk or .ipa',
+      installUrlBtn: '⬇ Download & Install',
+      installUrlDownloading: 'Downloading package…',
+      installUrlInvalid: 'Please enter a valid http:// or https:// package URL',
+      installUrlCorsHint: 'Download failed (target may block browser CORS). Enable Network Backend and retry.',
+      installUrlDone: '✓ Downloaded, installing…',
       installRecentTitle: 'Installed Applications (click to launch)',
       installEmptyRecent: 'No installed apps yet — drop or choose an .ipa / .apk above.',
     },
@@ -316,6 +336,11 @@
       installDropTitle: 'Glissez-déposez des fichiers .ipa ou .apk ici',
       installDropSub: 'Ou cliquez ci-dessous pour parcourir vos fichiers locaux',
       installPickBtn: '📂 Choisir .ipa / .apk',
+      installUrlLabel: 'Ou télécharger depuis une URL (.ipa / .apk / .apks / .xapk)',
+      installUrlPlaceholder: 'https://example.com/app.apk ou .ipa',
+      installUrlBtn: '⬇ Télécharger & Installer',
+      backendOfflineSwitch: 'Mode hors-ligne (conserve l’URL du backend)',
+      backendClearBtn: 'Effacer l’URL',
       installRecentTitle: 'Applications installées',
       installEmptyRecent: 'Aucune application installée pour le moment.',
     },
@@ -380,6 +405,11 @@
       installDropTitle: 'Arrastra y suelta archivos .ipa o .apk aquí',
       installDropSub: 'O haz clic abajo para elegir archivos locales',
       installPickBtn: '📂 Elegir .ipa / .apk',
+      installUrlLabel: 'O descargar e instalar desde URL (.ipa / .apk / .apks / .xapk)',
+      installUrlPlaceholder: 'https://example.com/app.apk o .ipa',
+      installUrlBtn: '⬇ Descargar e instalar',
+      backendOfflineSwitch: 'Modo sin conexión (conserva la URL guardada)',
+      backendClearBtn: 'Borrar URL',
       installRecentTitle: 'Aplicaciones instaladas',
       installEmptyRecent: 'Aún no hay aplicaciones instaladas.',
     },
@@ -444,6 +474,11 @@
       installDropTitle: 'Перетащите файлы .ipa или .apk сюда',
       installDropSub: 'Или нажмите кнопку ниже, чтобы выбрать файл на диске',
       installPickBtn: '📂 Выбрать .ipa / .apk',
+      installUrlLabel: 'Или скачать и установить по URL (.ipa / .apk / .apks / .xapk)',
+      installUrlPlaceholder: 'https://example.com/app.apk или .ipa',
+      installUrlBtn: '⬇ Скачать и установить',
+      backendOfflineSwitch: 'Автономный режим (сохраняет адрес сервера)',
+      backendClearBtn: 'Очистить URL',
       installRecentTitle: 'Установленные приложения',
       installEmptyRecent: 'Приложения пока не установлены.',
     },
@@ -542,7 +577,9 @@
   const GITHUB_NEW_ISSUE_URL = 'https://github.com/felix021/wasmany/issues/new';
   let backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
   let customBackendURL = '';
+  let backendOffline = false;
   try { customBackendURL = (localStorage.getItem('wasmany_backend_url') || '').trim(); } catch (_) {}
+  try { backendOffline = localStorage.getItem('wasmany_backend_offline') === '1'; } catch (_) {}
 
   function normalizeBackendOrigin(raw) {
     const s = String(raw || '').trim();
@@ -657,6 +694,8 @@
     }
 
     inp.value = customBackendURL || (backendState.mode === 'custom' ? backendState.origin : '');
+    const offToggle = document.getElementById('backendOfflineToggle');
+    if (offToggle) offToggle.checked = backendState.mode === 'offline';
     if (msg && !preserveMsg) { msg.textContent = ''; msg.style.color = '#94a3b8'; }
     const dotCls = backendState.mode === 'offline' ? 'warn' : 'ok';
     const modeLabel = backendState.mode === 'local' ? t('backendLocal') : (backendState.mode === 'custom' ? t('backendCustom') : t('backendOffline'));
@@ -3464,7 +3503,99 @@
       });
     }
 
-    // ---- Standard OS Install App Window (informs formats + drag/drop + choose file) ----
+    function renderAppGlyphInner(app) {
+      if (app && app.iconDataUrl) {
+        return `<img class="os-app-logo" src="${app.iconDataUrl}" alt="">`;
+      }
+      return app && app.platform === 'ios' ? IOS_ICON_SVG : ANDROID_ICON_SVG;
+    }
+
+    async function downloadAndInstallFromUrl(rawUrl, statusEl, btnEl) {
+      const s = String(rawUrl || '').trim();
+      let u;
+      try {
+        u = new URL(s);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
+      } catch (_) {
+        if (statusEl) { statusEl.textContent = t('installUrlInvalid'); statusEl.style.color = '#f87171'; }
+        return;
+      }
+      if (btnEl) btnEl.disabled = true;
+      if (statusEl) { statusEl.textContent = t('installUrlDownloading'); statusEl.style.color = '#94a3b8'; }
+      try {
+        const isSameOrigin = u.origin === window.location.origin;
+        const relayUrl = isSameOrigin ? '' : apiURL('/api/fetch?url=' + encodeURIComponent(u.toString()));
+        const fetchUrl = relayUrl || u.toString();
+        const resp = await fetch(fetchUrl, { headers: relayUrl ? authHeaders() : undefined });
+        if (!resp.ok) {
+          const errTxt = (await resp.text().catch(() => '')).trim();
+          throw new Error(`HTTP ${resp.status}${errTxt ? ': ' + errTxt.slice(0, 120) : ''}`);
+        }
+        const total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+        let bytes;
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          let received = 0;
+          let lastPaint = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.byteLength;
+              const now = performance.now();
+              if (statusEl && (now - lastPaint > 120)) {
+                lastPaint = now;
+                const mb = (received / (1024 * 1024)).toFixed(1);
+                const pct = total > 0 ? ` (${Math.min(100, Math.round((received / total) * 100))}%)` : '';
+                statusEl.textContent = `${t('installUrlDownloading')} ${mb} MB${pct}`;
+              }
+            }
+          }
+          bytes = new Uint8Array(received);
+          let off = 0;
+          for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+        } else {
+          bytes = new Uint8Array(await resp.arrayBuffer());
+        }
+        // Infer filename from Content-Disposition, X-Final-URL, or original URL path
+        let fname = '';
+        const cd = resp.headers.get('content-disposition') || '';
+        const mFn = cd.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
+        if (mFn && mFn[1]) {
+          try { fname = decodeURIComponent(mFn[1].replace(/^"|"$/g, '').trim()); } catch (_) { fname = mFn[1].trim(); }
+        }
+        if (!fname) {
+          const finalUrl = resp.headers.get('x-final-url') || u.toString();
+          try {
+            const fu = new URL(finalUrl);
+            const seg = fu.pathname.split('/').filter(Boolean).pop() || '';
+            fname = decodeURIComponent(seg);
+          } catch (_) {}
+        }
+        if (!fname || !/\.(ipa|apk|apks|xapk|apkm|zip)$/i.test(fname)) {
+          const meta = window.__wasmanyFS && window.__wasmanyFS.inspectAPKMetadata
+            ? await window.__wasmanyFS.inspectAPKMetadata(bytes) : null;
+          const ext = meta && meta.isIOS ? '.ipa' : '.apk';
+          fname = (fname ? fname.replace(/[^a-zA-Z0-9._-]/g, '_') : 'downloaded-app') + ext;
+        }
+        if (statusEl) { statusEl.textContent = t('installUrlDone'); statusEl.style.color = '#34d399'; }
+        const file = new File([bytes], fname, { type: 'application/octet-stream' });
+        await handleIncomingPackageFiles([file]);
+        await renderInstallWindowBody();
+      } catch (err) {
+        const msg = (err && err.message) || String(err);
+        const hint = (!activeBackendOrigin() && /failed to fetch|cors|networkerror/i.test(msg))
+          ? t('installUrlCorsHint')
+          : msg;
+        if (statusEl) { statusEl.textContent = hint; statusEl.style.color = '#f87171'; }
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
+    // ---- Standard OS Install App Window (informs formats + drag/drop + choose file + URL download) ----
     let installWinEl = null;
     async function renderInstallWindowBody() {
       if (!installWinEl) return;
@@ -3482,7 +3613,7 @@
           <span class="os-install-badge local">🔒 100% Local WebAssembly</span>
         </div>
         <div class="os-install-dropzone" id="osInstallDropzone">
-          <div style="font-size:32px;line-height:1;">📦</div>
+          <div style="font-size:28px;line-height:1;">📦</div>
           <div style="font-size:13.5px;font-weight:700;">${escapeHtml(t('installDropTitle'))}</div>
           <div style="font-size:11.5px;color:#94a3b8;">${escapeHtml(t('installDropSub'))}</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
@@ -3490,13 +3621,21 @@
             <button class="btn btn-sm" id="btnInstallChooseDir">📂 Split APK Folder</button>
           </div>
         </div>
+        <div class="os-install-url-box">
+          <label for="installUrlInput" style="font-size:11.5px;font-weight:600;color:#94a3b8;">${escapeHtml(t('installUrlLabel'))}</label>
+          <div style="display:flex;gap:6px;margin-top:5px;">
+            <input id="installUrlInput" class="ts-input" type="url" style="flex:1;min-width:0;" placeholder="${escapeHtml(t('installUrlPlaceholder'))}" />
+            <button class="btn btn-primary btn-sm" id="btnInstallFromUrl" style="white-space:nowrap;">${escapeHtml(t('installUrlBtn'))}</button>
+          </div>
+          <div id="installUrlStatus" style="font-size:11.5px;min-height:16px;margin-top:4px;color:#94a3b8;"></div>
+        </div>
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#94a3b8;margin-top:2px;">${escapeHtml(t('installRecentTitle'))} (${apps.length})</div>
         <div class="os-install-list">
           ${apps.length === 0
             ? `<div style="font-size:12px;color:#64748b;padding:8px 2px;">${escapeHtml(t('installEmptyRecent'))}</div>`
             : apps.map((a, idx) => `
               <button class="os-install-app-row" data-inst-launch="${idx}">
-                <span class="os-install-app-ico ${a.platform === 'ios' ? 'ios' : 'and'}">${a.platform === 'ios' ? IOS_ICON_SVG : ANDROID_ICON_SVG}</span>
+                <span class="os-install-app-ico ${a.platform === 'ios' ? 'ios' : 'and'}${a.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(a)}</span>
                 <span style="flex:1;min-width:0;text-align:left;">
                   <div style="font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}${a.splits && a.splits.length ? ` <span style="font-size:10px;font-weight:600;opacity:0.75;padding:1px 5px;border-radius:4px;border:1px solid rgba(56,189,248,0.4);">+${a.splits.length} splits</span>` : ''}</div>
                   <div style="font-size:10.5px;color:#94a3b8;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.bundleId || a.originalName || '')}</div>
@@ -3510,6 +3649,14 @@
       if (pickBtn) pickBtn.onclick = () => document.getElementById('fileInput')?.click();
       const pickDirBtn = body.querySelector('#btnInstallChooseDir');
       if (pickDirBtn) pickDirBtn.onclick = () => document.getElementById('dirInput')?.click();
+      const urlInp = body.querySelector('#installUrlInput');
+      const urlBtn = body.querySelector('#btnInstallFromUrl');
+      const urlStatus = body.querySelector('#installUrlStatus');
+      if (urlBtn && urlInp) {
+        const triggerUrl = () => downloadAndInstallFromUrl(urlInp.value, urlStatus, urlBtn);
+        urlBtn.onclick = triggerUrl;
+        urlInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); triggerUrl(); } });
+      }
       const dz = body.querySelector('#osInstallDropzone');
       if (dz) {
         dz.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add('over'); });
@@ -3905,9 +4052,12 @@
         btn.title = app.bundleId ? `${app.name}\n${app.bundleId}` : app.name;
         const isIOS = app.platform === 'ios';
         btn.innerHTML = `
-          <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+          <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(app)}</div>
           <span>${escapeHtml(app.name)}</span>
         `;
+        if (!app.iconDataUrl && !app.iconChecked && window.__wasmanyFS && window.__wasmanyFS.ensureAppIcon) {
+          window.__wasmanyFS.ensureAppIcon(app).catch(() => {});
+        }
         btn.onclick = () => launchInstalledApp(app);
         const acts = document.createElement('div');
         acts.className = 'os-desk-app-acts';
@@ -3956,7 +4106,7 @@
           card.className = 'os-lp-app';
           const isIOS = app.platform === 'ios';
           card.innerHTML = `
-            <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+            <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(app)}</div>
             <div class="os-lp-app-name" title="${escapeHtml(app.bundleId || app.name)}">${escapeHtml(app.name)}</div>
             <div class="os-lp-app-sub">${escapeHtml(app.bundleId || (app.hash ? app.hash.slice(0, 8) : ''))}</div>
             <div class="os-lp-app-actions">
@@ -4116,11 +4266,9 @@
         const msg = document.getElementById('backendTestMsg');
         const raw = (inp ? inp.value : '').trim();
         if (!raw) {
-          customBackendURL = '';
-          try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
-          backendState = backendState.sameOriginAvailable
-            ? { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: backendState.policy }
-            : { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
           renderBackendUI();
           await refreshAuthStatus();
           if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
@@ -4134,7 +4282,65 @@
           return;
         }
         customBackendURL = res.origin;
-        try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+        backendOffline = false;
+        try {
+          localStorage.setItem('wasmany_backend_url', customBackendURL);
+          localStorage.setItem('wasmany_backend_offline', '0');
+        } catch (_) {}
+        backendState = {
+          mode: res.origin === location.origin ? 'local' : 'custom',
+          origin: res.origin,
+          sameOriginAvailable: backendState.sameOriginAvailable,
+          policy: res.policy,
+        };
+        renderBackendUI();
+        await refreshAuthStatus();
+        if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
+        if (msg) { msg.textContent = t('backendSavedOk'); msg.style.color = '#34d399'; }
+        openBackendModal(true);
+      };
+    }
+    const backendOfflineToggle = document.getElementById('backendOfflineToggle');
+    if (backendOfflineToggle) {
+      backendOfflineToggle.onchange = async () => {
+        const msg = document.getElementById('backendTestMsg');
+        const inp = document.getElementById('backendUrlInput');
+        if (backendOfflineToggle.checked) {
+          // Switch to offline WITHOUT clearing customBackendURL
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
+          renderBackendUI();
+          await refreshAuthStatus();
+          if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
+          if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+          openBackendModal(true);
+          return;
+        }
+        // Re-enable backend using saved URL (or input URL / same-origin)
+        backendOffline = false;
+        try { localStorage.setItem('wasmany_backend_offline', '0'); } catch (_) {}
+        const target = normalizeBackendOrigin((inp ? inp.value : '') || customBackendURL) || (backendState.sameOriginAvailable ? location.origin : '');
+        if (!target) {
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendOfflineToggle.checked = true;
+          if (msg) { msg.textContent = t('backendUrlLabel'); msg.style.color = '#f59e0b'; }
+          return;
+        }
+        if (msg) { msg.textContent = t('backendTesting'); msg.style.color = '#94a3b8'; }
+        const res = await probeBackend(target);
+        if (!res.ok) {
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendOfflineToggle.checked = true;
+          if (msg) { msg.textContent = t('backendErrReach') + ' (' + res.error + ')'; msg.style.color = '#f87171'; }
+          return;
+        }
+        if (res.origin !== location.origin) {
+          customBackendURL = res.origin;
+          try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+        }
         backendState = {
           mode: res.origin === location.origin ? 'local' : 'custom',
           origin: res.origin,
@@ -4152,27 +4358,37 @@
     if (btnClearBackend) {
       btnClearBackend.onclick = async () => {
         customBackendURL = '';
-        try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
+        backendOffline = true;
+        try {
+          localStorage.removeItem('wasmany_backend_url');
+          localStorage.setItem('wasmany_backend_offline', '1');
+        } catch (_) {}
         backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
         renderBackendUI();
         await refreshAuthStatus();
         if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
         const msg = document.getElementById('backendTestMsg');
-        if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+        if (msg) { msg.textContent = t('backendCleared'); msg.style.color = '#94a3b8'; }
         openBackendModal(true);
       };
     }
 
-    // Detect backend: ?backend= query param -> saved custom backend -> same-origin /healthz -> serverless offline mode
+    // Detect backend: ?backend= query param -> offline toggle -> saved custom backend -> same-origin /healthz -> serverless offline mode
     const qp = new URLSearchParams(location.search);
     const qpBackend = normalizeBackendOrigin(qp.get('backend') || '');
     if (qpBackend) {
       customBackendURL = qpBackend;
-      try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+      backendOffline = false;
+      try {
+        localStorage.setItem('wasmany_backend_url', customBackendURL);
+        localStorage.setItem('wasmany_backend_offline', '0');
+      } catch (_) {}
     }
     const localProbe = await probeBackend(location.origin);
     backendState.sameOriginAvailable = localProbe.ok;
-    if (customBackendURL) {
+    if (backendOffline) {
+      backendState = { mode: 'offline', origin: '', sameOriginAvailable: localProbe.ok, policy: null };
+    } else if (customBackendURL) {
       const customProbe = await probeBackend(customBackendURL);
       if (customProbe.ok) {
         backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy };

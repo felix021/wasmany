@@ -537,15 +537,54 @@
     return dbPromise;
   }
 
+  const BLOB_THRESHOLD_BYTES = 256 * 1024; // Store >=256KB files as out-of-line IndexedDB Blobs (avoids Chromium 128MB IPC/LevelDB limit & saves RAM)
+
+  function normalizeNodeForStorage(node) {
+    if (!node || node.isDir) return node;
+    if (node.blob instanceof Blob) {
+      return {
+        path: node.path,
+        isDir: false,
+        blob: node.blob,
+        size: typeof node.size === 'number' ? node.size : node.blob.size,
+        mtime: node.mtime || Date.now(),
+      };
+    }
+    if (node.bytes) {
+      const u8 = node.bytes instanceof Uint8Array ? node.bytes : new Uint8Array(node.bytes);
+      if (u8.byteLength >= BLOB_THRESHOLD_BYTES && typeof Blob !== 'undefined') {
+        return {
+          path: node.path,
+          isDir: false,
+          blob: new Blob([u8]),
+          size: u8.byteLength,
+          mtime: node.mtime || Date.now(),
+        };
+      }
+      return {
+        path: node.path,
+        isDir: false,
+        bytes: u8,
+        size: u8.byteLength,
+        mtime: node.mtime || Date.now(),
+      };
+    }
+    return node;
+  }
+
   async function dbPut(node) {
-    memNodes.set(node.path, node);
+    const stored = normalizeNodeForStorage(node);
+    memNodes.set(stored.path, stored);
     const db = await getDB();
     if (!db) return;
     await new Promise((resolve) => {
       const tx = db.transaction('nodes', 'readwrite');
-      tx.objectStore('nodes').put(node);
+      tx.objectStore('nodes').put(stored);
       tx.oncomplete = resolve;
-      tx.onerror = resolve;
+      tx.onerror = (ev) => {
+        console.warn('[wasmany/fs] IndexedDB put failed:', stored.path, ev && ev.target && ev.target.error);
+        resolve();
+      };
     });
   }
 
@@ -564,20 +603,33 @@
   async function dbLoadAll() {
     const db = await getDB();
     if (!db) return;
-    const rows = await new Promise((resolve) => {
-      const tx = db.transaction('nodes', 'readonly');
-      const req = tx.objectStore('nodes').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => resolve([]);
-    });
-    for (const r of rows) {
-      if (r && r.path) {
-        if (r.bytes && !(r.bytes instanceof Uint8Array)) {
-          r.bytes = new Uint8Array(r.bytes);
-        }
-        memNodes.set(r.path, r);
+    // Use cursor iteration instead of getAll() so large packages never hit Chromium's single-IPC message size limit.
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction('nodes', 'readonly');
+        const req = tx.objectStore('nodes').openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) { resolve(); return; }
+          const r = cursor.value;
+          if (r && r.path) {
+            if (r.blob instanceof Blob) {
+              if (typeof r.size !== 'number') r.size = r.blob.size;
+            } else if (r.bytes && !(r.bytes instanceof Uint8Array)) {
+              r.bytes = new Uint8Array(r.bytes);
+            }
+            if (!r.isDir && typeof r.size !== 'number') {
+              r.size = r.bytes ? r.bytes.byteLength : 0;
+            }
+            memNodes.set(r.path, r);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => resolve();
+      } catch (_) {
+        resolve();
       }
-    }
+    });
   }
 
   let fsReadyPromise = null;
@@ -672,7 +724,7 @@
           name: rest,
           path: node.path,
           isDir: !!node.isDir,
-          size: node.bytes ? node.bytes.byteLength : 0,
+          size: typeof node.size === 'number' ? node.size : (node.blob ? node.blob.size : (node.bytes ? node.bytes.byteLength : 0)),
           mtime: node.mtime || 0,
         });
       }
@@ -684,7 +736,11 @@
     await ensureFSReady();
     const n = normPath(filePath);
     const node = memNodes.get(n);
-    if (!node || node.isDir || !node.bytes) return null;
+    if (!node || node.isDir) return null;
+    if (node.blob instanceof Blob) {
+      return new Uint8Array(await node.blob.arrayBuffer());
+    }
+    if (!node.bytes) return null;
     return new Uint8Array(node.bytes);
   }
 
@@ -737,7 +793,8 @@
           if (node.isDir) {
             await inst.callWorker('mkdirVfs', { path: gPath });
           } else {
-            const copy = new Uint8Array(node.bytes || 0);
+            const raw = await osReadFile(node.path);
+            const copy = raw ? new Uint8Array(raw) : new Uint8Array(0);
             await inst.callWorker('writeVfsFile', { path: gPath, bytes: copy.buffer }, [copy.buffer]);
           }
         } catch (_) {}
@@ -1091,6 +1148,11 @@
       try {
         const meta = JSON.parse(new TextDecoder().decode(metaBytes));
         meta.appDir = d.path;
+        // Hydrate cached icon file from VFS (/Applications/<App>/icon.<ext>)
+        try {
+          const cachedUrl = await readCachedAppIconUrl(d.path, meta);
+          if (cachedUrl) meta.iconDataUrl = cachedUrl;
+        } catch (_) {}
         apps.push(meta);
       } catch (_) {}
     }
@@ -1261,6 +1323,568 @@
     return apps.filter((a) => a.bundleId && a.bundleId === bundleId);
   }
 
+  // ---- Generic APK / IPA App Icon Extractor (ARSC + AXML + Apple CgBI PNG) ----
+  function parseZipCentralDirectory(u8) {
+    const entries = [];
+    if (!u8 || u8.byteLength < 22) return entries;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let eocd = -1;
+    const minPos = Math.max(0, u8.byteLength - 65557);
+    for (let i = u8.byteLength - 22; i >= minPos; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return entries;
+    const cdSize = dv.getUint32(eocd + 12, true);
+    const cdOff = dv.getUint32(eocd + 16, true);
+    const cdEnd = Math.min(u8.byteLength, cdOff + cdSize);
+    const dec = new TextDecoder('utf-8');
+    let pos = cdOff;
+    while (pos + 46 <= cdEnd && dv.getUint32(pos, true) === 0x02014b50) {
+      const compMethod = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const uncompSize = dv.getUint32(pos + 24, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commLen = dv.getUint16(pos + 32, true);
+      const localHdrOff = dv.getUint32(pos + 42, true);
+      const nameStart = pos + 46;
+      if (nameStart + nameLen <= u8.byteLength) {
+        entries.push({
+          name: dec.decode(u8.subarray(nameStart, nameStart + nameLen)),
+          compMethod, compSize, uncompSize, localHdrOff,
+        });
+      }
+      pos = nameStart + nameLen + extraLen + commLen;
+    }
+    return entries;
+  }
+
+  async function extractZipEntryBytes(u8, entry) {
+    if (!u8 || !entry) return null;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const lo = entry.localHdrOff;
+    if (lo + 30 > u8.byteLength || dv.getUint32(lo, true) !== 0x04034b50) return null;
+    const fnLen = dv.getUint16(lo + 26, true);
+    const exLen = dv.getUint16(lo + 28, true);
+    const dataStart = lo + 30 + fnLen + exLen;
+    if (dataStart + entry.compSize > u8.byteLength) return null;
+    const compSlice = u8.subarray(dataStart, dataStart + entry.compSize);
+    if (entry.compMethod === 0) return compSlice;
+    if (entry.compMethod === 8 && typeof DecompressionStream === 'function') {
+      const ds = new DecompressionStream('deflate-raw');
+      const ab = await new Response(new Blob([compSlice]).stream().pipeThrough(ds)).arrayBuffer();
+      return new Uint8Array(ab);
+    }
+    return null;
+  }
+
+  function parseResStringPool(buf, off, csize, chdr) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const strCount = dv.getUint32(off + 8, true);
+    const flags = dv.getUint32(off + 16, true);
+    const strStart = off + dv.getUint32(off + 20, true);
+    const isUtf8 = (flags & (1 << 8)) !== 0;
+    const dec = new TextDecoder('utf-8');
+    const u16Dec = new TextDecoder('utf-16le');
+    const strings = new Array(strCount);
+    for (let i = 0; i < strCount; i++) {
+      const relOff = dv.getUint32(off + chdr + i * 4, true);
+      let p = strStart + relOff;
+      if (p >= off + csize) { strings[i] = ''; continue; }
+      if (isUtf8) {
+        if ((buf[p] & 0x80) !== 0) p += 2; else p += 1;
+        let blen = buf[p++];
+        if ((blen & 0x80) !== 0) blen = ((blen & 0x7f) << 8) | buf[p++];
+        strings[i] = dec.decode(buf.subarray(p, Math.min(off + csize, p + blen)));
+      } else {
+        let clen = dv.getUint16(p, true); p += 2;
+        if ((clen & 0x8000) !== 0) { clen = ((clen & 0x7fff) << 16) | dv.getUint16(p, true); p += 2; }
+        strings[i] = u16Dec.decode(buf.subarray(p, Math.min(off + csize, p + clen * 2)));
+      }
+    }
+    return strings;
+  }
+
+  function extractAxmlAttrResIds(axml, wantTags, wantAttrs) {
+    const found = [];
+    if (!axml || axml.byteLength < 16) return found;
+    const dv = new DataView(axml.buffer, axml.byteOffset, axml.byteLength);
+    if (dv.getUint16(0, true) !== 0x0003) return found;
+    let off = dv.getUint16(2, true);
+    let strings = [];
+    while (off + 8 <= axml.byteLength) {
+      const ctype = dv.getUint16(off, true);
+      const chdr = dv.getUint16(off + 2, true);
+      const csize = dv.getUint32(off + 4, true);
+      if (csize < 8 || off + csize > axml.byteLength) break;
+      if (ctype === 0x0001) {
+        strings = parseResStringPool(axml, off, csize, chdr);
+      } else if (ctype === 0x0102) {
+        const nameIdx = dv.getUint32(off + 20, true);
+        const tagName = strings[nameIdx] || '';
+        if (!wantTags || wantTags.includes(tagName)) {
+          const attrStart = dv.getUint16(off + 24, true);
+          const attrSize = dv.getUint16(off + 26, true);
+          const attrCount = dv.getUint16(off + 28, true);
+          const baseAttrOff = off + chdr + attrStart;
+          for (let i = 0; i < attrCount; i++) {
+            const ao = baseAttrOff + i * attrSize;
+            if (ao + 20 > off + csize) break;
+            const aName = strings[dv.getUint32(ao + 4, true)] || '';
+            const valType = axml[ao + 15];
+            const valData = dv.getUint32(ao + 16, true);
+            if (wantAttrs.includes(aName)) {
+              if (valType === 0x01 && valData !== 0) found.push({ tag: tagName, attr: aName, resId: valData });
+              else if (valType === 0x03 && valData < strings.length) found.push({ tag: tagName, attr: aName, str: strings[valData] });
+            }
+          }
+        }
+      }
+      off += csize;
+    }
+    return found;
+  }
+
+  function resolveArscPathsForResIds(arsc, targetResIds) {
+    const results = [];
+    if (!arsc || arsc.byteLength < 12 || !targetResIds.length) return results;
+    const dv = new DataView(arsc.buffer, arsc.byteOffset, arsc.byteLength);
+    if (dv.getUint16(0, true) !== 0x0002) return results; // RES_TABLE_TYPE
+    const wantSet = new Set(targetResIds);
+    let off = dv.getUint16(2, true);
+    let globalStrings = [];
+    while (off + 8 <= arsc.byteLength) {
+      const ctype = dv.getUint16(off, true);
+      const chdr = dv.getUint16(off + 2, true);
+      const csize = dv.getUint32(off + 4, true);
+      if (csize < 8 || off + csize > arsc.byteLength) break;
+      if (ctype === 0x0001 && !globalStrings.length) {
+        globalStrings = parseResStringPool(arsc, off, csize, chdr);
+      } else if (ctype === 0x0200) { // RES_TABLE_PACKAGE_TYPE
+        const pkgId = dv.getUint32(off + 8, true) & 0xff;
+        let sub = off + chdr;
+        const pkgEnd = off + csize;
+        while (sub + 8 <= pkgEnd) {
+          const stype = dv.getUint16(sub, true);
+          const shdr = dv.getUint16(sub + 2, true);
+          const ssize = dv.getUint32(sub + 4, true);
+          if (ssize < 8 || sub + ssize > pkgEnd) break;
+          if (stype === 0x0201 && ssize >= 20) { // RES_TABLE_TYPE_TYPE
+            const typeId = arsc[sub + 8];
+            const flags = arsc[sub + 9];
+            const isSparse = (flags & 0x01) !== 0;
+            const isOffset16 = (flags & 0x02) !== 0;
+            const entryCount = dv.getUint32(sub + 12, true);
+            const entriesStart = dv.getUint32(sub + 16, true);
+            const density = shdr >= 38 ? dv.getUint16(sub + 36, true) : 0;
+            for (const rid of wantSet) {
+              if (((rid >>> 24) & 0xff) !== pkgId || ((rid >>> 16) & 0xff) !== typeId) continue;
+              const entryIdx = rid & 0xffff;
+              let rel = 0xffffffff;
+              if (isSparse) {
+                for (let k = 0; k < entryCount; k++) {
+                  const ko = sub + shdr + k * 4;
+                  if (ko + 4 > sub + ssize) break;
+                  if (dv.getUint16(ko, true) === entryIdx) { rel = dv.getUint16(ko + 2, true) * 4; break; }
+                }
+              } else if (entryIdx < entryCount) {
+                if (isOffset16) {
+                  const raw = dv.getUint16(sub + shdr + entryIdx * 2, true);
+                  rel = raw === 0xffff ? 0xffffffff : raw * 4;
+                } else {
+                  rel = dv.getUint32(sub + shdr + entryIdx * 4, true);
+                }
+              }
+              if (rel === 0xffffffff) continue;
+              const eo = sub + entriesStart + rel;
+              if (eo + 16 > sub + ssize) continue;
+              const eSize = dv.getUint16(eo, true);
+              const eFlags = dv.getUint16(eo + 2, true);
+              if ((eFlags & 0x0001) !== 0) continue; // complex bag
+              const vo = eo + eSize;
+              if (vo + 8 > sub + ssize) continue;
+              const valType = arsc[vo + 3];
+              const valData = dv.getUint32(vo + 4, true);
+              if (valType === 0x03 && valData < globalStrings.length) {
+                results.push({ resId: rid, path: globalStrings[valData], density });
+              }
+            }
+          }
+          sub += ssize;
+        }
+      }
+      off += csize;
+    }
+    return results;
+  }
+
+  function bytesToBase64(u8) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  async function decodeAppleCgBIToDataUrl(pngBytes) {
+    if (!pngBytes || pngBytes.byteLength < 33) return '';
+    const dv = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+    // Check PNG signature + CgBI chunk at offset 12
+    const isCgBI = pngBytes[12] === 0x43 && pngBytes[13] === 0x67 && pngBytes[14] === 0x42 && pngBytes[15] === 0x49;
+    if (!isCgBI) return '';
+    let w = 0, h = 0, bitDepth = 8, colorType = 6;
+    const idats = [];
+    let pos = 8;
+    while (pos + 12 <= pngBytes.byteLength) {
+      const len = dv.getUint32(pos, false);
+      const t0 = pngBytes[pos + 4], t1 = pngBytes[pos + 5], t2 = pngBytes[pos + 6], t3 = pngBytes[pos + 7];
+      const tag = String.fromCharCode(t0, t1, t2, t3);
+      const dataStart = pos + 8;
+      if (dataStart + len > pngBytes.byteLength) break;
+      if (tag === 'IHDR' && len >= 13) {
+        w = dv.getUint32(dataStart, false);
+        h = dv.getUint32(dataStart + 4, false);
+        bitDepth = pngBytes[dataStart + 8];
+        colorType = pngBytes[dataStart + 9];
+      } else if (tag === 'IDAT') {
+        idats.push(pngBytes.subarray(dataStart, dataStart + len));
+      } else if (tag === 'IEND') {
+        break;
+      }
+      pos += 12 + len;
+    }
+    if (!w || !h || w > 2048 || h > 2048 || bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) return '';
+    if (typeof DecompressionStream !== 'function' || typeof document === 'undefined') return '';
+    const totalLen = idats.reduce((a, b) => a + b.byteLength, 0);
+    const merged = new Uint8Array(totalLen);
+    let o = 0;
+    for (const c of idats) { merged.set(c, o); o += c.byteLength; }
+    const ds = new DecompressionStream('deflate-raw');
+    const raw = new Uint8Array(await new Response(new Blob([merged]).stream().pipeThrough(ds)).arrayBuffer());
+    const bpp = colorType === 6 ? 4 : 3;
+    const stride = w * bpp;
+    if (raw.byteLength < h * (stride + 1)) return '';
+    const recon = new Uint8Array(h * stride);
+    const paeth = (a, b, c) => {
+      const p = a + b - c;
+      const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+      return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+    };
+    for (let y = 0; y < h; y++) {
+      const f = raw[y * (stride + 1)];
+      const srcOff = y * (stride + 1) + 1;
+      const dstOff = y * stride;
+      for (let x = 0; x < stride; x++) {
+        const cur = raw[srcOff + x];
+        const left = x >= bpp ? recon[dstOff + x - bpp] : 0;
+        const up = y > 0 ? recon[dstOff - stride + x] : 0;
+        const upLeft = (x >= bpp && y > 0) ? recon[dstOff - stride + x - bpp] : 0;
+        let v = cur;
+        if (f === 1) v = (cur + left) & 0xff;
+        else if (f === 2) v = (cur + up) & 0xff;
+        else if (f === 3) v = (cur + ((left + up) >> 1)) & 0xff;
+        else if (f === 4) v = (cur + paeth(left, up, upLeft)) & 0xff;
+        recon[dstOff + x] = v;
+      }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    const img = ctx.createImageData(w, h);
+    const dst = img.data;
+    for (let i = 0, j = 0; i < w * h; i++, j += 4) {
+      const si = i * bpp;
+      const b = recon[si], g = recon[si + 1], r = recon[si + 2];
+      const a = bpp === 4 ? recon[si + 3] : 255;
+      if (a > 0 && a < 255) {
+        dst[j] = Math.min(255, Math.round((r * 255) / a));
+        dst[j + 1] = Math.min(255, Math.round((g * 255) / a));
+        dst[j + 2] = Math.min(255, Math.round((b * 255) / a));
+      } else {
+        dst[j] = r; dst[j + 1] = g; dst[j + 2] = b;
+      }
+      dst[j + 3] = a;
+    }
+    ctx.putImageData(img, 0, 0);
+    return canvas.toDataURL('image/png');
+  }
+
+  async function imageBytesToIconDataUrl(bytes, name) {
+    if (!bytes || bytes.byteLength < 16) return '';
+    const lo = (name || '').toLowerCase();
+    // Handle Apple CgBI-optimized PNGs
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[12] === 0x43 && bytes[13] === 0x67 && bytes[14] === 0x42 && bytes[15] === 0x49) {
+      try {
+        const decoded = await decodeAppleCgBIToDataUrl(bytes);
+        if (decoded) return decoded;
+      } catch (_) {}
+    }
+    let mime = 'image/png';
+    if (lo.endsWith('.webp') || (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57 && bytes[9] === 0x45)) mime = 'image/webp';
+    else if (lo.endsWith('.jpg') || lo.endsWith('.jpeg') || (bytes[0] === 0xff && bytes[1] === 0xd8)) mime = 'image/jpeg';
+    // Resize large icons cleanly to <=128px PNG so IndexedDB metadata stays tiny
+    if (bytes.byteLength > 48 * 1024 && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+      try {
+        const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+        const size = Math.min(128, Math.max(bmp.width, bmp.height) || 128);
+        const c = document.createElement('canvas');
+        c.width = size; c.height = size;
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bmp, 0, 0, size, size);
+          bmp.close && bmp.close();
+          return c.toDataURL('image/png');
+        }
+        bmp.close && bmp.close();
+      } catch (_) {}
+    }
+    return `data:${mime};base64,${bytesToBase64(bytes)}`;
+  }
+
+  async function extractAppIconDataUrl(pkgBytes, platform, splits = []) {
+    try {
+      const archives = [{ u8: pkgBytes, entries: parseZipCentralDirectory(pkgBytes) }];
+      for (const sp of (splits || [])) {
+        if (sp && sp.bytes) {
+          const su8 = sp.bytes instanceof Uint8Array ? sp.bytes : new Uint8Array(sp.bytes);
+          archives.push({ u8: su8, entries: parseZipCentralDirectory(su8) });
+        }
+      }
+
+      if (platform === 'ios') {
+        let best = null;
+        let bestScore = -1;
+        for (const arch of archives) {
+          for (const e of arch.entries) {
+            const lo = e.name.toLowerCase();
+            if (!lo.startsWith('payload/') || !lo.endsWith('.png') || lo.includes('/_codesignature/')) continue;
+            const parts = e.name.split('/');
+            if (parts.length !== 3) continue; // top-level Payload/<App>.app/<file>.png
+            const base = parts[2].toLowerCase();
+            if (!base.includes('icon')) continue;
+            let score = 20;
+            if (base.startsWith('appicon')) score += 60;
+            if (base.includes('60x60@3x') || base.includes('180')) score += 45;
+            else if (base.includes('76x76@2x') || base.includes('83.5x83.5@2x') || base.includes('120') || base.includes('@3x')) score += 38;
+            else if (base.includes('60x60@2x') || base.includes('@2x')) score += 30;
+            if (base.includes('light') || base.includes('flatlight')) score += 10;
+            if (base.includes('dark') || base.includes('tinted')) score -= 18;
+            if (base.includes('small') || base.includes('20x20') || base.includes('29x29')) score -= 25;
+            score += Math.min(20, Math.floor((e.uncompSize || 0) / 2048));
+            if (score > bestScore) { bestScore = score; best = { u8: arch.u8, entry: e }; }
+          }
+        }
+        if (best) {
+          const raw = await extractZipEntryBytes(best.u8, best.entry);
+          if (raw) return await imageBytesToIconDataUrl(raw, best.entry.name);
+        }
+        return '';
+      }
+
+      // Android: 1) Authoritative AndroidManifest.xml <application android:icon/roundIcon> -> resources.arsc lookup
+      const entryMap = new Map();
+      for (const arch of archives) {
+        for (const e of arch.entries) {
+          if (!entryMap.has(e.name)) entryMap.set(e.name, { u8: arch.u8, entry: e });
+        }
+      }
+      const manifestRec = entryMap.get('AndroidManifest.xml');
+      const arscRec = entryMap.get('resources.arsc');
+      if (manifestRec && arscRec) {
+        const axml = await extractZipEntryBytes(manifestRec.u8, manifestRec.entry);
+        const iconAttrs = extractAxmlAttrResIds(axml, ['application'], ['icon', 'roundIcon']);
+        const resIds = iconAttrs.filter((x) => x.resId).map((x) => x.resId);
+        if (resIds.length > 0) {
+          const arsc = await extractZipEntryBytes(arscRec.u8, arscRec.entry);
+          let candidates = resolveArscPathsForResIds(arsc, resIds);
+          // Also check splits' resources.arsc if any
+          for (let i = 1; i < archives.length; i++) {
+            const spArsc = archives[i].entries.find((e) => e.name === 'resources.arsc');
+            if (spArsc) {
+              const spArscBytes = await extractZipEntryBytes(archives[i].u8, spArsc);
+              candidates = candidates.concat(resolveArscPathsForResIds(spArscBytes, resIds));
+            }
+          }
+          const isRaster = (p) => /\.(png|webp|jpg|jpeg)$/i.test(p || '');
+          let rasterCands = candidates.filter((c) => isRaster(c.path) && entryMap.has(c.path));
+          // If only adaptive-icon XML exists, follow its <foreground android:drawable="@0x7f..."/>
+          if (!rasterCands.length) {
+            const xmlCands = candidates.filter((c) => /\.xml$/i.test(c.path || '') && entryMap.has(c.path));
+            const fgIds = [];
+            for (const xc of xmlCands) {
+              const xRec = entryMap.get(xc.path);
+              const xBytes = await extractZipEntryBytes(xRec.u8, xRec.entry);
+              const fgAttrs = extractAxmlAttrResIds(xBytes, ['foreground'], ['drawable']);
+              for (const fa of fgAttrs) if (fa.resId) fgIds.push(fa.resId);
+            }
+            if (fgIds.length) {
+              const fgCands = resolveArscPathsForResIds(arsc, fgIds);
+              rasterCands = fgCands.filter((c) => isRaster(c.path) && entryMap.has(c.path));
+            }
+          }
+          if (rasterCands.length) {
+            rasterCands.sort((a, b) => {
+              const score = (c) => {
+                const lo = c.path.toLowerCase();
+                let s = (c.density && c.density < 65000) ? c.density : 0;
+                if (lo.includes('xxxhdpi')) s += 640;
+                else if (lo.includes('xxhdpi')) s += 480;
+                else if (lo.includes('xhdpi')) s += 320;
+                else if (lo.includes('hdpi')) s += 240;
+                if (lo.endsWith('.png') || lo.endsWith('.webp')) s += 50;
+                return s;
+              };
+              return score(b) - score(a);
+            });
+            const pick = entryMap.get(rasterCands[0].path);
+            const raw = await extractZipEntryBytes(pick.u8, pick.entry);
+            if (raw) {
+              const url = await imageBytesToIconDataUrl(raw, pick.entry.name);
+              if (url) return url;
+            }
+          }
+        }
+      }
+
+      // 2) Fallback filename scoring (ic_launcher / app_icon across mipmap/drawable)
+      let best = null;
+      let bestScore = -1;
+      for (const arch of archives) {
+        for (const e of arch.entries) {
+          const lo = e.name.toLowerCase();
+          if (!/\.(png|webp|jpg|jpeg)$/.test(lo) || !lo.startsWith('res/')) continue;
+          const base = lo.slice(lo.lastIndexOf('/') + 1);
+          if (/(background|monochrome|notif|status|badge|splash|banner|edit_mode)/.test(base)) continue;
+          let score = 0;
+          if (/^ic_launcher(_round)?\.(png|webp|jpg)$/.test(base)) score += 120;
+          else if (base.includes('ic_launcher')) score += 90;
+          else if (base.includes('app_icon') || base.includes('ic_app') || base.includes('icon_app')) score += 75;
+          else if (base.includes('launcher')) score += 50;
+          else continue;
+          if (lo.includes('mipmap')) score += 25;
+          if (lo.includes('xxxhdpi')) score += 40;
+          else if (lo.includes('xxhdpi')) score += 35;
+          else if (lo.includes('xhdpi')) score += 25;
+          else if (lo.includes('hdpi')) score += 15;
+          if (score > bestScore) { bestScore = score; best = { u8: arch.u8, entry: e }; }
+        }
+      }
+      if (best) {
+        const raw = await extractZipEntryBytes(best.u8, best.entry);
+        if (raw) return await imageBytesToIconDataUrl(raw, best.entry.name);
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  const iconUrlCache = new Map(); // path -> { mtime, dataUrl }
+
+  function dataUrlToBytesAndExt(dataUrl) {
+    const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(String(dataUrl || ''));
+    if (!m) return null;
+    const mime = m[1].toLowerCase();
+    const ext = mime === 'image/webp' ? 'webp'
+      : (mime === 'image/jpeg' || mime === 'image/jpg') ? 'jpg'
+      : mime === 'image/svg+xml' ? 'svg'
+      : 'png';
+    try {
+      const bin = atob(m[2]);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return { bytes: u8, ext, mime };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function saveAppIconFile(appDir, dataUrl) {
+    if (!appDir || !dataUrl) return '';
+    const parsed = dataUrlToBytesAndExt(dataUrl);
+    if (!parsed || !parsed.bytes.byteLength) return '';
+    const nDir = normPath(appDir);
+    const iconPath = `${nDir}/icon.${parsed.ext}`;
+    const now = Date.now();
+    await dbPut({ path: iconPath, isDir: false, bytes: parsed.bytes, mtime: now });
+    iconUrlCache.set(iconPath, { mtime: now, dataUrl });
+    return iconPath;
+  }
+
+  async function readCachedAppIconUrl(appDir, meta) {
+    const nDir = normPath(appDir);
+    const candidates = [];
+    if (meta && meta.iconPath) candidates.push(normPath(meta.iconPath));
+    candidates.push(`${nDir}/icon.png`, `${nDir}/icon.webp`, `${nDir}/icon.jpg`, `${nDir}/icon.svg`);
+    const seen = new Set();
+    for (const p of candidates) {
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      const node = memNodes.get(p);
+      if (!node || node.isDir) continue;
+      const hit = iconUrlCache.get(p);
+      if (hit && hit.mtime === node.mtime) return hit.dataUrl;
+      const bytes = await osReadFile(p);
+      if (!bytes || !bytes.byteLength) continue;
+      const mime = p.endsWith('.webp') ? 'image/webp'
+        : (p.endsWith('.jpg') || p.endsWith('.jpeg')) ? 'image/jpeg'
+        : p.endsWith('.svg') ? 'image/svg+xml'
+        : 'image/png';
+      const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+      iconUrlCache.set(p, { mtime: node.mtime, dataUrl });
+      if (meta && !meta.iconPath) meta.iconPath = p;
+      return dataUrl;
+    }
+    // Migrate legacy inline iconDataUrl in app.json into a standalone icon file
+    if (meta && meta.iconDataUrl) {
+      const savedPath = await saveAppIconFile(nDir, meta.iconDataUrl);
+      if (savedPath) {
+        meta.iconPath = savedPath;
+        const persisted = { ...meta };
+        delete persisted.iconDataUrl;
+        await dbPut({
+          path: nDir + '/app.json',
+          isDir: false,
+          bytes: new TextEncoder().encode(JSON.stringify(persisted, null, 2)),
+          mtime: Date.now(),
+        });
+      }
+      return meta.iconDataUrl;
+    }
+    return '';
+  }
+
+  async function ensureAppIcon(meta) {
+    if (!meta || !meta.appDir) return '';
+    if (meta.iconDataUrl) return meta.iconDataUrl;
+    const cached = await readCachedAppIconUrl(meta.appDir, meta);
+    if (cached) {
+      meta.iconDataUrl = cached;
+      return cached;
+    }
+    if (meta.iconChecked) return '';
+    try {
+      const loaded = await loadInstalledAppBytes(meta.appDir);
+      if (!loaded || !loaded.bytes) return '';
+      const iconDataUrl = await extractAppIconDataUrl(loaded.bytes, loaded.meta.platform, loaded.splits || []);
+      const iconPath = iconDataUrl ? await saveAppIconFile(meta.appDir, iconDataUrl) : '';
+      loaded.meta.iconPath = iconPath;
+      delete loaded.meta.iconDataUrl;
+      loaded.meta.iconChecked = true;
+      await dbPut({
+        path: normPath(meta.appDir) + '/app.json',
+        isDir: false,
+        bytes: new TextEncoder().encode(JSON.stringify(loaded.meta, null, 2)),
+        mtime: Date.now(),
+      });
+      if (iconDataUrl) emitInstalledAppsChanged();
+      return iconDataUrl;
+    } catch (_) {
+      return '';
+    }
+  }
+
   async function installApp({ name, originalName, platform, bundleId, hash, bytes, splits = [], isClone = false, cloneIndex = 0 }) {
     await ensureFSReady();
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -1284,6 +1908,8 @@
         totalSize += su8.byteLength;
       }
     }
+    const iconDataUrl = await extractAppIconDataUrl(u8, platform === 'ios' ? 'ios' : 'android', splits);
+    const iconPath = iconDataUrl ? await saveAppIconFile(appDir, iconDataUrl) : '';
     const meta = {
       id: 'app_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
       name: finalName,
@@ -1296,6 +1922,8 @@
       pkgPath,
       dataDir: `${appDir}/data`,
       splits: splitsMeta,
+      iconPath: iconPath || '',
+      iconChecked: true,
       installedAt: Date.now(),
       isClone: !!isClone,
       cloneIndex: cloneIndex || 0,
@@ -1304,7 +1932,7 @@
     await dbPut({ path: pkgPath, isDir: false, bytes: u8, mtime: Date.now() });
     await dbPut({ path: `${appDir}/app.json`, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
     emitInstalledAppsChanged();
-    return meta;
+    return { ...meta, iconDataUrl: iconDataUrl || '' };
   }
 
   async function mergeSplitsIntoApp(appDir, splitItems) {
@@ -1330,9 +1958,27 @@
     let totalSize = baseNode ? (baseNode.size || (baseNode.bytes ? baseNode.bytes.byteLength : 0)) : 0;
     for (const s of meta.splits) totalSize += s.size || 0;
     if (totalSize > 0) meta.size = totalSize;
+    let iconDataUrl = await readCachedAppIconUrl(nDir, meta);
+    if (!iconDataUrl) {
+      const baseBytes = await osReadFile(meta.pkgPath);
+      if (baseBytes) {
+        const allSplits = [];
+        for (const s of meta.splits) {
+          const sb = await osReadFile(s.path);
+          if (sb) allSplits.push({ name: s.name, bytes: sb });
+        }
+        const extracted = await extractAppIconDataUrl(baseBytes, meta.platform, allSplits);
+        if (extracted) {
+          iconDataUrl = extracted;
+          meta.iconPath = await saveAppIconFile(nDir, extracted);
+          delete meta.iconDataUrl;
+          meta.iconChecked = true;
+        }
+      }
+    }
     await dbPut({ path: `${nDir}/app.json`, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
     emitInstalledAppsChanged();
-    return meta;
+    return { ...meta, iconDataUrl: iconDataUrl || '' };
   }
 
   async function loadInstalledAppBytes(metaOrDir) {
@@ -1415,6 +2061,9 @@
     meta.appDir = newDir;
     meta.pkgPath = `${newDir}/package.${ext}`;
     meta.dataDir = `${newDir}/data`;
+    if (meta.iconPath && meta.iconPath.startsWith(oldDir + '/')) {
+      meta.iconPath = newDir + meta.iconPath.slice(oldDir.length);
+    }
     if (Array.isArray(meta.splits)) {
       meta.splits = meta.splits.map((s) => ({ ...s, path: `${newDir}/splits/${s.name}` }));
     }
@@ -2377,6 +3026,8 @@
     nextCloneName,
     installApp,
     mergeSplitsIntoApp,
+    extractAppIconDataUrl,
+    ensureAppIcon,
     loadInstalledAppBytes,
     updateInstalledAppMeta,
     renameInstalledApp,

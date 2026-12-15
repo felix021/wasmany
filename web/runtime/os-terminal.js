@@ -1345,35 +1345,165 @@
       }
     };
 
+    const longestCommonPrefix = (strs) => {
+      if (!strs.length) return '';
+      let p = strs[0];
+      for (let i = 1; i < strs.length; i++) {
+        let j = 0;
+        while (j < p.length && j < strs[i].length && p[j] === strs[i][j]) j++;
+        p = p.slice(0, j);
+        if (!p) break;
+      }
+      return p;
+    };
+
+    const escapeShellArg = (s, quoteChar) => {
+      if (quoteChar) return s;
+      return /[\s"'\\$`]/.test(s) ? s.replace(/([\s"'\\$`])/g, '\\$1') : s;
+    };
+
     const handleTabComplete = async (tab) => {
       if (!tab.inputEl) return;
-      const val = tab.inputEl.value;
-      const parts = val.split(/\s+/);
-      const last = parts[parts.length - 1] || '';
-      if (parts.length <= 1) {
-        const allCmds = [...BUSYBOX_APPLETS, 'bash', 'zsh', 'cd', 'pwd', 'export', 'env', 'alias', 'history', 'clear', 'help', 'colorcheck', 'neofetch', 'mount', 'ps', 'kill', 'curl', 'open', 'edit', 'tailscale'];
-        const matches = allCmds.filter((c) => c.startsWith(last)).sort();
-        if (matches.length === 1) tab.inputEl.value = matches[0] + ' ';
-        else if (matches.length > 1) {
-          tab.lines.push(`\x1b[38;2;148;163;184m${matches.slice(0, 24).join('  ')}\x1b[0m`);
-          renderTabOutput(tab);
+      const fullVal = tab.inputEl.value;
+      const cursor = typeof tab.inputEl.selectionStart === 'number' ? tab.inputEl.selectionStart : fullVal.length;
+      const before = fullVal.slice(0, cursor);
+      const after = fullVal.slice(cursor);
+
+      // Parse tokens up to cursor (respecting quotes, backslash escapes, and command separators | && || ;)
+      let tokenStart = 0;
+      let quoteChar = '';
+      let escaped = false;
+      let cmdWordCount = 0;
+      let inToken = false;
+      for (let i = 0; i < before.length; i++) {
+        const ch = before[i];
+        if (escaped) { escaped = false; continue; }
+        if (ch === '\\' && quoteChar !== "'") { escaped = true; inToken = true; continue; }
+        if (quoteChar) {
+          if (ch === quoteChar) quoteChar = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          if (!inToken) { tokenStart = i; inToken = true; }
+          quoteChar = ch;
+          continue;
+        }
+        if (ch === '|' || ch === ';' || ch === '&') {
+          cmdWordCount = 0;
+          inToken = false;
+          tokenStart = i + 1;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          if (inToken) { cmdWordCount++; inToken = false; }
+          tokenStart = i + 1;
+        } else {
+          if (!inToken) { tokenStart = i; inToken = true; }
+        }
+      }
+      const rawToken = before.slice(tokenStart);
+      const leadQuote = (rawToken[0] === '"' || rawToken[0] === "'") ? rawToken[0] : '';
+      const unquoted = (leadQuote ? rawToken.slice(1) : rawToken).replace(/\\(.)/g, '$1');
+
+      const applyCompletion = (replacement) => {
+        const nextBefore = before.slice(0, tokenStart) + replacement;
+        tab.inputEl.value = nextBefore + after;
+        try { tab.inputEl.setSelectionRange(nextBefore.length, nextBefore.length); } catch (_) {}
+      };
+
+      const isPathLike = unquoted.startsWith('/') || unquoted.startsWith('./') || unquoted.startsWith('../') || unquoted.startsWith('~') || unquoted.includes('/');
+      const isCmdPos = cmdWordCount === 0 && !isPathLike;
+
+      if (isCmdPos) {
+        const builtinSet = new Set([
+          ...BUSYBOX_APPLETS,
+          'busybox', 'sh', 'ash', 'bash', 'zsh', 'cd', 'pwd', 'export', 'unset', 'env',
+          'alias', 'unalias', 'history', 'clear', 'help', 'colorcheck', 'neofetch',
+          'mount', 'umount', 'ps', 'kill', 'curl', 'open', 'edit', 'tailscale', 'exit',
+          ...Object.keys(tab.aliases || {}),
+        ]);
+        // Also include executables from /bin and /usr/bin in VFS if available
+        if (window.__wasmanyFS && window.__wasmanyFS.osListDir) {
+          for (const binDir of ['/bin', '/usr/bin']) {
+            try {
+              const ents = await window.__wasmanyFS.osListDir(binDir);
+              for (const ent of (ents || [])) {
+                if (ent && !ent.isDir && ent.name) builtinSet.add(ent.name);
+              }
+            } catch (_) {}
+          }
+        }
+        const matches = Array.from(builtinSet).filter((c) => c.startsWith(unquoted)).sort();
+        if (matches.length === 1) {
+          applyCompletion(leadQuote + matches[0] + (leadQuote || '') + (after.startsWith(' ') ? '' : ' '));
+        } else if (matches.length > 1) {
+          const lcp = longestCommonPrefix(matches);
+          if (lcp.length > unquoted.length) {
+            applyCompletion(leadQuote + lcp);
+          } else {
+            const shown = matches.slice(0, 48).join('  ') + (matches.length > 48 ? `  …(+${matches.length - 48})` : '');
+            tab.lines.push(`\x1b[38;2;148;163;184m${shown}\x1b[0m`);
+            renderTabOutput(tab);
+          }
         }
         return;
       }
-      // VFS path completion
-      const full = normPath(last || '.', tab.cwd);
-      const slash = last.lastIndexOf('/');
-      const dirPart = slash >= 0 ? normPath(last.slice(0, slash) || '/', tab.cwd) : tab.cwd;
-      const prefix = slash >= 0 ? last.slice(slash + 1) : last;
+
+      // Path / file completion (supports ~, /, ./, ../, subdirectories, mounted SMB/NFS, spaces)
+      let workToken = unquoted;
+      let tildePrefix = '';
+      if (workToken === '~') {
+        applyCompletion(leadQuote + '~/');
+        return;
+      }
+      if (workToken.startsWith('~/')) {
+        tildePrefix = '~/';
+        workToken = '/Shared/' + workToken.slice(2);
+      }
+      const slash = workToken.lastIndexOf('/');
+      const rawDir = slash >= 0 ? (workToken.slice(0, slash) || '/') : '';
+      const dirPart = slash >= 0 ? normPath(rawDir, tab.cwd) : tab.cwd;
+      const prefix = slash >= 0 ? workToken.slice(slash + 1) : workToken;
+
+      let entries = [];
       if (window.__wasmanyFS && window.__wasmanyFS.osListDir) {
-        const entries = await window.__wasmanyFS.osListDir(dirPart);
-        const matches = entries.filter((e) => e.name.startsWith(prefix));
-        if (matches.length === 1) {
-          const basePrefix = slash >= 0 ? last.slice(0, slash + 1) : '';
-          parts[parts.length - 1] = basePrefix + matches[0].name + (matches[0].isDir ? '/' : '');
-          tab.inputEl.value = parts.join(' ');
-        } else if (matches.length > 1) {
-          tab.lines.push(`\x1b[38;2;148;163;184m${matches.map((m) => m.name + (m.isDir ? '/' : '')).join('  ')}\x1b[0m`);
+        try {
+          entries = (await window.__wasmanyFS.osListDir(dirPart)) || [];
+        } catch (_) {
+          entries = [];
+        }
+      }
+      // Also include virtual /bin busybox symlinks when completing inside /bin
+      if (dirPart === '/bin') {
+        const have = new Set(entries.map((e) => e.name));
+        for (const a of ['busybox', 'sh', 'ash', 'bash', 'zsh', ...BUSYBOX_APPLETS]) {
+          if (!have.has(a)) entries.push({ name: a, isDir: false });
+        }
+      }
+      const matches = entries
+        .filter((e) => e && e.name && e.name.startsWith(prefix) && (prefix.startsWith('.') || !e.name.startsWith('.')))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const basePrefix = tildePrefix
+        ? tildePrefix + (slash >= 8 ? workToken.slice(8, slash + 1) : '')
+        : (slash >= 0 ? unquoted.slice(0, slash + 1) : '');
+
+      if (matches.length === 1) {
+        const m = matches[0];
+        const fullTarget = basePrefix + m.name + (m.isDir ? '/' : '');
+        const formatted = leadQuote
+          ? leadQuote + fullTarget + (m.isDir ? '' : leadQuote + (after.startsWith(' ') ? '' : ' '))
+          : escapeShellArg(fullTarget, '') + (m.isDir ? '' : (after.startsWith(' ') ? '' : ' '));
+        applyCompletion(formatted);
+      } else if (matches.length > 1) {
+        const lcp = longestCommonPrefix(matches.map((m) => m.name));
+        if (lcp.length > prefix.length) {
+          const fullTarget = basePrefix + lcp;
+          applyCompletion(leadQuote ? leadQuote + fullTarget : escapeShellArg(fullTarget, ''));
+        } else {
+          const listStr = matches.slice(0, 48).map((m) => (m.isDir ? `\x1b[38;2;96;165;250m${m.name}/\x1b[38;2;148;163;184m` : m.name)).join('  ')
+            + (matches.length > 48 ? `  …(+${matches.length - 48})` : '');
+          tab.lines.push(`\x1b[38;2;148;163;184m${listStr}\x1b[0m`);
           renderTabOutput(tab);
         }
       }

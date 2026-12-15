@@ -29,7 +29,7 @@ func main() {
 	disableUDP := flag.Bool("disable-udp", false, "Disable /api/net?proto=udp relay")
 	allowPortsCSV := flag.String("allow-port", "", "Comma-separated allowed destination ports (empty = all non-denied ports)")
 	denyPortsCSV := flag.String("deny-port", "", "Comma-separated denied destination ports")
-	maxProxyMB := flag.Int64("max-proxy-mb", 64, "Maximum response size (MB) for /api/fetch relay")
+	maxProxyMB := flag.Int64("max-proxy-mb", 512, "Maximum response size (MB) for /api/fetch relay")
 	adminEnabled := flag.Bool("admin", false, "Enable dedicated HTTP(S) admin control panel server (default 127.0.0.1:8089)")
 	adminAddr := flag.String("admin-addr", "127.0.0.1:8089", "Admin control panel listen address (non-loopback enforces HTTPS + Basic Auth)")
 	adminTLSCert := flag.String("admin-tls-cert", "", "Optional TLS certificate PEM file for admin control panel")
