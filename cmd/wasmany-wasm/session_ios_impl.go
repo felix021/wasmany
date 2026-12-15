@@ -24,6 +24,7 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	m := mem.New()
 	rt := objc.New(m)
 	vfs := iosfw.NewVFS("")
+	vfs.OnChange = s.emitVFSChange
 	machoBytes, execName, err := vfs.MountIPA(pkgBytes)
 	if err != nil {
 		return fmt.Errorf("mount ipa: %w", err)
@@ -142,6 +143,51 @@ func (s *appSession) readVfsFileIOS(p string) ([]byte, bool) {
 		return nil, false
 	}
 	return s.ios.vfs.ReadFile(p)
+}
+
+func (s *appSession) listVfsIOS(dir string) any {
+	if s.ios.vfs == nil {
+		return []iosfw.VFSEntry{}
+	}
+	return s.ios.vfs.ListEntries(dir)
+}
+
+func (s *appSession) writeVfsFileIOS(p string, data []byte) bool {
+	if s.ios.vfs == nil {
+		return false
+	}
+	s.ios.vfs.WriteFileSilent(p, data)
+	return true
+}
+
+func (s *appSession) mkdirVfsIOS(p string) bool {
+	if s.ios.vfs == nil {
+		return false
+	}
+	s.ios.vfs.MkdirAll(p)
+	return true
+}
+
+func (s *appSession) deleteVfsPathIOS(p string) bool {
+	if s.ios.vfs == nil {
+		return false
+	}
+	return s.ios.vfs.RemoveSilent(p)
+}
+
+func (s *appSession) getVfsInfoIOS() map[string]any {
+	homeDir := "/var/mobile/Containers/Data/Application/WASMANY"
+	bundleDir := "/var/containers/Bundle/Application/WASMANY"
+	if s.ios.vfs != nil {
+		homeDir = s.ios.vfs.HomeDir
+		bundleDir = s.ios.vfs.BundleDir
+	}
+	return map[string]any{
+		"platform":  "ios",
+		"bundleId":  s.bundleID,
+		"dataDir":   homeDir,
+		"bundleDir": bundleDir,
+	}
 }
 
 func (s *appSession) onVSyncIOS(ts float64) {

@@ -68,6 +68,20 @@
       emptyOfflineNote: '当前为纯前端无后端模式（安装包仅在本地浏览器执行，不上传任何文件）。需要完整 HTTP / TCP / UDP 网络能力？',
       emptyConfigBackend: '配置自建后端',
       emptyReadDoc: '查看自建后端文档 →',
+      filesBtn: '📁 文件',
+      wallpaperBtn: '🖼 壁纸',
+      arrangeTile: '⊞ 平铺',
+      arrangeCascade: '❐ 层叠',
+      desktopInstall: '安装应用',
+      desktopFiles: '文件管理器',
+      desktopWallpaper: '桌面背景',
+      desktopDevices: '设备管理器',
+      openSandboxFS: '查看此应用沙箱文件',
+      resCustom: '自定义分辨率…',
+      resApply: '应用',
+      winMin: '最小化',
+      winMax: '最大化 / 还原',
+      winClose: '关闭',
     },
     en: {
       subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
@@ -134,11 +148,36 @@
       emptyOfflineNote: 'Running in pure-browser serverless mode (your packages stay 100% local). Need full HTTP / TCP / UDP networking?',
       emptyConfigBackend: 'Configure Backend',
       emptyReadDoc: 'Self-Hosting Guide →',
+      filesBtn: '📁 Files',
+      wallpaperBtn: '🖼 Wallpaper',
+      arrangeTile: '⊞ Tile',
+      arrangeCascade: '❐ Cascade',
+      desktopInstall: 'Install App',
+      desktopFiles: 'File Manager',
+      desktopWallpaper: 'Wallpaper',
+      desktopDevices: 'Devices',
+      openSandboxFS: 'Browse App Sandbox Files',
+      resCustom: 'Custom…',
+      resApply: 'Apply',
+      winMin: 'Minimize',
+      winMax: 'Maximize / Restore',
+      winClose: 'Close',
     },
   };
 
-  let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  let lang = window.__wasmanyI18n
+    ? window.__wasmanyI18n.getLang()
+    : ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
   const t = (k) => (I18N[lang] && I18N[lang][k]) || I18N.en[k] || k;
+
+  const RESOLUTION_PRESETS = [
+    { id: '390x844', label: '390×844 (iPhone)', w: 390, h: 844 },
+    { id: '412x915', label: '412×915 (Pixel 8)', w: 412, h: 915 },
+    { id: '360x800', label: '360×800 (Android)', w: 360, h: 800 },
+    { id: '768x1024', label: '768×1024 (Tablet)', w: 768, h: 1024 },
+    { id: '844x390', label: '844×390 (Landscape)', w: 844, h: 390 },
+    { id: '1024x640', label: '1024×640 (Tab Land)', w: 1024, h: 640 },
+  ];
 
   let authState = { enabled: false, providers: [], authenticated: false, relayAllowed: true, relayReason: '', user: null };
   let authToken = '';
@@ -509,6 +548,8 @@
       this.fallbackGL = null;
       this.fallback2D = null;
       this.audio = typeof WasmAnyAudio === 'function' ? new WasmAnyAudio() : null;
+      this.logicalWidth = 392;
+      this.logicalHeight = 766;
       this.surfaceWidth = 760;
       this.surfaceHeight = 1448;
 
@@ -531,7 +572,7 @@
 
       card.innerHTML = `
         <div class="device-header">
-          <div class="device-header-top">
+          <div class="device-header-top os-win-titlebar">
             <div class="device-meta">
               <span class="platform-pill" data-role="pill">...</span>
               <div style="min-width:0">
@@ -539,17 +580,30 @@
                 <div class="device-sub" data-role="sub"></div>
               </div>
             </div>
-            <button class="btn btn-sm btn-ghost" data-action="close">&times;</button>
+            <div class="os-win-controls">
+              <button class="os-win-btn" data-action="openFS" title="Files">📁</button>
+              <button class="os-win-btn" data-action="minimize" title="Minimize">—</button>
+              <button class="os-win-btn" data-action="maximize" title="Maximize">□</button>
+              <button class="os-win-btn os-win-btn-close" data-action="close" title="Close">&times;</button>
+            </div>
           </div>
           <div class="device-actions">
+            <select class="os-res-select" data-action="resSelect"></select>
             <button class="btn btn-sm" data-action="mute" style="display:none;">🔊</button>
             <button class="btn btn-sm" data-action="copyDiag"></button>
             <button class="btn btn-sm" data-action="reportIssue"></button>
             <button class="btn btn-sm" data-action="console"></button>
             <button class="btn btn-sm" data-action="restart"></button>
           </div>
+          <div class="os-res-custom" data-role="resCustom">
+            <input type="number" min="240" max="1920" value="390" data-role="resW" />
+            <span>×</span>
+            <input type="number" min="240" max="1920" value="844" data-role="resH" />
+            <button class="btn btn-sm btn-primary" data-action="resApply"></button>
+          </div>
         </div>
-        <div class="phone-bezel">
+        <div class="os-bezel-stage" data-role="bezelStage">
+        <div class="phone-bezel" data-role="bezel">
           <div class="phone-statusbar">
             <span>9:41</span>
             <div data-role="cameraCutout"></div>
@@ -580,10 +634,21 @@
           <div class="anomaly-panel" data-role="anomalyPanel" style="display:none;"></div>
           <div class="toast-banner" data-role="toast" style="display:none;"></div>
         </div>
+        </div>
         <div class="console-box hidden" data-role="console"></div>
       `;
 
       this.el = card;
+      this.elBezelStage = card.querySelector('[data-role="bezelStage"]');
+      this.elBezel = card.querySelector('[data-role="bezel"]');
+      this.elResSelect = card.querySelector('[data-action="resSelect"]');
+      this.elResCustom = card.querySelector('[data-role="resCustom"]');
+      this.elResW = card.querySelector('[data-role="resW"]');
+      this.elResH = card.querySelector('[data-role="resH"]');
+      this.btnResApply = card.querySelector('[data-action="resApply"]');
+      this.btnOpenFS = card.querySelector('[data-action="openFS"]');
+      this.btnMinimize = card.querySelector('[data-action="minimize"]');
+      this.btnMaximize = card.querySelector('[data-action="maximize"]');
       this.elPill = card.querySelector('[data-role="pill"]');
       this.elTitle = card.querySelector('[data-role="title"]');
       this.elSub = card.querySelector('[data-role="sub"]');
@@ -641,18 +706,102 @@
       this.btnConsole.onclick = () => {
         this.showConsole = !this.showConsole;
         this.elConsole.classList.toggle('hidden', !this.showConsole);
+        this.fitBezelToWindow();
       };
       this.btnRestart.onclick = () => this.start();
       this.btnClose.onclick = () => removeInstance(this.id);
+      if (this.btnOpenFS) {
+        this.btnOpenFS.onclick = () => {
+          if (window.__wasmanyFS) {
+            window.__wasmanyFS.openFileManager({ type: 'app', instanceId: this.id, path: '/' });
+          }
+        };
+      }
+      if (this.btnMinimize) {
+        this.btnMinimize.onclick = () => window.__wasmanyWM && window.__wasmanyWM.minimizeWindow('app-' + this.id);
+      }
+      if (this.btnMaximize) {
+        this.btnMaximize.onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize('app-' + this.id);
+      }
+      if (this.elResSelect) {
+        this.elResSelect.onchange = () => {
+          const val = this.elResSelect.value;
+          if (val === 'custom') {
+            this.elResCustom.classList.add('open');
+            this.elResW.value = String(this.logicalWidth);
+            this.elResH.value = String(this.logicalHeight);
+            this.fitBezelToWindow();
+          } else {
+            this.elResCustom.classList.remove('open');
+            const p = RESOLUTION_PRESETS.find((x) => x.id === val);
+            if (p) this.applyResolution(p.w, p.h, true);
+          }
+        };
+      }
+      if (this.btnResApply) {
+        this.btnResApply.onclick = () => {
+          const w = Math.max(240, Math.min(1920, Number(this.elResW.value) || 390));
+          const h = Math.max(240, Math.min(1920, Number(this.elResH.value) || 844));
+          this.elResCustom.classList.remove('open');
+          this.applyResolution(w, h, true);
+        };
+      }
 
       this.elTitle.textContent = this.spec.name || 'App';
       this.refreshLabels();
+    }
+
+    applyResolution(w, h, resizeWin = false) {
+      this.logicalWidth = Math.round(w);
+      this.logicalHeight = Math.round(h);
+      if (this.elBezel) {
+        this.elBezel.style.width = this.logicalWidth + 'px';
+        this.elBezel.style.height = this.logicalHeight + 'px';
+        this.elBezel.style.borderRadius = (this.logicalWidth > 550 ? '18px' : '34px');
+      }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const surfW = Math.round(Math.max(120, this.logicalWidth - 12) * dpr);
+      const surfH = Math.round(Math.max(120, this.logicalHeight - 42) * dpr);
+      this.surfaceWidth = surfW;
+      this.surfaceHeight = surfH;
+      if (this.worker) {
+        this.worker.postMessage({ cmd: 'resize', width: surfW, height: surfH });
+      }
+      if (resizeWin && window.__wasmanyWM) {
+        const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 78) + (this.showConsole ? 168 : 0) + 20;
+        const targetW = Math.min(Math.max(320, this.logicalWidth + 24), Math.max(360, window.innerWidth - 140));
+        const targetH = Math.min(Math.max(380, this.logicalHeight + chromeH), Math.max(420, window.innerHeight - 76));
+        window.__wasmanyWM.resizeWindowTo('app-' + this.id, targetW, targetH);
+      }
+      this.fitBezelToWindow();
+    }
+
+    fitBezelToWindow() {
+      if (!this.elBezelStage || !this.elBezel) return;
+      const availW = Math.max(120, this.elBezelStage.clientWidth - 16);
+      const availH = Math.max(120, this.elBezelStage.clientHeight - 16);
+      const scale = Math.min(availW / this.logicalWidth, availH / this.logicalHeight, 1.5);
+      this.elBezel.style.width = this.logicalWidth + 'px';
+      this.elBezel.style.height = this.logicalHeight + 'px';
+      this.elBezel.style.transform = `scale(${scale.toFixed(4)})`;
     }
 
     refreshLabels() {
       this.btnCopyDiag.textContent = t('copyDiag');
       if (this.btnReportIssue) this.btnReportIssue.textContent = t('reportIssue');
       this.btnConsole.textContent = t('console');
+      if (this.btnOpenFS) this.btnOpenFS.title = t('openSandboxFS');
+      if (this.btnMinimize) this.btnMinimize.title = t('winMin');
+      if (this.btnMaximize) this.btnMaximize.title = t('winMax');
+      if (this.btnClose) this.btnClose.title = t('winClose');
+      if (this.btnResApply) this.btnResApply.textContent = t('resApply');
+      if (this.elResSelect) {
+        const cur = this.elResSelect.value || '390x844';
+        this.elResSelect.innerHTML =
+          RESOLUTION_PRESETS.map((p) => `<option value="${p.id}">${p.label}</option>`).join('') +
+          `<option value="custom">${escapeHtml(t('resCustom'))}</option>`;
+        this.elResSelect.value = RESOLUTION_PRESETS.some((p) => p.id === cur) || cur === 'custom' ? cur : '390x844';
+      }
       this.btnRestart.textContent = t('restart');
       this.btnClose.title = t('close');
       if (this.elSimDone) this.elSimDone.textContent = t('simBrowserDone');
@@ -936,6 +1085,7 @@
         `- **App**: \`${appName}\``,
         `- **Bundle / Package ID**: \`${bundleId || '(unknown)'}\``,
         `- **Platform**: \`${plat}\` · **Engine**: \`${this.runtimeStats.engineMode || 'default'}\` · **Backend**: \`${backendState.mode}\``,
+        `- **Build**: \`${(window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.version) || 'dev'} (${(window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || 'dev'})\``,
         `- **Steps**: Dalvik=${this.runtimeStats.dalvikSteps}, ARM64=${this.runtimeStats.arm64Steps}`,
         `- **Browser**: \`${navigator.userAgent}\``,
         '',
@@ -1115,6 +1265,7 @@
       } : null;
       const ov = this.snapshot && (this.snapshot.ios?.overlay || this.snapshot.android?.overlay || null);
       const header = {
+        build: window.__WASMANY_BUILD__ || null,
         instanceId: this.id,
         platform: this.platform,
         app: this.spec.name,
@@ -1260,6 +1411,15 @@
             if (this.audio && msg.buf) {
               this.audio.enqueuePCM16(msg.sampleRate, msg.channels, msg.buf);
             }
+          } else if (msg.type === 'vfsChange') {
+            if (window.__wasmanyFS) {
+              window.__wasmanyFS.handleAppVFSChange(
+                this,
+                msg.op,
+                msg.path,
+                msg.buf ? new Uint8Array(msg.buf) : null
+              );
+            }
           } else if (msg.type === 'resp') {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -1312,6 +1472,12 @@
         this.elSub.textContent = this.snapshot.bundleId || '';
         this.bootCompleted = true;
         this.refreshLabels();
+        if (window.__wasmanyWM) {
+          window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.elTitle.textContent, this.platform);
+        }
+        if (window.__wasmanyFS) {
+          window.__wasmanyFS.syncAppOnBoot(this).catch(() => {});
+        }
         this.elBootCover.style.display = 'none';
         this.updateAnomalyUI(false);
         this.blankCheckTimer = setTimeout(() => {
@@ -2302,14 +2468,37 @@
   }
 
   function updateEmptyVisibility() {
-    document.getElementById('emptyState').style.display = instances.size === 0 ? 'block' : 'none';
+    if (window.__wasmanyWM) {
+      const anyWin = window.__wasmanyWM.getWindows().some((w) => !w.minimized);
+      document.getElementById('emptyState').style.display = anyWin ? 'none' : 'block';
+    } else {
+      document.getElementById('emptyState').style.display = instances.size === 0 ? 'block' : 'none';
+    }
   }
 
   function addInstance(spec) {
     const inst = new AppInstance(spec);
     instances.set(inst.id, inst);
     document.getElementById('devicesGrid').appendChild(inst.el);
+    if (window.__wasmanyWM) {
+      const availH = Math.max(460, window.innerHeight - 86);
+      const initH = Math.min(790, availH);
+      const initW = Math.min(432, Math.max(330, Math.round(initH * 0.54)));
+      window.__wasmanyWM.registerWindow({
+        id: 'app-' + inst.id,
+        el: inst.el,
+        title: spec.name || 'App',
+        platform: spec.platform || 'android',
+        width: initW,
+        height: initH,
+        minWidth: 290,
+        minHeight: 360,
+        onResize: () => inst.fitBezelToWindow(),
+      });
+      inst.fitBezelToWindow();
+    }
     updateEmptyVisibility();
+    if (window.__wasmanyFS) window.__wasmanyFS.notifyAppsChanged();
     inst.start();
     return inst;
   }
@@ -2318,9 +2507,11 @@
     const inst = instances.get(id);
     if (!inst) return;
     inst.teardownWorker();
+    if (window.__wasmanyWM) window.__wasmanyWM.unregisterWindow('app-' + id);
     inst.el.remove();
     instances.delete(id);
     updateEmptyVisibility();
+    if (window.__wasmanyFS) window.__wasmanyFS.notifyAppsChanged();
   }
 
   function renderCatalogControls() {
@@ -2408,10 +2599,46 @@
     }
 
     document.getElementById('btnLang').onclick = () => {
-      lang = lang === 'zh' ? 'en' : 'zh';
-      applyI18n();
-      renderBackendUI();
+      const next = lang === 'zh' ? 'en' : 'zh';
+      if (window.__wasmanyI18n) {
+        window.__wasmanyI18n.setLang(next);
+      } else {
+        lang = next;
+        applyI18n();
+        renderBackendUI();
+      }
     };
+    if (window.__wasmanyI18n) {
+      window.__wasmanyI18n.onLangChange((next) => {
+        lang = next;
+        applyI18n();
+        renderBackendUI();
+      });
+    }
+
+    // Wire OS desktop icons & menubar controls
+    const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+    bindClick('btnOpenFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
+    bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
+    bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
+    bindClick('btnOpenWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
+    bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
+    bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
+    bindClick('deskIconInstall', () => document.getElementById('fileInput')?.click());
+    bindClick('deskIconDevices', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
+    bindClick('btnArrangeTile', () => window.__wasmanyWM && window.__wasmanyWM.arrangeTile());
+    bindClick('btnArrangeCascade', () => window.__wasmanyWM && window.__wasmanyWM.arrangeCascade());
+
+    // Render Build Version + Commit Hash badge in OS menubar
+    const buildBadge = document.getElementById('osBuildBadge');
+    const bInfo = window.__WASMANY_BUILD__;
+    if (buildBadge && bInfo && bInfo.version) {
+      const txt = bInfo.commit && bInfo.commit !== 'dev' ? `${bInfo.version} · ${bInfo.commit}` : bInfo.version;
+      buildBadge.textContent = txt;
+      if (bInfo.fullCommit) buildBadge.href = `https://github.com/felix021/wasmany/commit/${bInfo.fullCommit}`;
+      if (bInfo.buildTime) buildBadge.title = `WasmAny ${txt} (${bInfo.buildTime})`;
+      buildBadge.style.display = 'inline-flex';
+    }
 
     const fileInput = document.getElementById('fileInput');
     fileInput.onchange = () => {
@@ -2594,7 +2821,10 @@
     getInstances: () => [...instances.values()],
     addInstance,
     removeInstance,
-    setLang: (l) => { lang = l; applyI18n(); },
+    setLang: (l) => {
+      if (window.__wasmanyI18n) window.__wasmanyI18n.setLang(l);
+      else { lang = l; applyI18n(); }
+    },
     getAuthState: () => ({ ...authState, hasToken: Boolean(authToken) }),
     setAuthToken: async (tok) => {
       authToken = String(tok || '');

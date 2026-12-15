@@ -45,9 +45,11 @@ jobs:
           rm -rf _site
           mkdir -p _site/studio
           cp site/index.html _site/index.html
+          cp web/version.js _site/version.js
           cp -R web/* _site/studio/
           printf 'wasmany.felix021.com\n' > _site/CNAME
           touch _site/.nojekyll
+          cat _site/version.js
           ls -lh _site _site/studio/runtime
 
       - name: Upload Pages artifact

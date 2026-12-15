@@ -1,8 +1,180 @@
-// WasmAny Device, Sensors, GPS, Camera & Microphone Control Panel + Hardware Passthrough
+// WasmAny Device, Sensors, GPS, Camera & Microphone Control Panel + Dockable Fixed Sidebar + Full i18n
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wasmany_hw_config_v1';
+  const OPEN_KEY = 'wasmany_hw_open_v1';
+  const DOCK_KEY = 'wasmany_hw_docked_v1';
+
+  const HW_I18N = {
+    zh: {
+      btnLabel: '设备管理器',
+      btnTitle: '设备信息、防 Root 检测、GPS、陀螺仪、摄像头与麦克风控制面板',
+      panelTitle: '设备与传感器管理器',
+      dockBtn: '固定侧栏',
+      floatBtn: '切换悬浮',
+      closeBtn: '关闭',
+      tabSensors: '传感器',
+      tabGps: 'GPS 定位',
+      tabMedia: '音视频输入',
+      tabDevice: '设备信息',
+      accelLbl: '加速度(m/s²)',
+      gyroLbl: '陀螺仪(rad/s)',
+      magLbl: '磁力计(µT)',
+      sampling: '采样中…',
+      posePresets: '握持姿态预设',
+      shakeBtn: '⚡ 摇一摇',
+      posePortrait: '手持竖屏',
+      poseLandscape: '横屏游戏',
+      poseDesk: '平放桌面',
+      poseUpside: '倒扣桌面',
+      pitchLbl: '俯仰角 Pitch（前后倾斜）',
+      rollLbl: '横滚角 Roll（左右倾斜）',
+      yawLbl: '方位角 Yaw（指南针）',
+      handJitter: '真实人手微抖动模拟',
+      ampLbl: '强度',
+      lightLbl: '环境光 (lux)',
+      proxNear: '距离传感器贴近 (0 cm)',
+      sensorPass: '透传物理硬件传感器（浏览器 / 移动端壳）',
+      locPresets: '常用地点预设',
+      locSG: '新加坡（滨海湾）',
+      locSF: '旧金山',
+      locTokyo: '东京（涩谷）',
+      locBeijing: '北京',
+      locLondon: '伦敦',
+      locNYC: '纽约',
+      latLbl: '纬度 Latitude',
+      lngLbl: '经度 Longitude',
+      altLbl: '海拔 Altitude (m)',
+      accLbl: '精度 Accuracy (m)',
+      spdLbl: '速度 Speed (m/s)',
+      brgLbl: '航向 Bearing (°)',
+      gpsDrift: '真实手持 GPS 微漂移 (~1.5m)',
+      gpsPass: '透传真实物理 GPS（Geolocation / 移动端壳）',
+      camSource: '摄像头输入源',
+      camSim: '模拟动态测试画面（彩条 + 标识）',
+      camPhys: '物理摄像头（Webcam / 手机真机）',
+      camCustom: '自定义视频流（.mp4 / .webm）',
+      camBack: '后置摄像头',
+      camFront: '前置摄像头',
+      camReady: '摄像头就绪',
+      camSimStatus: '模拟动态测试画面 (640×480)',
+      camPhysStatus: '物理摄像头已开启',
+      camPickVideo: '请选择本地视频文件 (.mp4/.webm) 作为虚拟摄像头',
+      camCustomStatus: '正在将自定义视频作为虚拟摄像头输入',
+      camFallback: '摄像头已回退到模拟模式：',
+      micSource: '麦克风输入源',
+      micSim: '模拟调制音频流 (PCM16)',
+      micPhys: '物理麦克风 (getUserMedia)',
+      micCustom: '自定义音频文件 (.wav / .mp3)',
+      micTone: '基准频率',
+      micReady: '麦克风就绪',
+      micSimStatus: '模拟调制 PCM16 音频',
+      micPhysStatus: '物理麦克风已开启 (16kHz PCM16)',
+      micPickAudio: '请选择音频文件 (.wav/.mp3) 作为虚拟麦克风',
+      micCustomStatus: '正在将自定义音频作为虚拟麦克风输入',
+      micFallback: '麦克风已回退到模拟模式：',
+      hideRoot: '纯净真机环境（隐藏 Root / 模拟器特征 / release-keys）',
+      andModel: 'Android 机型',
+      andVer: 'Android 系统版本',
+      iosMach: 'iOS 硬件标识',
+      iosVer: 'iOS 系统版本',
+      wifiSsid: 'Wi-Fi 名称 (SSID)',
+      carrier: '运营商',
+      andId: 'Android ID',
+      imei: 'IMEI',
+      idfa: 'IDFA (iOS)',
+      idfv: 'IDFV (iOS)',
+      battery: '电量',
+      charging: '充电中',
+    },
+    en: {
+      btnLabel: 'Devices',
+      btnTitle: 'Device Profile, Anti-Root, GPS, Gyroscope, Camera & Microphone Panel',
+      panelTitle: 'Device & Sensor Manager',
+      dockBtn: 'Dock Sidebar',
+      floatBtn: 'Float Panel',
+      closeBtn: 'Close',
+      tabSensors: 'Sensors',
+      tabGps: 'GPS',
+      tabMedia: 'Cam & Mic',
+      tabDevice: 'Device ID',
+      accelLbl: 'Accel(m/s²)',
+      gyroLbl: 'Gyro(rad/s)',
+      magLbl: 'Mag(µT)',
+      sampling: 'sampling…',
+      posePresets: 'Pose Presets',
+      shakeBtn: '⚡ Shake Device',
+      posePortrait: 'Handheld Portrait',
+      poseLandscape: 'Landscape Game',
+      poseDesk: 'Flat on Desk',
+      poseUpside: 'Face Down',
+      pitchLbl: 'Pitch (Tilt Front/Back)',
+      rollLbl: 'Roll (Tilt Left/Right)',
+      yawLbl: 'Yaw (Compass Azimuth)',
+      handJitter: 'Realistic Human-Hand Tremor',
+      ampLbl: 'Amp',
+      lightLbl: 'Light (lux)',
+      proxNear: 'Proximity Near (0 cm)',
+      sensorPass: 'Physical Sensor Passthrough (Browser / Mobile Shell)',
+      locPresets: 'Location Presets',
+      locSG: 'Singapore (Marina Bay)',
+      locSF: 'San Francisco',
+      locTokyo: 'Tokyo (Shibuya)',
+      locBeijing: 'Beijing',
+      locLondon: 'London',
+      locNYC: 'New York',
+      latLbl: 'Latitude',
+      lngLbl: 'Longitude',
+      altLbl: 'Altitude (m)',
+      accLbl: 'Accuracy (m)',
+      spdLbl: 'Speed (m/s)',
+      brgLbl: 'Bearing (°)',
+      gpsDrift: 'Realistic Handheld GPS Micro-Drift (~1.5m)',
+      gpsPass: 'Physical GPS Passthrough (Geolocation / Mobile Shell)',
+      camSource: 'Camera Input Source',
+      camSim: 'Simulated Dynamic Test Pattern',
+      camPhys: 'Physical Webcam / Mobile Camera',
+      camCustom: 'Custom Video Stream (.mp4 / .webm)',
+      camBack: 'Back Camera',
+      camFront: 'Front Camera',
+      camReady: 'Camera ready',
+      camSimStatus: 'Simulated dynamic test pattern (640×480)',
+      camPhysStatus: 'Live physical webcam active',
+      camPickVideo: 'Select a video file (.mp4/.webm) to stream as camera input',
+      camCustomStatus: 'Streaming custom video file as virtual camera',
+      camFallback: 'Camera fallback to simulated: ',
+      micSource: 'Microphone Input Source',
+      micSim: 'Simulated Modulated Audio (PCM16)',
+      micPhys: 'Physical Microphone (getUserMedia)',
+      micCustom: 'Custom Audio File (.wav / .mp3)',
+      micTone: 'Tone',
+      micReady: 'Microphone ready',
+      micSimStatus: 'Simulated modulated PCM16',
+      micPhysStatus: 'Live physical microphone active (16kHz PCM16)',
+      micPickAudio: 'Select an audio file (.wav/.mp3) to stream as mic input',
+      micCustomStatus: 'Streaming custom audio file as virtual microphone',
+      micFallback: 'Mic fallback to simulated: ',
+      hideRoot: 'Clean Physical Device (Anti-Root / Anti-Emulator / release-keys)',
+      andModel: 'Android Model',
+      andVer: 'Android OS Version',
+      iosMach: 'iOS Machine',
+      iosVer: 'iOS Version',
+      wifiSsid: 'Wi-Fi SSID',
+      carrier: 'Carrier / Operator',
+      andId: 'Android ID',
+      imei: 'IMEI',
+      idfa: 'IDFA (iOS)',
+      idfv: 'IDFV (iOS)',
+      battery: 'Battery',
+      charging: 'Charging',
+    },
+  };
+
+  function ht(k) {
+    const lang = window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'en';
+    return (HW_I18N[lang] || HW_I18N.en)[k] || k;
+  }
 
   const DEVICE_PRESETS = {
     pixel8pro: {
@@ -34,21 +206,21 @@
     },
   };
 
-  const GPS_PRESETS = {
-    sg: { label: 'Singapore (Marina Bay)', lat: 1.2834, lng: 103.8607, alt: 15 },
-    sf: { label: 'San Francisco', lat: 37.7749, lng: -122.4194, alt: 24 },
-    tokyo: { label: 'Tokyo (Shibuya)', lat: 35.6595, lng: 139.7004, alt: 32 },
-    beijing: { label: 'Beijing', lat: 39.9042, lng: 116.4074, alt: 45 },
-    london: { label: 'London', lat: 51.5074, lng: -0.1278, alt: 18 },
-    nyc: { label: 'New York', lat: 40.7128, lng: -74.006, alt: 14 },
-  };
+  const GPS_PRESETS = [
+    { key: 'locSG', lat: 1.2834, lng: 103.8607, alt: 15 },
+    { key: 'locSF', lat: 37.7749, lng: -122.4194, alt: 24 },
+    { key: 'locTokyo', lat: 35.6595, lng: 139.7004, alt: 32 },
+    { key: 'locBeijing', lat: 39.9042, lng: 116.4074, alt: 45 },
+    { key: 'locLondon', lat: 51.5074, lng: -0.1278, alt: 18 },
+    { key: 'locNYC', lat: 40.7128, lng: -74.006, alt: 14 },
+  ];
 
-  const POSE_PRESETS = {
-    portrait: { label: 'Handheld Portrait', pitch: 58, roll: -1.8, yaw: 124 },
-    landscape: { label: 'Landscape Game', pitch: 12, roll: -68, yaw: 45 },
-    desk: { label: 'Flat on Desk', pitch: 0.4, roll: 0.2, yaw: 0 },
-    upside: { label: 'Face Down', pitch: 178, roll: 0, yaw: 180 },
-  };
+  const POSE_PRESETS = [
+    { key: 'posePortrait', pitch: 58, roll: -1.8, yaw: 124 },
+    { key: 'poseLandscape', pitch: 12, roll: -68, yaw: 45 },
+    { key: 'poseDesk', pitch: 0.4, roll: 0.2, yaw: 0 },
+    { key: 'poseUpside', pitch: 178, roll: 0, yaw: 180 },
+  ];
 
   function defaultConfig() {
     return {
@@ -129,11 +301,20 @@
 
   let cfg = loadConfig();
   const syncedWorkers = new WeakSet();
-  let drawerOpen = false;
+  let drawerOpen = (() => {
+    try { return localStorage.getItem(OPEN_KEY) === '1'; } catch (_) { return false; }
+  })();
+  let isDocked = (() => {
+    try {
+      const v = localStorage.getItem(DOCK_KEY);
+      if (v === '0') return false;
+      if (v === '1') return true;
+    } catch (_) {}
+    return window.innerWidth >= 1080;
+  })();
   let activeTab = 'sensors';
   let telemetryTimer = null;
 
-  // Media capture state
   let camStream = null;
   let camVideoEl = null;
   let camFrameTimer = null;
@@ -191,7 +372,6 @@
     }
   }
 
-  // Native mobile shell passthrough hooks (called by Android MainActivity / iOS WasmAnyViewController)
   window.__wasmanyNativeSensor = function (sample) {
     if (!sample || typeof sample !== 'object') return;
     if (!cfg.motion.passthrough) {
@@ -213,7 +393,6 @@
     broadcastConfig();
   };
 
-  // Browser DeviceMotion / DeviceOrientation passthrough
   function attachBrowserSensors() {
     if (sensorListenersAttached) return;
     sensorListenersAttached = true;
@@ -278,7 +457,7 @@
     const preview = document.getElementById('hwCamPreview');
     const status = document.getElementById('hwCamStatus');
     if (cfg.media.cameraMode === 'simulated') {
-      if (status) status.textContent = 'Simulated dynamic test pattern (640×480)';
+      if (status) status.textContent = ht('camSimStatus');
       drawSimulatedPreview(preview);
       return;
     }
@@ -291,7 +470,7 @@
     try {
       if (cfg.media.cameraMode === 'physical') {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          throw new Error('getUserMedia unavailable in this browser context');
+          throw new Error('getUserMedia unavailable');
         }
         camStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: cfg.media.cameraFacing === 'front' ? 'user' : 'environment', width: 640, height: 480 },
@@ -299,19 +478,19 @@
         });
         camVideoEl.srcObject = camStream;
         await camVideoEl.play();
-        if (status) status.textContent = 'Live physical webcam active';
+        if (status) status.textContent = ht('camPhysStatus');
       } else if (cfg.media.cameraMode === 'custom') {
         if (customFile) {
           if (camCustomUrl) URL.revokeObjectURL(camCustomUrl);
           camCustomUrl = URL.createObjectURL(customFile);
         }
         if (!camCustomUrl) {
-          if (status) status.textContent = 'Select a video file (.mp4/.webm) to stream as camera input';
+          if (status) status.textContent = ht('camPickVideo');
           return;
         }
         camVideoEl.src = camCustomUrl;
         await camVideoEl.play();
-        if (status) status.textContent = 'Streaming custom video file as virtual camera';
+        if (status) status.textContent = ht('camCustomStatus');
       }
       const capCanvas = document.createElement('canvas');
       capCanvas.width = 320;
@@ -331,7 +510,7 @@
         }, 'image/jpeg', 0.72);
       }, 220);
     } catch (err) {
-      if (status) status.textContent = 'Camera fallback to simulated: ' + ((err && err.message) || err);
+      if (status) status.textContent = ht('camFallback') + ((err && err.message) || err);
       cfg.media.cameraMode = 'simulated';
       broadcastConfig();
     }
@@ -366,7 +545,7 @@
     stopMicCapture();
     const status = document.getElementById('hwMicStatus');
     if (cfg.media.micMode === 'simulated') {
-      if (status) status.textContent = 'Simulated modulated PCM16 (' + cfg.media.micToneHz + ' Hz)';
+      if (status) status.textContent = ht('micSimStatus') + ' (' + cfg.media.micToneHz + ' Hz)';
       return;
     }
     try {
@@ -379,14 +558,14 @@
         }
         micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
         sourceNode = micCtx.createMediaStreamSource(micStream);
-        if (status) status.textContent = 'Live physical microphone active (16kHz PCM16)';
+        if (status) status.textContent = ht('micPhysStatus');
       } else if (cfg.media.micMode === 'custom') {
         if (customFile) {
           if (micCustomUrl) URL.revokeObjectURL(micCustomUrl);
           micCustomUrl = URL.createObjectURL(customFile);
         }
         if (!micCustomUrl) {
-          if (status) status.textContent = 'Select an audio file (.wav/.mp3) to stream as mic input';
+          if (status) status.textContent = ht('micPickAudio');
           return;
         }
         if (!micAudioEl) {
@@ -396,7 +575,7 @@
         micAudioEl.src = micCustomUrl;
         sourceNode = micCtx.createMediaElementSource(micAudioEl);
         await micAudioEl.play();
-        if (status) status.textContent = 'Streaming custom audio file as virtual microphone';
+        if (status) status.textContent = ht('micCustomStatus');
       }
       if (sourceNode && micCtx.createScriptProcessor) {
         micNode = micCtx.createScriptProcessor(2048, 1, 1);
@@ -418,7 +597,7 @@
         micNode.connect(micCtx.destination);
       }
     } catch (err) {
-      if (status) status.textContent = 'Mic fallback to simulated: ' + ((err && err.message) || err);
+      if (status) status.textContent = ht('micFallback') + ((err && err.message) || err);
       cfg.media.micMode = 'simulated';
       broadcastConfig();
     }
@@ -430,23 +609,32 @@
     style.id = 'hwPanelStyles';
     style.textContent = `
       .hw-drawer {
-        position: fixed; top: 58px; right: 12px; width: 370px; max-width: calc(100vw - 24px);
-        max-height: calc(100vh - 76px); background: rgba(15, 23, 42, 0.97);
+        position: fixed; top: 54px; right: 12px; width: 360px; max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 68px); background: rgba(15, 23, 42, 0.96);
         border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 14px;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); z-index: 950;
-        display: none; flex-direction: column; overflow: hidden; backdrop-filter: blur(14px);
+        display: none; flex-direction: column; overflow: hidden; backdrop-filter: blur(16px);
         color: #e2e8f0; font-size: 12px;
       }
       .hw-drawer.open { display: flex; }
-      .hw-head { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid rgba(148,163,184,0.16); background:rgba(2,6,23,0.6); }
+      .hw-drawer.open.docked {
+        position: relative; top: auto; right: auto;
+        width: 348px; min-width: 310px; max-width: 40vw;
+        height: 100%; max-height: none; flex-shrink: 0;
+        border-radius: 0; border: none; border-left: 1px solid rgba(148, 163, 184, 0.18);
+        box-shadow: -8px 0 30px rgba(0, 0, 0, 0.35); z-index: 30;
+        background: rgba(11, 18, 34, 0.94);
+      }
+      .hw-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-bottom:1px solid rgba(148,163,184,0.16); background:rgba(2,6,23,0.6); }
+      .hw-head-acts { display:flex; align-items:center; gap:4px; flex-shrink:0; }
       .hw-tabs { display:flex; gap:4px; padding:8px 10px 6px; border-bottom:1px solid rgba(148,163,184,0.14); background:rgba(2,6,23,0.35); }
-      .hw-tab { flex:1; padding:6px 4px; border-radius:8px; border:1px solid transparent; background:transparent; color:#94a3b8; cursor:pointer; font-size:11.5px; font-weight:600; }
+      .hw-tab { flex:1; padding:6px 4px; border-radius:8px; border:1px solid transparent; background:transparent; color:#94a3b8; cursor:pointer; font-size:11.5px; font-weight:600; white-space:nowrap; }
       .hw-tab.active { background:rgba(56,189,248,0.16); border-color:rgba(56,189,248,0.4); color:#38bdf8; }
-      .hw-body { padding:12px 14px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+      .hw-body { padding:12px 14px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; flex:1; }
       .hw-row { display:flex; flex-direction:column; gap:4px; }
       .hw-row-inline { display:flex; align-items:center; justify-content:space-between; gap:8px; }
       .hw-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-      .hw-label { font-size:11px; color:#94a3b8; font-weight:600; display:flex; justify-content:space-between; }
+      .hw-label { font-size:11px; color:#94a3b8; font-weight:600; display:flex; justify-content:space-between; align-items:center; }
       .hw-input, .hw-select { width:100%; padding:6px 8px; border-radius:7px; border:1px solid rgba(148,163,184,0.25); background:#020617; color:#f8fafc; font-size:11.5px; font-family:var(--mono, monospace); outline:none; }
       .hw-presets { display:flex; flex-wrap:wrap; gap:5px; }
       .hw-chip { padding:4px 8px; border-radius:999px; border:1px solid rgba(148,163,184,0.28); background:rgba(30,41,59,0.7); color:#cbd5e1; cursor:pointer; font-size:11px; }
@@ -458,61 +646,122 @@
     document.head.appendChild(style);
   }
 
+  function applyDrawerState() {
+    const dr = document.getElementById('hwDrawer');
+    const btn = document.getElementById('btnHWPanel');
+    const dockBtn = document.getElementById('btnDockHW');
+    const effectiveDock = isDocked && window.innerWidth >= 820;
+    if (dr) {
+      dr.classList.toggle('open', drawerOpen);
+      dr.classList.toggle('docked', effectiveDock);
+    }
+    if (btn) btn.classList.toggle('btn-active', drawerOpen);
+    if (dockBtn) {
+      dockBtn.textContent = effectiveDock ? ('🪟 ' + ht('floatBtn')) : ('📌 ' + ht('dockBtn'));
+      dockBtn.title = effectiveDock ? ht('floatBtn') : ht('dockBtn');
+    }
+    try {
+      localStorage.setItem(OPEN_KEY, drawerOpen ? '1' : '0');
+      localStorage.setItem(DOCK_KEY, isDocked ? '1' : '0');
+    } catch (_) {}
+    if (drawerOpen) {
+      renderActiveTab();
+      startTelemetryLoop();
+    } else {
+      stopTelemetryLoop();
+    }
+    if (window.__wasmanyWM && window.__wasmanyWM.refreshLayout) {
+      setTimeout(() => window.__wasmanyWM.refreshLayout(), 30);
+    }
+  }
+
+  function refreshStaticChrome() {
+    const btn = document.getElementById('btnHWPanel');
+    if (btn) {
+      btn.textContent = '🎛 ' + ht('btnLabel');
+      btn.title = ht('btnTitle');
+    }
+    const title = document.getElementById('hwPanelTitle');
+    if (title) title.textContent = '🎛 ' + ht('panelTitle');
+    const dockBtn = document.getElementById('btnDockHW');
+    const effectiveDock = isDocked && window.innerWidth >= 820;
+    if (dockBtn) {
+      dockBtn.textContent = effectiveDock ? ('🪟 ' + ht('floatBtn')) : ('📌 ' + ht('dockBtn'));
+    }
+    const closeBtn = document.getElementById('btnCloseHW');
+    if (closeBtn) closeBtn.title = ht('closeBtn');
+    const tabMap = { sensors: 'tabSensors', gps: 'tabGps', media: 'tabMedia', device: 'tabDevice' };
+    document.querySelectorAll('#hwDrawer .hw-tab').forEach((tb) => {
+      const key = tabMap[tb.dataset.hwtab];
+      if (key) tb.textContent = ht(key);
+    });
+  }
+
   function buildUI() {
     injectStyles();
-    const toolbar = document.querySelector('.topbar .toolbar');
+    const toolbar = document.getElementById('osRightToolbar') || document.querySelector('.topbar .toolbar');
     if (toolbar && !document.getElementById('btnHWPanel')) {
       const btn = document.createElement('button');
-      btn.className = 'btn';
+      btn.className = 'btn btn-sm';
       btn.id = 'btnHWPanel';
-      btn.textContent = '🎛 设备/传感器';
-      btn.title = 'Device Profile, Anti-Root, GPS, Gyroscope, Camera & Microphone';
       btn.addEventListener('click', () => {
         drawerOpen = !drawerOpen;
-        const dr = document.getElementById('hwDrawer');
-        if (dr) dr.classList.toggle('open', drawerOpen);
-        if (drawerOpen) {
-          renderActiveTab();
-          startTelemetryLoop();
-        } else {
-          stopTelemetryLoop();
-        }
+        applyDrawerState();
       });
       const langBtn = document.getElementById('btnLang');
-      if (langBtn) toolbar.insertBefore(btn, langBtn);
+      if (langBtn && langBtn.parentElement === toolbar) toolbar.insertBefore(btn, langBtn);
       else toolbar.appendChild(btn);
     }
 
-    if (document.getElementById('hwDrawer')) return;
-    const dr = document.createElement('aside');
-    dr.id = 'hwDrawer';
-    dr.className = 'hw-drawer';
-    dr.innerHTML = `
-      <div class="hw-head">
-        <strong>🎛 Device &amp; Hardware Simulator</strong>
-        <button class="btn btn-sm btn-ghost" id="btnCloseHW">&times;</button>
-      </div>
-      <div class="hw-tabs">
-        <button class="hw-tab active" data-hwtab="sensors">Sensors</button>
-        <button class="hw-tab" data-hwtab="gps">GPS</button>
-        <button class="hw-tab" data-hwtab="media">Cam &amp; Mic</button>
-        <button class="hw-tab" data-hwtab="device">Device ID</button>
-      </div>
-      <div class="hw-body" id="hwBody"></div>
-    `;
-    document.body.appendChild(dr);
-    document.getElementById('btnCloseHW').addEventListener('click', () => {
-      drawerOpen = false;
-      dr.classList.remove('open');
-      stopTelemetryLoop();
-    });
-    dr.querySelectorAll('.hw-tab').forEach((tb) => {
-      tb.addEventListener('click', () => {
-        activeTab = tb.dataset.hwtab;
-        dr.querySelectorAll('.hw-tab').forEach((x) => x.classList.toggle('active', x === tb));
-        renderActiveTab();
+    if (!document.getElementById('hwDrawer')) {
+      const dr = document.createElement('aside');
+      dr.id = 'hwDrawer';
+      dr.className = 'hw-drawer';
+      dr.innerHTML = `
+        <div class="hw-head">
+          <strong id="hwPanelTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></strong>
+          <div class="hw-head-acts">
+            <button class="btn btn-sm btn-ghost" id="btnDockHW"></button>
+            <button class="btn btn-sm btn-ghost" id="btnCloseHW">&times;</button>
+          </div>
+        </div>
+        <div class="hw-tabs">
+          <button class="hw-tab active" data-hwtab="sensors"></button>
+          <button class="hw-tab" data-hwtab="gps"></button>
+          <button class="hw-tab" data-hwtab="media"></button>
+          <button class="hw-tab" data-hwtab="device"></button>
+        </div>
+        <div class="hw-body" id="hwBody"></div>
+      `;
+      const host = document.getElementById('osWorkspace') || document.body;
+      host.appendChild(dr);
+
+      document.getElementById('btnDockHW').addEventListener('click', () => {
+        isDocked = !isDocked;
+        applyDrawerState();
       });
-    });
+      document.getElementById('btnCloseHW').addEventListener('click', () => {
+        drawerOpen = false;
+        applyDrawerState();
+      });
+      dr.querySelectorAll('.hw-tab').forEach((tb) => {
+        tb.addEventListener('click', () => {
+          activeTab = tb.dataset.hwtab;
+          dr.querySelectorAll('.hw-tab').forEach((x) => x.classList.toggle('active', x === tb));
+          renderActiveTab();
+        });
+      });
+    }
+
+    refreshStaticChrome();
+    applyDrawerState();
+
+    if (window.__wasmanyI18n) {
+      window.__wasmanyI18n.onLangChange(() => {
+        refreshStaticChrome();
+        if (drawerOpen) renderActiveTab();
+      });
+    }
   }
 
   function renderActiveTab() {
@@ -522,47 +771,47 @@
     if (activeTab === 'sensors') {
       body.innerHTML = `
         <div class="hw-telemetry" id="hwTelemetryBox">
-          Accel: sampling…<br/>Gyro:  sampling…<br/>Mag:   sampling…
+          ${ht('accelLbl')}: ${ht('sampling')}<br/>${ht('gyroLbl')}: ${ht('sampling')}<br/>${ht('magLbl')}: ${ht('sampling')}
         </div>
         <div class="hw-row">
-          <div class="hw-label"><span>Pose Presets</span><button class="hw-chip" id="hwShakeBtn">⚡ Shake Device</button></div>
+          <div class="hw-label"><span>${ht('posePresets')}</span><button class="hw-chip" id="hwShakeBtn">${ht('shakeBtn')}</button></div>
           <div class="hw-presets" id="hwPoseChips"></div>
         </div>
         <div class="hw-row">
-          <div class="hw-label"><span>Pitch (Tilt Front/Back)</span><span id="hwPitchVal">${cfg.motion.pitchDeg.toFixed(1)}°</span></div>
+          <div class="hw-label"><span>${ht('pitchLbl')}</span><span id="hwPitchVal">${cfg.motion.pitchDeg.toFixed(1)}°</span></div>
           <input type="range" min="-180" max="180" step="0.5" value="${cfg.motion.pitchDeg}" id="hwPitch" />
         </div>
         <div class="hw-row">
-          <div class="hw-label"><span>Roll (Tilt Left/Right)</span><span id="hwRollVal">${cfg.motion.rollDeg.toFixed(1)}°</span></div>
+          <div class="hw-label"><span>${ht('rollLbl')}</span><span id="hwRollVal">${cfg.motion.rollDeg.toFixed(1)}°</span></div>
           <input type="range" min="-180" max="180" step="0.5" value="${cfg.motion.rollDeg}" id="hwRoll" />
         </div>
         <div class="hw-row">
-          <div class="hw-label"><span>Yaw (Compass Azimuth)</span><span id="hwYawVal">${cfg.motion.yawDeg.toFixed(0)}°</span></div>
+          <div class="hw-label"><span>${ht('yawLbl')}</span><span id="hwYawVal">${cfg.motion.yawDeg.toFixed(0)}°</span></div>
           <input type="range" min="0" max="360" step="1" value="${cfg.motion.yawDeg}" id="hwYaw" />
         </div>
         <div class="hw-row-inline">
-          <label><input type="checkbox" id="hwHandJitter" ${cfg.motion.handJitter ? 'checked' : ''} /> Realistic Human-Hand Tremor</label>
-          <span style="color:#94a3b8;font-size:11px;">Amp: <span id="hwAmpVal">${cfg.motion.jitterAmplitude.toFixed(1)}x</span></span>
+          <label><input type="checkbox" id="hwHandJitter" ${cfg.motion.handJitter ? 'checked' : ''} /> ${ht('handJitter')}</label>
+          <span style="color:#94a3b8;font-size:11px;">${ht('ampLbl')}: <span id="hwAmpVal">${cfg.motion.jitterAmplitude.toFixed(1)}x</span></span>
         </div>
         <input type="range" min="0" max="3" step="0.1" value="${cfg.motion.jitterAmplitude}" id="hwJitterAmp" />
         <div class="hw-grid2">
           <div class="hw-row">
-            <div class="hw-label"><span>Light (lux)</span></div>
+            <div class="hw-label"><span>${ht('lightLbl')}</span></div>
             <input class="hw-input" type="number" id="hwLux" value="${cfg.motion.lightLux}" />
           </div>
           <div class="hw-row" style="justify-content:flex-end;">
-            <label style="padding-top:16px;"><input type="checkbox" id="hwProx" ${cfg.motion.proximityNear ? 'checked' : ''} /> Proximity Near (0 cm)</label>
+            <label style="padding-top:16px;"><input type="checkbox" id="hwProx" ${cfg.motion.proximityNear ? 'checked' : ''} /> ${ht('proxNear')}</label>
           </div>
         </div>
         <label class="hw-row-inline" style="padding:6px 8px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.2);">
-          <span><input type="checkbox" id="hwSensorPass" ${cfg.motion.passthrough ? 'checked' : ''} /> Physical Sensor Passthrough (Browser / Mobile Shell)</span>
+          <span><input type="checkbox" id="hwSensorPass" ${cfg.motion.passthrough ? 'checked' : ''} /> ${ht('sensorPass')}</span>
         </label>
       `;
       const chips = document.getElementById('hwPoseChips');
-      Object.values(POSE_PRESETS).forEach((p) => {
+      POSE_PRESETS.forEach((p) => {
         const b = document.createElement('button');
         b.className = 'hw-chip';
-        b.textContent = p.label;
+        b.textContent = ht(p.key);
         b.onclick = () => {
           cfg.motion.pitchDeg = p.pitch; cfg.motion.rollDeg = p.roll; cfg.motion.yawDeg = p.yaw;
           cfg.motion.passthrough = false;
@@ -603,31 +852,31 @@
     } else if (activeTab === 'gps') {
       body.innerHTML = `
         <div class="hw-row">
-          <div class="hw-label"><span>Location Presets</span></div>
+          <div class="hw-label"><span>${ht('locPresets')}</span></div>
           <div class="hw-presets" id="hwGpsChips"></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>Latitude</span></div><input class="hw-input" type="number" step="0.0001" id="hwLat" value="${cfg.location.latitude}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>Longitude</span></div><input class="hw-input" type="number" step="0.0001" id="hwLng" value="${cfg.location.longitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('latLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLat" value="${cfg.location.latitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('lngLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLng" value="${cfg.location.longitude}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>Altitude (m)</span></div><input class="hw-input" type="number" id="hwAlt" value="${cfg.location.altitude}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>Accuracy (m)</span></div><input class="hw-input" type="number" id="hwAcc" value="${cfg.location.accuracy}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('altLbl')}</span></div><input class="hw-input" type="number" id="hwAlt" value="${cfg.location.altitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('accLbl')}</span></div><input class="hw-input" type="number" id="hwAcc" value="${cfg.location.accuracy}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>Speed (m/s)</span></div><input class="hw-input" type="number" step="0.5" id="hwSpd" value="${cfg.location.speed}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>Bearing (°)</span></div><input class="hw-input" type="number" id="hwBrg" value="${cfg.location.bearing}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('spdLbl')}</span></div><input class="hw-input" type="number" step="0.5" id="hwSpd" value="${cfg.location.speed}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('brgLbl')}</span></div><input class="hw-input" type="number" id="hwBrg" value="${cfg.location.bearing}" /></div>
         </div>
-        <label><input type="checkbox" id="hwGpsDrift" ${cfg.location.enableGpsDrift ? 'checked' : ''} /> Realistic Handheld GPS Micro-Drift (~1.5m)</label>
+        <label><input type="checkbox" id="hwGpsDrift" ${cfg.location.enableGpsDrift ? 'checked' : ''} /> ${ht('gpsDrift')}</label>
         <label style="padding:6px 8px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.2);">
-          <input type="checkbox" id="hwGpsPass" ${cfg.location.passthrough ? 'checked' : ''} /> Physical GPS Passthrough (Geolocation / Mobile Shell)
+          <input type="checkbox" id="hwGpsPass" ${cfg.location.passthrough ? 'checked' : ''} /> ${ht('gpsPass')}
         </label>
       `;
       const chips = document.getElementById('hwGpsChips');
-      Object.values(GPS_PRESETS).forEach((p) => {
+      GPS_PRESETS.forEach((p) => {
         const b = document.createElement('button');
         b.className = 'hw-chip';
-        b.textContent = p.label;
+        b.textContent = ht(p.key);
         b.onclick = () => {
           cfg.location.latitude = p.lat; cfg.location.longitude = p.lng; cfg.location.altitude = p.alt;
           cfg.location.passthrough = false;
@@ -643,40 +892,40 @@
     } else if (activeTab === 'media') {
       body.innerHTML = `
         <div class="hw-row">
-          <div class="hw-label"><span>Camera Input Source</span></div>
+          <div class="hw-label"><span>${ht('camSource')}</span></div>
           <select class="hw-select" id="hwCamMode">
-            <option value="simulated" ${cfg.media.cameraMode === 'simulated' ? 'selected' : ''}>Simulated Dynamic Test Pattern</option>
-            <option value="physical" ${cfg.media.cameraMode === 'physical' ? 'selected' : ''}>Physical Webcam / Mobile Camera</option>
-            <option value="custom" ${cfg.media.cameraMode === 'custom' ? 'selected' : ''}>Custom Video Stream (.mp4 / .webm)</option>
+            <option value="simulated" ${cfg.media.cameraMode === 'simulated' ? 'selected' : ''}>${ht('camSim')}</option>
+            <option value="physical" ${cfg.media.cameraMode === 'physical' ? 'selected' : ''}>${ht('camPhys')}</option>
+            <option value="custom" ${cfg.media.cameraMode === 'custom' ? 'selected' : ''}>${ht('camCustom')}</option>
           </select>
         </div>
         <div class="hw-row-inline">
           <select class="hw-select" id="hwCamFacing" style="width:48%;">
-            <option value="back" ${cfg.media.cameraFacing === 'back' ? 'selected' : ''}>Back Camera</option>
-            <option value="front" ${cfg.media.cameraFacing === 'front' ? 'selected' : ''}>Front Camera</option>
+            <option value="back" ${cfg.media.cameraFacing === 'back' ? 'selected' : ''}>${ht('camBack')}</option>
+            <option value="front" ${cfg.media.cameraFacing === 'front' ? 'selected' : ''}>${ht('camFront')}</option>
           </select>
           <input type="file" id="hwCamFile" accept="video/*" style="width:50%;font-size:10.5px;" />
         </div>
         <canvas id="hwCamPreview" width="320" height="140" style="width:100%;height:110px;border-radius:8px;background:#020617;border:1px solid rgba(148,163,184,0.2);"></canvas>
-        <div id="hwCamStatus" style="font-size:11px;color:#94a3b8;">Camera ready</div>
+        <div id="hwCamStatus" style="font-size:11px;color:#94a3b8;">${ht('camReady')}</div>
 
         <hr style="border:none;border-top:1px solid rgba(148,163,184,0.14);margin:2px 0;" />
 
         <div class="hw-row">
-          <div class="hw-label"><span>Microphone Input Source</span></div>
+          <div class="hw-label"><span>${ht('micSource')}</span></div>
           <select class="hw-select" id="hwMicMode">
-            <option value="simulated" ${cfg.media.micMode === 'simulated' ? 'selected' : ''}>Simulated Modulated Audio (PCM16)</option>
-            <option value="physical" ${cfg.media.micMode === 'physical' ? 'selected' : ''}>Physical Microphone (getUserMedia)</option>
-            <option value="custom" ${cfg.media.micMode === 'custom' ? 'selected' : ''}>Custom Audio File (.wav / .mp3)</option>
+            <option value="simulated" ${cfg.media.micMode === 'simulated' ? 'selected' : ''}>${ht('micSim')}</option>
+            <option value="physical" ${cfg.media.micMode === 'physical' ? 'selected' : ''}>${ht('micPhys')}</option>
+            <option value="custom" ${cfg.media.micMode === 'custom' ? 'selected' : ''}>${ht('micCustom')}</option>
           </select>
         </div>
         <div class="hw-row-inline">
-          <span style="font-size:11px;color:#94a3b8;">Tone: <span id="hwToneVal">${cfg.media.micToneHz} Hz</span></span>
+          <span style="font-size:11px;color:#94a3b8;">${ht('micTone')}: <span id="hwToneVal">${cfg.media.micToneHz} Hz</span></span>
           <input type="file" id="hwMicFile" accept="audio/*" style="width:56%;font-size:10.5px;" />
         </div>
         <input type="range" min="150" max="1200" step="10" value="${cfg.media.micToneHz}" id="hwMicTone" />
         <div class="hw-vu"><div class="hw-vu-bar" id="hwVuBar"></div></div>
-        <div id="hwMicStatus" style="font-size:11px;color:#94a3b8;">Microphone ready</div>
+        <div id="hwMicStatus" style="font-size:11px;color:#94a3b8;">${ht('micReady')}</div>
       `;
       drawSimulatedPreview(document.getElementById('hwCamPreview'));
       document.getElementById('hwCamMode').onchange = (e) => { cfg.media.cameraMode = e.target.value; broadcastConfig(); startCameraCapture(); };
@@ -710,30 +959,30 @@
           <button class="hw-chip" data-preset="iphone15pro">iPhone 15 Pro (iOS 17.6)</button>
         </div>
         <label style="padding:6px 8px;border-radius:8px;background:rgba(34,197,94,0.1);border:1px solid rgba(34,197,94,0.28);color:#86efac;">
-          <input type="checkbox" id="hwHideRoot" ${d.hideRootAndEmulator ? 'checked' : ''} /> Clean Physical Device (Anti-Root / Anti-Emulator / release-keys)
+          <input type="checkbox" id="hwHideRoot" ${d.hideRootAndEmulator ? 'checked' : ''} /> ${ht('hideRoot')}
         </label>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>Android Model</span></div><input class="hw-input" id="hwModel" value="${d.model}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>Android OS / SDK</span></div><input class="hw-input" id="hwAndVer" value="${d.androidVersion}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('andModel')}</span></div><input class="hw-input" id="hwModel" value="${d.model}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('andVer')}</span></div><input class="hw-input" id="hwAndVer" value="${d.androidVersion}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>iOS Machine</span></div><input class="hw-input" id="hwIosMach" value="${d.iosMachine}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>iOS Version</span></div><input class="hw-input" id="hwIosVer" value="${d.iosVersion}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('iosMach')}</span></div><input class="hw-input" id="hwIosMach" value="${d.iosMachine}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('iosVer')}</span></div><input class="hw-input" id="hwIosVer" value="${d.iosVersion}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>WiFi SSID</span></div><input class="hw-input" id="hwWifi" value="${d.wifiSsid}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>Carrier / Operator</span></div><input class="hw-input" id="hwCarrier" value="${d.carrierName}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('wifiSsid')}</span></div><input class="hw-input" id="hwWifi" value="${d.wifiSsid}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('carrier')}</span></div><input class="hw-input" id="hwCarrier" value="${d.carrierName}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>Android ID</span></div><input class="hw-input" id="hwAndId" value="${d.androidId}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>IMEI</span></div><input class="hw-input" id="hwImei" value="${d.imei}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('andId')}</span></div><input class="hw-input" id="hwAndId" value="${d.androidId}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('imei')}</span></div><input class="hw-input" id="hwImei" value="${d.imei}" /></div>
         </div>
-        <div class="hw-row"><div class="hw-label"><span>IDFA (iOS)</span></div><input class="hw-input" id="hwIdfa" value="${d.idfa}" /></div>
-        <div class="hw-row"><div class="hw-label"><span>IDFV (iOS)</span></div><input class="hw-input" id="hwIdfv" value="${d.idfv}" /></div>
+        <div class="hw-row"><div class="hw-label"><span>${ht('idfa')}</span></div><input class="hw-input" id="hwIdfa" value="${d.idfa}" /></div>
+        <div class="hw-row"><div class="hw-label"><span>${ht('idfv')}</span></div><input class="hw-input" id="hwIdfv" value="${d.idfv}" /></div>
         <div class="hw-row-inline">
-          <span>Battery: <strong id="hwBatVal">${d.batteryPct}%</strong></span>
+          <span>${ht('battery')}: <strong id="hwBatVal">${d.batteryPct}%</strong></span>
           <input type="range" min="5" max="100" value="${d.batteryPct}" id="hwBat" style="width:45%;" />
-          <label><input type="checkbox" id="hwChg" ${d.charging ? 'checked' : ''} /> Charging</label>
+          <label><input type="checkbox" id="hwChg" ${d.charging ? 'checked' : ''} /> ${ht('charging')}</label>
         </div>
       `;
       body.querySelectorAll('[data-preset]').forEach((b) => {
@@ -774,7 +1023,6 @@
   function startTelemetryLoop() {
     stopTelemetryLoop();
     telemetryTimer = setInterval(async () => {
-      // Auto-sync any freshly spawned workers
       for (const inst of getInstances()) {
         if (inst && inst.worker && !syncedWorkers.has(inst.worker)) {
           syncedWorkers.add(inst.worker);
@@ -794,9 +1042,9 @@
         if (!s) s = synthLocalPreview();
         const fmt = (a) => a.map((v) => (v >= 0 ? ' ' : '') + Number(v).toFixed(3)).join(', ');
         box.innerHTML =
-          `Accel(m/s²): [${fmt(s.accel)}]<br/>` +
-          `Gyro(rad/s): [${fmt(s.gyro)}]<br/>` +
-          `Mag(µT):     [${fmt(s.magnet)}]`;
+          `${ht('accelLbl')}: [${fmt(s.accel)}]<br/>` +
+          `${ht('gyroLbl')}:  [${fmt(s.gyro)}]<br/>` +
+          `${ht('magLbl')}:   [${fmt(s.magnet)}]`;
       }
       const vu = document.getElementById('hwVuBar');
       if (vu) {
@@ -812,7 +1060,6 @@
     if (telemetryTimer) { clearInterval(telemetryTimer); telemetryTimer = null; }
   }
 
-  // Background watcher so newly booted instances always receive current hwConfig even when drawer is closed
   setInterval(() => {
     for (const inst of getInstances()) {
       if (inst && inst.worker && !syncedWorkers.has(inst.worker)) {
@@ -822,16 +1069,32 @@
     }
   }, 1000);
 
+  window.addEventListener('resize', () => {
+    if (drawerOpen) applyDrawerState();
+  });
+
   window.__wasmanyHWPanel = {
     getConfig: () => JSON.parse(JSON.stringify(cfg)),
     setConfig: (next) => { cfg = { ...cfg, ...next }; broadcastConfig(); renderActiveTab(); },
-    open: () => {
+    open: (dock) => {
+      if (typeof dock === 'boolean') isDocked = dock;
       drawerOpen = true;
-      const dr = document.getElementById('hwDrawer');
-      if (dr) dr.classList.add('open');
-      renderActiveTab();
-      startTelemetryLoop();
+      applyDrawerState();
     },
+    close: () => {
+      drawerOpen = false;
+      applyDrawerState();
+    },
+    toggle: () => {
+      drawerOpen = !drawerOpen;
+      applyDrawerState();
+    },
+    setDocked: (dock) => {
+      isDocked = !!dock;
+      applyDrawerState();
+    },
+    isDocked: () => isDocked,
+    isOpen: () => drawerOpen,
   };
 
   if (document.readyState === 'loading') {

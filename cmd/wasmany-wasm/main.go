@@ -59,6 +59,7 @@ type appSession struct {
 	onOpenURL       js.Value
 	onEvalJS        js.Value
 	onNeedVSync     js.Value
+	onVFSChange     js.Value
 	stopCh          chan struct{}
 
 	ios     iosSessionState
@@ -259,6 +260,19 @@ func (s *appSession) emitNeedVSync() {
 	}
 }
 
+func (s *appSession) emitVFSChange(op, p string, data []byte) {
+	if s.onVFSChange.Type() != js.TypeFunction {
+		return
+	}
+	if len(data) > 0 {
+		u8 := js.Global().Get("Uint8Array").New(len(data))
+		js.CopyBytesToJS(u8, data)
+		s.onVFSChange.Invoke(op, p, u8)
+	} else {
+		s.onVFSChange.Invoke(op, p, js.Null())
+	}
+}
+
 func (s *appSession) logLine(msg string) {
 	if s.onLog.Type() == js.TypeFunction {
 		s.onLog.Invoke(msg)
@@ -289,7 +303,7 @@ func main() {
 				bopts.origin = orig.String()
 			}
 		}
-		var onLog, onUI, onOpenURL, onEvalJS, onNeedVSync js.Value
+		var onLog, onUI, onOpenURL, onEvalJS, onNeedVSync, onVFSChange js.Value
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
@@ -322,6 +336,9 @@ func main() {
 			}
 			if v := opts.Get("onNeedVSync"); v.Type() == js.TypeFunction {
 				onNeedVSync = v
+			}
+			if v := opts.Get("onVFSChange"); v.Type() == js.TypeFunction {
+				onVFSChange = v
 			}
 			if rwArr := opts.Get("rewrites"); rwArr.Type() == js.TypeObject {
 				rwLen := rwArr.Get("length").Int()
@@ -375,6 +392,7 @@ func main() {
 				onOpenURL:   onOpenURL,
 				onEvalJS:    onEvalJS,
 				onNeedVSync: onNeedVSync,
+				onVFSChange: onVFSChange,
 				stopCh:      make(chan struct{}),
 			}
 			gpuSink := newJSGPUSink()
@@ -529,6 +547,80 @@ func main() {
 		u8 := js.Global().Get("Uint8Array").New(len(data))
 		js.CopyBytesToJS(u8, data)
 		return u8
+	}))
+
+	api.Set("listVfs", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil {
+			return "[]"
+		}
+		dir := "/"
+		if len(args) >= 1 && args[0].Type() == js.TypeString && args[0].String() != "" {
+			dir = args[0].String()
+		}
+		var out any
+		if sess.platform == "ios" {
+			out = sess.listVfsIOS(dir)
+		} else {
+			out = sess.listVfsAndroid(dir)
+		}
+		b, _ := json.Marshal(out)
+		return string(b)
+	}))
+
+	api.Set("writeVfsFile", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 2 {
+			return false
+		}
+		p := args[0].String()
+		u8 := args[1]
+		var data []byte
+		if u8.Type() == js.TypeObject && !u8.IsNull() && !u8.IsUndefined() {
+			n := u8.Get("byteLength").Int()
+			if n > 0 {
+				data = make([]byte, n)
+				js.CopyBytesToGo(data, u8)
+			}
+		}
+		if sess.platform == "ios" {
+			return sess.writeVfsFileIOS(p, data)
+		}
+		return sess.writeVfsFileAndroid(p, data)
+	}))
+
+	api.Set("mkdirVfs", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 1 {
+			return false
+		}
+		p := args[0].String()
+		if sess.platform == "ios" {
+			return sess.mkdirVfsIOS(p)
+		}
+		return sess.mkdirVfsAndroid(p)
+	}))
+
+	api.Set("deleteVfsPath", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || len(args) < 1 {
+			return false
+		}
+		p := args[0].String()
+		if sess.platform == "ios" {
+			return sess.deleteVfsPathIOS(p)
+		}
+		return sess.deleteVfsPathAndroid(p)
+	}))
+
+	api.Set("getVfsInfo", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil {
+			return "{}"
+		}
+		var info map[string]any
+		if sess.platform == "ios" {
+			info = sess.getVfsInfoIOS()
+		} else {
+			info = sess.getVfsInfoAndroid()
+		}
+		b, _ := json.Marshal(info)
+		return string(b)
 	}))
 
 	api.Set("webInterceptRequest", js.FuncOf(func(this js.Value, args []js.Value) any {

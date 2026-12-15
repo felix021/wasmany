@@ -25,6 +25,13 @@ func (s *appSession) videoEndedAndroid()                         {}
 func (s *appSession) dismissOverlayAndroid()                     {}
 func (s *appSession) tickTimersAndroid()                         {}
 func (s *appSession) readVfsFileAndroid(p string) ([]byte, bool) { return nil, false }
+func (s *appSession) listVfsAndroid(dir string) any              { return []any{} }
+func (s *appSession) writeVfsFileAndroid(p string, data []byte) bool {
+	return false
+}
+func (s *appSession) mkdirVfsAndroid(p string) bool      { return false }
+func (s *appSession) deleteVfsPathAndroid(p string) bool { return false }
+func (s *appSession) getVfsInfoAndroid() map[string]any  { return map[string]any{} }
 func (s *appSession) webInterceptAndroid(reqURL, method string, hdrs map[string]string) (int, string, map[string]string, []byte, bool) {
 	return 0, "", nil, nil, false
 }

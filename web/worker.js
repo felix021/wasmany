@@ -316,6 +316,14 @@ self.onmessage = async (ev) => {
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),
         onEvalJS: (script) => self.postMessage({ type: 'evalJs', script: String(script) }),
         onNeedVSync: () => self.postMessage({ type: 'needVSync' }),
+        onVFSChange: (op, path, u8) => {
+          if (u8 && u8.byteLength) {
+            const copy = new Uint8Array(u8);
+            self.postMessage({ type: 'vfsChange', op: String(op), path: String(path), buf: copy.buffer }, [copy.buffer]);
+          } else {
+            self.postMessage({ type: 'vfsChange', op: String(op), path: String(path), buf: null });
+          }
+        },
       });
       const snapJSON = await WasmAny.boot(bytes, opts);
       if (globalThis.__wasmanyDalvik && typeof globalThis.__wasmanyDalvik.stats === 'function') {
@@ -377,6 +385,32 @@ self.onmessage = async (ev) => {
           const copy = new Uint8Array(u8);
           self.postMessage({ type: 'resp', reqId, ok: true, data: copy.buffer }, [copy.buffer]);
         }
+        break;
+      }
+      case 'listVfs': {
+        const raw = WasmAny.listVfs ? WasmAny.listVfs(msg.dir || '/') : '[]';
+        self.postMessage({ type: 'resp', reqId, ok: true, data: JSON.parse(raw) });
+        break;
+      }
+      case 'writeVfsFile': {
+        const bytes = msg.bytes ? new Uint8Array(msg.bytes) : new Uint8Array(0);
+        const ok = WasmAny.writeVfsFile ? Boolean(WasmAny.writeVfsFile(msg.path || '', bytes)) : false;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: ok });
+        break;
+      }
+      case 'mkdirVfs': {
+        const ok = WasmAny.mkdirVfs ? Boolean(WasmAny.mkdirVfs(msg.path || '')) : false;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: ok });
+        break;
+      }
+      case 'deleteVfsPath': {
+        const ok = WasmAny.deleteVfsPath ? Boolean(WasmAny.deleteVfsPath(msg.path || '')) : false;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: ok });
+        break;
+      }
+      case 'getVfsInfo': {
+        const raw = WasmAny.getVfsInfo ? WasmAny.getVfsInfo() : '{}';
+        self.postMessage({ type: 'resp', reqId, ok: true, data: JSON.parse(raw) });
         break;
       }
       case 'webInterceptRequest': {

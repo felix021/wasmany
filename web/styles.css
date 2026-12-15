@@ -218,7 +218,7 @@ html, body {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* Native iOS & Android Raw View Fallback */
-.ios-stage { position: relative; width: 380px; min-height: 734px; background: #f2f2f7; }
+.ios-stage { position: relative; width: 100%; min-height: 100%; background: #f2f2f7; }
 .ios-node { position: absolute; box-sizing: border-box; font-family: var(--font); }
 .ios-btn { display: flex; align-items: center; justify-content: center; border: none; cursor: pointer; font-weight: 600; }
 .ios-btn:disabled { opacity: 0.42; cursor: not-allowed; }
@@ -226,7 +226,7 @@ html, body {
 .ios-seg button { flex: 1; border: none; background: transparent; border-radius: 6px; font-size: 12px; font-weight: 600; color: #1e293b; cursor: pointer; }
 .ios-seg button.active { background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.14); }
 
-.and-root { display: flex; flex-direction: column; min-height: 734px; background: #f1f5f9; color: #0f172a; font-size: 13px; }
+.and-root { display: flex; flex-direction: column; min-height: 100%; background: #f1f5f9; color: #0f172a; font-size: 13px; }
 .and-ll-v { display: flex; flex-direction: column; }
 .and-ll-h { display: flex; flex-direction: row; align-items: center; gap: 6px; }
 .and-card { background: #ffffff; border-radius: 12px; padding: 12px; margin: 8px 12px 0; border: 1px solid #e2e8f0; }
@@ -542,3 +542,558 @@ html, body {
     border-width: 4px;
   }
 }
+
+/* ================= WasmAny Browser OS Shell ================= */
+body.os-body {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #060b16;
+}
+
+.topbar.os-menubar {
+  position: relative;
+  flex-shrink: 0;
+  height: 48px;
+  padding: 6px 14px;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: rgba(7, 11, 22, 0.88);
+  backdrop-filter: blur(20px);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  z-index: 60;
+}
+.os-bar-left, .os-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.os-taskbar-windows {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0 4px;
+}
+.os-taskbar-windows::-webkit-scrollbar { display: none; }
+
+.os-task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  min-width: 68px;
+  max-width: 160px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(30, 41, 59, 0.55);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: 0 1 auto;
+  overflow: hidden;
+  transition: all 0.14s ease;
+}
+.os-task-chip:hover { background: rgba(51, 65, 85, 0.85); color: #fff; }
+.os-task-chip.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #e0f2fe;
+}
+.os-task-chip.minimized { opacity: 0.58; }
+.os-task-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.os-task-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.os-task-dot.ios { background: #38bdf8; }
+.os-task-dot.android { background: #34d399; }
+.os-task-dot.tool { background: #a78bfa; }
+
+.os-build-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  border-radius: 999px;
+  padding: 3px 8px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.os-build-badge:hover { border-color: #38bdf8; color: #fff; }
+
+.os-clock {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #e2e8f0;
+  padding: 0 4px;
+  user-select: none;
+}
+
+.os-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+.os-desktop {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+  background-color: #060b16;
+  transition: background-image 0.25s ease;
+}
+.os-desktop.os-dragging iframe,
+.os-desktop.os-dragging canvas {
+  pointer-events: none !important;
+}
+
+.os-desktop-icons {
+  position: absolute;
+  top: 16px;
+  left: 14px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.os-desk-icon {
+  width: 82px;
+  padding: 8px 6px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: all 0.14s ease;
+}
+.os-desk-icon:hover {
+  background: rgba(15, 23, 42, 0.56);
+  border-color: rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(8px);
+}
+.os-desk-glyph {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.42);
+  display: grid;
+  place-items: center;
+  font-size: 21px;
+}
+
+.os-desktop .empty-drop {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  width: min(640px, calc(100% - 140px));
+  z-index: 6;
+  backdrop-filter: blur(18px);
+  background: rgba(11, 18, 34, 0.74);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+}
+
+.os-windows-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  pointer-events: none;
+}
+
+/* Floating OS Windows (App Windows + Tool Windows) */
+.os-window {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(13, 19, 34, 0.94);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.58);
+  overflow: hidden;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.os-window.os-focused {
+  border-color: rgba(56, 189, 248, 0.48);
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(56, 189, 248, 0.2);
+}
+.os-window.os-minimized {
+  display: none !important;
+}
+.os-window.os-maximized {
+  border-radius: 10px;
+}
+
+.os-win-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(7, 11, 22, 0.78);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  user-select: none;
+  flex-shrink: 0;
+}
+.os-win-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+.os-win-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.os-win-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.os-win-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(30, 41, 59, 0.55);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.os-win-btn:hover { background: rgba(51, 65, 85, 0.95); color: #fff; }
+.os-win-btn-close:hover { background: rgba(239, 68, 68, 0.82); color: #fff; }
+
+/* App Window Overrides inside OS Desktop */
+.device-card.os-window {
+  width: 424px;
+  height: 780px;
+  padding: 0;
+  gap: 0;
+  transform: none;
+}
+.device-card.os-window .device-header {
+  gap: 0;
+  flex-shrink: 0;
+}
+.device-card.os-window .device-actions {
+  padding: 6px 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  gap: 5px;
+}
+.os-res-select {
+  padding: 3px 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: #020617;
+  color: #e2e8f0;
+  font-family: var(--mono);
+  font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+.os-res-custom {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  background: rgba(2, 6, 23, 0.88);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+.os-res-custom.open { display: flex; }
+.os-res-custom input {
+  width: 62px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.os-bezel-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  background: rgba(2, 6, 23, 0.42);
+}
+.os-bezel-stage .phone-bezel {
+  margin: 0;
+  flex-shrink: 0;
+  transform-origin: center center;
+}
+.device-card.os-window .console-box {
+  max-height: 165px;
+  border-radius: 0;
+  border: none;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  flex-shrink: 0;
+}
+
+/* Resize handles on floating windows */
+.os-resize-handle {
+  position: absolute;
+  z-index: 40;
+}
+.os-resize-e { top: 36px; right: 0; width: 7px; bottom: 14px; cursor: ew-resize; }
+.os-resize-s { left: 14px; right: 14px; bottom: 0; height: 7px; cursor: ns-resize; }
+.os-resize-se {
+  right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, rgba(148, 163, 184, 0.48) 50%, rgba(148, 163, 184, 0.48) 64%, transparent 64%, transparent 76%, rgba(148, 163, 184, 0.65) 76%);
+  border-bottom-right-radius: 14px;
+}
+
+/* Tool Windows: Wallpaper Picker & File Manager */
+.os-tool-body {
+  padding: 14px;
+  overflow-y: auto;
+  flex: 1;
+}
+.wp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+.wp-swatch {
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.8);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+}
+.wp-swatch.active {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+  color: #fff;
+}
+.wp-preview {
+  width: 100%;
+  height: 58px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* File Manager */
+.fm-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.fm-nav {
+  width: 210px;
+  flex-shrink: 0;
+  border-right: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(7, 11, 22, 0.68);
+  padding: 10px 8px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fm-nav-sec {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  padding: 8px 8px 4px;
+}
+.fm-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.fm-nav-item:hover { background: rgba(30, 41, 59, 0.65); color: #fff; }
+.fm-nav-item.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: #7dd3fc;
+}
+.fm-nav-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-nav-empty { font-size: 11px; color: #64748b; padding: 4px 9px; }
+
+.fm-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.fm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(15, 23, 42, 0.65);
+  flex-wrap: wrap;
+}
+.fm-path {
+  flex: 1;
+  min-width: 120px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: #020617;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #e2e8f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-banner {
+  padding: 6px 12px;
+  font-size: 11px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+.fm-banner.shared { background: rgba(56, 189, 248, 0.08); color: #bae6fd; }
+.fm-banner.sandbox { background: rgba(52, 211, 153, 0.08); color: #a7f3d0; }
+
+.fm-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px;
+}
+.fm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  font-size: 12.5px;
+}
+.fm-row:hover { background: rgba(30, 41, 59, 0.55); }
+.fm-row-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: #f1f5f9;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-row-size {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #94a3b8;
+  width: 72px;
+  text-align: right;
+  flex-shrink: 0;
+}
+.fm-row-acts { display: flex; gap: 4px; flex-shrink: 0; }
+.fm-empty { padding: 36px 20px; text-align: center; color: #64748b; font-size: 12.5px; }
+
+.fm-preview-pane {
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  background: #020617;
+  padding: 10px 12px;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 290px;
+  overflow: auto;
+}
+.fm-preview-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #e2e8f0; }
+.fm-preview-text {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.fm-mounts-wrap { padding: 14px; overflow-y: auto; flex: 1; }
+.fm-mount-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.fm-mount-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.fm-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; }
+.fm-mount-add {
+  display: grid;
+  grid-template-columns: 1fr 140px 1.2fr auto;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+@media (max-width: 900px) {
+  .os-desktop-icons { display: none; }
+  .os-desktop .empty-drop { width: calc(100% - 24px); padding: 22px 16px; }
+  .fm-mount-add { grid-template-columns: 1fr; }
+}
+

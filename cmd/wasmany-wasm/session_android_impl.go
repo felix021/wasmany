@@ -41,6 +41,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	v := androidvm.New()
 	v.LogFunc = s.logLine
 	vfs := androidrt.NewVFS("")
+	vfs.OnChange = s.emitVFSChange
 	env := androidrt.NewEnv(v, vfs)
 	env.HW = sharedHW
 	vfs.HW = sharedHW
@@ -182,6 +183,48 @@ func (s *appSession) readVfsFileAndroid(p string) ([]byte, bool) {
 		return nil, false
 	}
 	return s.android.vfs.ReadFile(p)
+}
+
+func (s *appSession) listVfsAndroid(dir string) any {
+	if s.android.vfs == nil {
+		return []androidrt.VFSEntry{}
+	}
+	return s.android.vfs.ListEntries(dir)
+}
+
+func (s *appSession) writeVfsFileAndroid(p string, data []byte) bool {
+	if s.android.vfs == nil {
+		return false
+	}
+	return s.android.vfs.WriteFileSilent(p, data) == nil
+}
+
+func (s *appSession) mkdirVfsAndroid(p string) bool {
+	if s.android.vfs == nil {
+		return false
+	}
+	s.android.vfs.MkdirAll(p)
+	return true
+}
+
+func (s *appSession) deleteVfsPathAndroid(p string) bool {
+	if s.android.vfs == nil {
+		return false
+	}
+	return s.android.vfs.RemoveSilent(p)
+}
+
+func (s *appSession) getVfsInfoAndroid() map[string]any {
+	dataDir := "/data/user/0/" + s.bundleID
+	if s.android.vfs != nil && s.android.vfs.DataDir != "" {
+		dataDir = s.android.vfs.DataDir
+	}
+	return map[string]any{
+		"platform":  "android",
+		"bundleId":  s.bundleID,
+		"dataDir":   dataDir,
+		"bundleDir": "/data/app/" + s.bundleID,
+	}
 }
 
 func (s *appSession) webInterceptAndroid(reqURL, method string, hdrs map[string]string) (int, string, map[string]string, []byte, bool) {

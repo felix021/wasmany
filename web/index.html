@@ -3,42 +3,78 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WasmAny — Run iOS (.ipa) &amp; Android (.apk) in Browser</title>
+  <title>WasmAny OS — Browser Desktop for iOS (.ipa) &amp; Android (.apk)</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-logo">W</div>
-      <div>
-        <div class="brand-title">WasmAny</div>
-        <div class="brand-sub" data-i18n="subtitle">纯浏览器 WebAssembly 运行时 · 同时运行多个 iOS (.ipa) &amp; Android (.apk)</div>
+<body class="os-body">
+  <header class="topbar os-menubar">
+    <div class="os-bar-left">
+      <div class="brand">
+        <div class="brand-logo">W</div>
+        <div class="brand-text">
+          <div class="brand-title">WasmAny OS</div>
+        </div>
       </div>
-    </div>
-
-    <div class="toolbar">
-      <a class="btn btn-ghost" id="btnHomeLink" href="../" style="display:none;" data-i18n="homeLink">← 主页</a>
-      <div id="catalogButtons" class="toolbar"></div>
-      <label class="btn btn-primary" for="fileInput" id="btnUploadLabel">
+      <a class="btn btn-sm btn-ghost" id="btnHomeLink" href="../" style="display:none;" data-i18n="homeLink">← 主页</a>
+      <label class="btn btn-sm btn-primary" for="fileInput" id="btnUploadLabel">
         <span>+</span>
-        <span data-i18n="uploadBtn">安装本地 .ipa / .apk</span>
+        <span data-i18n="uploadBtn">安装 .ipa / .apk</span>
       </label>
       <input id="fileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
-      <button class="btn" id="btnCopyAllDiag" data-i18n="copyDiag">复制诊断日志</button>
+      <button class="btn btn-sm" id="btnOpenFiles" data-i18n="filesBtn">📁 文件</button>
+      <button class="btn btn-sm" id="btnOpenWallpaper" data-i18n="wallpaperBtn">🖼 壁纸</button>
+      <div id="catalogButtons" class="toolbar"></div>
+    </div>
+
+    <div class="os-taskbar-windows" id="osTaskbarWindows"></div>
+
+    <div class="toolbar os-bar-right" id="osRightToolbar">
+      <button class="btn btn-sm btn-ghost" id="btnArrangeTile" data-i18n="arrangeTile" title="Tile Windows">⊞ 平铺</button>
+      <button class="btn btn-sm btn-ghost" id="btnArrangeCascade" data-i18n="arrangeCascade" title="Cascade Windows">❐ 层叠</button>
+      <button class="btn btn-sm" id="btnCopyAllDiag" data-i18n="copyDiag">复制诊断</button>
       <div id="backendSlot" class="auth-slot"></div>
       <div id="authSlot" class="auth-slot" style="display:none;"></div>
-      <button class="btn" id="btnLang">EN</button>
+      <button class="btn btn-sm" id="btnLang">EN</button>
+      <a class="os-build-badge" id="osBuildBadge" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener" style="display:none;"></a>
+      <span class="os-clock" id="osClock">00:00</span>
     </div>
   </header>
 
-  <main class="stage-wrap">
-    <div class="empty-drop" id="emptyState">
-      <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器运行</h2>
-      <p data-i18n="emptyDesc">每个应用实例在独立 Web Worker 内运行（统一引擎约 4MB gzip），支持同页同时打开多个 iOS 与 Android 应用，内置 60 FPS WebGL2 图形加速、视频播放与交互式 WebView。</p>
-      <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
-      <div id="emptyBackendHint" style="margin-top:16px;font-size:12px;color:#94a3b8;display:none;line-height:1.6;"></div>
-    </div>
-    <div class="devices-grid" id="devicesGrid"></div>
+  <main class="os-workspace" id="osWorkspace">
+    <section class="os-desktop" id="osDesktop">
+      <div class="os-desktop-icons" id="osDesktopIcons">
+        <button class="os-desk-icon" id="deskIconInstall">
+          <div class="os-desk-glyph">📲</div>
+          <span data-i18n="desktopInstall">安装应用</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconFiles">
+          <div class="os-desk-glyph">📁</div>
+          <span data-i18n="desktopFiles">文件管理器</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconWallpaper">
+          <div class="os-desk-glyph">🖼</div>
+          <span data-i18n="desktopWallpaper">桌面背景</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconDevices">
+          <div class="os-desk-glyph">🎛</div>
+          <span data-i18n="desktopDevices">设备管理器</span>
+        </button>
+      </div>
+
+      <div class="empty-drop" id="emptyState">
+        <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器桌面运行</h2>
+        <p data-i18n="emptyDesc">每个应用在独立 Web Worker 沙箱与隔离文件系统内并行运行，支持窗口自由拖动缩放、分辨率切换、共享目录映射（Android Downloads / iOS Files）与可固定设备传感器侧栏。</p>
+        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
+        <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <label class="btn btn-primary btn-sm" for="fileInput" style="cursor:pointer;">+ <span data-i18n="uploadBtn">安装 .ipa / .apk</span></label>
+          <button class="btn btn-sm" id="emptyOpenFilesBtn" data-i18n="desktopFiles">文件管理器</button>
+          <button class="btn btn-sm" id="emptyOpenWpBtn" data-i18n="desktopWallpaper">桌面背景</button>
+        </div>
+        <div id="emptyBackendHint" style="margin-top:14px;font-size:12px;color:#94a3b8;display:none;line-height:1.6;"></div>
+      </div>
+
+      <div class="devices-grid os-windows-layer" id="devicesGrid"></div>
+    </section>
   </main>
 
   <div class="modal-bg" id="authModal">
@@ -80,6 +116,9 @@
     </div>
   </div>
 
+  <script src="./version.js"></script>
+  <script src="./runtime/os-wm.js"></script>
+  <script src="./runtime/os-fs.js"></script>
   <script src="./runtime/gpu-webgl2.js"></script>
   <script src="./runtime/gpu-canvas2d.js"></script>
   <script src="./runtime/audio-bridge.js"></script>

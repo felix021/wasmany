@@ -96,11 +96,12 @@ chmod 0755 "$APP_DIR/WasmAny"
 cp "$IOS_DIR/Info.plist" "$APP_DIR/Info.plist"
 printf 'APPL????' > "$APP_DIR/PkgInfo"
 cp "$ROOT/web/index.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
-   "$ROOT/web/worker.js" "$ROOT/web/webview-frame.html" "$APP_DIR/web/"
+   "$ROOT/web/worker.js" "$ROOT/web/webview-frame.html" "$ROOT/web/version.js" "$APP_DIR/web/"
 cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/sqlite-bridge.js" "$ROOT/web/runtime/arm64-engine.js" \
    "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \
    "$ROOT/web/runtime/audio-bridge.js" "$ROOT/web/runtime/hw-panel.js" \
+   "$ROOT/web/runtime/os-wm.js" "$ROOT/web/runtime/os-fs.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
    "$ROOT/web/runtime/wasmany-android.wasm.gz" "$ROOT/web/runtime/wasmany-ios.wasm.gz" \
    "$APP_DIR/web/runtime/"

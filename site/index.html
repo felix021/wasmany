@@ -180,6 +180,7 @@
       <a class="brand" href="./">
         <span class="brand-logo">W</span>
         <span>WasmAny</span>
+        <span id="siteBuildBadge" class="pill" style="font-family:var(--mono);font-size:11px;padding:2px 8px;display:none;"></span>
       </a>
       <nav class="nav-links">
         <a class="nav-link" href="#features" data-i18n="navFeatures">核心能力</a>
@@ -196,8 +197,8 @@
     <section class="hero">
       <div class="badge-row">
         <span class="pill">iOS (.ipa) + Android (.apk)</span>
-        <span class="pill">C++ ARM64 → Wasm DBT JIT</span>
-        <span class="pill pill-green">60 FPS WebGL2 / Metal / GLES3</span>
+        <span class="pill">C++ ARM64 + Dalvik DBT JIT</span>
+        <span class="pill pill-green">Web Desktop OS · Multi-Window · Shared FS</span>
       </div>
       <h1 data-i18n="heroTitle">在浏览器里原生运行 iOS 与 Android 应用</h1>
       <p data-i18n="heroDesc">
@@ -283,7 +284,7 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
     </section>
 
     <footer>
-      <div>WasmAny · Open Source Clean-Room WebAssembly Runtime</div>
+      <div>WasmAny · Open Source Clean-Room WebAssembly Runtime <span id="footerBuildInfo" style="margin-left:8px;font-family:var(--mono);font-size:12px;color:#94a3b8;"></span></div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;">
         <a href="./studio/">Demo Studio</a>
         <a href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener" data-i18n="footSelfHost">自建后端文档</a>
@@ -293,6 +294,7 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
     </footer>
   </main>
 
+  <script src="./version.js"></script>
   <script>
   (() => {
     const I18N = {
@@ -318,37 +320,70 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
         f4Desc: '静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。',
         shTitle: '自建后端解锁完整网络能力',
         shSub: '静态 Demo 站默认离线运行。只需一条命令启动你自己的 wasmany-server，即可为应用提供受 NetPolicy 与 OAuth 白名单保护的 HTTP(S) / TCP / UDP 中继。',
+        shS1: '在本机或自己的服务器上编译运行零依赖 Go 后端 wasmany-server（默认已开启跨域 CORS 支持）。',
+        shS2: '打开 WasmAny OS 工作台，点击顶部「网络后端」按钮，填入你的后端地址（如 http://127.0.0.1:8080 或 https://relay.example.com）。',
+        shS3: '支持通过 -net-policy 配置精细的 CIDR / 端口防 SSRF 策略，以及 -auth-config 开启 OAuth2 / OIDC 登录白名单。',
         shDocBtn: '查看完整自建后端文档 →', shTryBtn: '前往工作台配置后端',
         footSelfHost: '自建后端文档', footGfx: '图形加速架构',
       },
       en: {
-        navFeatures: 'Features', navSelfHost: 'Self-Host Backend', navDocs: 'Backend Docs', navLaunch: 'Open Studio →',
+        navFeatures: 'Features', navSelfHost: 'Self-Host Backend', navDocs: 'Backend Docs', navLaunch: 'Open WasmAny OS →',
         heroTitle: 'Run iOS & Android Apps Natively in Your Browser',
-        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~4 MB gzipped) with zero VM images and zero cloud streaming. Drop your own .ipa or .apk to run locally at 60 FPS WebGL2 — and optionally connect a self-hosted backend for full HTTP / TCP / UDP networking.',
-        ctaStudio: 'Launch Serverless Demo Studio →', ctaBackendDoc: 'Self-Host Backend Guide',
+        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~3.5–4.5 MB gzipped) with zero VM images and zero cloud streaming. Drop your own .ipa or .apk to run locally at 60 FPS WebGL2 inside a multi-window browser OS with shared filesystem & sensor simulator.',
+        ctaStudio: 'Launch WasmAny Browser OS →', ctaBackendDoc: 'Self-Host Backend Guide',
         dropTitle: 'Drop or pick an .ipa / .apk to run locally right now',
         dropSub: 'All parsing, binary translation, and WebGL2 rendering run strictly inside your browser Web Worker — your files are never uploaded anywhere.',
         dropBtn: 'Choose Local .ipa / .apk',
         dropPrivacy: '🔒 100% Client-Side Offline Execution · Zero Upload',
-        dropOpenEmpty: 'or open empty Studio for side-by-side multi-app',
+        dropOpenEmpty: 'or open WasmAny OS Desktop for multi-window apps',
         featTitle: 'One Engine, Native Dual-Platform Execution',
-        featSub: 'Bring ARM64 execution, mobile OS frameworks, and hardware-accelerated 3D/2D graphics directly into desktop browsers and mobile WebViews.',
-        f1Title: 'C++ ARM64 Dynamic Binary Translator',
-        f1Desc: 'Compact ~34 KB freestanding C++ Tier-1 interpreter + Tier-2 ARM64-to-Wasm DBT sharing Go linear memory with zero copies, complete with scalar FP and NEON SIMD acceleration compiled to native machine code by V8 / WebKit JIT.',
+        featSub: 'Bring ARM64 + Dalvik DBT execution, mobile OS frameworks, and hardware-accelerated 3D/2D graphics directly into desktop browsers and mobile WebViews.',
+        f1Title: 'C++ ARM64 & Dalvik Dynamic Binary Translators',
+        f1Desc: 'Freestanding C++ Tier-1 interpreters + Tier-2 ARM64/Dalvik-to-Wasm DBTs sharing Go linear memory with zero copies, complete with scalar FP, NEON SIMD, and native primitive array fast-paths JIT-compiled by V8 / WebKit.',
         f2Title: '60 FPS WebGL2, Metal & OpenGL ES',
         f2Desc: 'Zero-copy binary GPU command streams drive OffscreenCanvas WebGL2, 2D Canvas, and Web Audio in Workers — bridging Android NDK (NativeActivity / EGL / GLESv3 / OpenSL ES), Java GLSurfaceView, and iOS Metal (MSL to GLSL ES 3.00).',
-        f3Title: 'Complete Mobile OS Runtime',
-        f3Desc: 'iOS Mach-O, Objective-C runtime, UIKit/WebKit/CoreGraphics alongside Android Multi-DEX Dalvik, 64-bit ARM64 ELF .so, JNI, pthread/epoll/ALooper, SQLite, and interactive WebView IPC.',
+        f3Title: 'Complete Mobile OS Runtime & Sandbox FS',
+        f3Desc: 'iOS Mach-O/ObjC/UIKit alongside Android Multi-DEX Dalvik/ELF JNI/bionic/SQLite/WebView — each app runs in an isolated sandbox with configurable shared OS folder mounts (Downloads / iOS Files).',
         f4Title: 'Zero-Backend Demo + Optional Self-Hosted Relay',
-        f4Desc: 'Works completely offline on static hosting. Need non-CORS HTTP or raw TCP/UDP sockets? Run the zero-dependency Go backend and point the Studio UI at your own server URL.',
+        f4Desc: 'Works completely offline on static hosting. Need non-CORS HTTP or raw TCP/UDP sockets? Run the zero-dependency Go backend and point the OS UI at your own server URL.',
         shTitle: 'Self-Host the Backend for Full Networking',
         shSub: 'This static demo runs offline by default. Start your own wasmany-server in one command to unlock NetPolicy-guarded HTTP(S), TCP, and UDP relay.',
+        shS1: 'Build and run the zero-dependency Go backend wasmany-server on your machine or server (CORS enabled by default).',
+        shS2: 'Open WasmAny OS, click the Backend pill in the top bar, and enter your server URL (e.g. http://127.0.0.1:8080 or https://relay.example.com).',
+        shS3: 'Supports fine-grained CIDR / port SSRF protection via -net-policy and OAuth2 / OIDC allowlists via -auth-config.',
         shDocBtn: 'Read Self-Hosting Guide →', shTryBtn: 'Configure Backend in Studio',
         footSelfHost: 'Self-Host Guide', footGfx: 'Graphics Architecture',
       },
     };
 
-    let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    const buildInfo = window.__WASMANY_BUILD__ || null;
+    if (buildInfo && buildInfo.version) {
+      const label = buildInfo.commit && buildInfo.commit !== 'dev'
+        ? `${buildInfo.version} · ${buildInfo.commit}`
+        : buildInfo.version;
+      const badge = document.getElementById('siteBuildBadge');
+      if (badge) {
+        badge.textContent = label;
+        badge.style.display = 'inline-flex';
+      }
+      const foot = document.getElementById('footerBuildInfo');
+      if (foot) {
+        if (buildInfo.fullCommit) {
+          foot.innerHTML = `· <a href="https://github.com/felix021/wasmany/commit/${buildInfo.fullCommit}" target="_blank" rel="noopener">${label}</a>` +
+            (buildInfo.buildTime ? ` (${buildInfo.buildTime.slice(0, 10)})` : '');
+        } else {
+          foot.textContent = `· ${label}`;
+        }
+      }
+    }
+
+    let lang = (() => {
+      try {
+        const saved = localStorage.getItem('wasmany_lang');
+        if (saved === 'zh' || saved === 'en') return saved;
+      } catch (_) {}
+      return (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    })();
     const applyLang = () => {
       const dict = I18N[lang] || I18N.en;
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
@@ -358,7 +393,11 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
       }
       document.getElementById('btnLang').textContent = lang === 'zh' ? 'EN' : '中文';
     };
-    document.getElementById('btnLang').onclick = () => { lang = lang === 'zh' ? 'en' : 'zh'; applyLang(); };
+    document.getElementById('btnLang').onclick = () => {
+      lang = lang === 'zh' ? 'en' : 'zh';
+      try { localStorage.setItem('wasmany_lang', lang); } catch (_) {}
+      applyLang();
+    };
     applyLang();
 
     // Store dropped/selected package locally in IndexedDB and hand off cleanly to ./studio/?handoff=1

@@ -27,14 +27,22 @@ type HTTPResponse struct {
 	Err        error
 }
 
+type VFSEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+	Size  int    `json:"size"`
+}
+
 type VFS struct {
-	mu      sync.RWMutex
-	RootDir string // optional host temp dir for CLI sqlite; empty in Wasm
-	DataDir string
-	Files   map[string][]byte
-	Dirs    map[string]bool
-	syncers map[string]func()
-	HW      *hwsim.State
+	mu       sync.RWMutex
+	RootDir  string // optional host temp dir for CLI sqlite; empty in Wasm
+	DataDir  string
+	Files    map[string][]byte
+	Dirs     map[string]bool
+	syncers  map[string]func()
+	HW       *hwsim.State
+	OnChange func(op, path string, data []byte)
 }
 
 func (v *VFS) RegisterSyncer(p string, fn func()) {
@@ -154,17 +162,31 @@ func (v *VFS) MountReadOnly(p string, data []byte) {
 }
 
 func (v *VFS) WriteFile(p string, data []byte) error {
+	return v.writeFileInternal(p, data, true)
+}
+
+func (v *VFS) WriteFileSilent(p string, data []byte) error {
+	return v.writeFileInternal(p, data, false)
+}
+
+func (v *VFS) writeFileInternal(p string, data []byte, notify bool) error {
 	np := v.Norm(p)
 	v.MkdirAll(path.Dir(np))
 	v.mu.Lock()
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	v.Files[np] = cp
+	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
 		hp := v.HostPath(np)
 		_ = os.MkdirAll(filepath.Dir(hp), 0755)
-		return os.WriteFile(hp, cp, 0644)
+		if err := os.WriteFile(hp, cp, 0644); err != nil {
+			return err
+		}
+	}
+	if notify && cb != nil {
+		cb("write", np, cp)
 	}
 	return nil
 }
@@ -177,6 +199,9 @@ func (v *VFS) AppendFile(p string, data []byte) error {
 	v.MkdirAll(path.Dir(np))
 	v.mu.Lock()
 	v.Files[np] = append(v.Files[np], data...)
+	full := make([]byte, len(v.Files[np]))
+	copy(full, v.Files[np])
+	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
 		hp := v.HostPath(np)
@@ -190,7 +215,12 @@ func (v *VFS) AppendFile(p string, data []byte) error {
 		if werr != nil {
 			return werr
 		}
-		return cerr
+		if cerr != nil {
+			return cerr
+		}
+	}
+	if cb != nil {
+		cb("write", np, full)
 	}
 	return nil
 }
@@ -275,6 +305,14 @@ func (v *VFS) Exists(p string) (bool, bool) {
 }
 
 func (v *VFS) Remove(p string) bool {
+	return v.removeInternal(p, true)
+}
+
+func (v *VFS) RemoveSilent(p string) bool {
+	return v.removeInternal(p, false)
+}
+
+func (v *VFS) removeInternal(p string, notify bool) bool {
 	np := v.Norm(p)
 	v.mu.Lock()
 	_, existed := v.Files[np]
@@ -294,11 +332,79 @@ func (v *VFS) Remove(p string) bool {
 			}
 		}
 	}
+	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
 		_ = os.RemoveAll(v.HostPath(np))
 	}
+	if notify && existed && cb != nil {
+		cb("remove", np, nil)
+	}
 	return existed
+}
+
+func (v *VFS) ListEntries(p string) []VFSEntry {
+	np := v.Norm(p)
+	prefix := np
+	if prefix != "/" {
+		prefix += "/"
+	}
+	// Sync any open writers under prefix first
+	v.mu.RLock()
+	var syncFns []func()
+	for sp, fn := range v.syncers {
+		if strings.HasPrefix(sp, prefix) || sp == np {
+			syncFns = append(syncFns, fn)
+		}
+	}
+	v.mu.RUnlock()
+	for _, fn := range syncFns {
+		fn()
+	}
+
+	entries := make(map[string]VFSEntry)
+	v.mu.RLock()
+	for k, data := range v.Files {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest == "" {
+				continue
+			}
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				name := rest[:idx]
+				if _, ok := entries[name]; !ok {
+					entries[name] = VFSEntry{Name: name, Path: prefix + name, IsDir: true}
+				}
+			} else {
+				entries[rest] = VFSEntry{Name: rest, Path: k, IsDir: false, Size: len(data)}
+			}
+		}
+	}
+	for k := range v.Dirs {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest == "" {
+				continue
+			}
+			name := rest
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				name = rest[:idx]
+			}
+			entries[name] = VFSEntry{Name: name, Path: prefix + name, IsDir: true}
+		}
+	}
+	v.mu.RUnlock()
+	out := make([]VFSEntry, 0, len(entries))
+	for _, ent := range entries {
+		out = append(out, ent)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 func (v *VFS) ListDir(p string) []string {
