@@ -115,6 +115,9 @@ func parseStringPool(data []byte, chunkStart uint32) []string {
 
 func ParseAXML(data []byte) (*XMLNode, error) {
 	if len(data) < 8 || binary.LittleEndian.Uint16(data[0:]) != resXMLType {
+		if IsLikelyProtoXML(data) {
+			return ParseProtoXML(data)
+		}
 		return nil, fmt.Errorf("invalid AXML header")
 	}
 	pos := uint32(8)
@@ -241,6 +244,9 @@ type ResEntry struct {
 
 func ParseARSC(data []byte) (*ResourceTable, error) {
 	if len(data) < 12 || binary.LittleEndian.Uint16(data[0:]) != resTableType {
+		if rt, err := ParseProtoARSC(data); err == nil {
+			return rt, nil
+		}
 		return nil, fmt.Errorf("invalid ARSC header")
 	}
 	rt := &ResourceTable{

@@ -20,6 +20,16 @@ const (
 	ObjCClsBase uint64 = 0x720000000 // Host ObjC Class object region
 	ObjCClsSize uint64 = 2 * 1024 * 1024
 	SentinelRet uint64 = 0x7FFF00000 // Return sentinel for CallGuest()
+
+	// 32-bit address space layout (for i386 Linux ELF32 & Win32 PE32)
+	HeapBase32    uint64 = 0x20000000
+	HeapSize32    uint64 = 64 * 1024 * 1024 // 64 MiB 32-bit heap
+	LargeBase32   uint64 = 0x30000000
+	StackBase32   uint64 = 0x78000000
+	StackSize32   uint64 = 8 * 1024 * 1024
+	TLSBase32     uint64 = 0x7A000000
+	ImportBase32  uint64 = 0x7E000000
+	SentinelRet32 uint64 = 0x7FFF0000
 )
 
 type Region struct {
@@ -45,13 +55,26 @@ type Memory struct {
 	freeList  map[uint64][]uint64 // aligned size -> reusable ptrs
 	tls       *Region
 	cstrPool  map[string]uint64
+	is32      bool
+	heapBase  uint64
+	heapSize  uint64
+	largeBase uint64
+	stackBase uint64
+	stackSize uint64
+	tlsBase   uint64
 }
 
 func New() *Memory {
 	m := &Memory{
-		allocs:   make(map[uint64]uint64),
-		freeList: make(map[uint64][]uint64),
-		cstrPool: make(map[string]uint64),
+		allocs:    make(map[uint64]uint64),
+		freeList:  make(map[uint64][]uint64),
+		cstrPool:  make(map[string]uint64),
+		heapBase:  HeapBase,
+		heapSize:  HeapSize,
+		largeBase: LargeBase,
+		stackBase: StackBase,
+		stackSize: StackSize,
+		tlsBase:   TLSBase,
 	}
 	m.heap = m.Map(HeapBase, make([]byte, HeapSize), "heap")
 	m.heapData = m.heap.Data
@@ -65,19 +88,46 @@ func New() *Memory {
 	return m
 }
 
+// New32 allocates a 32-bit guest virtual address space (< 2 GiB) for i386 Linux and Win32 PE32 execution.
+func New32() *Memory {
+	m := &Memory{
+		allocs:    make(map[uint64]uint64),
+		freeList:  make(map[uint64][]uint64),
+		cstrPool:  make(map[string]uint64),
+		is32:      true,
+		heapBase:  HeapBase32,
+		heapSize:  HeapSize32,
+		largeBase: LargeBase32,
+		stackBase: StackBase32,
+		stackSize: StackSize32,
+		tlsBase:   TLSBase32,
+	}
+	m.heap = m.Map(HeapBase32, make([]byte, HeapSize32), "heap")
+	m.heapData = m.heap.Data
+	m.heapPtr = HeapBase32 + 0x1000
+	m.largePtr = LargeBase32
+	m.stack = m.Map(StackBase32, make([]byte, StackSize32), "stack")
+	m.stackData = m.stack.Data
+	m.thStackPtr = StackBase32 + 0x10000
+	m.tls = m.Map(TLSBase32, make([]byte, TLSSize), "tls")
+	return m
+}
+
+func (m *Memory) Is32Bit() bool { return m.is32 }
+
 func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := &Region{Start: start, Data: data, Name: name}
 	m.Regions = append(m.Regions, r)
-	if start == ImageBase && m.image == nil {
+	if (start == ImageBase || start == 0x400000 || start == 0x08048000 || start == 0x140000000) && m.image == nil {
 		m.image = r
 	}
 	return r
 }
 
 func (m *Memory) StackTop() uint64 {
-	return StackBase + StackSize - 0x1000
+	return m.stackBase + m.stackSize - 0x1000
 }
 
 // AllocThreadStack allocates an isolated guest stack inside StackBase (below the
@@ -88,7 +138,7 @@ func (m *Memory) AllocThreadStack(size uint64) uint64 {
 	const guard uint64 = 0x10000
 	const mainReserve uint64 = 4 * 1024 * 1024
 	m.mu.Lock()
-	if m.thStackPtr+aligned+guard <= StackBase+StackSize-mainReserve {
+	if m.thStackPtr+aligned+guard <= m.stackBase+m.stackSize-mainReserve {
 		base := m.thStackPtr
 		m.thStackPtr += aligned + guard
 		m.mu.Unlock()
@@ -99,7 +149,7 @@ func (m *Memory) AllocThreadStack(size uint64) uint64 {
 }
 
 func (m *Memory) TLSAddr() uint64 {
-	return TLSBase + 0x1000
+	return m.tlsBase + 0x1000
 }
 
 func (m *Memory) Malloc(size uint64) uint64 {
@@ -115,7 +165,7 @@ func (m *Memory) Malloc(size uint64) uint64 {
 		m.allocs[ptr] = aligned
 		return ptr
 	}
-	if aligned >= 1<<20 || m.heapPtr+aligned > HeapBase+HeapSize {
+	if aligned >= 1<<20 || m.heapPtr+aligned > m.heapBase+m.heapSize {
 		// Allocate large or overflow buffers as independent reclaimable regions
 		pageLen := (aligned + 4095) &^ 4095
 		ptr := (m.largePtr + 4095) &^ 4095
@@ -173,7 +223,7 @@ func (m *Memory) Free(ptr uint64) {
 	m.mu.Lock()
 	if sz, ok := m.allocs[ptr]; ok {
 		delete(m.allocs, ptr)
-		if ptr >= LargeBase {
+		if ptr >= m.largeBase {
 			for i, r := range m.Regions {
 				if r.Start == ptr && r.Name == "large-alloc" {
 					m.Regions = append(m.Regions[:i], m.Regions[i+1:]...)
@@ -189,7 +239,7 @@ func (m *Memory) Free(ptr uint64) {
 
 // Unmap releases a large on-demand allocation or mmap region by base address.
 func (m *Memory) Unmap(ptr uint64) {
-	if ptr < LargeBase {
+	if ptr < m.largeBase {
 		return
 	}
 	m.mu.Lock()
@@ -223,11 +273,11 @@ func (m *Memory) find(addr uint64) (*Region, uint64) {
 	if img := m.image; img != nil && addr >= img.Start && addr < img.Start+uint64(len(img.Data)) {
 		return img, addr - img.Start
 	}
-	if addr >= HeapBase && addr < HeapBase+HeapSize {
-		return m.heap, addr - HeapBase
+	if addr >= m.heapBase && addr < m.heapBase+m.heapSize {
+		return m.heap, addr - m.heapBase
 	}
-	if addr >= StackBase && addr < StackBase+StackSize {
-		return m.stack, addr - StackBase
+	if addr >= m.stackBase && addr < m.stackBase+m.stackSize {
+		return m.stack, addr - m.stackBase
 	}
 	for _, r := range m.Regions {
 		if addr >= r.Start && addr < r.Start+uint64(len(r.Data)) {
@@ -328,10 +378,10 @@ func (m *Memory) ReadCString(addr uint64) string {
 }
 
 func (m *Memory) Read8(addr uint64) uint8 {
-	if off := addr - HeapBase; off < HeapSize {
+	if off := addr - m.heapBase; off < m.heapSize {
 		return m.heapData[off]
 	}
-	if off := addr - StackBase; off < StackSize {
+	if off := addr - m.stackBase; off < m.stackSize {
 		return m.stackData[off]
 	}
 	r, off := m.find(addr)
@@ -342,10 +392,10 @@ func (m *Memory) Read8(addr uint64) uint8 {
 }
 
 func (m *Memory) Read16(addr uint64) uint16 {
-	if off := addr - HeapBase; off <= HeapSize-2 {
+	if off := addr - m.heapBase; off <= m.heapSize-2 {
 		return binary.LittleEndian.Uint16(m.heapData[off : off+2])
 	}
-	if off := addr - StackBase; off <= StackSize-2 {
+	if off := addr - m.stackBase; off <= m.stackSize-2 {
 		return binary.LittleEndian.Uint16(m.stackData[off : off+2])
 	}
 	r, off := m.find(addr)
@@ -356,10 +406,10 @@ func (m *Memory) Read16(addr uint64) uint16 {
 }
 
 func (m *Memory) Read32(addr uint64) uint32 {
-	if off := addr - HeapBase; off <= HeapSize-4 {
+	if off := addr - m.heapBase; off <= m.heapSize-4 {
 		return binary.LittleEndian.Uint32(m.heapData[off : off+4])
 	}
-	if off := addr - StackBase; off <= StackSize-4 {
+	if off := addr - m.stackBase; off <= m.stackSize-4 {
 		return binary.LittleEndian.Uint32(m.stackData[off : off+4])
 	}
 	r, off := m.find(addr)
@@ -370,10 +420,10 @@ func (m *Memory) Read32(addr uint64) uint32 {
 }
 
 func (m *Memory) Read64(addr uint64) uint64 {
-	if off := addr - HeapBase; off <= HeapSize-8 {
+	if off := addr - m.heapBase; off <= m.heapSize-8 {
 		return binary.LittleEndian.Uint64(m.heapData[off : off+8])
 	}
-	if off := addr - StackBase; off <= StackSize-8 {
+	if off := addr - m.stackBase; off <= m.stackSize-8 {
 		return binary.LittleEndian.Uint64(m.stackData[off : off+8])
 	}
 	r, off := m.find(addr)
@@ -392,11 +442,11 @@ func (m *Memory) ReadF64(addr uint64) float64 {
 }
 
 func (m *Memory) Write8(addr uint64, v uint8) {
-	if off := addr - HeapBase; off < HeapSize {
+	if off := addr - m.heapBase; off < m.heapSize {
 		m.heapData[off] = v
 		return
 	}
-	if off := addr - StackBase; off < StackSize {
+	if off := addr - m.stackBase; off < m.stackSize {
 		m.stackData[off] = v
 		return
 	}
@@ -407,11 +457,11 @@ func (m *Memory) Write8(addr uint64, v uint8) {
 }
 
 func (m *Memory) Write16(addr uint64, v uint16) {
-	if off := addr - HeapBase; off <= HeapSize-2 {
+	if off := addr - m.heapBase; off <= m.heapSize-2 {
 		binary.LittleEndian.PutUint16(m.heapData[off:off+2], v)
 		return
 	}
-	if off := addr - StackBase; off <= StackSize-2 {
+	if off := addr - m.stackBase; off <= m.stackSize-2 {
 		binary.LittleEndian.PutUint16(m.stackData[off:off+2], v)
 		return
 	}
@@ -422,11 +472,11 @@ func (m *Memory) Write16(addr uint64, v uint16) {
 }
 
 func (m *Memory) Write32(addr uint64, v uint32) {
-	if off := addr - HeapBase; off <= HeapSize-4 {
+	if off := addr - m.heapBase; off <= m.heapSize-4 {
 		binary.LittleEndian.PutUint32(m.heapData[off:off+4], v)
 		return
 	}
-	if off := addr - StackBase; off <= StackSize-4 {
+	if off := addr - m.stackBase; off <= m.stackSize-4 {
 		binary.LittleEndian.PutUint32(m.stackData[off:off+4], v)
 		return
 	}
@@ -437,11 +487,11 @@ func (m *Memory) Write32(addr uint64, v uint32) {
 }
 
 func (m *Memory) Write64(addr uint64, v uint64) {
-	if off := addr - HeapBase; off <= HeapSize-8 {
+	if off := addr - m.heapBase; off <= m.heapSize-8 {
 		binary.LittleEndian.PutUint64(m.heapData[off:off+8], v)
 		return
 	}
-	if off := addr - StackBase; off <= StackSize-8 {
+	if off := addr - m.stackBase; off <= m.stackSize-8 {
 		binary.LittleEndian.PutUint64(m.stackData[off:off+8], v)
 		return
 	}

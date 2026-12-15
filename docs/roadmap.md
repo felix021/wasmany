@@ -38,3 +38,15 @@
 ### 4. Additional CPU Architectures & App Platforms (Planned)
 - [ ] **x86 / x86_64 Execution Engine**: Clean-room x86 / x86_64 Tier-1 C++ interpreter and Tier-2 → WebAssembly DBT (SSE/AVX scalar/SIMD lowering) to run x86/x86_64 Android APKs (`lib/x86_64/*.so`) and Linux binaries directly in the browser.
 - [ ] **HarmonyOS (`.hap` / `.hpa`) Runtime**: ArkTS / Ark Bytecode (`.abc` / Panda VM) loader, HarmonyOS `module.json5` / `pack.info` manifest parser, N-API native `.so` bridge (`libace_napi.z.so`), and ArkUI declarative layout renderer.
+
+## Completed Multi-Platform Expansion Milestones
+
+- [x] **Multi-Account Google Play & Native AAB Direct Install (`pkg/playstore`, `pkg/android/dex`, `pkg/android/rt`, `web/runtime/os-playstore.js`)**:
+  - Multi-account Google Play login, AES-256-GCM encrypted vault, active account switching, and direct `.aab` (Android App Bundle) download & zero-dependency `resources.pb` -> AXML/ARSC in-browser execution.
+- [x] **Standard x86 / x86_64 POSIX Linux Binary Runtime (`pkg/cpu/x86`, `pkg/linux`)**:
+  - Clean-room 32-bit (`i386`) & 64-bit (`x86_64`) CPU interpreter with SSE/SSE2/SSSE3/SSE4/AVX (`VEX`), BMI1/BMI2, x87 FPU, ELF32/ELF64 static/PIE/dynamic loader, POSIX syscalls, `libc.so.6`/`libm.so.6` shims, and `/dev/fb0`.
+- [x] **Win32 / Win64 PE Runtime, DirectX 9–12 Games & VirtualBox Graphical Linux LiveCD (`pkg/win32`, `pkg/vbox`, `web/runtime/os-vbox.js`)**:
+  - PE32/PE32+ loader, Win32/Win64 TEB/PEB, `kernel32`/`msvcrt`/`ucrtbase`/`user32`/`gdi32`/`WinHvPlatform.dll`, and COM vtables + 3D triangle rasterizer for **DirectX 9**, **DXGI**, **DirectX 11**, and **DirectX 12**.
+  - Pure-Go VirtualBox `.vbox`/`.ova`/`.vdi`/`.iso` parser & disk converter + WasmAny Ring-0 x86 WebAssembly Hypervisor (`os-vbox.js`) booting graphical X11/FLWM Linux LiveCDs (`TinyCore-current.iso`) in the browser.
+- [x] **HarmonyOS NEXT HPA / HAP Runtime (`pkg/harmony`)**:
+  - `.hap` / `.hpa` / `.app` loader, JSON5 `module.json5` parser, `RestoolV2`/`RestoolV1` binary `resources.index` decoder, ArkCompiler Panda `.abc` (`v9`–`v13+`) bytecode inspector, and reactive ArkUI engine.
