@@ -636,10 +636,22 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			return v.NewObject("Landroid/app/DownloadManager;")
 		case "accessibility":
 			return v.NewObject("Landroid/view/accessibility/AccessibilityManager;")
+		case "uimode":
+			return v.NewObject("Landroid/app/UiModeManager;")
 		default:
 			return v.NewObject("Ljava/lang/Object;")
 		}
 	}
+	v.RegisterHostClass("Landroid/app/UiModeManager;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/UiModeManager;", "getNightMode", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if e.HW != nil && !e.HW.IsDarkMode() {
+			return vm.IntVal(1), nil // MODE_NIGHT_NO
+		}
+		return vm.IntVal(2), nil // MODE_NIGHT_YES
+	})
+	v.RegisterNative("Landroid/app/UiModeManager;", "getCurrentModeType", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(1), nil // UI_MODE_TYPE_NORMAL
+	})
 	v.RegisterHostClass("Landroid/hardware/fingerprint/FingerprintManager;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/hardware/fingerprint/FingerprintManager;", "isHardwareDetected", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.BoolVal(true), nil })
 	v.RegisterNative("Landroid/hardware/fingerprint/FingerprintManager;", "hasEnrolledFingerprints", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.BoolVal(false), nil })
@@ -708,6 +720,8 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			return vm.RefVal(v.NewString("power")), nil
 		case "Landroid/app/KeyguardManager;":
 			return vm.RefVal(v.NewString("keyguard")), nil
+		case "Landroid/app/UiModeManager;":
+			return vm.RefVal(v.NewString("uimode")), nil
 		}
 		return vm.RefVal(v.NewString("")), nil
 	})

@@ -61,9 +61,10 @@ type DeviceProfile struct {
 	WifiRSSI      int    `json:"wifiRssi"`
 
 	// Clean non-rooted / non-emulator security posture
-	HideRootAndEmulator bool `json:"hideRootAndEmulator"`
-	BatteryPct          int  `json:"batteryPct"`
-	Charging            bool `json:"charging"`
+	HideRootAndEmulator bool   `json:"hideRootAndEmulator"`
+	BatteryPct          int    `json:"batteryPct"`
+	Charging            bool   `json:"charging"`
+	ColorScheme         string `json:"colorScheme,omitempty"` // "dark" | "light"
 }
 
 // LocationState describes simulated or passed-through GPS coordinates.
@@ -203,6 +204,7 @@ func DefaultConfig() Config {
 			HideRootAndEmulator: true,
 			BatteryPct:          87,
 			Charging:            false,
+			ColorScheme:         "dark",
 		},
 		Location: LocationState{
 			Latitude:       1.2834, // Marina Bay, Singapore
@@ -326,8 +328,25 @@ func (s *State) SetConfig(c Config) {
 // UpdatePartial merges non-zero/provided sections from a JSON update.
 func (s *State) UpdateDevice(d DeviceProfile) {
 	s.mu.Lock()
+	if d.ColorScheme == "" {
+		d.ColorScheme = s.cfg.Device.ColorScheme
+	}
+	if d.ColorScheme == "" {
+		d.ColorScheme = "dark"
+	}
 	s.cfg.Device = d
 	s.mu.Unlock()
+}
+
+// IsDarkMode returns true when the simulated OS color scheme is dark (default).
+func (s *State) IsDarkMode() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	cs := s.cfg.Device.ColorScheme
+	s.mu.RUnlock()
+	return !strings.EqualFold(strings.TrimSpace(cs), "light")
 }
 
 func (s *State) UpdateLocation(loc LocationState) {

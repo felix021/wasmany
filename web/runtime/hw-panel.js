@@ -273,6 +273,10 @@
   };
 
   const IOS_TEMPLATES = {
+    iphoneduo: {
+      label: 'iPhone Duo (iOS 27)',
+      iosModel: 'iPhone', iosMachine: 'iPhone19,4', iosVersion: '27.0', iosDeviceName: 'iPhone Duo',
+    },
     iphone16pro: {
       label: 'iPhone 16 Pro (18.2)',
       iosModel: 'iPhone', iosMachine: 'iPhone17,1', iosVersion: '18.2', iosDeviceName: 'iPhone 16 Pro',
@@ -468,6 +472,7 @@
         hideRootAndEmulator: true,
         batteryPct: 87,
         charging: false,
+        colorScheme: window.__wasmanyTheme ? window.__wasmanyTheme.getTheme() : 'dark',
       },
       location: {
         latitude: 1.2834,
@@ -1343,6 +1348,14 @@
       }
     }
   }, 1000);
+
+  if (window.__wasmanyTheme) {
+    cfg.device.colorScheme = window.__wasmanyTheme.getTheme();
+    window.__wasmanyTheme.onThemeChange((mode) => {
+      cfg.device.colorScheme = mode === 'light' ? 'light' : 'dark';
+      broadcastConfig();
+    });
+  }
 
   window.addEventListener('resize', () => {
     if (drawerOpen) applyDrawerState();

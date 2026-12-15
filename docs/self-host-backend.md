@@ -99,7 +99,7 @@ docker run -d --name wasmany-server --network host \
 3. Enter your backend origin (for example `http://127.0.0.1:8080` or `https://relay.example.com`) and click **Test & Save (测试并保存)**.
    - WasmAny probes `<backend>/healthz` and `<backend>/api/net-policy`, displays the active HTTP/TCP/UDP relay status, and saves the URL in your browser's `localStorage`.
    - You can also pass the backend URL directly via query string:
-     `https://wasmany.felix021.com/studio/?backend=https://relay.example.com`
+     `https://wasmany.felix021.com/?backend=https://relay.example.com`
 4. Upload or restart your `.ipa` / `.apk` — all guest HTTP (`/api/fetch`) and TCP/UDP (`/api/net`) traffic now relays through your own backend.
 
 ---
@@ -109,3 +109,19 @@ docker run -d --name wasmany-server --network host \
 1. **Default-Deny `NetPolicy`**: Out of the box, `wasmany-server` blocks loopback (`127.0.0.0/8`, `::1`), cloud metadata (`169.254.0.0/16`), and private RFC 1918 LANs on both HTTP and TCP/UDP relays, with DNS-rebinding protection. Customize rules via `-net-policy` (see [`docs/net-policy.example.json`](net-policy.example.json)) or CLI flags (`-allow-cidr`, `-deny-port`, `-disable-udp`).
 2. **Require OAuth2 / OIDC Auth on Public Servers**: Never expose an unauthenticated relay with `-allow-private` to the public internet. Pass `-auth-config ./docs/auth-config.example.json` to require GitHub / Google / OIDC login and whitelist only your own account(s). The Studio UI automatically detects auth-enabled backends and shows a **Sign In** button.
 3. **Verify Active Policy Anytime**: Visit `https://relay.example.com/api/net-policy` to inspect the live relay policy JSON.
+
+---
+
+## Native Tailscale & Self-Hosted DERP / IP-DERP Integration
+
+WasmAny OS includes a native desktop **Tailscale** app backed by `/api/tailscale/*` on `wasmany-server`:
+
+- **Two Tunnel Modes**:
+  1. **Managed Isolated Userspace `tailscaled`** (`--tun=userspace-networking`, zero root/TUN privileges required — works inside standard containers if `tailscale`/`tailscaled` binaries are installed).
+  2. **External SOCKS5 Proxy** (reuse an existing host `tailscaled --socks5-server=127.0.0.1:1055`).
+- **Control Plane**: Works with both official Tailscale and self-hosted **Headscale** (`ControlURL`), Pre-Auth Key (`tskey-auth-...`) or interactive browser login URL, Exit Nodes, subnet routes (`--accept-routes`), and transparent routing for `100.64.0.0/10`, `*.ts.net`, and custom CIDRs.
+- **Self-Hosted DERP & IP-DERP**:
+  - Full visual editor for `OmitDefaultRegions`, `RegionID` (900–999), `RegionCode`, `RegionName`, `HostName`, `IPv4`, `IPv6`, `DERPPort`, `STUNPort`, `STUNOnly`, `InsecureForTests`, `CertName` (including `sha256-raw:<64-hex>` cert pinning for IP-DERP), and `CanPort80`.
+  - Built-in live **DERP / STUN Prober** (`POST /api/tailscale/probe-derp`) verifies real TLS + HTTP `Upgrade: derp` (`101 Switching Protocols`) and RFC 5389 UDP STUN connectivity, and extracts the server certificate SHA-256 for one-click `CertName` pinning.
+  - Exports ready-to-paste Tailscale ACL `derpMap` JSON and Headscale `derp.yaml`.
+

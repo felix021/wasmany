@@ -1372,6 +1372,12 @@ func (e *Env) RegisterAndroidCore() {
 		return v.GetStaticField("Ljava/util/Locale;", "US"), nil
 	})
 
+	uiModeVal := func() int32 {
+		if e.HW != nil && !e.HW.IsDarkMode() {
+			return 0x11 // UI_MODE_NIGHT_NO | UI_MODE_TYPE_NORMAL
+		}
+		return 0x21 // UI_MODE_NIGHT_YES | UI_MODE_TYPE_NORMAL
+	}
 	v.RegisterHostClass("Landroid/content/res/Configuration;", "Ljava/lang/Object;")
 	cfgObj := v.NewObject("Landroid/content/res/Configuration;")
 	cfgObj.SetField("orientation", vm.IntVal(1)) // PORTRAIT
@@ -1380,10 +1386,11 @@ func (e *Env) RegisterAndroidCore() {
 	cfgObj.SetField("screenHeightDp", vm.IntVal(844))
 	cfgObj.SetField("smallestScreenWidthDp", vm.IntVal(390))
 	cfgObj.SetField("densityDpi", vm.IntVal(440))
-	cfgObj.SetField("uiMode", vm.IntVal(0x21)) // UI_MODE_NIGHT_YES | UI_MODE_TYPE_NORMAL
+	cfgObj.SetField("uiMode", vm.IntVal(uiModeVal()))
 	v.RegisterNative("Landroid/content/res/Configuration;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("orientation", vm.IntVal(1))
 		self.SetField("locale", vm.RefVal(v.GetStaticField("Ljava/util/Locale;", "US").Ref))
+		self.SetField("uiMode", vm.IntVal(uiModeVal()))
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/content/res/Configuration;", "getLocales", "()Landroid/os/LocaleList;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1454,6 +1461,7 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.RefVal(makeDM()), nil
 	})
 	v.RegisterNative("Landroid/content/res/Resources;", "getConfiguration", "()Landroid/content/res/Configuration;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cfgObj.SetField("uiMode", vm.IntVal(uiModeVal()))
 		return vm.RefVal(cfgObj), nil
 	})
 	v.RegisterNative("Landroid/content/res/Resources;", "getAssets", "()Landroid/content/res/AssetManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

@@ -40,17 +40,27 @@ jobs:
           make build-wasm
           gzip -d -k -f web/runtime/sql-wasm.wasm.gz
 
-      - name: Assemble GitHub Pages static site
+      - name: Assemble GitHub Pages static site (WasmAny OS directly at root)
         run: |
           rm -rf _site
           mkdir -p _site/studio
-          cp site/index.html _site/index.html
-          cp web/version.js _site/version.js
-          cp -R web/* _site/studio/
+          cp -R web/* _site/
+          cat > _site/studio/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta http-equiv="refresh" content="0; url=../" />
+            <title>Redirecting to WasmAny OS…</title>
+            <script>location.replace('../' + location.search + location.hash);</script>
+          </head>
+          <body><a href="../">Open WasmAny OS</a></body>
+          </html>
+          EOF
           printf 'wasmany.felix021.com\n' > _site/CNAME
           touch _site/.nojekyll
           cat _site/version.js
-          ls -lh _site _site/studio/runtime
+          ls -lh _site _site/runtime
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

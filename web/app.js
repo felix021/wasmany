@@ -77,7 +77,8 @@
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
       desktopBackend: '网络后端',
-      desktopHome: 'WasmAny 主页',
+      desktopTailscale: 'Tailscale',
+      desktopHelp: '使用帮助',
       openSandboxFS: '查看此应用沙箱文件',
       resCustom: '自定义分辨率…',
       resApply: '应用',
@@ -89,6 +90,7 @@
       infoName: '应用名称',
       infoPkg: '包名 / Bundle ID',
       infoEngine: '运行引擎',
+      infoRes: '当前分辨率',
       infoHash: '安装包 SHA-256',
       infoPath: '安装路径',
       infoSteps: '运行步数',
@@ -103,6 +105,7 @@
       lpRename: '重命名',
       lpDelete: '卸载',
       lpBackend: '网络后端设置',
+      lpTheme: '亮色 / 暗色模式',
       lpLang: '切换语言 (中/EN)',
       lpCopyDiag: '复制全部诊断',
       cloneTitle: '检测到重复安装包',
@@ -187,7 +190,8 @@
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
       desktopBackend: 'Backend',
-      desktopHome: 'WasmAny Home',
+      desktopTailscale: 'Tailscale',
+      desktopHelp: 'Help Guide',
       openSandboxFS: 'Browse App Sandbox Files',
       resCustom: 'Custom…',
       resApply: 'Apply',
@@ -199,6 +203,7 @@
       infoName: 'App Name',
       infoPkg: 'Package / Bundle ID',
       infoEngine: 'Runtime Engine',
+      infoRes: 'Resolution',
       infoHash: 'Package SHA-256',
       infoPath: 'Install Path',
       infoSteps: 'Execution Steps',
@@ -213,6 +218,7 @@
       lpRename: 'Rename',
       lpDelete: 'Uninstall',
       lpBackend: 'Network Backend',
+      lpTheme: 'Light / Dark Mode',
       lpLang: 'Language (ZH/EN)',
       lpCopyDiag: 'Copy Diagnostics',
       cloneTitle: 'Duplicate Package Detected',
@@ -241,13 +247,74 @@
   }
 
   const RESOLUTION_PRESETS = [
-    { id: '390x844', label: '390×844 (iPhone)', w: 390, h: 844 },
-    { id: '412x915', label: '412×915 (Pixel 8)', w: 412, h: 915 },
+    { id: '390x844', label: '390×844 (iPhone 16 Pro)', w: 390, h: 844 },
+    { id: '466x678', label: '466×678 (iPhone Duo Cover)', w: 466, h: 678 },
+    { id: '626x890', label: '626×890 (iPhone Duo Inner)', w: 626, h: 890 },
+    { id: '412x915', label: '412×915 (Pixel 8 Pro)', w: 412, h: 915 },
     { id: '360x800', label: '360×800 (Android)', w: 360, h: 800 },
-    { id: '768x1024', label: '768×1024 (Tablet)', w: 768, h: 1024 },
+    { id: '768x1024', label: '768×1024 (iPad / Tablet)', w: 768, h: 1024 },
     { id: '844x390', label: '844×390 (Landscape)', w: 844, h: 390 },
     { id: '1024x640', label: '1024×640 (Tab Land)', w: 1024, h: 640 },
   ];
+
+  function currentThemeMode() {
+    return window.__wasmanyTheme ? window.__wasmanyTheme.getTheme() : 'dark';
+  }
+
+  function applyColorSchemeToFrameWindow(w, theme) {
+    if (!w) return;
+    const mode = theme === 'light' ? 'light' : 'dark';
+    try {
+      w.__wasmanyColorScheme = mode;
+      if (w.document && w.document.documentElement) {
+        w.document.documentElement.style.colorScheme = mode;
+        w.document.documentElement.dataset.wasmanyTheme = mode;
+      }
+      if (!w.__wasmanyMatchMediaHooked && typeof w.matchMedia === 'function') {
+        const origMM = w.matchMedia.bind(w);
+        const tracked = [];
+        w.__wasmanyTrackedMQL = tracked;
+        w.matchMedia = (q) => {
+          const qs = String(q || '');
+          const mDark = /prefers-color-scheme\s*:\s*dark/i.test(qs);
+          const mLight = /prefers-color-scheme\s*:\s*light/i.test(qs);
+          if (!mDark && !mLight) return origMM(q);
+          const listeners = new Set();
+          const mql = {
+            media: qs,
+            get matches() {
+              const cur = w.__wasmanyColorScheme || 'dark';
+              return mDark ? cur === 'dark' : cur === 'light';
+            },
+            onchange: null,
+            addEventListener: (_t, fn) => { if (typeof fn === 'function') listeners.add(fn); },
+            removeEventListener: (_t, fn) => { listeners.delete(fn); },
+            addListener: (fn) => { if (typeof fn === 'function') listeners.add(fn); },
+            removeListener: (fn) => { listeners.delete(fn); },
+            dispatchEvent: () => true,
+            _notify: () => {
+              const ev = { matches: mql.matches, media: qs };
+              if (typeof mql.onchange === 'function') { try { mql.onchange(ev); } catch (_) {} }
+              for (const fn of listeners) { try { fn(ev); } catch (_) {} }
+            },
+          };
+          tracked.push(mql);
+          return mql;
+        };
+        w.__wasmanyMatchMediaHooked = true;
+      }
+      if (Array.isArray(w.__wasmanyTrackedMQL)) {
+        for (const mql of w.__wasmanyTrackedMQL) {
+          try { mql._notify(); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  function buildThemeShimScript(theme) {
+    const mode = theme === 'light' ? 'light' : 'dark';
+    return `<meta name="color-scheme" content="${mode}"><style>:root{color-scheme:${mode};}</style><script>(function(){var cur=${JSON.stringify(mode)};var orig=window.matchMedia?window.matchMedia.bind(window):null;var list=[];window.__wasmanySetTheme=function(m){cur=m==='light'?'light':'dark';try{document.documentElement.style.colorScheme=cur;}catch(e){}list.forEach(function(item){var ev={matches:item.matches,media:item.media};if(typeof item.onchange==='function'){try{item.onchange(ev);}catch(e){}}item._ls.forEach(function(fn){try{fn(ev);}catch(e){}});});};if(orig){window.matchMedia=function(q){var qs=String(q||'');var d=/prefers-color-scheme\\s*:\\s*dark/i.test(qs);var l=/prefers-color-scheme\\s*:\\s*light/i.test(qs);if(!d&&!l)return orig(q);var ls=[];var obj={media:qs,_ls:ls,onchange:null,get matches(){return d?cur==='dark':cur==='light';},addEventListener:function(_,fn){if(typeof fn==='function'&&ls.indexOf(fn)<0)ls.push(fn);},removeEventListener:function(_,fn){var i=ls.indexOf(fn);if(i>=0)ls.splice(i,1);},addListener:function(fn){this.addEventListener('change',fn);},removeListener:function(fn){this.removeEventListener('change',fn);},dispatchEvent:function(){return true;}};list.push(obj);return obj;};}window.addEventListener('message',function(e){if(e&&e.data&&e.data.__wasmanyTheme)window.__wasmanySetTheme(e.data.__wasmanyTheme);});})();</script>`;
+  }
 
   let authState = { enabled: false, providers: [], authenticated: false, relayAllowed: true, relayReason: '', user: null };
   let authToken = '';
@@ -540,10 +607,11 @@
   function prepareIframeHTML(html, instanceId = 0, isSimBrowser = false, baseHref = '') {
     if (!html) return '';
     const guard = buildNavGuardScript(instanceId, isSimBrowser, baseHref);
+    const themeShim = buildThemeShimScript(currentThemeMode());
     const vp = /<meta[^>]+viewport/i.test(html)
       ? ''
       : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">';
-    const inject = vp + guard;
+    const inject = vp + themeShim + guard;
     if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + inject);
     if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + '<head>' + inject + '</head>');
     return inject + html;
@@ -920,7 +988,29 @@
         this.elBezel.classList.toggle('rect-frame', !this.roundedFrame);
         this.elBezel.style.borderRadius = this.roundedFrame ? (this.logicalWidth > 550 ? '18px' : '30px') : '0px';
       }
+      // Preserve current recorded logicalWidth × logicalHeight without resetting resolution
       this.fitBezelToWindow();
+      this.syncResolutionUI();
+    }
+
+    applyThemeToApp(theme) {
+      const mode = theme === 'light' ? 'light' : 'dark';
+      if (this.elBezel) this.elBezel.dataset.theme = mode;
+      if (this.elScreen) this.elScreen.dataset.theme = mode;
+      if (this.fullWebFrame && this.fullWebFrame.contentWindow) {
+        applyColorSchemeToFrameWindow(this.fullWebFrame.contentWindow, mode);
+      }
+      this.el.querySelectorAll('iframe').forEach((ifr) => {
+        try {
+          if (ifr.contentWindow) {
+            if (typeof ifr.contentWindow.__wasmanySetTheme === 'function') {
+              ifr.contentWindow.__wasmanySetTheme(mode);
+            } else {
+              ifr.contentWindow.postMessage({ __wasmanyTheme: mode }, '*');
+            }
+          }
+        } catch (_) {}
+      });
     }
 
     renderInfoPopover() {
@@ -934,10 +1024,27 @@
         <div class="os-pop-kv"><span>${escapeHtml(t('infoName'))}</span><strong>${escapeHtml(this.displayName)}</strong></div>
         <div class="os-pop-kv"><span>${escapeHtml(t('infoPkg'))}</span><code title="${escapeHtml(pkgId)}">${escapeHtml(pkgId)}</code></div>
         <div class="os-pop-kv"><span>${escapeHtml(t('infoEngine'))}</span><span>${escapeHtml(engine)}</span></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoRes'))}</span><code>${this.logicalWidth}×${this.logicalHeight}</code></div>
         <div class="os-pop-kv"><span>${escapeHtml(t('infoHash'))}</span><code title="${escapeHtml(this.spec.hash || '')}">${escapeHtml(hashStr)}</code></div>
         <div class="os-pop-kv"><span>${escapeHtml(t('infoPath'))}</span><code title="${escapeHtml(appPath)}">${escapeHtml(appPath)}</code></div>
         <div class="os-pop-kv"><span>${escapeHtml(t('infoSteps'))}</span><code>${escapeHtml(steps)}</code></div>
       `;
+    }
+
+    syncResolutionUI() {
+      const lw = Math.max(200, Math.round(this.logicalWidth || 390));
+      const lh = Math.max(200, Math.round(this.logicalHeight || 844));
+      if (this.elResW) this.elResW.value = String(lw);
+      if (this.elResH) this.elResH.value = String(lh);
+      if (this.elResSelect) {
+        const match = RESOLUTION_PRESETS.find((p) => Math.abs(p.w - lw) <= 2 && Math.abs(p.h - lh) <= 2);
+        const customOpt = this.elResSelect.querySelector('option[value="custom"]');
+        if (customOpt) {
+          customOpt.textContent = match ? t('resCustom') : `${lw}×${lh} (${lang === 'zh' ? '自定义' : 'Custom'})`;
+        }
+        this.elResSelect.value = match ? match.id : 'custom';
+      }
+      if (this.openPopover === 'info') this.renderInfoPopover();
     }
 
     applyResolution(w, h, resizeWin = false) {
@@ -957,10 +1064,27 @@
         this.worker.postMessage({ cmd: 'resize', width: surfW, height: surfH });
       }
       if (resizeWin && window.__wasmanyWM) {
-        const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 38) + (this.showConsole ? 168 : 0) + 12;
-        const targetW = Math.min(Math.max(300, this.logicalWidth + 12), Math.max(360, window.innerWidth - 140));
-        const targetH = Math.min(Math.max(360, this.logicalHeight + chromeH), Math.max(420, window.innerHeight - 66));
+        const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 38) + (this.showConsole ? 168 : 0) + (this.roundedFrame ? 12 : 0);
+        const padW = this.roundedFrame ? 12 : 0;
+        const targetW = Math.min(Math.max(300, this.logicalWidth + padW), Math.max(360, window.innerWidth - 120));
+        const targetH = Math.min(Math.max(360, this.logicalHeight + chromeH), Math.max(420, window.innerHeight - 62));
         window.__wasmanyWM.resizeWindowTo('app-' + this.id, targetW, targetH);
+      }
+      this.fitBezelToWindow();
+      this.syncResolutionUI();
+    }
+
+    handleWindowResize(reason = 'layout') {
+      if (!this.elBezelStage || !this.elBezel) return;
+      if (reason === 'resize-drag' || reason === 'maximize' || reason === 'arrange' || reason === 'init') {
+        const pad = this.roundedFrame ? 12 : 0;
+        const cw = Math.round(this.elBezelStage.clientWidth - pad);
+        const ch = Math.round(this.elBezelStage.clientHeight - pad);
+        if (cw >= 180 && ch >= 180) {
+          this.logicalWidth = cw;
+          this.logicalHeight = ch;
+          this.syncResolutionUI();
+        }
       }
       this.fitBezelToWindow();
     }
@@ -989,7 +1113,16 @@
       const scale = Math.min(availW / this.logicalWidth, availH / this.logicalHeight, 1.5);
       this.elBezel.style.width = this.logicalWidth + 'px';
       this.elBezel.style.height = this.logicalHeight + 'px';
+      this.elBezel.style.borderRadius = this.logicalWidth > 550 ? '18px' : '30px';
       this.elBezel.style.transform = `scale(${scale.toFixed(4)})`;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const sw = Math.round(Math.max(120, this.logicalWidth) * dpr);
+      const sh = Math.round(Math.max(120, this.logicalHeight - 30) * dpr);
+      if (this.worker && (Math.abs(sw - this.surfaceWidth) > 8 || Math.abs(sh - this.surfaceHeight) > 8)) {
+        this.surfaceWidth = sw;
+        this.surfaceHeight = sh;
+        this.worker.postMessage({ cmd: 'resize', width: sw, height: sh });
+      }
     }
 
     refreshLabels() {
@@ -1007,11 +1140,10 @@
       if (this.btnClose) this.btnClose.title = t('winClose');
       if (this.btnResApply) this.btnResApply.textContent = t('resApply');
       if (this.elResSelect) {
-        const cur = this.elResSelect.value || '390x844';
         this.elResSelect.innerHTML =
           RESOLUTION_PRESETS.map((p) => `<option value="${p.id}">${p.label}</option>`).join('') +
           `<option value="custom">${escapeHtml(t('resCustom'))}</option>`;
-        this.elResSelect.value = RESOLUTION_PRESETS.some((p) => p.id === cur) || cur === 'custom' ? cur : '390x844';
+        this.syncResolutionUI();
       }
       this.btnRestart.textContent = '↻ ' + t('restart');
       if (this.elSimDone) this.elSimDone.textContent = t('simBrowserDone');
@@ -1988,6 +2120,7 @@
 
       const installBridge = (w) => {
         if (!w) return;
+        applyColorSchemeToFrameWindow(w, currentThemeMode());
         // 1. Expose all @JavascriptInterface objects (sync getters from snapshot + async calls via Worker)
         for (const ifaceName of jsIfaces) {
           const cached = syncVals[ifaceName] || {};
@@ -2702,11 +2835,13 @@
   }
 
   function updateEmptyVisibility() {
+    const emptyEl = document.getElementById('emptyState');
+    if (!emptyEl) return;
     if (window.__wasmanyWM) {
       const anyWin = window.__wasmanyWM.getWindows().some((w) => !w.minimized);
-      document.getElementById('emptyState').style.display = anyWin ? 'none' : 'block';
+      emptyEl.style.display = anyWin ? 'none' : 'block';
     } else {
-      document.getElementById('emptyState').style.display = instances.size === 0 ? 'block' : 'none';
+      emptyEl.style.display = instances.size === 0 ? 'block' : 'none';
     }
   }
 
@@ -2714,6 +2849,7 @@
     const inst = new AppInstance(spec);
     instances.set(inst.id, inst);
     document.getElementById('devicesGrid').appendChild(inst.el);
+    inst.applyThemeToApp(currentThemeMode());
     if (window.__wasmanyWM) {
       const availH = Math.max(460, window.innerHeight - 86);
       const initH = Math.min(790, availH);
@@ -2727,9 +2863,9 @@
         height: initH,
         minWidth: 290,
         minHeight: 360,
-        onResize: () => inst.fitBezelToWindow(),
+        onResize: (_w, _h, reason) => inst.handleWindowResize(reason),
       });
-      inst.fitBezelToWindow();
+      inst.handleWindowResize('init');
     }
     updateEmptyVisibility();
     if (window.__wasmanyFS) window.__wasmanyFS.notifyAppsChanged();
@@ -2751,8 +2887,8 @@
   function renderCatalogControls() {
     const container = document.getElementById('catalogButtons');
     const emptyActions = document.getElementById('emptyActions');
-    container.innerHTML = '';
-    emptyActions.innerHTML = '';
+    if (container) container.innerHTML = '';
+    if (emptyActions) emptyActions.innerHTML = '';
 
     const apps = catalog.apps || [];
     const iosApp = apps.find((a) => a.platform === 'ios');
@@ -2766,8 +2902,8 @@
         b.onclick = () => { addInstance(iosApp); addInstance(andApp); };
         return b;
       };
-      container.appendChild(mkDual());
-      emptyActions.appendChild(mkDual());
+      if (container) container.appendChild(mkDual());
+      if (emptyActions) emptyActions.appendChild(mkDual());
     }
 
     for (const app of apps) {
@@ -2778,8 +2914,8 @@
         b.onclick = () => addInstance(app);
         return b;
       };
-      container.appendChild(mkBtn());
-      emptyActions.appendChild(mkBtn());
+      if (container) container.appendChild(mkBtn());
+      if (emptyActions) emptyActions.appendChild(mkBtn());
     }
   }
 
@@ -2859,14 +2995,19 @@
     bindClick('deskIconInstall', () => document.getElementById('fileInput')?.click());
     bindClick('deskIconDevices', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
     bindClick('deskIconBackend', () => openBackendModal());
-    bindClick('emptyOpenDevicesBtn', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
+    bindClick('deskIconTailscale', () => window.__wasmanyTailscale && window.__wasmanyTailscale.open());
+    bindClick('btnTrayTailscale', () => window.__wasmanyTailscale && window.__wasmanyTailscale.toggle());
+    bindClick('deskIconHelp', () => window.__wasmanyHelp && window.__wasmanyHelp.open());
+    bindClick('btnThemeToggle', () => window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme());
     bindClick('btnArrangeTile', () => window.__wasmanyWM && window.__wasmanyWM.arrangeTile());
     bindClick('btnArrangeCascade', () => window.__wasmanyWM && window.__wasmanyWM.arrangeCascade());
 
-    // Show Desktop Home icon when Studio is served under /studio/
-    const deskHome = document.getElementById('deskIconHome');
-    if (deskHome && /\/studio(\/|$)/.test(location.pathname)) {
-      deskHome.style.display = 'flex';
+    if (window.__wasmanyTheme) {
+      window.__wasmanyTheme.onThemeChange((mode) => {
+        for (const inst of instances.values()) {
+          inst.applyThemeToApp(mode);
+        }
+      });
     }
 
     // ---- Duplicate Upload / Clone Modal ----
@@ -3096,8 +3237,11 @@
         { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
         { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
-        { glyph: '🖼', label: t('desktopWallpaper'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker(); } },
+        { glyph: '🔗', label: t('desktopTailscale'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTailscale && window.__wasmanyTailscale.open(); } },
         { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
+        { glyph: '🖼', label: t('desktopWallpaper'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker(); } },
+        { glyph: currentThemeMode() === 'light' ? '🌙' : '☀️', label: t('lpTheme'), fn: () => { window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme(); renderLaunchpad(); } },
+        { glyph: '❓', label: t('desktopHelp'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHelp && window.__wasmanyHelp.open(); } },
         { glyph: '⊞', label: t('arrangeTile'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.arrangeTile(); } },
         { glyph: '❐', label: t('arrangeCascade'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.arrangeCascade(); } },
         { glyph: '📋', label: t('lpCopyDiag'), fn: (btnEl) => {
@@ -3109,9 +3253,6 @@
           if (window.__wasmanyI18n) window.__wasmanyI18n.setLang(next);
         } },
       ];
-      if (/\/studio(\/|$)/.test(location.pathname)) {
-        quickItems.push({ glyph: '🏠', label: t('desktopHome'), fn: () => { location.href = '../'; } });
-      }
       quickGrid.innerHTML = '';
       for (const item of quickItems) {
         if (q && !item.label.toLowerCase().includes(q)) continue;
@@ -3154,6 +3295,9 @@
     window.__wasmanyStudio.handleIncomingPackageFile = handleIncomingPackageFile;
     window.__wasmanyStudio.launchInstalledApp = launchInstalledApp;
     window.__wasmanyStudio.setLaunchpadOpen = setLaunchpadOpen;
+    window.__wasmanyStudio.apiURL = apiURL;
+    window.__wasmanyStudio.authHeaders = authHeaders;
+    window.__wasmanyStudio.openBackendModal = openBackendModal;
 
     // Render Build Version + Commit Hash badge in bottom OS bar
     const buildBadge = document.getElementById('osBuildBadge');
@@ -3230,6 +3374,7 @@
         };
         renderBackendUI();
         await refreshAuthStatus();
+        if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
         openBackendModal();
         if (msg) { msg.textContent = t('backendSavedOk'); msg.style.color = '#34d399'; }
       };
@@ -3242,6 +3387,7 @@
         backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
         renderBackendUI();
         await refreshAuthStatus();
+        if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
         openBackendModal();
         const msg = document.getElementById('backendTestMsg');
         if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
@@ -3284,6 +3430,7 @@
 
     applyI18n();
     renderBackendUI();
+    if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
 
     // Pick up local file handed off from Homepage dropzone via IndexedDB (?handoff=1)
     if (qp.get('handoff') === '1' && typeof indexedDB !== 'undefined') {

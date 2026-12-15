@@ -28,28 +28,26 @@
           <div class="os-desk-glyph" style="position:relative;">🌐<span class="os-desk-dot" id="deskBackendDot"></span></div>
           <span data-i18n="desktopBackend">网络后端</span>
         </button>
+        <button class="os-desk-icon" id="deskIconTailscale">
+          <div class="os-desk-glyph" style="position:relative;">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style="color:#38bdf8;" aria-hidden="true">
+              <circle cx="5" cy="5" r="2.2" opacity="0.45"/><circle cx="12" cy="5" r="2.2" opacity="0.45"/><circle cx="19" cy="5" r="2.2" opacity="0.45"/>
+              <circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/>
+              <circle cx="5" cy="19" r="2.2" opacity="0.45"/><circle cx="12" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2" opacity="0.45"/>
+            </svg>
+            <span class="os-desk-dot" id="deskTailscaleDot"></span>
+          </div>
+          <span data-i18n="desktopTailscale">Tailscale</span>
+        </button>
         <button class="os-desk-icon" id="deskIconWallpaper">
           <div class="os-desk-glyph">🖼</div>
           <span data-i18n="desktopWallpaper">桌面背景</span>
         </button>
-        <a class="os-desk-icon" id="deskIconHome" href="../" style="display:none;text-decoration:none;">
-          <div class="os-desk-glyph">🏠</div>
-          <span data-i18n="desktopHome">WasmAny 主页</span>
-        </a>
+        <button class="os-desk-icon" id="deskIconHelp">
+          <div class="os-desk-glyph">❓</div>
+          <span data-i18n="desktopHelp">使用帮助</span>
+        </button>
         <div class="os-desk-apps" id="osDesktopApps"></div>
-      </div>
-
-      <div class="empty-drop" id="emptyState">
-        <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器桌面运行</h2>
-        <p data-i18n="emptyDesc">上传的应用自动保存在 /Applications 目录下，刷新页面即可直接启动；每个应用在独立沙箱内并行运行，支持自定义分辨率、共享目录映射与纯净真机环境模拟。</p>
-        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
-        <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
-          <label class="btn btn-primary btn-sm" for="fileInput" style="cursor:pointer;">+ <span data-i18n="uploadBtn">安装 .ipa / .apk</span></label>
-          <button class="btn btn-sm" id="emptyOpenFilesBtn" data-i18n="desktopFiles">文件管理器</button>
-          <button class="btn btn-sm" id="emptyOpenDevicesBtn" data-i18n="desktopDevices">设备管理器</button>
-          <button class="btn btn-sm" id="emptyOpenWpBtn" data-i18n="desktopWallpaper">桌面背景</button>
-        </div>
-        <div id="emptyBackendHint" style="margin-top:14px;font-size:12px;color:#94a3b8;display:none;line-height:1.6;"></div>
       </div>
 
       <div class="devices-grid os-windows-layer" id="devicesGrid"></div>
@@ -70,6 +68,8 @@
     <div class="toolbar os-bar-right" id="osRightToolbar">
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeTile" title="Tile Windows">⊞</button>
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeCascade" title="Cascade Windows">❐</button>
+      <button class="auth-pill os-tray-ts" id="btnTrayTailscale" title="Tailscale"><span class="auth-dot off"></span><span>TS</span></button>
+      <button class="btn btn-sm btn-ghost os-tray-icon" id="btnThemeToggle" title="Toggle Dark/Light Theme">☀️</button>
       <div id="backendSlot" class="auth-slot" style="display:none;"></div>
       <div id="authSlot" class="auth-slot" style="display:none;"></div>
       <button class="btn btn-sm btn-ghost" id="btnLang">EN</button>
@@ -159,5 +159,7 @@
   <script src="./runtime/audio-bridge.js"></script>
   <script src="./app.js"></script>
   <script src="./runtime/hw-panel.js"></script>
+  <script src="./runtime/os-tailscale.js"></script>
+  <script src="./runtime/os-help.js"></script>
 </body>
 </html>

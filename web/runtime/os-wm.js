@@ -34,6 +34,56 @@
   };
   window.__wasmanyI18n = i18nBus;
 
+  // ---- 1b. Unified Color Scheme Bus (Dark / Light mode, synced to OS UI + Apps) ----
+  const THEME_KEY = 'wasmany_theme_v1';
+  let currentTheme = (() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch (_) {}
+    return 'dark';
+  })();
+  const themeListeners = new Set();
+
+  function applyThemeDOM() {
+    const isLight = currentTheme === 'light';
+    if (document.body) {
+      document.body.classList.toggle('theme-light', isLight);
+      document.body.classList.toggle('theme-dark', !isLight);
+    }
+    document.documentElement.dataset.theme = currentTheme;
+    document.documentElement.style.colorScheme = currentTheme;
+    const btn = document.getElementById('btnThemeToggle');
+    if (btn) {
+      btn.textContent = isLight ? '🌙' : '☀️';
+      btn.title = currentLang === 'zh'
+        ? (isLight ? '切换暗色模式' : '切换亮色模式')
+        : (isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode');
+    }
+  }
+
+  const themeBus = {
+    getTheme: () => currentTheme,
+    setTheme: (next) => {
+      const normalized = next === 'light' ? 'light' : 'dark';
+      currentTheme = normalized;
+      try { localStorage.setItem(THEME_KEY, currentTheme); } catch (_) {}
+      applyThemeDOM();
+      applyWallpaper();
+      for (const fn of themeListeners) {
+        try { fn(currentTheme); } catch (_) {}
+      }
+    },
+    toggleTheme: () => themeBus.setTheme(currentTheme === 'light' ? 'dark' : 'light'),
+    onThemeChange: (fn) => {
+      if (typeof fn === 'function') themeListeners.add(fn);
+      return () => themeListeners.delete(fn);
+    },
+  };
+  window.__wasmanyTheme = themeBus;
+  applyThemeDOM();
+  i18nBus.onLangChange(() => applyThemeDOM());
+
   const WM_I18N = {
     zh: {
       wallpaperTitle: '桌面背景设置',
@@ -46,6 +96,8 @@
       wpEmerald: '翡翠秘境',
       wpSlate: '极简石墨',
       wpGrid: '赛博网格',
+      wpDaylight: '晴空晨曦',
+      wpFrost: '冰川素白',
       wpCustom: '自定义图片',
       winMin: '最小化',
       winMax: '最大化 / 还原',
@@ -63,6 +115,8 @@
       wpEmerald: 'Emerald Mist',
       wpSlate: 'Minimal Slate',
       wpGrid: 'Cyber Grid',
+      wpDaylight: 'Morning Sky',
+      wpFrost: 'Arctic Frost',
       wpCustom: 'Custom Image',
       winMin: 'Minimize',
       winMax: 'Maximize / Restore',
@@ -104,6 +158,16 @@
       i18n: 'wpGrid',
       bg: 'linear-gradient(rgba(56, 189, 248, 0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(56, 189, 248, 0.06) 1px, transparent 1px), radial-gradient(ellipse 75% 55% at 50% 20%, rgba(99, 102, 241, 0.26), transparent 60%), #050814',
       bgSize: '36px 36px, 36px 36px, auto, auto',
+    },
+    {
+      id: 'daylight',
+      i18n: 'wpDaylight',
+      bg: 'radial-gradient(ellipse 80% 60% at 15% 18%, rgba(56, 189, 248, 0.32), transparent 55%), radial-gradient(ellipse 70% 55% at 85% 22%, rgba(167, 139, 250, 0.28), transparent 55%), radial-gradient(ellipse 65% 55% at 50% 90%, rgba(52, 211, 153, 0.22), transparent 60%), linear-gradient(155deg, #e0f2fe 0%, #eef2ff 50%, #f1f5f9 100%)',
+    },
+    {
+      id: 'frost',
+      i18n: 'wpFrost',
+      bg: 'radial-gradient(ellipse 75% 55% at 25% 20%, rgba(147, 197, 253, 0.35), transparent 55%), radial-gradient(ellipse 70% 50% at 80% 80%, rgba(251, 207, 232, 0.32), transparent 55%), linear-gradient(160deg, #f8fafc 0%, #e2e8f0 100%)',
     },
   ];
 
@@ -159,7 +223,11 @@
       desktop.style.backgroundPosition = 'center';
       return;
     }
-    const preset = WALLPAPER_PRESETS.find((p) => p.id === currentWallpaperId) || WALLPAPER_PRESETS[0];
+    let effId = currentWallpaperId;
+    if (effId === 'aurora' && currentTheme === 'light') {
+      effId = 'daylight';
+    }
+    const preset = WALLPAPER_PRESETS.find((p) => p.id === effId) || WALLPAPER_PRESETS[0];
     desktop.style.backgroundImage = preset.bg;
     desktop.style.backgroundSize = preset.bgSize || 'auto';
     desktop.style.backgroundPosition = 'center';
@@ -254,13 +322,13 @@
     };
   }
 
-  function applyWindowGeometry(w) {
+  function applyWindowGeometry(w, source = 'layout') {
     w.el.style.left = Math.round(w.x) + 'px';
     w.el.style.top = Math.round(w.y) + 'px';
     w.el.style.width = Math.round(w.width) + 'px';
     w.el.style.height = Math.round(w.height) + 'px';
     if (typeof w.onResize === 'function') {
-      try { w.onResize(w.width, w.height); } catch (_) {}
+      try { w.onResize(w.width, w.height, source); } catch (_) {}
     }
   }
 
@@ -322,7 +390,7 @@
         w.height = w.prevGeom.height;
       }
     }
-    applyWindowGeometry(w);
+    applyWindowGeometry(w, 'maximize');
     focusWindow(id);
   }
 
@@ -425,13 +493,13 @@
           handle.style.cursor = 'grab';
           if (desk) desk.classList.remove('os-dragging');
           try { handle.releasePointerCapture(ue.pointerId); } catch (_) {}
-          handle.removeEventListener('pointermove', onMove);
-          handle.removeEventListener('pointerup', onUp);
-          handle.removeEventListener('pointercancel', onUp);
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
         };
-        handle.addEventListener('pointermove', onMove);
-        handle.addEventListener('pointerup', onUp);
-        handle.addEventListener('pointercancel', onUp);
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
       });
       handle.addEventListener('dblclick', (ev) => {
         if (ev.target && ev.target.closest('button, input, select, a, label')) return;
@@ -439,9 +507,9 @@
       });
     }
 
-    // Attach resize handles (E, S, SE)
+    // Attach 8-direction resize handles (4 edges + 4 corners, transparent at rest)
     if (opts.resizable !== false) {
-      const dirs = ['e', 's', 'se'];
+      const dirs = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'];
       for (const dir of dirs) {
         const grip = document.createElement('div');
         grip.className = 'os-resize-handle os-resize-' + dir;
@@ -457,34 +525,55 @@
           el.classList.remove('os-maximized');
           const startX = ev.clientX;
           const startY = ev.clientY;
+          const origX = w.x;
+          const origY = w.y;
           const origW = w.width;
           const origH = w.height;
+          const rightEdge = origX + origW;
+          const bottomEdge = origY + origH;
           const drNow = getDesktopRect();
           const desk = document.getElementById('osDesktop');
           if (desk) desk.classList.add('os-dragging');
+          grip.classList.add('active');
           try { grip.setPointerCapture(ev.pointerId); } catch (_) {}
 
           const onMove = (me) => {
+            const dx = me.clientX - startX;
+            const dy = me.clientY - startY;
             if (dir.includes('e')) {
-              const nw = Math.max(w.minWidth, Math.min(origW + (me.clientX - startX), drNow.width - w.x + 120));
+              const nw = Math.max(w.minWidth, Math.min(origW + dx, drNow.width - origX + 120));
+              w.width = nw;
+            }
+            if (dir.includes('w')) {
+              const minLeft = Math.min(0, origX);
+              const maxW = Math.max(w.minWidth, rightEdge - minLeft);
+              const nw = Math.max(w.minWidth, Math.min(origW - dx, maxW));
+              w.x = rightEdge - nw;
               w.width = nw;
             }
             if (dir.includes('s')) {
-              const nh = Math.max(w.minHeight, Math.min(origH + (me.clientY - startY), drNow.height - w.y + 80));
+              const nh = Math.max(w.minHeight, Math.min(origH + dy, drNow.height - origY + 80));
               w.height = nh;
             }
-            applyWindowGeometry(w);
+            if (dir.includes('n')) {
+              const maxH = Math.max(w.minHeight, bottomEdge);
+              const nh = Math.max(w.minHeight, Math.min(origH - dy, maxH));
+              w.y = bottomEdge - nh;
+              w.height = nh;
+            }
+            applyWindowGeometry(w, 'resize-drag');
           };
           const onUp = (ue) => {
+            grip.classList.remove('active');
             if (desk) desk.classList.remove('os-dragging');
             try { grip.releasePointerCapture(ue.pointerId); } catch (_) {}
-            grip.removeEventListener('pointermove', onMove);
-            grip.removeEventListener('pointerup', onUp);
-            grip.removeEventListener('pointercancel', onUp);
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
           };
-          grip.addEventListener('pointermove', onMove);
-          grip.addEventListener('pointerup', onUp);
-          grip.addEventListener('pointercancel', onUp);
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
         });
       }
     }
@@ -512,7 +601,7 @@
     const clamped = clampPosition(w, w.x, w.y);
     w.x = clamped.x;
     w.y = clamped.y;
-    applyWindowGeometry(w);
+    applyWindowGeometry(w, 'api');
   }
 
   function arrangeTile() {
@@ -533,7 +622,7 @@
       w.height = Math.max(w.minHeight, cellH);
       w.x = pad + col * (cellW + pad);
       w.y = pad + row * (cellH + pad);
-      applyWindowGeometry(w);
+      applyWindowGeometry(w, 'arrange');
     });
   }
 

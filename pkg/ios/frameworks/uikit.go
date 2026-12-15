@@ -669,6 +669,44 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.SetD(0, 0.8)
 	})
 
+	// UITraitCollection — reflects live WasmAny OS dark/light mode passthrough
+	currentUIStyle := func() uint64 {
+		if e.HW != nil && !e.HW.IsDarkMode() {
+			return 1 // UIUserInterfaceStyleLight
+		}
+		return 2 // UIUserInterfaceStyleDark
+	}
+	makeTraitCollection := func(style uint64) uint64 {
+		return rt.AllocHostObj("UITraitCollection", style)
+	}
+	rt.AddClassMethod("UITraitCollection", "currentTraitCollection", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = makeTraitCollection(currentUIStyle())
+	})
+	rt.AddClassMethod("UITraitCollection", "traitCollectionWithUserInterfaceStyle:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = makeTraitCollection(rt.CPU.X[2])
+	})
+	rt.AddMethod("UITraitCollection", "userInterfaceStyle", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(self); ho != nil {
+			if st, ok := ho.Data.(uint64); ok && st != 0 {
+				rt.CPU.X[0] = st
+				return
+			}
+		}
+		rt.CPU.X[0] = currentUIStyle()
+	})
+	rt.AddMethod("UITraitCollection", "displayScale", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 3.0)
+	})
+	for _, cls := range []string{"UIScreen", "UIView", "UIWindow", "UIViewController"} {
+		rt.AddMethod(cls, "traitCollection", func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = makeTraitCollection(currentUIStyle())
+		})
+		rt.AddMethod(cls, "overrideUserInterfaceStyle", func(rt *objc.Runtime, self uint64, sel string) {
+			rt.CPU.X[0] = currentUIStyle()
+		})
+		rt.AddMethod(cls, "setOverrideUserInterfaceStyle:", func(rt *objc.Runtime, self uint64, sel string) {})
+	}
+
 	// UIDevice
 	curDevice := rt.AllocHostObj("UIDevice", nil)
 	rt.AddClassMethod("UIDevice", "currentDevice", func(rt *objc.Runtime, self uint64, sel string) {
@@ -746,9 +784,25 @@ func (e *Env) registerUIKitClasses() {
 		"systemGray6Color":               {0.94, 0.95, 0.97, 1},
 		"separatorColor":                 {0.82, 0.84, 0.87, 1},
 	}
+	darkDynamicColors := map[string][4]float64{
+		"systemBackgroundColor":          {0.07, 0.08, 0.11, 1},
+		"secondarySystemBackgroundColor": {0.11, 0.12, 0.16, 1},
+		"tertiarySystemBackgroundColor":  {0.16, 0.17, 0.22, 1},
+		"labelColor":                     {0.96, 0.97, 0.99, 1},
+		"secondaryLabelColor":            {0.68, 0.72, 0.79, 1},
+		"tertiaryLabelColor":             {0.50, 0.54, 0.62, 1},
+		"systemGray5Color":               {0.17, 0.18, 0.22, 1},
+		"systemGray6Color":               {0.11, 0.12, 0.15, 1},
+		"separatorColor":                 {0.24, 0.27, 0.34, 1},
+	}
 	for name, rgba := range namedColors {
-		c := rgba
+		cLight := rgba
+		cDark, hasDark := darkDynamicColors[name]
 		rt.AddClassMethod("UIColor", name, func(rt *objc.Runtime, self uint64, sel string) {
+			c := cLight
+			if hasDark && e.HW != nil && e.HW.IsDarkMode() {
+				c = cDark
+			}
 			rt.CPU.X[0] = makeColor(c[0], c[1], c[2], c[3])
 		})
 	}

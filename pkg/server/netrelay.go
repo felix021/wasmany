@@ -163,7 +163,7 @@ func (ws *wsConn) Close() {
 // UDP frames carry: [u16 hostLen][host UTF-8][u16 port][datagram payload].
 // All destinations are validated against NetPolicy (loopback, metadata, private LAN blocked by default),
 // and when OAuth/OIDC auth is enabled, callers must present a whitelisted Bearer token.
-func handleNetRelay(policy *NetPolicy, auth *AuthManager) http.HandlerFunc {
+func handleNetRelay(policy *NetPolicy, auth *AuthManager, tsMgr *TailscaleManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if auth != nil {
 			if _, status, msg := auth.AuthorizeRelay(r); status != 0 {
@@ -186,16 +186,30 @@ func handleNetRelay(policy *NetPolicy, auth *AuthManager) http.HandlerFunc {
 		case "tcp":
 			host := strings.TrimSpace(r.URL.Query().Get("host"))
 			port, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("port")))
-			ip, err := policy.ResolveAndValidate(r.Context(), "tcp", host, port)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusForbidden)
-				return
-			}
-			target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-			tcpConn, err := net.DialTimeout("tcp", target, 10*time.Second)
-			if err != nil {
-				http.Error(w, "tcp dial failed: "+err.Error(), http.StatusBadGateway)
-				return
+			var (
+				tcpConn net.Conn
+				target  string
+				err     error
+			)
+			if tsMgr != nil && tsMgr.ShouldRoute(host) {
+				target = net.JoinHostPort(host, strconv.Itoa(port))
+				tcpConn, err = tsMgr.DialContext(r.Context(), "tcp", target)
+				if err != nil {
+					http.Error(w, "tailscale tcp dial failed: "+err.Error(), http.StatusBadGateway)
+					return
+				}
+			} else {
+				ip, perr := policy.ResolveAndValidate(r.Context(), "tcp", host, port)
+				if perr != nil {
+					http.Error(w, perr.Error(), http.StatusForbidden)
+					return
+				}
+				target = net.JoinHostPort(ip.String(), strconv.Itoa(port))
+				tcpConn, err = net.DialTimeout("tcp", target, 10*time.Second)
+				if err != nil {
+					http.Error(w, "tcp dial failed: "+err.Error(), http.StatusBadGateway)
+					return
+				}
 			}
 			ws, err := upgradeWebSocket(w, r)
 			if err != nil {

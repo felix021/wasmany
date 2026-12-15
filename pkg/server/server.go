@@ -91,6 +91,7 @@ type Instance struct {
 	Handler   http.Handler
 	Policy    *NetPolicy
 	Auth      *AuthManager
+	Tailscale *TailscaleManager
 	localMu   sync.RWMutex
 	localFile map[string]localFileEntry
 	httpSrv   *http.Server
@@ -112,6 +113,9 @@ func (inst *Instance) RegisterLocalFile(name, diskPath string) string {
 
 // Close shuts down a running local server and releases any open APK zip handle.
 func (inst *Instance) Close() {
+	if inst.Tailscale != nil {
+		inst.Tailscale.Close()
+	}
 	if inst.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = inst.httpSrv.Shutdown(ctx)
@@ -150,7 +154,7 @@ func OpenAPKWebFS(apkPath, prefix string) (fs.FS, io.Closer, error) {
 	return sub, rc, nil
 }
 
-func newHTTPClient(policy *NetPolicy) *http.Client {
+func newHTTPClient(policy *NetPolicy, tsMgr *TailscaleManager) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
@@ -161,6 +165,9 @@ func newHTTPClient(policy *NetPolicy) *http.Client {
 			host, portStr, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
+			}
+			if tsMgr != nil && tsMgr.ShouldRoute(host) {
+				return tsMgr.DialContext(ctx, network, addr)
 			}
 			port, err := strconv.Atoi(portStr)
 			if err != nil {
@@ -182,6 +189,9 @@ func newHTTPClient(policy *NetPolicy) *http.Client {
 			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			if tsMgr != nil && tsMgr.ShouldRoute(req.URL.Hostname()) {
+				return nil
 			}
 			port := 80
 			if req.URL.Scheme == "https" {
@@ -317,13 +327,15 @@ func New(opts Options) (*Instance, error) {
 		webFS = os.DirFS(opts.WebDir)
 	}
 
+	tsMgr := NewTailscaleManager()
 	inst := &Instance{
 		Policy:    netPolicy,
 		Auth:      authMgr,
+		Tailscale: tsMgr,
 		localFile: make(map[string]localFileEntry),
 	}
 
-	client := newHTTPClient(netPolicy)
+	client := newHTTPClient(netPolicy, tsMgr)
 	pastes := newPasteStore()
 	mux := http.NewServeMux()
 
@@ -339,6 +351,8 @@ func New(opts Options) (*Instance, error) {
 		}
 		return false
 	}
+
+	tsMgr.RegisterRoutes(mux, authMgr, setAPICORS)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {
@@ -424,9 +438,11 @@ func New(opts Options) (*Instance, error) {
 				dstPort = pv
 			}
 		}
-		if err := netPolicy.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
+		if !tsMgr.ShouldRoute(u.Hostname()) {
+			if err := netPolicy.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
 		}
 
 		method := r.Method
@@ -516,7 +532,7 @@ func New(opts Options) (*Instance, error) {
 		_, _ = w.Write(e.Body)
 	})
 
-	mux.HandleFunc("/api/net", handleNetRelay(netPolicy, authMgr))
+	mux.HandleFunc("/api/net", handleNetRelay(netPolicy, authMgr, tsMgr))
 
 	for prefix, dir := range opts.Mounts {
 		p := prefix
