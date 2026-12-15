@@ -203,8 +203,8 @@
         <button class="btn btn-sm" data-help-act="tailscale">${esc(ht('actTailscale'))}</button>
         <button class="btn btn-sm" data-help-act="backend">${esc(ht('actBackend'))}</button>
         <button class="btn btn-sm" data-help-act="theme">${esc(ht('actTheme'))}</button>
-        <a class="btn btn-sm" href="https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md" target="_blank" rel="noopener">${esc(ht('actDocs'))}</a>
-        <a class="btn btn-sm" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener">${esc(ht('actGithub'))}</a>
+        <button class="btn btn-sm" data-help-act="docs">${esc(ht('actDocs'))}</button>
+        <button class="btn btn-sm" data-help-act="github">${esc(ht('actGithub'))}</button>
       </div>
 
       <div class="help-footer">
@@ -224,14 +224,24 @@
     body.querySelectorAll('[data-help-act]').forEach((btn) => {
       btn.onclick = () => {
         const a = btn.dataset.helpAct;
-        if (a === 'install') document.getElementById('fileInput')?.click();
-        else if (a === 'files') window.__wasmanyFS && window.__wasmanyFS.openFileManager();
+        if (a === 'install') {
+          if (window.__wasmanyStudio && window.__wasmanyStudio.openInstallWindow) window.__wasmanyStudio.openInstallWindow();
+          else document.getElementById('fileInput')?.click();
+        } else if (a === 'files') window.__wasmanyFS && window.__wasmanyFS.openFileManager();
         else if (a === 'terminal') window.__wasmanyTerminal && window.__wasmanyTerminal.open();
         else if (a === 'devices') window.__wasmanyHWPanel && window.__wasmanyHWPanel.open();
         else if (a === 'tailscale') window.__wasmanyTailscale && window.__wasmanyTailscale.open();
         else if (a === 'backend') window.__wasmanyStudio && window.__wasmanyStudio.openBackendModal && window.__wasmanyStudio.openBackendModal();
         else if (a === 'theme') window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme();
-        else if (a === 'gotit') {
+        else if (a === 'docs') {
+          const url = 'https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md';
+          if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) window.__wasmanyBrowser.open(url);
+          else window.open(url, '_blank', 'noopener');
+        } else if (a === 'github') {
+          const url = 'https://github.com/felix021/wasmany';
+          if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) window.__wasmanyBrowser.open(url);
+          else window.open(url, '_blank', 'noopener');
+        } else if (a === 'gotit') {
           setSeen(true);
           close();
         }

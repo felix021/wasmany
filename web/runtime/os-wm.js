@@ -1186,7 +1186,10 @@
       mkItem(wt('ctxSizeMd'), iconPrefs.size === 'md', () => { iconPrefs.size = 'md'; layoutDesktopIcons(true); }),
       mkItem(wt('ctxSizeLg'), iconPrefs.size === 'lg', () => { iconPrefs.size = 'lg'; layoutDesktopIcons(true); }),
       mkSep(),
-      mkItem(wt('ctxInstall'), false, () => document.getElementById('fileInput')?.click(), '📲'),
+      mkItem(wt('ctxInstall'), false, () => {
+        if (window.__wasmanyStudio && window.__wasmanyStudio.openInstallWindow) window.__wasmanyStudio.openInstallWindow();
+        else document.getElementById('fileInput')?.click();
+      }, '📲'),
       mkItem(wt('ctxBrowser'), false, () => window.__wasmanyBrowser && window.__wasmanyBrowser.open(), '🧭'),
       mkItem(wt('ctxTerminal'), false, () => window.__wasmanyTerminal && window.__wasmanyTerminal.open(), '>_'),
       mkItem(wt('ctxWallpaper'), false, () => openWallpaperPicker(), '🖼')
@@ -1291,6 +1294,33 @@
       }
     },
   };
+
+  // Intercept accidental browser window/tab close (Cmd+W / Ctrl+W / closing tab)
+  let exitGuardEnabled = true;
+  window.addEventListener('beforeunload', (e) => {
+    if (!exitGuardEnabled) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'w') {
+      // Where browsers/PWAs permit keydown interception for Cmd/Ctrl+W, prompt before closing
+      e.preventDefault();
+      const l = i18nBus.getLang();
+      const msgs = {
+        zh: '确定要关闭 WasmAny OS 窗口吗？当前运行中的应用状态将丢失。',
+        en: 'Close the WasmAny OS window? Running app sessions will be terminated.',
+        fr: 'Fermer la fenêtre WasmAny OS ? Les sessions d’applications en cours seront perdues.',
+        es: '¿Cerrar la ventana de WasmAny OS? Se perderán las sesiones activas.',
+        ru: 'Закрыть окно WasmAny OS? Активные сеансы приложений будут завершены.',
+      };
+      if (window.confirm(msgs[l] || msgs.en)) {
+        exitGuardEnabled = false;
+        window.close();
+      }
+    }
+  });
 
   const bootWM = () => {
     initWallpaper();

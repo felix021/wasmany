@@ -248,33 +248,50 @@
       const existing = document.querySelector(`script[data-wasm-shell="${src}"]`);
       if (existing) {
         if (existing.dataset.loaded === '1') return resolve();
-        existing.addEventListener('load', () => resolve(), { once: true });
-        existing.addEventListener('error', () => reject(new Error('Failed to load ' + src)), { once: true });
-        return;
+        if (existing.dataset.failed === '1') {
+          existing.remove();
+        } else {
+          const timer = setTimeout(() => reject(new Error('Timeout loading ' + src)), 25000);
+          existing.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+          existing.addEventListener('error', () => { clearTimeout(timer); existing.remove(); reject(new Error('Failed to load ' + src)); }, { once: true });
+          return;
+        }
       }
       const s = document.createElement('script');
       s.src = src;
       s.dataset.wasmShell = src;
-      s.onload = () => { s.dataset.loaded = '1'; resolve(); };
-      s.onerror = () => reject(new Error('Failed to load ' + src));
+      const timer = setTimeout(() => { s.dataset.failed = '1'; s.remove(); reject(new Error('Timeout loading ' + src)); }, 25000);
+      s.onload = () => { clearTimeout(timer); s.dataset.loaded = '1'; resolve(); };
+      s.onerror = () => { clearTimeout(timer); s.dataset.failed = '1'; s.remove(); reject(new Error('Failed to load ' + src)); };
       document.head.appendChild(s);
     });
   }
 
   async function fetchAndDecompressWasm(url) {
-    const resp = await fetch(url, { cache: 'force-cache' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
-    const raw = new Uint8Array(await resp.arrayBuffer());
-    // Check gzip magic 0x1f 0x8b (some servers serve .wasm.gz already auto-decompressed)
-    if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-      if (typeof DecompressionStream !== 'function') {
-        throw new Error('Browser lacks DecompressionStream("gzip")');
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ac = typeof AbortController === 'function' ? new AbortController() : null;
+      const tid = ac ? setTimeout(() => ac.abort(), 30000) : null;
+      try {
+        const resp = await fetch(url, { cache: attempt === 0 ? 'force-cache' : 'reload', signal: ac ? ac.signal : undefined });
+        if (tid) clearTimeout(tid);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        const raw = new Uint8Array(await resp.arrayBuffer());
+        if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+          if (typeof DecompressionStream !== 'function') {
+            throw new Error('Browser lacks DecompressionStream("gzip")');
+          }
+          const ds = new DecompressionStream('gzip');
+          const stream = new Blob([raw]).stream().pipeThrough(ds);
+          return new Uint8Array(await new Response(stream).arrayBuffer());
+        }
+        return raw;
+      } catch (e) {
+        if (tid) clearTimeout(tid);
+        lastErr = e;
       }
-      const ds = new DecompressionStream('gzip');
-      const stream = new Blob([raw]).stream().pipeThrough(ds);
-      return new Uint8Array(await new Response(stream).arrayBuffer());
     }
-    return raw;
+    throw lastErr || new Error('Failed to fetch ' + url);
   }
 
   async function ensureWasmEngine(name) {
@@ -316,12 +333,37 @@
 
   async function snapshotOSTreeIntoEmFS(FS, extraNetPaths) {
     const preFiles = new Map(); // path -> { len, sig }
-    const preDirs = new Set(['/', '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures', '/Applications', '/mnt', '/etc', '/tmp', '/home', '/home/wasmany']);
+    const preDirs = new Set([
+      '/', '/bin', '/usr', '/usr/bin', '/Shared', '/Shared/Downloads', '/Shared/Files',
+      '/Shared/Documents', '/Shared/Pictures', '/Applications', '/mnt', '/etc', '/tmp', '/home', '/home/wasmany',
+    ]);
 
     for (const d of preDirs) ensureEmDir(FS, d);
 
-    // Populate synthetic Unix /etc files
+    // Populate real Unix /bin & /usr/bin binaries + ALL BusyBox applet symlinks
     const enc = new TextEncoder();
+    const writeBin = (p, content) => {
+      try {
+        const b = enc.encode(content);
+        FS.writeFile(p, b);
+        FS.chmod(p, 0o755);
+        preFiles.set(p, { len: b.length, sig: quickSig(b), sys: true });
+      } catch (_) {}
+    };
+    writeBin('/bin/busybox', '#!/bin/busybox\n# WasmAny BusyBox 1.37.0 WebAssembly multi-call binary\n');
+    writeBin('/bin/bash', '#!/bin/bash\n# WasmAny GNU Bash 5.3.0 WebAssembly binary\n');
+    writeBin('/bin/zsh', '#!/bin/zsh\n# WasmAny Zsh 5.9 WebAssembly binary\n');
+    for (const applet of BUSYBOX_APPLETS) {
+      if (applet === 'busybox') continue;
+      try { FS.symlink('/bin/busybox', '/bin/' + applet); } catch (_) {}
+      try { FS.symlink('/bin/busybox', '/usr/bin/' + applet); } catch (_) {}
+    }
+    try { FS.symlink('/bin/busybox', '/bin/ash'); } catch (_) {}
+    try { FS.symlink('/bin/busybox', '/usr/bin/busybox'); } catch (_) {}
+    try { FS.symlink('/bin/bash', '/usr/bin/bash'); } catch (_) {}
+    try { FS.symlink('/bin/zsh', '/usr/bin/zsh'); } catch (_) {}
+
+    // Populate synthetic Unix /etc files
     const writeSys = (p, text) => {
       try {
         const b = enc.encode(text);
@@ -331,6 +373,7 @@
     };
     writeSys('/etc/os-release', 'NAME="WasmAny OS"\nVERSION="1.0"\nID=wasmany\nPRETTY_NAME="WasmAny Browser OS (WebAssembly)"\n');
     writeSys('/etc/hostname', 'wasmany-os\n');
+    writeSys('/etc/shells', '/bin/sh\n/bin/ash\n/bin/bash\n/bin/zsh\n');
     writeSys('/etc/passwd', 'wasmany:x:1000:1000:WasmAny User:/Shared:/bin/bash\nroot:x:0:0:root:/root:/bin/sh\n');
 
     const fsApi = window.__wasmanyFS;
@@ -525,17 +568,30 @@
     const outBytes = [];
     const errBytes = [];
 
-    const mod = await eng.factory({
-      thisProgram: programName,
-      noInitialRun: true,
-      instantiateWasm(imports, successCb) {
-        WebAssembly.instantiate(eng.module, imports).then((inst) => successCb(inst, eng.module));
-        return {};
-      },
-      stdin: () => (stdinPos < stdinBytes.length ? stdinBytes[stdinPos++] : null),
-      stdout: (ch) => { if (ch !== null && ch !== undefined) outBytes.push(ch & 0xff); },
-      stderr: (ch) => { if (ch !== null && ch !== undefined) errBytes.push(ch & 0xff); },
+    let instErr = null;
+    const mod = await new Promise((resolve, reject) => {
+      eng.factory({
+        thisProgram: programName,
+        noInitialRun: true,
+        preRun: [(m) => {
+          if (m && m.ENV && opts.env) {
+            for (const [k, v] of Object.entries(opts.env)) {
+              m.ENV[k] = String(v);
+            }
+          }
+        }],
+        instantiateWasm(imports, successCb) {
+          WebAssembly.instantiate(eng.module, imports)
+            .then((inst) => successCb(inst, eng.module))
+            .catch((err) => { instErr = err; reject(err); });
+          return {};
+        },
+        stdin: () => (stdinPos < stdinBytes.length ? stdinBytes[stdinPos++] : null),
+        stdout: (ch) => { if (ch !== null && ch !== undefined) outBytes.push(ch & 0xff); },
+        stderr: (ch) => { if (ch !== null && ch !== undefined) errBytes.push(ch & 0xff); },
+      }).then(resolve, reject);
     });
+    if (instErr) throw instErr;
 
     const snap = await snapshotOSTreeIntoEmFS(mod.FS, opts.extraNetPaths || []);
     if (mod.ENV && opts.env) {
@@ -935,12 +991,16 @@
       }
     } else if ((cmd === 'bash' || cmd === 'zsh' || cmd === 'busybox' || cmd === 'sh') && args.length === 0) {
       // Interactive shell persona switch!
-      tab.shell = cmd === 'bash' ? 'bash' : (cmd === 'zsh' ? 'zsh' : 'busybox');
+      const targetEngine = cmd === 'bash' ? 'bash' : (cmd === 'zsh' ? 'zsh' : 'busybox');
+      if (!loadedEngines[targetEngine] && typeof tab.appendNotice === 'function') {
+        tab.appendNotice(`\x1b[38;2;56;189;248m⏳ Loading ${SHELL_BUNDLES[targetEngine].label} WebAssembly…\x1b[0m`);
+      }
+      await ensureWasmEngine(targetEngine);
+      tab.shell = targetEngine;
       tab.env.SHELL = '/bin/' + cmd;
-      await ensureWasmEngine(tab.shell);
-      const verArgs = tab.shell === 'busybox' ? ['--help'] : ['--version'];
-      const v = await runWasmBinary(tab.shell, tab.shell, verArgs, { cwd: tab.cwd, env: tab.env });
-      const firstLine = (v.stdout || '').split('\n')[0] || SHELL_BUNDLES[tab.shell].label;
+      const verArgs = targetEngine === 'busybox' ? ['--help'] : ['--version'];
+      const v = await runWasmBinary(targetEngine, targetEngine, verArgs, { cwd: tab.cwd, env: tab.env });
+      const firstLine = (v.stdout || '').split('\n')[0] || SHELL_BUNDLES[targetEngine].label;
       res = { code: 0, stdout: `\x1b[38;2;74;222;128mSwitched shell to ${firstLine}\x1b[0m\n`, stderr: '' };
     } else if (cmd === 'bash') {
       res = await runWasmBinary('bash', 'bash', args, {
@@ -1013,7 +1073,7 @@
   }
 
   async function checkDirExists(dirPath) {
-    if (dirPath === '/' || dirPath === '/Shared' || dirPath === '/Applications' || dirPath === '/mnt' || dirPath === '/etc' || dirPath === '/tmp') return true;
+    if (dirPath === '/' || dirPath === '/bin' || dirPath === '/usr' || dirPath === '/usr/bin' || dirPath === '/Shared' || dirPath === '/Applications' || dirPath === '/mnt' || dirPath === '/etc' || dirPath === '/tmp' || dirPath === '/home' || dirPath === '/home/wasmany') return true;
     const fsApi = window.__wasmanyFS;
     if (!fsApi) return false;
     if (dirPath.startsWith('/mnt/')) {
@@ -1088,6 +1148,7 @@
       history: [],
       histIdx: -1,
       busy: false,
+      queue: [],
       clearRequested: false,
       lines: [
         `\x1b[1;38;2;56;189;248m${tt('welcomeLine1')}\x1b[0m`,
@@ -1236,6 +1297,11 @@
     };
 
     const submitCommand = async (tab, cmdText) => {
+      if (tab.busy) {
+        tab.queue.push(String(cmdText || ''));
+        if (tab.inputEl) tab.inputEl.value = '';
+        return;
+      }
       const cmd = String(cmdText || '');
       tab.lines.push(`${formatPromptAnsi(tab)} ${cmd}`);
       if (cmd.trim()) {
@@ -1245,6 +1311,7 @@
       tab.histIdx = tab.history.length;
       if (tab.inputEl) tab.inputEl.value = '';
       tab.busy = true;
+      if (tab.promptEl) tab.promptEl.style.opacity = '0.55';
       renderTabOutput(tab);
 
       try {
@@ -1267,9 +1334,14 @@
         tab.lines.push(`\x1b[38;2;248;113;113m[error] ${(e && e.message) || e}\x1b[0m`);
       } finally {
         tab.busy = false;
+        if (tab.promptEl) tab.promptEl.style.opacity = '';
         renderTabs();
         renderTabOutput(tab);
         if (tab.inputEl && tab.id === state.activeTabId) tab.inputEl.focus();
+      }
+      if (tab.queue.length > 0) {
+        const nextCmd = tab.queue.shift();
+        await submitCommand(tab, nextCmd);
       }
     };
 
@@ -1324,14 +1396,23 @@
       tab.screenEl = pane.querySelector('.term-screen');
       tab.promptEl = pane.querySelector('.term-prompt-lbl');
       tab.inputEl = pane.querySelector('.term-input');
+      tab.appendNotice = (line) => {
+        tab.lines.push(line);
+        renderTabOutput(tab);
+      };
+
+      let imeComposing = false;
+      tab.inputEl.addEventListener('compositionstart', () => { imeComposing = true; });
+      tab.inputEl.addEventListener('compositionend', () => { imeComposing = false; });
 
       tab.screenEl.onclick = () => {
         if (!window.getSelection || !window.getSelection().toString()) tab.inputEl.focus();
       };
       tab.inputEl.onkeydown = async (e) => {
+        // Respect OS IME (Chinese/Japanese/Korean) composition: never hijack Enter/Tab/Arrows while composing!
+        if (e.isComposing || e.keyCode === 229 || imeComposing) return;
         if (e.key === 'Enter') {
           e.preventDefault();
-          if (tab.busy) return;
           await submitCommand(tab, tab.inputEl.value);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
@@ -1357,6 +1438,9 @@
           renderTabOutput(tab);
         } else if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
           e.preventDefault();
+          tab.busy = false;
+          tab.queue.length = 0;
+          if (tab.promptEl) tab.promptEl.style.opacity = '';
           tab.lines.push(`${formatPromptAnsi(tab)} ${tab.inputEl.value}^C`);
           tab.inputEl.value = '';
           renderTabOutput(tab);

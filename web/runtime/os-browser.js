@@ -335,7 +335,11 @@
       el.querySelector('[data-br="home"]').onclick = () => this.navigateTab(this.activeTabId, 'about:newtab', true);
 
       const addrInp = el.querySelector('[data-br="addr"]');
+      let addrComposing = false;
+      addrInp.addEventListener('compositionstart', () => { addrComposing = true; });
+      addrInp.addEventListener('compositionend', () => { addrComposing = false; });
       addrInp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229 || addrComposing) return;
         if (e.key === 'Enter') {
           e.preventDefault();
           const url = normalizeAddress(addrInp.value);
@@ -496,6 +500,9 @@
         modeBtn.classList.toggle('relay', isRelay);
       }
       if (prog) prog.classList.toggle('loading', !!tab.loading);
+      if (window.__wasmanyWM && window.__wasmanyWM.updateWindowTitle) {
+        window.__wasmanyWM.updateWindowTitle(this.id, `${tab.title || bt('newTab')} — ${bt('appTitle')}`, 'tool');
+      }
     }
 
     goBack() {

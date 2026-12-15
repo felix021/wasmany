@@ -2645,5 +2645,80 @@ body.theme-light .fm-net-form {
 .os-term-window.term-light .term-input { color: #0f172a; caret-color: #2563eb; }
 .os-term-window.term-light .term-hint-bar { background: #e2e8f0; color: #475569; border-top-color: rgba(15, 23, 42, 0.12); }
 
+/* ==================== Standard OS Install App Window ==================== */
+.os-install-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.os-install-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.72);
+  color: #e2e8f0;
+}
+.os-install-badge.ios { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+.os-install-badge.and { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.1); }
+.os-install-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 22px 16px;
+  border-radius: 12px;
+  border: 2px dashed rgba(56, 189, 248, 0.38);
+  background: rgba(15, 23, 42, 0.52);
+  text-align: center;
+  transition: border-color 0.15s, background 0.15s;
+}
+.os-install-dropzone.over {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+.os-install-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 150px;
+}
+.os-install-app-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.65);
+  color: #f8fafc;
+  cursor: pointer;
+}
+.os-install-app-row:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(30, 41, 59, 0.85);
+}
+.os-install-app-ico {
+  width: 28px; height: 28px; border-radius: 7px;
+  display: grid; place-items: center; flex-shrink: 0;
+}
+.os-install-app-ico.ios { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+.os-install-app-ico.and { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+
+body.theme-light .os-install-badge { background: #f1f5f9; color: #334155; border-color: rgba(15, 23, 42, 0.14); }
+body.theme-light .os-install-badge.ios { background: #eff6ff; color: #0369a1; border-color: #93c5fd; }
+body.theme-light .os-install-badge.and { background: #ecfdf5; color: #047857; border-color: #6ee7b7; }
+body.theme-light .os-install-dropzone { background: #f8fafc; border-color: rgba(37, 99, 235, 0.35); color: #0f172a; }
+body.theme-light .os-install-dropzone.over { background: #dbeafe; border-color: #2563eb; }
+body.theme-light .os-install-app-row { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.14); }
+body.theme-light .os-install-app-row:hover { background: #eff6ff; border-color: #2563eb; }
+
+
 
 

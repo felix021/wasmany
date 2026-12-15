@@ -121,6 +121,13 @@
       cloneCreate: '开启独立分身',
       renamePrompt: '输入新的应用名称：',
       uninstallConfirm: '确定要从 /Applications 卸载「{name}」及其数据吗？',
+      installWinTitle: '安装应用 (.ipa / .apk)',
+      installDesc: '支持直接安装未修改的 iOS (.ipa) 与 Android (.apk) 安装包。所有文件 100% 留在本地浏览器沙箱（/Applications）中执行，不会上传到任何服务器；重复安装支持一键开启独立分身。',
+      installDropTitle: '将 .ipa 或 .apk 文件拖放到此处',
+      installDropSub: '支持同时拖入多个安装包，或点击下方按钮从本机选择',
+      installPickBtn: '📂 选择 .ipa / .apk 文件',
+      installRecentTitle: '已安装应用（点击直接启动）',
+      installEmptyRecent: '尚未安装应用，拖入或选择一个 .ipa / .apk 即可开始。',
     },
     en: {
       subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
@@ -240,6 +247,13 @@
       cloneCreate: 'Create Clone',
       renamePrompt: 'Enter new application name:',
       uninstallConfirm: 'Uninstall "{name}" and remove it from /Applications?',
+      installWinTitle: 'Install App (.ipa / .apk)',
+      installDesc: 'Install unmodified iOS (.ipa) and Android (.apk) packages. Files run 100% locally in WebAssembly inside your browser (/Applications) and are never uploaded. Duplicate packages offer independent multi-instance clones.',
+      installDropTitle: 'Drop .ipa or .apk files here',
+      installDropSub: 'Supports multiple packages at once, or click below to browse local files',
+      installPickBtn: '📂 Choose .ipa / .apk File',
+      installRecentTitle: 'Installed Applications (click to launch)',
+      installEmptyRecent: 'No installed apps yet — drop or choose an .ipa / .apk above.',
     },
     fr: {
       subtitle: 'Runtime WebAssembly navigateur · Exécutez iOS (.ipa) et Android (.apk) côte à côte',
@@ -297,6 +311,13 @@
       cloneCreate: 'Créer un clone',
       renamePrompt: 'Nouveau nom de l’application :',
       uninstallConfirm: 'Désinstaller « {name} » de /Applications ?',
+      installWinTitle: 'Installer une application (.ipa / .apk)',
+      installDesc: 'Installez des paquets iOS (.ipa) et Android (.apk) 100% localement dans votre navigateur (/Applications), sans aucun envoi serveur.',
+      installDropTitle: 'Glissez-déposez des fichiers .ipa ou .apk ici',
+      installDropSub: 'Ou cliquez ci-dessous pour parcourir vos fichiers locaux',
+      installPickBtn: '📂 Choisir .ipa / .apk',
+      installRecentTitle: 'Applications installées',
+      installEmptyRecent: 'Aucune application installée pour le moment.',
     },
     es: {
       subtitle: 'Entorno WebAssembly en navegador · Ejecuta iOS (.ipa) y Android (.apk) en paralelo',
@@ -354,6 +375,13 @@
       cloneCreate: 'Crear clon',
       renamePrompt: 'Nuevo nombre de la aplicación:',
       uninstallConfirm: '¿Desinstalar "{name}" de /Applications?',
+      installWinTitle: 'Instalar aplicación (.ipa / .apk)',
+      installDesc: 'Instala paquetes iOS (.ipa) y Android (.apk) 100% localmente en tu navegador (/Applications), sin subir archivos a ningún servidor.',
+      installDropTitle: 'Arrastra y suelta archivos .ipa o .apk aquí',
+      installDropSub: 'O haz clic abajo para elegir archivos locales',
+      installPickBtn: '📂 Elegir .ipa / .apk',
+      installRecentTitle: 'Aplicaciones instaladas',
+      installEmptyRecent: 'Aún no hay aplicaciones instaladas.',
     },
     ru: {
       subtitle: 'Среда WebAssembly в браузере · Запуск iOS (.ipa) и Android (.apk) рядом',
@@ -411,6 +439,13 @@
       cloneCreate: 'Создать клон',
       renamePrompt: 'Новое имя приложения:',
       uninstallConfirm: 'Удалить «{name}» из /Applications?',
+      installWinTitle: 'Установка приложения (.ipa / .apk)',
+      installDesc: 'Устанавливайте пакеты iOS (.ipa) и Android (.apk) 100% локально в браузере (/Applications) без отправки на сервер.',
+      installDropTitle: 'Перетащите файлы .ipa или .apk сюда',
+      installDropSub: 'Или нажмите кнопку ниже, чтобы выбрать файл на диске',
+      installPickBtn: '📂 Выбрать .ipa / .apk',
+      installRecentTitle: 'Установленные приложения',
+      installEmptyRecent: 'Приложения пока не установлены.',
     },
   };
 
@@ -1808,10 +1843,12 @@
       stage.addEventListener('pointerup', (ev) => sendPtr(1, ev)); // ACTION_UP
       stage.addEventListener('pointercancel', (ev) => sendPtr(3, ev)); // ACTION_CANCEL
       stage.addEventListener('keydown', (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (!this.worker || !this.gpuActiveKind) return;
         this.worker.postMessage({ cmd: 'key', action: 0, keyCode: ev.keyCode || 0 });
       });
       stage.addEventListener('keyup', (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (!this.worker || !this.gpuActiveKind) return;
         this.worker.postMessage({ cmd: 'key', action: 1, keyCode: ev.keyCode || 0 });
       });
@@ -3399,7 +3436,7 @@
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
-    bindClick('deskIconInstall', () => document.getElementById('fileInput')?.click());
+    bindClick('deskIconInstall', () => openInstallWindow());
     bindClick('deskIconDevices', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
     bindClick('deskIconBackend', () => openBackendModal());
     bindClick('deskIconTailscale', () => window.__wasmanyTailscale && window.__wasmanyTailscale.open());
@@ -3415,6 +3452,125 @@
           inst.applyThemeToApp(mode);
         }
       });
+    }
+
+    // ---- Standard OS Install App Window (informs formats + drag/drop + choose file) ----
+    let installWinEl = null;
+    async function renderInstallWindowBody() {
+      if (!installWinEl) return;
+      const titleEl = installWinEl.querySelector('[data-inst="title"]');
+      if (titleEl) titleEl.textContent = t('installWinTitle');
+      if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('os-install', t('installWinTitle'), 'tool');
+      const body = installWinEl.querySelector('[data-inst="body"]');
+      if (!body) return;
+      const apps = window.__wasmanyFS ? await window.__wasmanyFS.listInstalledApps() : [];
+      body.innerHTML = `
+        <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;">${escapeHtml(t('installDesc'))}</div>
+        <div class="os-install-badges">
+          <span class="os-install-badge ios">${IOS_ICON_SVG}<span>iOS (.ipa)</span></span>
+          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk)</span></span>
+          <span class="os-install-badge local">🔒 100% Local WebAssembly</span>
+        </div>
+        <div class="os-install-dropzone" id="osInstallDropzone">
+          <div style="font-size:32px;line-height:1;">📦</div>
+          <div style="font-size:13.5px;font-weight:700;">${escapeHtml(t('installDropTitle'))}</div>
+          <div style="font-size:11.5px;color:#94a3b8;">${escapeHtml(t('installDropSub'))}</div>
+          <button class="btn btn-primary btn-sm" id="btnInstallChooseFile" style="margin-top:4px;">${escapeHtml(t('installPickBtn'))}</button>
+        </div>
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#94a3b8;margin-top:2px;">${escapeHtml(t('installRecentTitle'))} (${apps.length})</div>
+        <div class="os-install-list">
+          ${apps.length === 0
+            ? `<div style="font-size:12px;color:#64748b;padding:8px 2px;">${escapeHtml(t('installEmptyRecent'))}</div>`
+            : apps.map((a, idx) => `
+              <button class="os-install-app-row" data-inst-launch="${idx}">
+                <span class="os-install-app-ico ${a.platform === 'ios' ? 'ios' : 'and'}">${a.platform === 'ios' ? IOS_ICON_SVG : ANDROID_ICON_SVG}</span>
+                <span style="flex:1;min-width:0;text-align:left;">
+                  <div style="font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</div>
+                  <div style="font-size:10.5px;color:#94a3b8;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.bundleId || a.originalName || '')}</div>
+                </span>
+                <span class="btn btn-sm">▶</span>
+              </button>
+            `).join('')}
+        </div>
+      `;
+      const pickBtn = body.querySelector('#btnInstallChooseFile');
+      if (pickBtn) pickBtn.onclick = () => document.getElementById('fileInput')?.click();
+      const dz = body.querySelector('#osInstallDropzone');
+      if (dz) {
+        dz.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add('over'); });
+        dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+        dz.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dz.classList.remove('over');
+          const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+          for (const f of files) await handleIncomingPackageFile(f);
+          renderInstallWindowBody();
+        });
+      }
+      body.querySelectorAll('[data-inst-launch]').forEach((b) => {
+        b.onclick = () => {
+          const app = apps[Number(b.dataset.instLaunch)];
+          if (app) launchInstalledApp(app);
+        };
+      });
+    }
+
+    function openInstallWindow() {
+      if (installWinEl && document.body.contains(installWinEl)) {
+        installWinEl.style.display = 'flex';
+        if (window.__wasmanyWM) window.__wasmanyWM.restoreWindow('os-install');
+        renderInstallWindowBody();
+        return;
+      }
+      const grid = document.getElementById('devicesGrid');
+      if (!grid) return;
+      const icons = window.__wasmanyWM ? window.__wasmanyWM.icons : { min: '−', max: '□', close: '&times;' };
+      const el = document.createElement('div');
+      el.className = 'os-window os-tool-window os-install-window';
+      el.id = 'osInstallWindow';
+      el.innerHTML = `
+        <div class="os-win-titlebar" data-drag-handle="1">
+          <div class="os-win-title-group">
+            <span>📲</span>
+            <span class="os-win-title" data-inst="title"></span>
+          </div>
+          <div class="os-win-controls">
+            <button class="os-win-btn" data-inst-win="min" title="Minimize">${icons.min}</button>
+            <button class="os-win-btn" data-inst-win="max" title="Maximize">${icons.max}</button>
+            <button class="os-win-btn os-win-btn-close" data-inst-win="close" title="Close">${icons.close}</button>
+          </div>
+        </div>
+        <div class="os-tool-body" data-inst="body" style="display:flex;flex-direction:column;gap:12px;"></div>
+      `;
+      grid.appendChild(el);
+      installWinEl = el;
+      const closeInst = () => {
+        if (window.__wasmanyWM) window.__wasmanyWM.unregisterWindow('os-install');
+        el.remove();
+        installWinEl = null;
+      };
+      el.querySelector('[data-inst-win="min"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.minimizeWindow('os-install');
+      el.querySelector('[data-inst-win="max"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize('os-install');
+      el.querySelector('[data-inst-win="close"]').onclick = closeInst;
+
+      const w = Math.min(540, Math.max(400, window.innerWidth - 140));
+      const h = Math.min(490, Math.max(380, window.innerHeight - 130));
+      if (window.__wasmanyWM) {
+        window.__wasmanyWM.registerWindow({
+          id: 'os-install',
+          el,
+          title: t('installWinTitle'),
+          platform: 'tool',
+          width: w,
+          height: h,
+          minWidth: 380,
+          minHeight: 340,
+          x: Math.max(116, Math.round((window.innerWidth - w) / 2)),
+          y: Math.max(24, Math.round((window.innerHeight - h - 52) / 2)),
+        });
+      }
+      renderInstallWindowBody();
     }
 
     // ---- Duplicate Upload / Clone Modal ----
@@ -3645,7 +3801,7 @@
       }
 
       const quickItems = [
-        { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
+        { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); openInstallWindow(); } },
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
         { glyph: '🧭', label: t('desktopBrowser'), fn: () => { setLaunchpadOpen(false); window.__wasmanyBrowser && window.__wasmanyBrowser.open(); } },
         { glyph: '>_', label: t('desktopTerminal'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTerminal && window.__wasmanyTerminal.open(); } },
@@ -3699,6 +3855,7 @@
       window.__wasmanyFS.onInstalledAppsChange(() => {
         renderDesktopInstalledApps();
         if (launchpadOpen) renderLaunchpad();
+        if (installWinEl) renderInstallWindowBody();
       });
       renderDesktopInstalledApps();
     }
@@ -3706,6 +3863,7 @@
       window.__wasmanyI18n.onLangChange(() => {
         renderDesktopInstalledApps();
         if (launchpadOpen) renderLaunchpad();
+        if (installWinEl) renderInstallWindowBody();
       });
     }
 
@@ -3715,6 +3873,17 @@
     window.__wasmanyStudio.apiURL = apiURL;
     window.__wasmanyStudio.authHeaders = authHeaders;
     window.__wasmanyStudio.openBackendModal = openBackendModal;
+    window.__wasmanyStudio.openInstallWindow = openInstallWindow;
+
+    const beDocLink = document.getElementById('backendDocLink');
+    if (beDocLink) {
+      beDocLink.onclick = (e) => {
+        if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) {
+          e.preventDefault();
+          window.__wasmanyBrowser.open(beDocLink.href);
+        }
+      };
+    }
 
     // Render Build Version + Commit Hash badge in bottom OS bar
     const buildBadge = document.getElementById('osBuildBadge');
