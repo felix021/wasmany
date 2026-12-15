@@ -79,6 +79,7 @@
       desktopInstall: '安装应用',
       desktopFiles: '文件管理器',
       desktopBrowser: '浏览器',
+      desktopTerminal: '终端',
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
       desktopBackend: '网络后端',
@@ -197,6 +198,7 @@
       desktopInstall: 'Install App',
       desktopFiles: 'File Manager',
       desktopBrowser: 'Browser',
+      desktopTerminal: 'Terminal',
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
       desktopBackend: 'Backend',
@@ -238,6 +240,177 @@
       cloneCreate: 'Create Clone',
       renamePrompt: 'Enter new application name:',
       uninstallConfirm: 'Uninstall "{name}" and remove it from /Applications?',
+    },
+    fr: {
+      subtitle: 'Runtime WebAssembly navigateur · Exécutez iOS (.ipa) et Android (.apk) côte à côte',
+      uploadBtn: 'Installer .ipa / .apk',
+      cancel: 'Annuler',
+      booting: 'Démarrage du Web Worker isolé…',
+      downloading: 'Téléchargement du paquet…',
+      console: 'Journaux',
+      copyDiag: 'Copier diag',
+      reportIssue: 'Signaler un bug',
+      copied: '✓ Copié',
+      restart: 'Redémarrer',
+      close: 'Fermer',
+      simMore: 'Plus d’actions',
+      simMenuReload: '↻ Recharger',
+      simMenuCopy: '📋 Copier l’URL',
+      simMenuOpenBrowser: '🧭 Ouvrir dans le navigateur',
+      backendOffline: 'Mode hors-ligne',
+      backendLocal: 'Serveur local',
+      backendCustom: 'Serveur personnalisé',
+      backendModalTitle: 'Serveur réseau (wasmany-server)',
+      backendModalDesc: 'WasmAny fonctionne hors-ligne par défaut. Connectez votre propre serveur wasmany-server pour HTTP/TCP/UDP complet et Tailscale/SMB/NFS.',
+      backendUrlLabel: 'URL du serveur (vide = hors-ligne)',
+      backendSaveBtn: 'Tester et enregistrer',
+      backendOfflineBtn: 'Passer hors-ligne',
+      backendDocLink: 'Documentation serveur →',
+      desktopInstall: 'Installer',
+      desktopFiles: 'Fichiers',
+      desktopBrowser: 'Navigateur',
+      desktopTerminal: 'Terminal',
+      desktopWallpaper: 'Fond d’écran',
+      desktopDevices: 'Appareils',
+      desktopBackend: 'Serveur',
+      desktopTailscale: 'Tailscale',
+      desktopHelp: 'Aide',
+      arrangeTile: '⊞ Mosaïque',
+      arrangeCascade: '❐ Cascade',
+      winMin: 'Réduire',
+      winMax: 'Agrandir',
+      winClose: 'Fermer',
+      winInfo: 'Infos app',
+      winSettings: 'Paramètres',
+      lpSearchPh: 'Rechercher des applications ou paramètres…',
+      lpAppsTitle: 'Applications (/Applications)',
+      lpQuickTitle: 'Outils système et paramètres',
+      lpNoApps: 'Aucune application installée — glissez un .apk / .ipa ici',
+      lpRename: 'Renommer',
+      lpDelete: 'Désinstaller',
+      lpBackend: 'Serveur réseau',
+      lpTheme: 'Mode Clair / Sombre',
+      lpLang: 'Langue (5 langues)',
+      lpCopyDiag: 'Copier diagnostics',
+      cloneTitle: 'Paquet déjà installé',
+      cloneOpenOrig: 'Ouvrir l’original',
+      cloneCreate: 'Créer un clone',
+      renamePrompt: 'Nouveau nom de l’application :',
+      uninstallConfirm: 'Désinstaller « {name} » de /Applications ?',
+    },
+    es: {
+      subtitle: 'Entorno WebAssembly en navegador · Ejecuta iOS (.ipa) y Android (.apk) en paralelo',
+      uploadBtn: 'Instalar .ipa / .apk',
+      cancel: 'Cancelar',
+      booting: 'Iniciando Web Worker aislado…',
+      downloading: 'Descargando paquete…',
+      console: 'Logs',
+      copyDiag: 'Copiar diag',
+      reportIssue: 'Reportar problema',
+      copied: '✓ Copiado',
+      restart: 'Reiniciar',
+      close: 'Cerrar',
+      simMore: 'Más acciones',
+      simMenuReload: '↻ Recargar',
+      simMenuCopy: '📋 Copiar URL',
+      simMenuOpenBrowser: '🧭 Abrir en navegador',
+      backendOffline: 'Modo sin conexión',
+      backendLocal: 'Backend local',
+      backendCustom: 'Backend propio',
+      backendModalTitle: 'Backend de red (wasmany-server)',
+      backendModalDesc: 'WasmAny funciona sin conexión por defecto. Conecta un servidor wasmany-server para HTTP/TCP/UDP completo y Tailscale/SMB/NFS.',
+      backendUrlLabel: 'URL del backend (vacío = sin conexión)',
+      backendSaveBtn: 'Probar y guardar',
+      backendOfflineBtn: 'Modo sin conexión',
+      backendDocLink: 'Guía de autoalojamiento →',
+      desktopInstall: 'Instalar app',
+      desktopFiles: 'Archivos',
+      desktopBrowser: 'Navegador',
+      desktopTerminal: 'Terminal',
+      desktopWallpaper: 'Fondo',
+      desktopDevices: 'Dispositivos',
+      desktopBackend: 'Backend',
+      desktopTailscale: 'Tailscale',
+      desktopHelp: 'Ayuda',
+      arrangeTile: '⊞ Mosaico',
+      arrangeCascade: '❐ Cascada',
+      winMin: 'Minimizar',
+      winMax: 'Maximizar',
+      winClose: 'Cerrar',
+      winInfo: 'Info app',
+      winSettings: 'Ajustes',
+      lpSearchPh: 'Buscar apps instaladas o ajustes…',
+      lpAppsTitle: 'Aplicaciones (/Applications)',
+      lpQuickTitle: 'Herramientas y ajustes',
+      lpNoApps: 'Sin apps instaladas — arrastra un .apk o .ipa aquí',
+      lpRename: 'Renombrar',
+      lpDelete: 'Desinstalar',
+      lpBackend: 'Backend de red',
+      lpTheme: 'Modo Claro / Oscuro',
+      lpLang: 'Idioma (5 idiomas)',
+      lpCopyDiag: 'Copiar diagnósticos',
+      cloneTitle: 'Paquete duplicado',
+      cloneOpenOrig: 'Abrir original',
+      cloneCreate: 'Crear clon',
+      renamePrompt: 'Nuevo nombre de la aplicación:',
+      uninstallConfirm: '¿Desinstalar "{name}" de /Applications?',
+    },
+    ru: {
+      subtitle: 'Среда WebAssembly в браузере · Запуск iOS (.ipa) и Android (.apk) рядом',
+      uploadBtn: 'Установить .ipa / .apk',
+      cancel: 'Отмена',
+      booting: 'Запуск изолированного Web Worker…',
+      downloading: 'Загрузка пакета…',
+      console: 'Логи',
+      copyDiag: 'Копировать диаг',
+      reportIssue: 'Сообщить об ошибке',
+      copied: '✓ Скопировано',
+      restart: 'Перезапуск',
+      close: 'Закрыть',
+      simMore: 'Ещё',
+      simMenuReload: '↻ Обновить',
+      simMenuCopy: '📋 Копировать URL',
+      simMenuOpenBrowser: '🧭 Открыть в браузере',
+      backendOffline: 'Автономный режим',
+      backendLocal: 'Локальный сервер',
+      backendCustom: 'Свой сервер',
+      backendModalTitle: 'Сетевой бэкенд (wasmany-server)',
+      backendModalDesc: 'По умолчанию WasmAny работает автономно в браузере. Подключите wasmany-server для полного HTTP/TCP/UDP и Tailscale/SMB/NFS.',
+      backendUrlLabel: 'Адрес сервера (пусто = автономно)',
+      backendSaveBtn: 'Проверить и сохранить',
+      backendOfflineBtn: 'Автономный режим',
+      backendDocLink: 'Документация сервера →',
+      desktopInstall: 'Установить',
+      desktopFiles: 'Файлы',
+      desktopBrowser: 'Браузер',
+      desktopTerminal: 'Терминал',
+      desktopWallpaper: 'Обои',
+      desktopDevices: 'Устройства',
+      desktopBackend: 'Бэкенд',
+      desktopTailscale: 'Tailscale',
+      desktopHelp: 'Справка',
+      arrangeTile: '⊞ Плитка',
+      arrangeCascade: '❐ Каскад',
+      winMin: 'Свернуть',
+      winMax: 'Развернуть',
+      winClose: 'Закрыть',
+      winInfo: 'О приложении',
+      winSettings: 'Настройки',
+      lpSearchPh: 'Поиск приложений и настроек…',
+      lpAppsTitle: 'Приложения (/Applications)',
+      lpQuickTitle: 'Инструменты и настройки',
+      lpNoApps: 'Нет установленных приложений — перетащите .apk или .ipa сюда',
+      lpRename: 'Переименовать',
+      lpDelete: 'Удалить',
+      lpBackend: 'Сетевой бэкенд',
+      lpTheme: 'Светлая / Тёмная тема',
+      lpLang: 'Язык (5 языков)',
+      lpCopyDiag: 'Копировать диагностику',
+      cloneTitle: 'Пакет уже установлен',
+      cloneOpenOrig: 'Открыть оригинал',
+      cloneCreate: 'Создать клон',
+      renamePrompt: 'Новое имя приложения:',
+      uninstallConfirm: 'Удалить «{name}» из /Applications?',
     },
   };
 
@@ -678,13 +851,17 @@
   let nextInstId = 1;
 
   function applyI18n() {
-    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
       const k = el.getAttribute('data-i18n');
       if (k) el.textContent = t(k);
     });
     const btnLang = document.getElementById('btnLang');
-    if (btnLang) btnLang.textContent = lang === 'zh' ? 'EN' : '中文';
+    if (btnLang) {
+      const meta = window.__wasmanyI18n && window.__wasmanyI18n.meta && window.__wasmanyI18n.meta[lang];
+      btnLang.textContent = meta ? meta.short : lang.toUpperCase();
+      btnLang.title = meta ? meta.label : lang;
+    }
     renderAuthUI();
     renderCatalogControls();
     for (const inst of instances.values()) {
@@ -1141,6 +1318,46 @@
       if (this.openPopover === 'info') this.renderInfoPopover();
     }
 
+    scheduleWorkerResize(surfW, surfH, logicalW, logicalH, immediate = false) {
+      if (!this.worker) return;
+      const send = () => {
+        this._resizeTimer = null;
+        if (!this.worker) return;
+        const scale = Math.max(2, Math.min(window.devicePixelRatio || 2, 3));
+        this.worker.postMessage({
+          cmd: 'resizeSurface',
+          width: surfW,
+          height: surfH,
+          logicalWidth: Math.round(logicalW || this.logicalWidth || 390),
+          logicalHeight: Math.round(logicalH || this.logicalHeight || 844),
+          screenScale: scale,
+        });
+      };
+      if (this._resizeTimer) { clearTimeout(this._resizeTimer); this._resizeTimer = null; }
+      if (immediate) send();
+      else this._resizeTimer = setTimeout(send, 85);
+    }
+
+    fitIOSStageToScreen() {
+      if (!this.elScreen || this.platform !== 'ios') return;
+      const wrap = this.elScreen.querySelector('.ios-stage-wrap');
+      const stage = wrap && wrap.querySelector('.ios-stage');
+      if (!wrap || !stage) return;
+      const screenW = this.elScreen.clientWidth;
+      const screenH = this.elScreen.clientHeight;
+      if (screenW < 40 || screenH < 40) return;
+      const designW = Number(stage.dataset.designW) || 390;
+      const designH = Number(stage.dataset.designH) || 844;
+      const ratio = screenW / designW;
+      const unscaledH = Math.max(designH, Math.ceil(screenH / ratio));
+      stage.style.width = designW + 'px';
+      stage.style.height = unscaledH + 'px';
+      stage.style.transformOrigin = '0 0';
+      stage.style.transform = Math.abs(ratio - 1) < 0.004 ? '' : `scale(${ratio.toFixed(4)})`;
+      wrap.style.width = screenW + 'px';
+      wrap.style.height = Math.max(screenH, Math.ceil(unscaledH * ratio)) + 'px';
+    }
+
     applyResolution(w, h, resizeWin = false) {
       this.logicalWidth = Math.round(w);
       this.logicalHeight = Math.round(h);
@@ -1154,9 +1371,7 @@
       const surfH = Math.round(Math.max(120, this.logicalHeight - (this.roundedFrame ? 30 : 0)) * dpr);
       this.surfaceWidth = surfW;
       this.surfaceHeight = surfH;
-      if (this.worker) {
-        this.worker.postMessage({ cmd: 'resize', width: surfW, height: surfH });
-      }
+      this.scheduleWorkerResize(surfW, surfH, this.logicalWidth, this.logicalHeight, true);
       if (resizeWin && window.__wasmanyWM) {
         const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 38) + (this.showConsole ? 168 : 0) + (this.roundedFrame ? 12 : 0);
         const padW = this.roundedFrame ? 12 : 0;
@@ -1198,8 +1413,9 @@
         if (this.worker && (Math.abs(sw - this.surfaceWidth) > 8 || Math.abs(sh - this.surfaceHeight) > 8)) {
           this.surfaceWidth = sw;
           this.surfaceHeight = sh;
-          this.worker.postMessage({ cmd: 'resize', width: sw, height: sh });
+          this.scheduleWorkerResize(sw, sh, cw, ch, false);
         }
+        this.fitIOSStageToScreen();
         return;
       }
       const availW = Math.max(120, this.elBezelStage.clientWidth - 12);
@@ -1215,8 +1431,9 @@
       if (this.worker && (Math.abs(sw - this.surfaceWidth) > 8 || Math.abs(sh - this.surfaceHeight) > 8)) {
         this.surfaceWidth = sw;
         this.surfaceHeight = sh;
-        this.worker.postMessage({ cmd: 'resize', width: sw, height: sh });
+        this.scheduleWorkerResize(sw, sh, this.logicalWidth, this.logicalHeight, false);
       }
+      this.fitIOSStageToScreen();
     }
 
     refreshLabels() {
@@ -1893,6 +2110,9 @@
             offscreen2D: off2D,
             surfaceWidth: this.surfaceWidth,
             surfaceHeight: this.surfaceHeight,
+            logicalWidth: Math.round(this.logicalWidth || 390),
+            logicalHeight: Math.round(this.logicalHeight || 844),
+            screenScale: Math.max(2, Math.min(window.devicePixelRatio || 2, 3)),
             options: {
               proxyPrefix: activeBackendOrigin() ? (activeBackendOrigin() + '/api/fetch?url=') : '',
               origin: activeBackendOrigin(),
@@ -1963,6 +2183,7 @@
 
     teardownWorker() {
       this._stopVSyncLoop();
+      if (this._resizeTimer) { clearTimeout(this._resizeTimer); this._resizeTimer = null; }
       if (this.blankCheckTimer) { clearTimeout(this.blankCheckTimer); this.blankCheckTimer = null; }
       if (this.timerHandle) { clearInterval(this.timerHandle); this.timerHandle = null; }
       if (this.worker) { this.worker.terminate(); this.worker = null; }
@@ -2027,8 +2248,47 @@
         preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
       }
 
+      const rootW = (snap.root && snap.root.w > 0) ? snap.root.w : 390;
+      const rootH = (snap.root && snap.root.h > 0) ? snap.root.h : 844;
+      let maxContentRight = 0;
+      let minContentLeft = Infinity;
+      let maxContentBottom = 0;
+      const measureContent = (node, absX, absY, depth) => {
+        if (!node || node.hidden) return;
+        const nx = absX + (node.x || 0);
+        const ny = absY + (node.y || 0);
+        const nw = node.w || 0;
+        const nh = node.h || 0;
+        const cls = node.class || 'UIView';
+        const isContainer = cls === 'UIWindow' || cls === 'UIView' || cls === 'UIScrollView';
+        if (depth >= 1 && nw > 0 && nh > 0 && (!isContainer || nw < rootW - 2)) {
+          if (nx + nw > maxContentRight) maxContentRight = nx + nw;
+          if (nx < minContentLeft) minContentLeft = nx;
+          if (ny + nh > maxContentBottom) maxContentBottom = ny + nh;
+        }
+        for (const ch of node.children || []) measureContent(ch, nx, ny, depth + 1);
+      };
+      if (snap.root) measureContent(snap.root, 0, 0, 0);
+
+      let designW = rootW;
+      if (maxContentRight > 120) {
+        const symPad = (minContentLeft >= 0 && minContentLeft < 48) ? minContentLeft : 0;
+        const inferredW = Math.round(maxContentRight + symPad);
+        // If static-frame iOS app did not widen subviews after root view grew, scale from actual content width
+        if (inferredW < rootW * 0.88 && inferredW >= 240) {
+          designW = inferredW;
+        }
+      }
+      const designH = Math.max(rootH, Math.ceil(maxContentBottom + 20));
+
+      const wrap = document.createElement('div');
+      wrap.className = 'ios-stage-wrap';
       const stage = document.createElement('div');
       stage.className = 'ios-stage';
+      stage.dataset.designW = String(designW);
+      stage.dataset.designH = String(designH);
+      stage.style.width = designW + 'px';
+      stage.style.height = designH + 'px';
       if (snap.title) {
         const nav = document.createElement('div');
         nav.style.cssText = 'position:absolute;left:0;right:0;top:0;height:48px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#0f172a;background:rgba(242,242,247,0.92);border-bottom:1px solid rgba(15,23,42,0.08);z-index:2;';
@@ -2114,9 +2374,11 @@
       };
 
       if (snap.root) walk(snap.root, stage, 0, 0);
+      wrap.appendChild(stage);
       this.elScreen.innerHTML = '';
-      this.elScreen.appendChild(stage);
+      this.elScreen.appendChild(wrap);
       this.lastRenderedWebKey = webKey;
+      this.fitIOSStageToScreen();
 
       this.renderDialog(snap.alert ? {
         title: snap.alert.title,
@@ -3109,12 +3371,14 @@
       };
     }
 
-    document.getElementById('btnLang').onclick = () => {
-      const next = lang === 'zh' ? 'en' : 'zh';
-      if (window.__wasmanyI18n) {
-        window.__wasmanyI18n.setLang(next);
+    document.getElementById('btnLang').onclick = (e) => {
+      e.stopPropagation();
+      if (window.__wasmanyI18n && typeof window.__wasmanyI18n.openLangMenu === 'function') {
+        window.__wasmanyI18n.openLangMenu(e.currentTarget);
+      } else if (window.__wasmanyI18n) {
+        window.__wasmanyI18n.cycleLang();
       } else {
-        lang = next;
+        lang = lang === 'zh' ? 'en' : 'zh';
         applyI18n();
         renderBackendUI();
       }
@@ -3131,6 +3395,7 @@
     const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
     bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconBrowser', () => window.__wasmanyBrowser && window.__wasmanyBrowser.open());
+    bindClick('deskIconTerminal', () => window.__wasmanyTerminal && window.__wasmanyTerminal.open());
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
@@ -3302,6 +3567,7 @@
       for (const app of apps) {
         const wrap = document.createElement('div');
         wrap.className = 'os-desk-app-wrap';
+        wrap.dataset.iconId = 'app:' + app.appDir;
         const btn = document.createElement('button');
         btn.className = 'os-desk-icon os-desk-app-icon';
         btn.title = app.bundleId ? `${app.name}\n${app.bundleId}` : app.name;
@@ -3331,6 +3597,9 @@
         acts.append(renBtn, delBtn);
         wrap.append(btn, acts);
         container.appendChild(wrap);
+      }
+      if (window.__wasmanyWM && typeof window.__wasmanyWM.layoutDesktopIcons === 'function') {
+        window.__wasmanyWM.layoutDesktopIcons(false);
       }
     }
 
@@ -3379,6 +3648,7 @@
         { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
         { glyph: '🧭', label: t('desktopBrowser'), fn: () => { setLaunchpadOpen(false); window.__wasmanyBrowser && window.__wasmanyBrowser.open(); } },
+        { glyph: '>_', label: t('desktopTerminal'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTerminal && window.__wasmanyTerminal.open(); } },
         { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
         { glyph: '🔗', label: t('desktopTailscale'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTailscale && window.__wasmanyTailscale.open(); } },
         { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
@@ -3392,8 +3662,12 @@
           copyTextWithFeedback(all || 'No running instances', btnEl);
         } },
         { glyph: '🌍', label: t('lpLang'), fn: () => {
-          const next = lang === 'zh' ? 'en' : 'zh';
-          if (window.__wasmanyI18n) window.__wasmanyI18n.setLang(next);
+          if (window.__wasmanyI18n && typeof window.__wasmanyI18n.cycleLang === 'function') {
+            window.__wasmanyI18n.cycleLang();
+          } else if (window.__wasmanyI18n) {
+            window.__wasmanyI18n.setLang(lang === 'zh' ? 'en' : 'zh');
+          }
+          renderLaunchpad();
         } },
       ];
       quickGrid.innerHTML = '';

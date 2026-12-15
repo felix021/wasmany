@@ -20,6 +20,7 @@
       secActions: '常用入口',
       actInstall: '📲 安装 .ipa / .apk',
       actFiles: '📁 打开文件管理器',
+      actTerminal: '>_ 打开终端 (Wasm)',
       actDevices: '🎛 打开设备管理器',
       actTailscale: '🔗 配置 Tailscale / DERP',
       actBackend: '🌐 配置自建网络后端',
@@ -44,6 +45,7 @@
       secActions: 'Quick Launch',
       actInstall: '📲 Install .ipa / .apk',
       actFiles: '📁 File Manager',
+      actTerminal: '>_ Terminal (Wasm)',
       actDevices: '🎛 Device Manager',
       actTailscale: '🔗 Tailscale / DERP',
       actBackend: '🌐 Network Backend',
@@ -52,6 +54,81 @@
       actGithub: 'GitHub Repo →',
       showOnStartup: 'Show this guide automatically on next visit',
       btnGotIt: 'Get Started',
+    },
+    fr: {
+      winTitle: 'Bienvenue dans WasmAny OS · Guide',
+      heroTag: 'Bureau mobile WebAssembly dans le navigateur',
+      heroTitle: 'Exécutez de vraies apps iOS (.ipa) et Android (.apk) directement dans le navigateur',
+      heroSub: 'Zéro émulateur, zéro envoi serveur — WasmAny exécute la traduction binaire dynamique ARM64 & Dalvik (Wasm DBT) dans des Web Workers isolés.',
+      secStart: 'Démarrage rapide en 3 étapes',
+      step1Title: '1. Installer et cloner des apps',
+      step1Desc: 'Glissez un .ipa ou .apk sur le bureau ou cliquez sur « Installer ». Les apps restent dans /Applications avec prise en charge de plusieurs instances.',
+      step2Title: '2. Fenêtres flexibles & profil appareil réaliste',
+      step2Desc: 'Multi-fenêtres, redimensionnement par les bords/coins, thèmes Clair/Sombre, GPS/capteurs réalistes et profils Android/iPhone.',
+      step3Title: '3. Fichiers SMB/NFS, Terminal Wasm & Tailscale',
+      step3Desc: 'Sandbox isolée, partages SMB/NFS, Terminal Unix Truecolor (BusyBox/Bash Wasm), navigateur intégré et Tailscale/DERP.',
+      secActions: 'Lancement rapide',
+      actInstall: '📲 Installer .ipa / .apk',
+      actFiles: '📁 Fichiers',
+      actTerminal: '>_ Terminal (Wasm)',
+      actDevices: '🎛 Appareils',
+      actTailscale: '🔗 Tailscale / DERP',
+      actBackend: '🌐 Serveur réseau',
+      actTheme: '☀️/🌙 Thème',
+      actDocs: '📖 Docs auto-hébergement',
+      actGithub: 'Dépôt GitHub →',
+      showOnStartup: 'Afficher ce guide à la prochaine visite',
+      btnGotIt: 'Commencer',
+    },
+    es: {
+      winTitle: 'Bienvenido a WasmAny OS · Guía',
+      heroTag: 'Escritorio móvil WebAssembly en el navegador',
+      heroTitle: 'Ejecuta apps reales de iOS (.ipa) y Android (.apk) directamente en tu navegador',
+      heroSub: 'Sin emuladores ni subidas — WasmAny ejecuta traducción binaria dinámica ARM64 y Dalvik (Wasm DBT) en Web Workers aislados.',
+      secStart: 'Inicio rápido en 3 pasos',
+      step1Title: '1. Instalar y clonar apps',
+      step1Desc: 'Arrastra cualquier .ipa o .apk al escritorio o pulsa «Instalar». Se guardan en /Applications con soporte multi-instancia.',
+      step2Title: '2. Ventanas flexibles y entorno realista',
+      step2Desc: 'Múltiples ventanas, redimensionado libre, modo Claro/Oscuro, GPS con mapa interactivo y sensores realistas.',
+      step3Title: '3. Archivos SMB/NFS, Terminal Wasm y Tailscale',
+      step3Desc: 'Sandbox aislado, montaje SMB/NFS, Terminal Unix Truecolor (BusyBox/Bash Wasm), navegador y Tailscale/DERP.',
+      secActions: 'Accesos rápidos',
+      actInstall: '📲 Instalar .ipa / .apk',
+      actFiles: '📁 Archivos',
+      actTerminal: '>_ Terminal (Wasm)',
+      actDevices: '🎛 Dispositivos',
+      actTailscale: '🔗 Tailscale / DERP',
+      actBackend: '🌐 Backend de red',
+      actTheme: '☀️/🌙 Tema',
+      actDocs: '📖 Docs autoalojamiento',
+      actGithub: 'Repositorio GitHub →',
+      showOnStartup: 'Mostrar esta guía en la próxima visita',
+      btnGotIt: 'Empezar',
+    },
+    ru: {
+      winTitle: 'Добро пожаловать в WasmAny OS · Справка',
+      heroTag: 'Мобильный рабочий стол WebAssembly в браузере',
+      heroTitle: 'Запускайте реальные iOS (.ipa) и Android (.apk) прямо в браузере',
+      heroSub: 'Без эмуляторов и загрузки на сервер — WasmAny выполняет динамическую трансляцию ARM64 и Dalvik (Wasm DBT) в изолированных Web Workers.',
+      secStart: 'Быстрый старт за 3 шага',
+      step1Title: '1. Установка и клонирование приложений',
+      step1Desc: 'Перетащите .ipa или .apk на рабочий стол. Пакеты сохраняются в /Applications с поддержкой нескольких копий.',
+      step2Title: '2. Свободные окна и профиль устройства',
+      step2Desc: 'Несколько окон, изменение размера за любую грань, светлая/тёмная тема, GPS с картой и реалистичные датчики.',
+      step3Title: '3. Файлы SMB/NFS, Wasm-терминал и Tailscale',
+      step3Desc: 'Изолированные песочницы, монтирование SMB/NFS, Truecolor Unix-терминал (BusyBox/Bash Wasm), браузер и Tailscale/DERP.',
+      secActions: 'Быстрый запуск',
+      actInstall: '📲 Установить .ipa / .apk',
+      actFiles: '📁 Файлы',
+      actTerminal: '>_ Терминал (Wasm)',
+      actDevices: '🎛 Устройства',
+      actTailscale: '🔗 Tailscale / DERP',
+      actBackend: '🌐 Сетевой бэкенд',
+      actTheme: '☀️/🌙 Тема',
+      actDocs: '📖 Документация сервера',
+      actGithub: 'Репозиторий GitHub →',
+      showOnStartup: 'Показывать справку при следующем входе',
+      btnGotIt: 'Начать работу',
     },
   };
 
@@ -121,6 +198,7 @@
       <div class="help-actions">
         <button class="btn btn-sm btn-primary" data-help-act="install">${esc(ht('actInstall'))}</button>
         <button class="btn btn-sm" data-help-act="files">${esc(ht('actFiles'))}</button>
+        <button class="btn btn-sm" data-help-act="terminal">${esc(ht('actTerminal'))}</button>
         <button class="btn btn-sm" data-help-act="devices">${esc(ht('actDevices'))}</button>
         <button class="btn btn-sm" data-help-act="tailscale">${esc(ht('actTailscale'))}</button>
         <button class="btn btn-sm" data-help-act="backend">${esc(ht('actBackend'))}</button>
@@ -148,6 +226,7 @@
         const a = btn.dataset.helpAct;
         if (a === 'install') document.getElementById('fileInput')?.click();
         else if (a === 'files') window.__wasmanyFS && window.__wasmanyFS.openFileManager();
+        else if (a === 'terminal') window.__wasmanyTerminal && window.__wasmanyTerminal.open();
         else if (a === 'devices') window.__wasmanyHWPanel && window.__wasmanyHWPanel.open();
         else if (a === 'tailscale') window.__wasmanyTailscale && window.__wasmanyTailscale.open();
         else if (a === 'backend') window.__wasmanyStudio && window.__wasmanyStudio.openBackendModal && window.__wasmanyStudio.openBackendModal();

@@ -59,6 +59,9 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	env.OnNeedVSync = s.emitNeedVSync
 	env.SurfaceWidth = bopts.surfW
 	env.SurfaceHeight = bopts.surfH
+	if bopts.logicalW > 0 && bopts.logicalH > 0 {
+		env.SetLogicalViewport(bopts.logicalW, bopts.logicalH, bopts.screenScale, false)
+	}
 	env.GLES.SetSink(gpuSink)
 	env.GLES.Resize(bopts.surfW, bopts.surfH)
 	env.Canvas2D.SetSink(gpuSink)
@@ -202,12 +205,15 @@ func (s *appSession) sendTouchIOS(action, ptrID int32, x, y float32) {
 	}
 }
 
-func (s *appSession) resizeSurfaceIOS(w, h int32) {
+func (s *appSession) resizeSurfaceIOS(w, h int32, logicalW, logicalH, scale float64) {
 	if s.ios.env != nil {
 		s.ios.env.SurfaceWidth = w
 		s.ios.env.SurfaceHeight = h
 		s.ios.env.GLES.Resize(w, h)
 		s.ios.env.Canvas2D.Resize(w, h)
+		if logicalW > 0 && logicalH > 0 {
+			s.ios.env.SetLogicalViewport(logicalW, logicalH, scale, true)
+		}
 	}
 }
 

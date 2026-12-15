@@ -311,6 +311,9 @@ self.onmessage = async (ev) => {
       const opts = Object.assign({}, msg.options || {}, {
         surfaceWidth: msg.surfaceWidth || 760,
         surfaceHeight: msg.surfaceHeight || 1448,
+        logicalWidth: msg.logicalWidth || 0,
+        logicalHeight: msg.logicalHeight || 0,
+        screenScale: msg.screenScale || 0,
         onLog: (line) => self.postMessage({ type: 'log', line: String(line) }),
         onUIUpdate: (snapJSON) => self.postMessage({ type: 'ui', snapshot: snapJSON }),
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),
@@ -468,11 +471,18 @@ self.onmessage = async (ev) => {
         if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: null });
         break;
       }
+      case 'resize':
       case 'resizeSurface': {
         if (WasmAny.resizeSurface) {
-          WasmAny.resizeSurface(msg.width | 0, msg.height | 0);
+          WasmAny.resizeSurface(
+            msg.width | 0,
+            msg.height | 0,
+            Number(msg.logicalWidth) || 0,
+            Number(msg.logicalHeight) || 0,
+            Number(msg.screenScale) || 0
+          );
         }
-        self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: null });
         break;
       }
       case 'gpuStats': {

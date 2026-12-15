@@ -92,6 +92,7 @@ type Instance struct {
 	Policy    *NetPolicy
 	Auth      *AuthManager
 	Tailscale *TailscaleManager
+	NetFS     *NetFSManager
 	localMu   sync.RWMutex
 	localFile map[string]localFileEntry
 	httpSrv   *http.Server
@@ -328,10 +329,12 @@ func New(opts Options) (*Instance, error) {
 	}
 
 	tsMgr := NewTailscaleManager()
+	netFSMgr := NewNetFSManager(netPolicy, tsMgr)
 	inst := &Instance{
 		Policy:    netPolicy,
 		Auth:      authMgr,
 		Tailscale: tsMgr,
+		NetFS:     netFSMgr,
 		localFile: make(map[string]localFileEntry),
 	}
 
@@ -343,7 +346,8 @@ func New(opts Options) (*Instance, error) {
 
 	setAPICORS := func(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -353,6 +357,7 @@ func New(opts Options) (*Instance, error) {
 	}
 
 	tsMgr.RegisterRoutes(mux, authMgr, setAPICORS)
+	netFSMgr.RegisterRoutes(mux, authMgr, setAPICORS)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {
@@ -360,7 +365,7 @@ func New(opts Options) (*Instance, error) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(`{"ok":true,"service":"wasmany-server"}`))
+		_, _ = w.Write([]byte(`{"ok":true,"service":"wasmany-server","features":["tailscale","netfs"]}`))
 	})
 	mux.HandleFunc("/api/net-policy", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {
@@ -405,6 +410,7 @@ func New(opts Options) (*Instance, error) {
 
 	handleFetchRelay := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, *")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Final-URL, Content-Type")
@@ -496,6 +502,7 @@ func New(opts Options) (*Instance, error) {
 
 	mux.HandleFunc("/api/paste", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

@@ -30,5 +30,5 @@ func (s *appSession) deleteVfsPathIOS(p string) bool                { return fal
 func (s *appSession) getVfsInfoIOS() map[string]any                 { return map[string]any{} }
 func (s *appSession) onVSyncIOS(ts float64)                             {}
 func (s *appSession) sendTouchIOS(action, ptrID int32, x, y float32)    {}
-func (s *appSession) resizeSurfaceIOS(w, h int32)                       {}
+func (s *appSession) resizeSurfaceIOS(w, h int32, logicalW, logicalH, scale float64) {}
 func (s *appSession) gpuStatsIOS(out map[string]any)                    {}

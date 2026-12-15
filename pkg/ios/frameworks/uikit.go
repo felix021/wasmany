@@ -439,7 +439,8 @@ func (e *Env) registerCoreGraphicsAndQuartz() {
 				return
 			}
 		}
-		rt.WriteRectRegs(0, 0, 390, 844)
+		sw, sh, _ := e.screenSize()
+		rt.WriteRectRegs(0, 0, sw, sh)
 	})
 	rt.AddMethod("CALayer", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
 		if ho := rt.GetHostObj(self); ho != nil {
@@ -448,7 +449,8 @@ func (e *Env) registerCoreGraphicsAndQuartz() {
 				return
 			}
 		}
-		rt.WriteRectRegs(0, 0, 390, 844)
+		sw, sh, _ := e.screenSize()
+		rt.WriteRectRegs(0, 0, sw, sh)
 	})
 	rt.AddMethod("CALayer", "addSublayer:", func(rt *objc.Runtime, self uint64, sel string) {
 		// If an AVPlayerLayer is added to a view's layer, bind video URL onto the view!
@@ -622,7 +624,8 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = rt.MakeNSString("UICTContentSizeCategoryL")
 	})
 	rt.AddMethod("UIApplication", "statusBarFrame", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.WriteRectRegs(0, 0, 390, 47)
+		sw, _, _ := e.screenSize()
+		rt.WriteRectRegs(0, 0, sw, 47)
 	})
 	rt.AddMethod("UIApplication", "canOpenURL:", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
 	rt.AddMethod("UIApplication", "openURL:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -648,22 +651,26 @@ func (e *Env) registerUIKitClasses() {
 	})
 	rt.AddMethod("UIApplication", "endBackgroundTask:", func(rt *objc.Runtime, self uint64, sel string) {})
 
-	// UIScreen (iPhone 14/15: 390 x 844 @3x)
+	// UIScreen (dynamic logical viewport & scale synchronized with OS window)
 	mainScreen := rt.AllocHostObj("UIScreen", nil)
 	rt.AddClassMethod("UIScreen", "mainScreen", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = mainScreen
 	})
 	rt.AddMethod("UIScreen", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.WriteRectRegs(0, 0, 390, 844)
+		sw, sh, _ := e.screenSize()
+		rt.WriteRectRegs(0, 0, sw, sh)
 	})
 	rt.AddMethod("UIScreen", "nativeBounds", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.WriteRectRegs(0, 0, 1170, 2532)
+		sw, sh, sc := e.screenSize()
+		rt.WriteRectRegs(0, 0, sw*sc, sh*sc)
 	})
 	rt.AddMethod("UIScreen", "scale", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.SetD(0, 3.0)
+		_, _, sc := e.screenSize()
+		rt.CPU.SetD(0, sc)
 	})
 	rt.AddMethod("UIScreen", "nativeScale", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.SetD(0, 3.0)
+		_, _, sc := e.screenSize()
+		rt.CPU.SetD(0, sc)
 	})
 	rt.AddMethod("UIScreen", "brightness", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.SetD(0, 0.8)
@@ -695,7 +702,8 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = currentUIStyle()
 	})
 	rt.AddMethod("UITraitCollection", "displayScale", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.SetD(0, 3.0)
+		_, _, sc := e.screenSize()
+		rt.CPU.SetD(0, sc)
 	})
 	for _, cls := range []string{"UIScreen", "UIView", "UIWindow", "UIViewController"} {
 		rt.AddMethod(cls, "traitCollection", func(rt *objc.Runtime, self uint64, sel string) {
@@ -1191,7 +1199,8 @@ func (e *Env) registerUIKitClasses() {
 	})
 	rt.AddMethod("UIWindow", "initWithWindowScene:", func(rt *objc.Runtime, self uint64, sel string) {
 		vn := e.getView(self)
-		vn.Frame = [4]float64{0, 0, 390, 844}
+		sw, sh, _ := e.screenSize()
+		vn.Frame = [4]float64{0, 0, sw, sh}
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("UIWindow", "setRootViewController:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -1200,7 +1209,8 @@ func (e *Env) registerUIKitClasses() {
 		e.RootVC = vc
 		vn := e.getView(self)
 		if vn.Frame[2] == 0 {
-			vn.Frame = [4]float64{0, 0, 390, 844}
+			sw, sh, _ := e.screenSize()
+			vn.Frame = [4]float64{0, 0, sw, sh}
 		}
 		if vc != 0 {
 			v := rt.CallObjC(vc, "view")
@@ -1238,7 +1248,8 @@ func (e *Env) registerUIKitClasses() {
 			if vc.View == 0 {
 				v := rt.AllocHostObj("UIView", nil)
 				vn := e.getView(v)
-				vn.Frame = [4]float64{0, 0, 390, 844}
+				sw, sh, _ := e.screenSize()
+				vn.Frame = [4]float64{0, 0, sw, sh}
 				vn.OwnerVC = self
 				vc.View = v
 			} else {
@@ -1256,7 +1267,8 @@ func (e *Env) registerUIKitClasses() {
 		if vc.View == 0 {
 			v := rt.AllocHostObj("UIView", nil)
 			vn := e.getView(v)
-			vn.Frame = [4]float64{0, 0, 390, 844}
+			sw, sh, _ := e.screenSize()
+			vn.Frame = [4]float64{0, 0, sw, sh}
 			vc.View = v
 		}
 	})
@@ -1268,6 +1280,7 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIViewController", "viewDidAppear:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIViewController", "viewWillDisappear:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIViewController", "viewDidDisappear:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "viewWillLayoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIViewController", "viewDidLayoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIViewController", "setTitle:", func(rt *objc.Runtime, self uint64, sel string) {
 		e.getVC(self).Title = rt.GoString(rt.CPU.X[2])
@@ -1590,6 +1603,75 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIImageView", "setImage:", func(rt *objc.Runtime, self uint64, sel string) {})
 }
 
+func (e *Env) screenSize() (float64, float64, float64) {
+	w := e.LogicalWidth
+	if w <= 0 {
+		w = 390
+	}
+	h := e.LogicalHeight
+	if h <= 0 {
+		h = 844
+	}
+	sc := e.ScreenScale
+	if sc <= 0 {
+		sc = 3.0
+	}
+	return w, h, sc
+}
+
+// SetLogicalViewport updates the live iOS logical point dimensions & scale.
+// When relayout is true, updates keyWindow + root/presented VC view frames and
+// dispatches viewWillLayoutSubviews / viewDidLayoutSubviews to responsive VCs.
+func (e *Env) SetLogicalViewport(w, h, scale float64, relayout bool) {
+	if w < 120 {
+		w = 390
+	}
+	if h < 120 {
+		h = 844
+	}
+	if scale < 1.0 {
+		scale = 3.0
+	}
+	changed := math.Abs(e.LogicalWidth-w) > 0.5 || math.Abs(e.LogicalHeight-h) > 0.5 || math.Abs(e.ScreenScale-scale) > 0.05
+	e.LogicalWidth = w
+	e.LogicalHeight = h
+	e.ScreenScale = scale
+	if !relayout || !changed || e.RT == nil {
+		return
+	}
+	if e.KeyWindow != 0 {
+		wn := e.getView(e.KeyWindow)
+		wn.Frame = [4]float64{0, 0, w, h}
+	}
+	var layoutVC func(uint64)
+	layoutVC = func(vcPtr uint64) {
+		if vcPtr == 0 {
+			return
+		}
+		vc := e.getVC(vcPtr)
+		if vc.View != 0 {
+			vn := e.getView(vc.View)
+			vn.Frame = [4]float64{0, 0, w, h}
+		}
+		if vc.ViewLoaded {
+			e.RT.CallObjC(vcPtr, "viewWillLayoutSubviews")
+			e.RT.CallObjC(vcPtr, "viewDidLayoutSubviews")
+		}
+		for _, ch := range vc.Children {
+			layoutVC(ch)
+		}
+	}
+	if e.RootVC != 0 {
+		layoutVC(e.RootVC)
+	}
+	if e.PresentedVC != 0 && e.PresentedVC != e.RootVC {
+		layoutVC(e.PresentedVC)
+	}
+	if e.OnUIUpdate != nil {
+		e.OnUIUpdate()
+	}
+}
+
 func (e *Env) ensureVCAppeared(vcPtr uint64) {
 	if vcPtr == 0 {
 		return
@@ -1601,6 +1683,7 @@ func (e *Env) ensureVCAppeared(vcPtr uint64) {
 	if !vc.Appeared {
 		vc.Appeared = true
 		e.RT.CallObjC(vcPtr, "viewWillAppear:", 0)
+		e.RT.CallObjC(vcPtr, "viewWillLayoutSubviews")
 		e.RT.CallObjC(vcPtr, "viewDidLayoutSubviews")
 		e.RT.CallObjC(vcPtr, "viewDidAppear:", 0)
 	}

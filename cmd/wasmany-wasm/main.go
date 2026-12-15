@@ -26,6 +26,9 @@ type urlRewrite struct {
 type bootOptions struct {
 	surfW       int32
 	surfH       int32
+	logicalW    float64
+	logicalH    float64
+	screenScale float64
 	proxyPrefix string
 	origin      string
 	authToken   string
@@ -312,6 +315,15 @@ func main() {
 			}
 			if v := opts.Get("surfaceHeight"); v.Type() == js.TypeNumber && v.Int() > 0 {
 				bopts.surfH = int32(v.Int())
+			}
+			if v := opts.Get("logicalWidth"); v.Type() == js.TypeNumber && v.Float() > 0 {
+				bopts.logicalW = v.Float()
+			}
+			if v := opts.Get("logicalHeight"); v.Type() == js.TypeNumber && v.Float() > 0 {
+				bopts.logicalH = v.Float()
+			}
+			if v := opts.Get("screenScale"); v.Type() == js.TypeNumber && v.Float() >= 1 {
+				bopts.screenScale = v.Float()
 			}
 			if v := opts.Get("proxyPrefix"); v.Type() == js.TypeString {
 				bopts.proxyPrefix = v.String()
@@ -750,8 +762,20 @@ func main() {
 			return nil
 		}
 		w, h := int32(args[0].Int()), int32(args[1].Int())
+		var logicalW, logicalH, scale float64
+		if len(args) >= 4 && args[2].Type() == js.TypeNumber && args[3].Type() == js.TypeNumber {
+			logicalW = args[2].Float()
+			logicalH = args[3].Float()
+		}
+		if len(args) >= 5 && args[4].Type() == js.TypeNumber {
+			scale = args[4].Float()
+		}
 		if sess.platform == "ios" {
-			sess.resizeSurfaceIOS(w, h)
+			go func() {
+				sess.mu.Lock()
+				defer sess.mu.Unlock()
+				sess.resizeSurfaceIOS(w, h, logicalW, logicalH, scale)
+			}()
 		} else if sess.platform == "android" {
 			sess.resizeSurfaceAndroid(w, h)
 		}

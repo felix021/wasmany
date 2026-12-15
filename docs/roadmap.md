@@ -31,6 +31,10 @@
 - [ ] Richer layout engine parity (`AutoLayout` constraint solver for iOS, `ConstraintLayout` / `RecyclerView` for Android).
 
 ### 3. Developer Experience & Persistence
-- [ ] Optional IndexedDB persistence for VFS & SQLite databases across page reloads (with 1-click snapshot export/import).
+- [x] Persistent IndexedDB OS filesystem, per-app isolated sandboxes, bidirectional shared folder mounts, SMB/NFS network mounts, and Truecolor WebAssembly Unix Terminal (`busybox.wasm` / `bash.wasm`).
 - [ ] Built-in Network Inspector panel per app instance showing guest HTTP, TCP, UDP, and browser-loopback connections alongside active `NetPolicy` decisions.
 - [ ] Automated CI matrix compiling `wasmany.wasm`, `wasmany-server`, and `wasmany-cli` with unit & headless Chromium smoke tests.
+
+### 4. Additional CPU Architectures & App Platforms (Planned)
+- [ ] **x86 / x86_64 Execution Engine**: Clean-room x86 / x86_64 Tier-1 C++ interpreter and Tier-2 → WebAssembly DBT (SSE/AVX scalar/SIMD lowering) to run x86/x86_64 Android APKs (`lib/x86_64/*.so`) and Linux binaries directly in the browser.
+- [ ] **HarmonyOS (`.hap` / `.hpa`) Runtime**: ArkTS / Ark Bytecode (`.abc` / Panda VM) loader, HarmonyOS `module.json5` / `pack.info` manifest parser, N-API native `.so` bridge (`libace_napi.z.so`), and ArkUI declarative layout renderer.

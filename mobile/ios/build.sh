@@ -102,12 +102,13 @@ cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \
    "$ROOT/web/runtime/audio-bridge.js" "$ROOT/web/runtime/hw-panel.js" \
    "$ROOT/web/runtime/os-wm.js" "$ROOT/web/runtime/os-fs.js" \
-   "$ROOT/web/runtime/os-tailscale.js" "$ROOT/web/runtime/os-browser.js" "$ROOT/web/runtime/os-help.js" \
+   "$ROOT/web/runtime/os-tailscale.js" "$ROOT/web/runtime/os-browser.js" "$ROOT/web/runtime/os-terminal.js" "$ROOT/web/runtime/os-help.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
    "$ROOT/web/runtime/wasmany-android.wasm.gz" "$ROOT/web/runtime/wasmany-ios.wasm.gz" \
    "$APP_DIR/web/runtime/"
 if [ -f "$ROOT/web/runtime/dalvik-engine.js" ]; then cp "$ROOT/web/runtime/dalvik-engine.js" "$APP_DIR/web/runtime/"; fi
 if [ -f "$ROOT/web/runtime/dalvik_core.wasm.gz" ]; then cp "$ROOT/web/runtime/dalvik_core.wasm.gz" "$APP_DIR/web/runtime/"; fi
+if [ -d "$ROOT/web/runtime/shells" ]; then cp -R "$ROOT/web/runtime/shells" "$APP_DIR/web/runtime/"; fi
 
 # 5. Output Simulator .app or unsigned/resignable IPA
 mkdir -p "$ROOT/dist"

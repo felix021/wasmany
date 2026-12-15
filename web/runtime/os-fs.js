@@ -72,6 +72,28 @@
       winMin: '最小化',
       winMax: '最大化 / 还原',
       winClose: '关闭',
+      secNetFS: '网络挂载 (SMB / NFS)',
+      navNetMount: '挂载 SMB / NFS 共享',
+      netMountsTitle: 'Samba (SMB) & NFS 网络文件系统挂载',
+      netMountsDesc: '将局域网或 Tailscale 内网中的 Samba / NFS 共享挂载到 /mnt/<名称>，可在文件管理器与终端中直接读写。',
+      netNoBackend: '挂载 SMB / NFS 需要连接自建 wasmany-server 后端（纯浏览器无法直接发起 TCP/SMB/NFS 连接）。',
+      netOpenBackend: '配置网络后端',
+      netProto: '协议',
+      netName: '挂载名 (/mnt/...)',
+      netHost: '服务器地址 / Tailnet IP',
+      netPort: '端口',
+      netShare: '共享名 / NFS 导出路径',
+      netUser: '用户名（留空为访客）',
+      netPass: '密码',
+      netDomain: '工作组 / 域',
+      netMountPort: 'MOUNTD 端口（可选，留空自动探测）',
+      netTestBtn: '⚡ 测试连通',
+      netMountBtn: '+ 挂载共享',
+      netUnmount: '卸载',
+      netOpenShare: '打开',
+      netEmptyMounts: '暂无已挂载的网络共享。',
+      netBanner: '远程网络文件系统挂载点（经由 wasmany-server 实时读写）',
+      netErrPrefix: '网络共享操作失败：',
     },
     en: {
       fmTitle: 'File Manager',
@@ -138,6 +160,292 @@
       winMin: 'Minimize',
       winMax: 'Maximize / Restore',
       winClose: 'Close',
+      secNetFS: 'Network Shares (SMB / NFS)',
+      navNetMount: 'Mount SMB / NFS Share',
+      netMountsTitle: 'Samba (SMB) & NFS Network Filesystem Mounts',
+      netMountsDesc: 'Mount LAN or Tailscale Samba / NFS shares under /mnt/<name> for direct browsing, editing, and Terminal access.',
+      netNoBackend: 'SMB / NFS mounting requires a self-hosted wasmany-server backend (browsers cannot open raw TCP/SMB/NFS sockets).',
+      netOpenBackend: 'Configure Backend',
+      netProto: 'Protocol',
+      netName: 'Mount Name (/mnt/...)',
+      netHost: 'Host / Tailnet IP',
+      netPort: 'Port',
+      netShare: 'Share Name / NFS Export Path',
+      netUser: 'Username (blank = guest)',
+      netPass: 'Password',
+      netDomain: 'Domain / Workgroup',
+      netMountPort: 'MOUNTD Port (optional, auto portmap)',
+      netTestBtn: '⚡ Test',
+      netMountBtn: '+ Mount Share',
+      netUnmount: 'Unmount',
+      netOpenShare: 'Open',
+      netEmptyMounts: 'No network shares mounted yet.',
+      netBanner: 'Remote network share (live read/write via wasmany-server)',
+      netErrPrefix: 'Network share error: ',
+    },
+    fr: {
+      fmTitle: 'Gestionnaire de fichiers',
+      secShared: 'Dossiers partagés OS',
+      secApps: 'Applications actives (Sandbox)',
+      secConfig: 'Règles de montage',
+      secNetFS: 'Partages réseau (SMB / NFS)',
+      navDownloads: 'Téléchargements',
+      navFiles: 'Fichiers (iOS)',
+      navDocuments: 'Documents',
+      navPictures: 'Images',
+      navApplications: 'Applications',
+      navSharedRoot: 'Tout partagé (/Shared)',
+      navMounts: 'Montages partagés',
+      navNetMount: 'Monter SMB / NFS',
+      noRunningApps: 'Aucune application active',
+      btnUp: 'Parent',
+      btnRefresh: 'Actualiser',
+      btnUpload: 'Téléverser',
+      btnNewFolder: 'Nouveau dossier',
+      btnNewFile: 'Nouveau fichier',
+      colName: 'Nom',
+      colSize: 'Taille',
+      colActions: 'Actions',
+      actPreview: 'Ouvrir',
+      actEdit: 'Éditer',
+      actDownload: 'Exporter',
+      actCopyShared: 'Copier vers partagé',
+      actDelete: 'Supprimer',
+      viewerModeEdit: 'Éditer',
+      viewerModePreview: 'Aperçu',
+      viewerModeSplit: 'Scindé',
+      viewerSave: 'Enregistrer',
+      viewerSaved: 'Enregistré',
+      viewerOpenTab: 'Ouvrir dans navigateur / OS',
+      viewerFormatJson: 'Formater JSON',
+      viewerJsonValid: 'JSON valide',
+      viewerJsonInvalid: 'JSON invalide',
+      viewerZoomFit: 'Ajuster',
+      viewerPdfHint: 'Rendu via le lecteur PDF intégré du navigateur.',
+      viewerDocHint: 'Ouvrez ce document dans un nouvel onglet ou téléchargez-le.',
+      appsBanner: 'Applications installées (/Applications) — paquets .apk / .ipa conservés localement',
+      emptyDir: 'Dossier vide — cliquez sur Téléverser ou créez un fichier',
+      promptFolder: 'Nom du nouveau dossier :',
+      promptFile: 'Nom du nouveau fichier (ex. note.txt) :',
+      promptFileContent: 'Contenu texte :',
+      copiedToShared: 'Copié vers /Shared/Downloads',
+      mountsTitle: 'Montages partagés (Hôte OS ↔ Sandbox)',
+      mountsDesc: 'Chaque app possède son propre système de fichiers isolé ; les montages actifs synchronisent les dossiers partagés.',
+      mountHost: 'Dossier partagé OS',
+      mountTarget: 'Chemin dans l’app',
+      mountPlat: 'Plateforme',
+      mountAdd: 'Ajouter',
+      mountEnabled: 'Actif',
+      mountDisabled: 'En pause',
+      mountDelete: 'Supprimer',
+      mountSynced: 'Synchronisé',
+      platAll: 'Tous (Android + iOS)',
+      platAndroid: 'Android seul',
+      platIOS: 'iOS seul',
+      previewTitle: 'Aperçu',
+      previewClose: 'Fermer',
+      previewBinary: 'Fichier binaire',
+      sandboxBanner: 'Sandbox d’application isolée',
+      sharedBanner: 'Stockage partagé persistant (IndexedDB)',
+      winMin: 'Réduire',
+      winMax: 'Agrandir / Restaurer',
+      winClose: 'Fermer',
+      netMountsTitle: 'Montages réseau Samba (SMB) & NFS',
+      netMountsDesc: 'Montez vos partages SMB / NFS LAN ou Tailscale sous /mnt/<nom>.',
+      netNoBackend: 'Le montage SMB / NFS nécessite un serveur wasmany-server.',
+      netOpenBackend: 'Configurer le serveur',
+      netProto: 'Protocole',
+      netName: 'Nom (/mnt/...)',
+      netHost: 'Hôte / IP Tailnet',
+      netPort: 'Port',
+      netShare: 'Partage / Export NFS',
+      netUser: 'Utilisateur (vide = invité)',
+      netPass: 'Mot de passe',
+      netDomain: 'Domaine / Workgroup',
+      netMountPort: 'Port MOUNTD (optionnel)',
+      netTestBtn: '⚡ Tester',
+      netMountBtn: '+ Monter',
+      netUnmount: 'Démonter',
+      netOpenShare: 'Ouvrir',
+      netEmptyMounts: 'Aucun partage réseau monté.',
+      netBanner: 'Partage réseau distant (via wasmany-server)',
+      netErrPrefix: 'Erreur partage réseau : ',
+    },
+    es: {
+      fmTitle: 'Gestor de archivos',
+      secShared: 'Carpetas compartidas OS',
+      secApps: 'Apps activas (Sandbox)',
+      secConfig: 'Reglas de montaje',
+      secNetFS: 'Recursos de red (SMB / NFS)',
+      navDownloads: 'Descargas',
+      navFiles: 'Archivos (iOS)',
+      navDocuments: 'Documentos',
+      navPictures: 'Imágenes',
+      navApplications: 'Aplicaciones',
+      navSharedRoot: 'Todo compartido (/Shared)',
+      navMounts: 'Montajes compartidos',
+      navNetMount: 'Montar SMB / NFS',
+      noRunningApps: 'Sin apps en ejecución',
+      btnUp: 'Subir',
+      btnRefresh: 'Actualizar',
+      btnUpload: 'Subir archivo',
+      btnNewFolder: 'Nueva carpeta',
+      btnNewFile: 'Nuevo archivo',
+      colName: 'Nombre',
+      colSize: 'Tamaño',
+      colActions: 'Acciones',
+      actPreview: 'Abrir',
+      actEdit: 'Editar',
+      actDownload: 'Descargar',
+      actCopyShared: 'Copiar a compartido',
+      actDelete: 'Eliminar',
+      viewerModeEdit: 'Editar',
+      viewerModePreview: 'Vista previa',
+      viewerModeSplit: 'Dividido',
+      viewerSave: 'Guardar',
+      viewerSaved: 'Guardado',
+      viewerOpenTab: 'Abrir en navegador / OS',
+      viewerFormatJson: 'Formatear JSON',
+      viewerJsonValid: 'JSON válido',
+      viewerJsonInvalid: 'JSON inválido',
+      viewerZoomFit: 'Ajustar',
+      viewerPdfHint: 'Mostrado con el visor PDF del navegador.',
+      viewerDocHint: 'Abre este documento en otra pestaña o descárgalo.',
+      appsBanner: 'Aplicaciones instaladas (/Applications) — paquetes .apk / .ipa persistentes',
+      emptyDir: 'Carpeta vacía — sube o crea un archivo',
+      promptFolder: 'Nombre de la nueva carpeta:',
+      promptFile: 'Nombre del archivo (ej. nota.txt):',
+      promptFileContent: 'Contenido de texto:',
+      copiedToShared: 'Copiado a /Shared/Downloads',
+      mountsTitle: 'Montajes compartidos (OS ↔ Sandbox)',
+      mountsDesc: 'Cada app tiene un sistema de archivos aislado; los montajes activos sincronizan carpetas compartidas.',
+      mountHost: 'Carpeta compartida OS',
+      mountTarget: 'Ruta en la app',
+      mountPlat: 'Plataforma',
+      mountAdd: 'Añadir',
+      mountEnabled: 'Activo',
+      mountDisabled: 'Pausado',
+      mountDelete: 'Quitar',
+      mountSynced: 'Sincronizado',
+      platAll: 'Todos (Android + iOS)',
+      platAndroid: 'Solo Android',
+      platIOS: 'Solo iOS',
+      previewTitle: 'Vista previa',
+      previewClose: 'Cerrar',
+      previewBinary: 'Archivo binario',
+      sandboxBanner: 'Sandbox de app aislado',
+      sharedBanner: 'Almacenamiento compartido persistente (IndexedDB)',
+      winMin: 'Minimizar',
+      winMax: 'Maximizar / Restaurar',
+      winClose: 'Cerrar',
+      netMountsTitle: 'Montajes de red Samba (SMB) y NFS',
+      netMountsDesc: 'Monta recursos SMB / NFS locales o de Tailscale en /mnt/<nombre>.',
+      netNoBackend: 'Montar SMB / NFS requiere un backend wasmany-server.',
+      netOpenBackend: 'Configurar backend',
+      netProto: 'Protocolo',
+      netName: 'Nombre (/mnt/...)',
+      netHost: 'Servidor / IP Tailnet',
+      netPort: 'Puerto',
+      netShare: 'Recurso / Exportación NFS',
+      netUser: 'Usuario (vacío = invitado)',
+      netPass: 'Contraseña',
+      netDomain: 'Dominio / Workgroup',
+      netMountPort: 'Puerto MOUNTD (opcional)',
+      netTestBtn: '⚡ Probar',
+      netMountBtn: '+ Montar',
+      netUnmount: 'Desmontar',
+      netOpenShare: 'Abrir',
+      netEmptyMounts: 'Sin recursos de red montados.',
+      netBanner: 'Recurso de red remoto (vía wasmany-server)',
+      netErrPrefix: 'Error de recurso de red: ',
+    },
+    ru: {
+      fmTitle: 'Файловый менеджер',
+      secShared: 'Общие папки OS',
+      secApps: 'Активные приложения (Sandbox)',
+      secConfig: 'Правила монтирования',
+      secNetFS: 'Сетевые диски (SMB / NFS)',
+      navDownloads: 'Загрузки',
+      navFiles: 'Файлы (iOS)',
+      navDocuments: 'Документы',
+      navPictures: 'Изображения',
+      navApplications: 'Приложения',
+      navSharedRoot: 'Все общие (/Shared)',
+      navMounts: 'Общие точки монтирования',
+      navNetMount: 'Подключить SMB / NFS',
+      noRunningApps: 'Нет запущенных приложений',
+      btnUp: 'Вверх',
+      btnRefresh: 'Обновить',
+      btnUpload: 'Загрузить',
+      btnNewFolder: 'Новая папка',
+      btnNewFile: 'Новый файл',
+      colName: 'Имя',
+      colSize: 'Размер',
+      colActions: 'Действия',
+      actPreview: 'Открыть',
+      actEdit: 'Править',
+      actDownload: 'Скачать',
+      actCopyShared: 'В общие',
+      actDelete: 'Удалить',
+      viewerModeEdit: 'Правка',
+      viewerModePreview: 'Просмотр',
+      viewerModeSplit: 'Раздельно',
+      viewerSave: 'Сохранить',
+      viewerSaved: 'Сохранено',
+      viewerOpenTab: 'Открыть в браузере / ОС',
+      viewerFormatJson: 'Формат JSON',
+      viewerJsonValid: 'Валидный JSON',
+      viewerJsonInvalid: 'Ошибка JSON',
+      viewerZoomFit: 'Вписать',
+      viewerPdfHint: 'Открыто во встроенном PDF-просмотрщике браузера.',
+      viewerDocHint: 'Откройте файл в новой вкладке или скачайте.',
+      appsBanner: 'Установленные приложения (/Applications) — пакеты .apk / .ipa сохраняются локально',
+      emptyDir: 'Папка пуста — загрузите или создайте файл',
+      promptFolder: 'Имя новой папки:',
+      promptFile: 'Имя файла (напр. note.txt):',
+      promptFileContent: 'Содержимое текста:',
+      copiedToShared: 'Скопировано в /Shared/Downloads',
+      mountsTitle: 'Общие монтирования (OS ↔ Sandbox)',
+      mountsDesc: 'У каждого приложения изолированная ФС; активные правила синхронизируют общие папки.',
+      mountHost: 'Общая папка OS',
+      mountTarget: 'Путь в приложении',
+      mountPlat: 'Платформа',
+      mountAdd: 'Добавить',
+      mountEnabled: 'Вкл',
+      mountDisabled: 'Пауза',
+      mountDelete: 'Удалить',
+      mountSynced: 'Синхронизировано',
+      platAll: 'Все (Android + iOS)',
+      platAndroid: 'Только Android',
+      platIOS: 'Только iOS',
+      previewTitle: 'Просмотр файла',
+      previewClose: 'Закрыть',
+      previewBinary: 'Бинарный файл',
+      sandboxBanner: 'Изолированная песочница приложения',
+      sharedBanner: 'Постоянное хранилище OS (IndexedDB)',
+      winMin: 'Свернуть',
+      winMax: 'Развернуть / Восстановить',
+      winClose: 'Закрыть',
+      netMountsTitle: 'Сетевые ФС Samba (SMB) и NFS',
+      netMountsDesc: 'Подключайте шары SMB / NFS из LAN или Tailscale в /mnt/<имя>.',
+      netNoBackend: 'Для монтирования SMB / NFS требуется сервер wasmany-server.',
+      netOpenBackend: 'Настроить сервер',
+      netProto: 'Протокол',
+      netName: 'Имя (/mnt/...)',
+      netHost: 'Хост / Tailnet IP',
+      netPort: 'Порт',
+      netShare: 'Шара / Путь экспорта NFS',
+      netUser: 'Логин (пусто = гость)',
+      netPass: 'Пароль',
+      netDomain: 'Домен / Workgroup',
+      netMountPort: 'Порт MOUNTD (опц.)',
+      netTestBtn: '⚡ Проверить',
+      netMountBtn: '+ Подключить',
+      netUnmount: 'Отключить',
+      netOpenShare: 'Открыть',
+      netEmptyMounts: 'Сетевые диски не подключены.',
+      netBanner: 'Удалённый сетевой диск (через wasmany-server)',
+      netErrPrefix: 'Ошибка сетевого диска: ',
     },
   };
 
@@ -1011,6 +1319,8 @@
       if (metaEl) metaEl.textContent = fmtSize(curBytes.byteLength);
       if (scope && scope.type === 'shared' && path) {
         await osWriteFile(path, enc);
+      } else if (scope && scope.type === 'net' && scope.mountId && path) {
+        await writeNetFile(scope.mountId, path, enc);
       } else if (scope && scope.type === 'app' && activeInst && path) {
         const cp = new Uint8Array(enc);
         await activeInst.callWorker('writeVfsFile', { path, bytes: cp.buffer }, [cp.buffer]);
@@ -1222,9 +1532,117 @@
     openFileViewer({ name, bytes, ...(meta || {}) });
   }
 
+  // ---- Network Filesystems (SMB / NFS via wasmany-server /api/netfs/*) ----
+  let netMountsCache = [];
+  let netFsStatusMsg = '';
+  let netFsStatusKind = 'info';
+
+  function netApiURL(p) {
+    if (window.__wasmanyStudio && typeof window.__wasmanyStudio.apiURL === 'function') {
+      return window.__wasmanyStudio.apiURL(p);
+    }
+    return '';
+  }
+  function netAuthHeaders() {
+    if (window.__wasmanyStudio && typeof window.__wasmanyStudio.authHeaders === 'function') {
+      return window.__wasmanyStudio.authHeaders();
+    }
+    return {};
+  }
+
+  async function listNetMounts() {
+    const u = netApiURL('/api/netfs/mounts');
+    if (!u) { netMountsCache = []; return []; }
+    try {
+      const r = await fetch(u, { headers: netAuthHeaders(), cache: 'no-store' });
+      if (!r.ok) return netMountsCache;
+      const data = await r.json();
+      netMountsCache = Array.isArray(data.mounts) ? data.mounts : [];
+      return netMountsCache;
+    } catch (_) {
+      return netMountsCache;
+    }
+  }
+
+  async function addNetMount(cfg) {
+    const u = netApiURL('/api/netfs/mounts');
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, netAuthHeaders()),
+      body: JSON.stringify(cfg),
+    });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    const saved = await r.json();
+    await listNetMounts();
+    return saved;
+  }
+
+  async function removeNetMount(id) {
+    const u = netApiURL('/api/netfs/mounts?id=' + encodeURIComponent(id));
+    if (!u) return;
+    await fetch(u, { method: 'DELETE', headers: netAuthHeaders() });
+    await listNetMounts();
+  }
+
+  async function testNetMount(cfg) {
+    const u = netApiURL('/api/netfs/test');
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, netAuthHeaders()),
+      body: JSON.stringify(cfg),
+    });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    return await r.json();
+  }
+
+  async function listNetDir(mountId, p) {
+    const u = netApiURL('/api/netfs/list?id=' + encodeURIComponent(mountId) + '&path=' + encodeURIComponent(p || '/'));
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, { headers: netAuthHeaders(), cache: 'no-store' });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    const data = await r.json();
+    return Array.isArray(data.entries) ? data.entries : [];
+  }
+
+  async function readNetFile(mountId, p) {
+    const u = netApiURL('/api/netfs/read?id=' + encodeURIComponent(mountId) + '&path=' + encodeURIComponent(p));
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, { headers: netAuthHeaders(), cache: 'no-store' });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    return new Uint8Array(await r.arrayBuffer());
+  }
+
+  async function writeNetFile(mountId, p, bytes) {
+    const u = netApiURL('/api/netfs/write?id=' + encodeURIComponent(mountId) + '&path=' + encodeURIComponent(p));
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, netAuthHeaders()),
+      body: bytes,
+    });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+  }
+
+  async function mkdirNet(mountId, p) {
+    const u = netApiURL('/api/netfs/mkdir?id=' + encodeURIComponent(mountId) + '&path=' + encodeURIComponent(p));
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, { method: 'POST', headers: netAuthHeaders() });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+  }
+
+  async function deleteNet(mountId, p) {
+    const u = netApiURL('/api/netfs/delete?id=' + encodeURIComponent(mountId) + '&path=' + encodeURIComponent(p));
+    if (!u) throw new Error(ft('netNoBackend'));
+    const r = await fetch(u, { method: 'DELETE', headers: netAuthHeaders() });
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+  }
+
   async function renderFileManager() {
     if (!fmWinEl) return;
     await ensureFSReady();
+    await listNetMounts();
     const titleEl = fmWinEl.querySelector('[data-fm="title"]');
     if (titleEl) titleEl.textContent = ft('fmTitle');
     if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('os-files', ft('fmTitle'), 'tool');
@@ -1238,6 +1656,7 @@
       if (fmScope.type !== t) return false;
       if (t === 'shared') return fmScope.path === p;
       if (t === 'app') return fmScope.instanceId === id;
+      if (t === 'net') return fmScope.mountId === id;
       return true;
     };
 
@@ -1249,6 +1668,15 @@
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Documents') ? 'active' : ''}" data-go="shared:/Shared/Documents">📄 ${escHtml(ft('navDocuments'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Pictures') ? 'active' : ''}" data-go="shared:/Shared/Pictures">🖼 ${escHtml(ft('navPictures'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared') ? 'active' : ''}" data-go="shared:/Shared">💾 ${escHtml(ft('navSharedRoot'))}</button>
+
+      <div class="fm-nav-sec">${escHtml(ft('secNetFS'))}</div>
+      ${netMountsCache.map((m) => `
+        <button class="fm-nav-item ${isNavActive('net', null, m.id) ? 'active' : ''}" data-netmount="${escHtml(m.id)}">
+          <span>🌐</span>
+          <span class="fm-nav-ellipsis">${escHtml(m.name)} (${escHtml(String(m.protocol || '').toUpperCase())})</span>
+        </button>
+      `).join('')}
+      <button class="fm-nav-item ${isNavActive('netmounts') ? 'active' : ''}" data-go="netmounts">➕ ${escHtml(ft('navNetMount'))}</button>
 
       <div class="fm-nav-sec">${escHtml(ft('secApps'))}</div>
       ${insts.length === 0
@@ -1267,7 +1695,16 @@
       b.onclick = () => {
         const val = b.dataset.go;
         if (val === 'mounts') fmScope = { type: 'mounts', path: '/' };
+        else if (val === 'netmounts') fmScope = { type: 'netmounts', path: '/' };
         else fmScope = { type: 'shared', path: val.replace(/^shared:/, '') };
+        renderFileManager();
+      };
+    });
+    nav.querySelectorAll('[data-netmount]').forEach((b) => {
+      b.onclick = () => {
+        const m = netMountsCache.find((x) => x.id === b.dataset.netmount);
+        if (!m) return;
+        fmScope = { type: 'net', mountId: m.id, mountName: m.name, protocol: m.protocol, path: '/' };
         renderFileManager();
       };
     });
@@ -1279,6 +1716,128 @@
         renderFileManager();
       };
     });
+
+    // --- SMB / NFS Network Mounts Manager View ---
+    if (fmScope.type === 'netmounts') {
+      const hasBackend = Boolean(netApiURL('/api/netfs/mounts'));
+      main.innerHTML = `
+        <div class="fm-mounts-wrap">
+          <div style="font-size:13.5px;font-weight:700;margin-bottom:4px;">🌐 ${escHtml(ft('netMountsTitle'))}</div>
+          <div style="font-size:12px;color:#94a3b8;line-height:1.5;margin-bottom:10px;">${escHtml(ft('netMountsDesc'))}</div>
+          ${!hasBackend ? `
+            <div class="ts-banner warn" style="margin-bottom:10px;">
+              <span>${escHtml(ft('netNoBackend'))}</span>
+              <button class="btn btn-sm btn-primary" id="fmNetOpenBackend">${escHtml(ft('netOpenBackend'))}</button>
+            </div>
+          ` : ''}
+          ${netFsStatusMsg ? `<div class="ts-notice ${escHtml(netFsStatusKind)}" style="margin:0 0 10px;">${escHtml(netFsStatusMsg)}</div>` : ''}
+          ${netMountsCache.length > 0 ? `
+            <div class="fm-mount-list" style="margin-bottom:12px;">
+              ${netMountsCache.map((m) => `
+                <div class="fm-mount-row">
+                  <div style="min-width:0;flex:1;">
+                    <div style="font-family:var(--mono);font-size:12px;">
+                      <span class="ts-badge ok">${escHtml(String(m.protocol || '').toUpperCase())}</span>
+                      <strong style="margin-left:6px;">/mnt/${escHtml(m.name)}</strong>
+                      <span style="color:#64748b;"> → </span>
+                      <span style="color:#38bdf8;">${escHtml(m.host)}:${escHtml(m.port)}/${escHtml(String(m.share || '').replace(/^\/+/, ''))}</span>
+                    </div>
+                  </div>
+                  <button class="btn btn-sm btn-primary" data-netopen="${escHtml(m.id)}">${escHtml(ft('netOpenShare'))}</button>
+                  <button class="btn btn-sm btn-danger" data-netdel="${escHtml(m.id)}">${escHtml(ft('netUnmount'))}</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+          <div class="fm-net-form">
+            <div class="fm-net-grid">
+              <label class="ts-field"><span>${escHtml(ft('netProto'))}</span>
+                <select class="hw-select" id="fmNetProto">
+                  <option value="smb">SMB / Samba (TCP 445)</option>
+                  <option value="nfs">NFS v3 (TCP 2049)</option>
+                </select>
+              </label>
+              <label class="ts-field"><span>${escHtml(ft('netName'))}</span><input class="hw-input" id="fmNetName" placeholder="nas" /></label>
+              <label class="ts-field"><span>${escHtml(ft('netHost'))}</span><input class="hw-input" id="fmNetHost" placeholder="192.168.1.10 or 100.x.y.z" /></label>
+              <label class="ts-field"><span>${escHtml(ft('netPort'))}</span><input class="hw-input" id="fmNetPort" type="number" placeholder="445 / 2049" /></label>
+              <label class="ts-field" style="grid-column:1/-1;"><span>${escHtml(ft('netShare'))}</span><input class="hw-input" id="fmNetShare" placeholder="public  or  /export/media" /></label>
+              <label class="ts-field" data-net-smb="1"><span>${escHtml(ft('netUser'))}</span><input class="hw-input" id="fmNetUser" placeholder="guest" /></label>
+              <label class="ts-field" data-net-smb="1"><span>${escHtml(ft('netPass'))}</span><input class="hw-input" id="fmNetPass" type="password" /></label>
+              <label class="ts-field" data-net-smb="1"><span>${escHtml(ft('netDomain'))}</span><input class="hw-input" id="fmNetDomain" placeholder="WORKGROUP" /></label>
+              <label class="ts-field" data-net-nfs="1" style="display:none;grid-column:1/-1;"><span>${escHtml(ft('netMountPort'))}</span><input class="hw-input" id="fmNetMountPort" type="number" placeholder="auto (portmap 111)" /></label>
+            </div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+              <button class="btn btn-sm" id="fmNetTestBtn">${escHtml(ft('netTestBtn'))}</button>
+              <button class="btn btn-sm btn-primary" id="fmNetAddBtn">${escHtml(ft('netMountBtn'))}</button>
+            </div>
+          </div>
+          ${netMountsCache.length === 0 ? `<div class="fm-mount-list" style="margin-top:10px;"><div class="fm-empty" style="padding:14px;">${escHtml(ft('netEmptyMounts'))}</div></div>` : ''}
+        </div>
+      `;
+      const openBe = main.querySelector('#fmNetOpenBackend');
+      if (openBe) openBe.onclick = () => window.__wasmanyStudio && window.__wasmanyStudio.openBackendModal && window.__wasmanyStudio.openBackendModal();
+      const protoSel = main.querySelector('#fmNetProto');
+      const syncProtoUI = () => {
+        const isNfs = protoSel.value === 'nfs';
+        main.querySelectorAll('[data-net-smb]').forEach((el) => { el.style.display = isNfs ? 'none' : ''; });
+        main.querySelectorAll('[data-net-nfs]').forEach((el) => { el.style.display = isNfs ? '' : 'none'; });
+      };
+      if (protoSel) { protoSel.onchange = syncProtoUI; syncProtoUI(); }
+      const readForm = () => ({
+        protocol: main.querySelector('#fmNetProto').value,
+        name: main.querySelector('#fmNetName').value.trim(),
+        host: main.querySelector('#fmNetHost').value.trim(),
+        port: Number(main.querySelector('#fmNetPort').value) || 0,
+        share: main.querySelector('#fmNetShare').value.trim(),
+        username: main.querySelector('#fmNetUser').value.trim(),
+        password: main.querySelector('#fmNetPass').value,
+        domain: main.querySelector('#fmNetDomain').value.trim(),
+        mountPort: Number(main.querySelector('#fmNetMountPort').value) || 0,
+      });
+      const testBtn = main.querySelector('#fmNetTestBtn');
+      if (testBtn) {
+        testBtn.onclick = async () => {
+          netFsStatusKind = 'info'; netFsStatusMsg = 'Testing…'; renderFileManager();
+          try {
+            const res = await testNetMount(readForm());
+            netFsStatusKind = res.ok ? 'ok' : 'err';
+            netFsStatusMsg = res.ok ? `✓ ${res.detail} (${res.rttMs}ms)` : `✗ ${res.error || 'Failed'}`;
+          } catch (e) {
+            netFsStatusKind = 'err'; netFsStatusMsg = ft('netErrPrefix') + ((e && e.message) || e);
+          }
+          renderFileManager();
+        };
+      }
+      const addNetBtn = main.querySelector('#fmNetAddBtn');
+      if (addNetBtn) {
+        addNetBtn.onclick = async () => {
+          try {
+            const saved = await addNetMount(readForm());
+            netFsStatusKind = 'ok';
+            netFsStatusMsg = `✓ Mounted /mnt/${saved.name}`;
+          } catch (e) {
+            netFsStatusKind = 'err';
+            netFsStatusMsg = ft('netErrPrefix') + ((e && e.message) || e);
+          }
+          renderFileManager();
+        };
+      }
+      main.querySelectorAll('[data-netopen]').forEach((b) => {
+        b.onclick = () => {
+          const m = netMountsCache.find((x) => x.id === b.dataset.netopen);
+          if (!m) return;
+          fmScope = { type: 'net', mountId: m.id, mountName: m.name, protocol: m.protocol, path: '/' };
+          renderFileManager();
+        };
+      });
+      main.querySelectorAll('[data-netdel]').forEach((b) => {
+        b.onclick = async () => {
+          await removeNetMount(b.dataset.netdel);
+          renderFileManager();
+        };
+      });
+      return;
+    }
 
     // --- Mount Manager View ---
     if (fmScope.type === 'mounts') {
@@ -1363,11 +1922,19 @@
       return;
     }
 
-    // --- Shared or App Sandbox Directory View ---
+    // --- Shared, NetFS, or App Sandbox Directory View ---
     let entries = [];
     let activeInst = null;
+    let netErr = '';
     if (fmScope.type === 'shared') {
       entries = await osListDir(fmScope.path);
+    } else if (fmScope.type === 'net') {
+      try {
+        entries = await listNetDir(fmScope.mountId, fmScope.path);
+      } catch (e) {
+        netErr = ft('netErrPrefix') + ((e && e.message) || e);
+        entries = [];
+      }
     } else if (fmScope.type === 'app') {
       activeInst = insts.find((i) => i.id === fmScope.instanceId) || null;
       if (!activeInst || !activeInst.worker) {
@@ -1384,13 +1951,16 @@
 
     const bannerText = fmScope.type === 'app'
       ? ft('sandboxBanner')
-      : (fmScope.path.startsWith('/Applications') ? ft('appsBanner') : ft('sharedBanner'));
+      : (fmScope.type === 'net'
+          ? `${ft('netBanner')} — /mnt/${fmScope.mountName} (${String(fmScope.protocol || '').toUpperCase()})`
+          : (fmScope.path.startsWith('/Applications') ? ft('appsBanner') : ft('sharedBanner')));
     const curPath = normPath(fmScope.path);
+    const displayPath = fmScope.type === 'net' ? `/mnt/${fmScope.mountName}${curPath === '/' ? '' : curPath}` : curPath;
 
     main.innerHTML = `
       <div class="fm-toolbar">
         <button class="btn btn-sm" data-fmact="up">↑ ${escHtml(ft('btnUp'))}</button>
-        <div class="fm-path" title="${escHtml(curPath)}">${escHtml(curPath)}</div>
+        <div class="fm-path" title="${escHtml(displayPath)}">${escHtml(displayPath)}</div>
         <label class="btn btn-primary btn-sm" style="cursor:pointer;">
           <span>↑</span><span>${escHtml(ft('btnUpload'))}</span>
           <input type="file" multiple id="fmUploadInput" hidden />
@@ -1400,6 +1970,7 @@
         <button class="btn btn-sm btn-ghost" data-fmact="refresh" title="${escHtml(ft('btnRefresh'))}">↻</button>
       </div>
       <div class="fm-banner ${fmScope.type === 'app' ? 'sandbox' : 'shared'}">${escHtml(bannerText)}</div>
+      ${netErr ? `<div class="ts-banner err" style="margin:6px 10px 0;">${escHtml(netErr)}</div>` : ''}
       <div class="fm-list">
         ${entries.length === 0
           ? `<div class="fm-empty">${escHtml(ft('emptyDir'))}</div>`
@@ -1413,7 +1984,7 @@
               <div class="fm-row-acts">
                 ${ent.isDir ? '' : `<button class="btn btn-sm btn-ghost" data-preview="${idx}">${escHtml(ft('actPreview'))}</button>`}
                 ${ent.isDir ? '' : `<button class="btn btn-sm btn-ghost" data-dl="${idx}">${escHtml(ft('actDownload'))}</button>`}
-                ${(!ent.isDir && fmScope.type === 'app') ? `<button class="btn btn-sm btn-ghost" data-copy="${idx}">${escHtml(ft('actCopyShared'))}</button>` : ''}
+                ${(!ent.isDir && (fmScope.type === 'app' || fmScope.type === 'net')) ? `<button class="btn btn-sm btn-ghost" data-copy="${idx}">${escHtml(ft('actCopyShared'))}</button>` : ''}
                 <button class="btn btn-sm btn-ghost" data-del="${idx}" style="color:#f87171;">${escHtml(ft('actDelete'))}</button>
               </div>
             </div>
@@ -1432,6 +2003,7 @@
       if (!name || !name.trim()) return;
       const target = normPath(curPath + '/' + name.trim());
       if (fmScope.type === 'shared') await osMkdir(target);
+      else if (fmScope.type === 'net') await mkdirNet(fmScope.mountId, target);
       else if (activeInst) await activeInst.callWorker('mkdirVfs', { path: target });
       renderFileManager();
     };
@@ -1443,6 +2015,8 @@
       const target = normPath(curPath + '/' + name.trim());
       if (fmScope.type === 'shared') {
         await osWriteFile(target, bytes);
+      } else if (fmScope.type === 'net') {
+        await writeNetFile(fmScope.mountId, target, bytes);
       } else if (activeInst) {
         const cp = new Uint8Array(bytes);
         await activeInst.callWorker('writeVfsFile', { path: target, bytes: cp.buffer }, [cp.buffer]);
@@ -1458,6 +2032,8 @@
           const target = normPath(curPath + '/' + f.name);
           if (fmScope.type === 'shared') {
             await osWriteFile(target, u8);
+          } else if (fmScope.type === 'net') {
+            await writeNetFile(fmScope.mountId, target, u8);
           } else if (activeInst) {
             const cp = new Uint8Array(u8);
             await activeInst.callWorker('writeVfsFile', { path: target, bytes: cp.buffer }, [cp.buffer]);
@@ -1470,6 +2046,7 @@
 
     const readEntryBytes = async (ent) => {
       if (fmScope.type === 'shared') return await osReadFile(ent.path);
+      if (fmScope.type === 'net') return await readNetFile(fmScope.mountId, ent.path);
       if (activeInst) {
         const ab = await activeInst.callWorker('readVfsFile', { path: ent.path });
         return ab ? new Uint8Array(ab) : null;
@@ -1524,6 +2101,8 @@
         if (!ent) return;
         if (fmScope.type === 'shared') {
           await osDelete(ent.path);
+        } else if (fmScope.type === 'net') {
+          await deleteNet(fmScope.mountId, ent.path);
         } else if (activeInst) {
           await activeInst.callWorker('deleteVfsPath', { path: ent.path });
           await handleAppVFSChange(activeInst, 'remove', ent.path, null);
@@ -1611,6 +2190,15 @@
     onInstalledAppsChange: (fn) => { appStoreListeners.add(fn); return () => appStoreListeners.delete(fn); },
     getMounts: () => JSON.parse(JSON.stringify(mounts)),
     notifyAppsChanged: () => refreshFMIfOpen(),
+    listNetMounts,
+    addNetMount,
+    removeNetMount,
+    testNetMount,
+    listNetDir,
+    readNetFile,
+    writeNetFile,
+    mkdirNet,
+    deleteNet,
   };
 
   ensureFSReady();

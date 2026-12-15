@@ -36,13 +36,21 @@
       lightLbl: '环境光 (lux)',
       proxNear: '距离传感器贴近 (0 cm)',
       sensorPass: '透传物理硬件传感器（浏览器 / 移动端壳）',
-      locPresets: '常用地点预设',
-      locSG: '新加坡（滨海湾）',
-      locSF: '旧金山',
-      locTokyo: '东京（涩谷）',
-      locBeijing: '北京',
-      locLondon: '伦敦',
-      locNYC: '纽约',
+      locPresets: '全球主要城市预设',
+      locSearchPh: '搜索城市（如 新加坡 / Paris / Tokyo）…',
+      locCityOffset: '按环境种子在城内随机偏移（刷新保持一致）',
+      locReroll: '🎲 城内微调',
+      locMapHint: '拖动地图平移 / 点击落点 / 滚轮缩放',
+      locOpenGoogle: 'Google Maps ↗',
+      locOpenBaidu: '百度地图 ↗',
+      locMapCarto: '标准',
+      locMapOsm: 'OSM',
+      locMapAmap: '高德',
+      locSG: '新加坡', locBJ: '北京', locSH: '上海', locSZ: '深圳', locHK: '香港', locTW: '台北',
+      locTokyo: '东京', locSeoul: '首尔', locBKK: '曼谷', locDubai: '迪拜', locMumbai: '孟买', locJKT: '雅加达',
+      locSF: '旧金山', locNYC: '纽约', locLA: '洛杉矶', locSEA: '西雅图', locTOR: '多伦多', locSAO: '圣保罗',
+      locLondon: '伦敦', locParis: '巴黎', locBerlin: '柏林', locMadrid: '马德里', locAMS: '阿姆斯特丹', locMoscow: '莫斯科',
+      locSydney: '悉尼',
       latLbl: '纬度 Latitude',
       lngLbl: '经度 Longitude',
       altLbl: '海拔 Altitude (m)',
@@ -132,13 +140,21 @@
       lightLbl: 'Light (lux)',
       proxNear: 'Proximity Near (0 cm)',
       sensorPass: 'Physical Sensor Passthrough (Browser / Mobile Shell)',
-      locPresets: 'Location Presets',
-      locSG: 'Singapore (Marina Bay)',
-      locSF: 'San Francisco',
-      locTokyo: 'Tokyo (Shibuya)',
-      locBeijing: 'Beijing',
-      locLondon: 'London',
-      locNYC: 'New York',
+      locPresets: 'Global Major Cities',
+      locSearchPh: 'Filter cities (e.g. Singapore / Paris / Tokyo)…',
+      locCityOffset: 'Seeded random urban offset (stable per environment)',
+      locReroll: '🎲 Reroll',
+      locMapHint: 'Drag to pan · Click to pin · Scroll to zoom',
+      locOpenGoogle: 'Google Maps ↗',
+      locOpenBaidu: 'Baidu Maps ↗',
+      locMapCarto: 'Voyager',
+      locMapOsm: 'OSM',
+      locMapAmap: 'AMap',
+      locSG: 'Singapore', locBJ: 'Beijing', locSH: 'Shanghai', locSZ: 'Shenzhen', locHK: 'Hong Kong', locTW: 'Taipei',
+      locTokyo: 'Tokyo', locSeoul: 'Seoul', locBKK: 'Bangkok', locDubai: 'Dubai', locMumbai: 'Mumbai', locJKT: 'Jakarta',
+      locSF: 'San Francisco', locNYC: 'New York', locLA: 'Los Angeles', locSEA: 'Seattle', locTOR: 'Toronto', locSAO: 'São Paulo',
+      locLondon: 'London', locParis: 'Paris', locBerlin: 'Berlin', locMadrid: 'Madrid', locAMS: 'Amsterdam', locMoscow: 'Moscow',
+      locSydney: 'Sydney',
       latLbl: 'Latitude',
       lngLbl: 'Longitude',
       altLbl: 'Altitude (m)',
@@ -198,6 +214,99 @@
       idfv: 'IDFV (iOS)',
       battery: 'Battery',
       charging: 'Charging',
+    },
+    fr: {
+      btnLabel: 'Appareils', btnTitle: 'Profil matériel, anti-root, GPS, capteurs, caméra et micro',
+      panelTitle: 'Gestionnaire d\'appareils et capteurs', dockBtn: 'Ancrer', floatBtn: 'Flottant', closeBtn: 'Fermer',
+      tabSensors: 'Capteurs', tabGps: 'GPS', tabMedia: 'Cam / Micro', tabDevice: 'Appareil',
+      accelLbl: 'Accél.(m/s²)', gyroLbl: 'Gyro(rad/s)', magLbl: 'Mag(µT)', sampling: 'mesure…',
+      posePresets: 'Positions', shakeBtn: '⚡ Secouer', posePortrait: 'Portrait', poseLandscape: 'Paysage', poseDesk: 'Sur bureau', poseUpside: 'Face vers bas',
+      pitchLbl: 'Tangage (Pitch)', rollLbl: 'Roulis (Roll)', yawLbl: 'Azimut (Yaw)', handJitter: 'Micro-tremblement naturel', ampLbl: 'Amp',
+      lightLbl: 'Luminosité (lux)', proxNear: 'Proximité proche (0 cm)', sensorPass: 'Capteurs physiques directs',
+      locPresets: 'Grandes villes mondiales', locSearchPh: 'Filtrer les villes…',
+      locCityOffset: 'Décalage urbain aléatoire (graine persistante)', locReroll: '🎲 Ajuster',
+      locMapHint: 'Glisser · Cliquer · Molette pour zoomer', locOpenGoogle: 'Google Maps ↗', locOpenBaidu: 'Baidu Maps ↗',
+      locMapCarto: 'Standard', locMapOsm: 'OSM', locMapAmap: 'AMap',
+      locSG: 'Singapour', locBJ: 'Pékin', locSH: 'Shanghai', locSZ: 'Shenzhen', locHK: 'Hong Kong', locTW: 'Taipei',
+      locTokyo: 'Tokyo', locSeoul: 'Séoul', locBKK: 'Bangkok', locDubai: 'Dubaï', locMumbai: 'Mumbai', locJKT: 'Jakarta',
+      locSF: 'San Francisco', locNYC: 'New York', locLA: 'Los Angeles', locSEA: 'Seattle', locTOR: 'Toronto', locSAO: 'São Paulo',
+      locLondon: 'Londres', locParis: 'Paris', locBerlin: 'Berlin', locMadrid: 'Madrid', locAMS: 'Amsterdam', locMoscow: 'Moscou', locSydney: 'Sydney',
+      latLbl: 'Latitude', lngLbl: 'Longitude', altLbl: 'Altitude (m)', accLbl: 'Précision (m)', spdLbl: 'Vitesse (m/s)', brgLbl: 'Cap (°)',
+      gpsDrift: 'Dérive GPS réaliste (~1,5 m)', gpsPass: 'GPS physique direct',
+      camSource: 'Source caméra', camSim: 'Mire dynamique simulée', camPhys: 'Webcam physique', camCustom: 'Vidéo personnalisée (.mp4/.webm)',
+      camBack: 'Caméra arrière', camFront: 'Caméra avant', camReady: 'Caméra prête', camSimStatus: 'Mire simulée (640×480)', camPhysStatus: 'Webcam active',
+      camPickVideo: 'Choisir une vidéo (.mp4/.webm)', camCustomStatus: 'Flux vidéo personnalisé actif', camFallback: 'Repli caméra simulée : ',
+      micSource: 'Source micro', micSim: 'Audio modulé simulé (PCM16)', micPhys: 'Micro physique', micCustom: 'Fichier audio (.wav/.mp3)',
+      micTone: 'Fréquence', micReady: 'Micro prêt', micSimStatus: 'PCM16 simulé', micPhysStatus: 'Micro actif (16kHz)',
+      micPickAudio: 'Choisir un fichier audio', micCustomStatus: 'Flux audio personnalisé actif', micFallback: 'Repli micro simulé : ',
+      hideRoot: 'Environnement réel propre (Anti-Root / Anti-Émulateur)', devSubAndroid: 'Android', devSubIos: 'iPhone / iOS', devSubNet: 'Réseau / Batterie',
+      tplAndroid: 'Modèles Android', tplIos: 'Modèles iPhone / iPad',
+      randAll: '🎲 Tout randomiser', randAndroid: '🎲 Aléatoire Android', randIos: '🎲 Aléatoire iPhone', randNet: '🎲 Wi-Fi / Batterie',
+      andBrand: 'Marque', andModel: 'Modèle Android', andVer: 'Version / API', andFp: 'Empreinte Build', gaid: 'GAID',
+      iosName: 'Nom appareil', iosMach: 'Identifiant iOS', iosVer: 'Version iOS', wifiSsid: 'SSID Wi-Fi', wifiBssid: 'BSSID Wi-Fi',
+      carrier: 'Opérateur', andId: 'Android ID', imei: 'IMEI', imsi: 'IMSI', idfa: 'IDFA', idfv: 'IDFV', battery: 'Batterie', charging: 'En charge',
+    },
+    es: {
+      btnLabel: 'Dispositivos', btnTitle: 'Perfil de dispositivo, anti-root, GPS, sensores, cámara y micrófono',
+      panelTitle: 'Gestor de Dispositivos y Sensores', dockBtn: 'Fijar', floatBtn: 'Flotante', closeBtn: 'Cerrar',
+      tabSensors: 'Sensores', tabGps: 'GPS', tabMedia: 'Cám / Mic', tabDevice: 'Dispositivo',
+      accelLbl: 'Acel.(m/s²)', gyroLbl: 'Giro(rad/s)', magLbl: 'Mag(µT)', sampling: 'muestreando…',
+      posePresets: 'Posturas', shakeBtn: '⚡ Agitar', posePortrait: 'Vertical', poseLandscape: 'Horizontal', poseDesk: 'En mesa', poseUpside: 'Boca abajo',
+      pitchLbl: 'Inclinación (Pitch)', rollLbl: 'Alabeo (Roll)', yawLbl: 'Rumbo (Yaw)', handJitter: 'Temblor natural de mano', ampLbl: 'Amp',
+      lightLbl: 'Luz (lux)', proxNear: 'Proximidad cerca (0 cm)', sensorPass: 'Sensores físicos directos',
+      locPresets: 'Principales ciudades', locSearchPh: 'Buscar ciudades…',
+      locCityOffset: 'Desplazamiento urbano aleatorio (semilla fija)', locReroll: '🎲 Reajustar',
+      locMapHint: 'Arrastra · Haz clic · Rueda para zoom', locOpenGoogle: 'Google Maps ↗', locOpenBaidu: 'Baidu Maps ↗',
+      locMapCarto: 'Estándar', locMapOsm: 'OSM', locMapAmap: 'AMap',
+      locSG: 'Singapur', locBJ: 'Pekín', locSH: 'Shanghái', locSZ: 'Shenzhen', locHK: 'Hong Kong', locTW: 'Taipéi',
+      locTokyo: 'Tokio', locSeoul: 'Seúl', locBKK: 'Bangkok', locDubai: 'Dubái', locMumbai: 'Bombay', locJKT: 'Yakarta',
+      locSF: 'San Francisco', locNYC: 'Nueva York', locLA: 'Los Ángeles', locSEA: 'Seattle', locTOR: 'Toronto', locSAO: 'São Paulo',
+      locLondon: 'Londres', locParis: 'París', locBerlin: 'Berlín', locMadrid: 'Madrid', locAMS: 'Ámsterdam', locMoscow: 'Moscú', locSydney: 'Sídney',
+      latLbl: 'Latitud', lngLbl: 'Longitud', altLbl: 'Altitud (m)', accLbl: 'Precisión (m)', spdLbl: 'Velocidad (m/s)', brgLbl: 'Dirección (°)',
+      gpsDrift: 'Deriva GPS realista (~1.5m)', gpsPass: 'GPS físico directo',
+      camSource: 'Fuente de cámara', camSim: 'Patrón de prueba simulado', camPhys: 'Cámara web física', camCustom: 'Vídeo personalizado (.mp4/.webm)',
+      camBack: 'Cámara trasera', camFront: 'Cámara frontal', camReady: 'Cámara lista', camSimStatus: 'Patrón simulado (640×480)', camPhysStatus: 'Webcam activa',
+      camPickVideo: 'Seleccionar vídeo (.mp4/.webm)', camCustomStatus: 'Vídeo personalizado activo', camFallback: 'Respaldo simulado: ',
+      micSource: 'Fuente de micrófono', micSim: 'Audio modulado simulado (PCM16)', micPhys: 'Micrófono físico', micCustom: 'Archivo de audio (.wav/.mp3)',
+      micTone: 'Tono', micReady: 'Micrófono listo', micSimStatus: 'PCM16 simulado', micPhysStatus: 'Micrófono activo (16kHz)',
+      micPickAudio: 'Seleccionar archivo de audio', micCustomStatus: 'Audio personalizado activo', micFallback: 'Respaldo simulado: ',
+      hideRoot: 'Entorno real limpio (Anti-Root / Anti-Emulador)', devSubAndroid: 'Android', devSubIos: 'iPhone / iOS', devSubNet: 'Red / Batería',
+      tplAndroid: 'Plantillas Android', tplIos: 'Plantillas iPhone / iPad',
+      randAll: '🎲 Aleatorizar todo', randAndroid: '🎲 Aleatorio Android', randIos: '🎲 Aleatorio iPhone', randNet: '🎲 Wi-Fi / Batería',
+      andBrand: 'Marca', andModel: 'Modelo Android', andVer: 'Versión / API', andFp: 'Huella Build', gaid: 'GAID',
+      iosName: 'Nombre', iosMach: 'ID hardware iOS', iosVer: 'Versión iOS', wifiSsid: 'SSID Wi-Fi', wifiBssid: 'BSSID Wi-Fi',
+      carrier: 'Operador', andId: 'Android ID', imei: 'IMEI', imsi: 'IMSI', idfa: 'IDFA', idfv: 'IDFV', battery: 'Batería', charging: 'Cargando',
+    },
+    ru: {
+      btnLabel: 'Устройства', btnTitle: 'Профиль устройства, анти-рут, GPS, датчики, камера и микрофон',
+      panelTitle: 'Диспетчер устройств и датчиков', dockBtn: 'Закрепить', floatBtn: 'Окно', closeBtn: 'Закрыть',
+      tabSensors: 'Датчики', tabGps: 'GPS', tabMedia: 'Камера / Мик', tabDevice: 'Устройство',
+      accelLbl: 'Ускор.(м/с²)', gyroLbl: 'Гиро(рад/с)', magLbl: 'Магн.(мкТл)', sampling: 'замер…',
+      posePresets: 'Положение', shakeBtn: '⚡ Встряхнуть', posePortrait: 'Портрет', poseLandscape: 'Альбом', poseDesk: 'На столе', poseUpside: 'Экраном вниз',
+      pitchLbl: 'Тангаж (Pitch)', rollLbl: 'Крен (Roll)', yawLbl: 'Курс (Yaw)', handJitter: 'Естественное дрожание рук', ampLbl: 'Ампл.',
+      lightLbl: 'Свет (лк)', proxNear: 'Приближение (0 см)', sensorPass: 'Физические датчики устройства',
+      locPresets: 'Крупные города мира', locSearchPh: 'Поиск города…',
+      locCityOffset: 'Случайный сдвиг по городу (зерно среды)', locReroll: '🎲 Сдвинуть',
+      locMapHint: 'Перетаскивание · Клик · Колесо зума', locOpenGoogle: 'Google Карты ↗', locOpenBaidu: 'Baidu Карты ↗',
+      locMapCarto: 'Стандарт', locMapOsm: 'OSM', locMapAmap: 'AMap',
+      locSG: 'Сингапур', locBJ: 'Пекин', locSH: 'Шанхай', locSZ: 'Шэньчжэнь', locHK: 'Гонконг', locTW: 'Тайбэй',
+      locTokyo: 'Токио', locSeoul: 'Сеул', locBKK: 'Бангкок', locDubai: 'Дубай', locMumbai: 'Мумбаи', locJKT: 'Джакарта',
+      locSF: 'Сан-Франциско', locNYC: 'Нью-Йорк', locLA: 'Лос-Анджелес', locSEA: 'Сиэтл', locTOR: 'Торонто', locSAO: 'Сан-Паулу',
+      locLondon: 'Лондон', locParis: 'Париж', locBerlin: 'Берлин', locMadrid: 'Мадрид', locAMS: 'Амстердам', locMoscow: 'Москва', locSydney: 'Сидней',
+      latLbl: 'Широта', lngLbl: 'Долгота', altLbl: 'Высота (м)', accLbl: 'Точность (м)', spdLbl: 'Скорость (м/с)', brgLbl: 'Азимут (°)',
+      gpsDrift: 'Реалистичный дрейф GPS (~1.5 м)', gpsPass: 'Физический GPS устройства',
+      camSource: 'Источник камеры', camSim: 'Тестовый сигнал камеры', camPhys: 'Физическая вебкамера', camCustom: 'Видеофайл (.mp4/.webm)',
+      camBack: 'Основная', camFront: 'Фронтальная', camReady: 'Камера готова', camSimStatus: 'Симуляция (640×480)', camPhysStatus: 'Вебкамера активна',
+      camPickVideo: 'Выберите видеофайл', camCustomStatus: 'Видеопоток активен', camFallback: 'Откат на симуляцию: ',
+      micSource: 'Источник микрофона', micSim: 'Симуляция аудио (PCM16)', micPhys: 'Физический микрофон', micCustom: 'Аудиофайл (.wav/.mp3)',
+      micTone: 'Тон', micReady: 'Микрофон готов', micSimStatus: 'Симуляция PCM16', micPhysStatus: 'Микрофон активен (16кГц)',
+      micPickAudio: 'Выберите аудиофайл', micCustomStatus: 'Аудиопоток активен', micFallback: 'Откат на симуляцию: ',
+      hideRoot: 'Чистое реальное устройство (Anti-Root / Anti-Emulator)', devSubAndroid: 'Android', devSubIos: 'iPhone / iOS', devSubNet: 'Сеть / Заряд',
+      tplAndroid: 'Шаблоны Android', tplIos: 'Шаблоны iPhone / iPad',
+      randAll: '🎲 Случайный профиль', randAndroid: '🎲 Случайный Android', randIos: '🎲 Случайный iPhone', randNet: '🎲 Wi-Fi / Заряд',
+      andBrand: 'Бренд', andModel: 'Модель Android', andVer: 'Версия / API', andFp: 'Build Fingerprint', gaid: 'GAID',
+      iosName: 'Имя устройства', iosMach: 'Модель iOS', iosVer: 'Версия iOS', wifiSsid: 'Wi-Fi SSID', wifiBssid: 'Wi-Fi BSSID',
+      carrier: 'Оператор', andId: 'Android ID', imei: 'IMEI', imsi: 'IMSI', idfa: 'IDFA', idfv: 'IDFV', battery: 'Заряд', charging: 'Зарядка',
     },
   };
 
@@ -426,13 +535,73 @@
   }
 
   const GPS_PRESETS = [
-    { key: 'locSG', lat: 1.2834, lng: 103.8607, alt: 15 },
-    { key: 'locSF', lat: 37.7749, lng: -122.4194, alt: 24 },
-    { key: 'locTokyo', lat: 35.6595, lng: 139.7004, alt: 32 },
-    { key: 'locBeijing', lat: 39.9042, lng: 116.4074, alt: 45 },
-    { key: 'locLondon', lat: 51.5074, lng: -0.1278, alt: 18 },
-    { key: 'locNYC', lat: 40.7128, lng: -74.006, alt: 14 },
+    { key: 'locSG', lat: 1.2834, lng: 103.8607, alt: 15, r: 3.2 },
+    { key: 'locBJ', lat: 39.9042, lng: 116.4074, alt: 45, r: 5.5 },
+    { key: 'locSH', lat: 31.2304, lng: 121.4737, alt: 12, r: 5.0 },
+    { key: 'locSZ', lat: 22.5431, lng: 114.0579, alt: 18, r: 4.0 },
+    { key: 'locHK', lat: 22.3193, lng: 114.1694, alt: 24, r: 2.6 },
+    { key: 'locTW', lat: 25.0330, lng: 121.5654, alt: 20, r: 3.5 },
+    { key: 'locTokyo', lat: 35.6595, lng: 139.7004, alt: 32, r: 4.5 },
+    { key: 'locSeoul', lat: 37.5665, lng: 126.9780, alt: 38, r: 4.2 },
+    { key: 'locBKK', lat: 13.7563, lng: 100.5018, alt: 8, r: 4.0 },
+    { key: 'locDubai', lat: 25.2048, lng: 55.2708, alt: 10, r: 3.8 },
+    { key: 'locMumbai', lat: 19.0760, lng: 72.8777, alt: 14, r: 4.0 },
+    { key: 'locJKT', lat: -6.2088, lng: 106.8456, alt: 12, r: 4.2 },
+    { key: 'locSF', lat: 37.7749, lng: -122.4194, alt: 24, r: 3.2 },
+    { key: 'locNYC', lat: 40.7128, lng: -74.0060, alt: 14, r: 4.0 },
+    { key: 'locLA', lat: 34.0522, lng: -118.2437, alt: 89, r: 5.5 },
+    { key: 'locSEA', lat: 47.6062, lng: -122.3321, alt: 56, r: 3.5 },
+    { key: 'locTOR', lat: 43.6532, lng: -79.3832, alt: 76, r: 4.0 },
+    { key: 'locSAO', lat: -23.5505, lng: -46.6333, alt: 760, r: 4.8 },
+    { key: 'locLondon', lat: 51.5074, lng: -0.1278, alt: 18, r: 4.5 },
+    { key: 'locParis', lat: 48.8566, lng: 2.3522, alt: 35, r: 3.8 },
+    { key: 'locBerlin', lat: 52.5200, lng: 13.4050, alt: 34, r: 4.5 },
+    { key: 'locMadrid', lat: 40.4168, lng: -3.7038, alt: 650, r: 4.0 },
+    { key: 'locAMS', lat: 52.3676, lng: 4.9041, alt: 2, r: 2.8 },
+    { key: 'locMoscow', lat: 55.7558, lng: 37.6173, alt: 156, r: 5.5 },
+    { key: 'locSydney', lat: -33.8688, lng: 151.2093, alt: 19, r: 3.8 },
   ];
+
+  function hashSeedStr(s) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function mulberry32(a) {
+    return function () {
+      let t = (a += 0x6D2B79F5) >>> 0;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function newCitySeed() {
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      const u = new Uint32Array(1);
+      crypto.getRandomValues(u);
+      return u[0] >>> 0;
+    }
+    return (Math.floor(Math.random() * 0xffffffff) >>> 0) || 1337;
+  }
+
+  function computeCityCoords(preset, seed, enableOffset) {
+    if (!enableOffset) return { lat: preset.lat, lng: preset.lng };
+    const rng = mulberry32((hashSeedStr(preset.key) ^ (Number(seed) >>> 0)) >>> 0);
+    const radiusKm = (preset.r || 3.5) * Math.sqrt(rng());
+    const angle = rng() * Math.PI * 2;
+    const dLat = (radiusKm * Math.cos(angle)) / 111.32;
+    const cosLat = Math.max(0.15, Math.cos((preset.lat * Math.PI) / 180));
+    const dLng = (radiusKm * Math.sin(angle)) / (111.32 * cosLat);
+    return {
+      lat: Number((preset.lat + dLat).toFixed(6)),
+      lng: Number((preset.lng + dLng).toFixed(6)),
+    };
+  }
 
   const POSE_PRESETS = [
     { key: 'posePortrait', pitch: 58, roll: -1.8, yaw: 124 },
@@ -474,16 +643,26 @@
         charging: false,
         colorScheme: window.__wasmanyTheme ? window.__wasmanyTheme.getTheme() : 'dark',
       },
-      location: {
-        latitude: 1.2834,
-        longitude: 103.8607,
-        altitude: 15,
-        accuracy: 6.5,
-        speed: 0,
-        bearing: 0,
-        enableGpsDrift: true,
-        passthrough: false,
-      },
+      location: (() => {
+        const seed = newCitySeed();
+        const sg = GPS_PRESETS[0];
+        const pt = computeCityCoords(sg, seed, true);
+        return {
+          cityKey: sg.key,
+          citySeed: seed,
+          enableCityOffset: true,
+          mapSource: 'osm',
+          mapZoom: 13,
+          latitude: pt.lat,
+          longitude: pt.lng,
+          altitude: sg.alt,
+          accuracy: 6.5,
+          speed: 0,
+          bearing: 0,
+          enableGpsDrift: true,
+          passthrough: false,
+        };
+      })(),
       motion: {
         pitchDeg: 58,
         rollDeg: -1.8,
@@ -698,7 +877,7 @@
           throw new Error('getUserMedia unavailable');
         }
         camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: cfg.media.cameraFacing === 'front' ? 'user' : 'environment', width: 640, height: 480 },
+          video: { facingMode: cfg.media.cameraFacing === 'front' ? 'user' : 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
         camVideoEl.srcObject = camStream;
@@ -719,19 +898,55 @@
       }
       const capCanvas = document.createElement('canvas');
       capCanvas.width = 320;
-      capCanvas.height = 240;
+      capCanvas.height = 180;
       const ctx = capCanvas.getContext('2d');
+      let lastVW = 0, lastVH = 0;
+      const baseStatus = cfg.media.cameraMode === 'physical' ? ht('camPhysStatus') : ht('camCustomStatus');
+      const syncAspect = (vw, vh, targetPreview) => {
+        if (!vw || !vh) return;
+        const maxSide = 360;
+        const cw = vw >= vh ? maxSide : Math.max(16, Math.round(maxSide * vw / vh));
+        const ch = vw >= vh ? Math.max(16, Math.round(maxSide * vh / vw)) : maxSide;
+        if (capCanvas.width !== cw || capCanvas.height !== ch) {
+          capCanvas.width = cw;
+          capCanvas.height = ch;
+        }
+        if (targetPreview) {
+          if (targetPreview.width !== cw || targetPreview.height !== ch) {
+            targetPreview.width = cw;
+            targetPreview.height = ch;
+          }
+          targetPreview.style.aspectRatio = `${vw} / ${vh}`;
+          if (vh > vw) {
+            targetPreview.style.width = 'auto';
+            targetPreview.style.height = '260px';
+          } else {
+            targetPreview.style.width = '100%';
+            targetPreview.style.height = 'auto';
+          }
+        }
+        if (vw !== lastVW || vh !== lastVH) {
+          lastVW = vw;
+          lastVH = vh;
+          const stEl = document.getElementById('hwCamStatus');
+          if (stEl) stEl.textContent = `${baseStatus} · ${vw}×${vh}`;
+        }
+      };
       camFrameTimer = setInterval(() => {
         if (!camVideoEl || camVideoEl.readyState < 2) return;
-        ctx.drawImage(camVideoEl, 0, 0, 320, 240);
-        if (preview) {
-          const pctx = preview.getContext('2d');
-          pctx.drawImage(capCanvas, 0, 0, preview.width, preview.height);
+        const vw = camVideoEl.videoWidth || 640;
+        const vh = camVideoEl.videoHeight || 360;
+        const curPreview = document.getElementById('hwCamPreview');
+        syncAspect(vw, vh, curPreview);
+        ctx.drawImage(camVideoEl, 0, 0, capCanvas.width, capCanvas.height);
+        if (curPreview) {
+          const pctx = curPreview.getContext('2d');
+          pctx.drawImage(capCanvas, 0, 0, curPreview.width, curPreview.height);
         }
         capCanvas.toBlob(async (blob) => {
           if (!blob) return;
           const ab = await blob.arrayBuffer();
-          broadcastCameraFrame(new Uint8Array(ab), 320, 240);
+          broadcastCameraFrame(new Uint8Array(ab), capCanvas.width, capCanvas.height);
         }, 'image/jpeg', 0.72);
       }, 220);
     } catch (err) {
@@ -743,6 +958,11 @@
 
   function drawSimulatedPreview(canvas) {
     if (!canvas) return;
+    canvas.width = 320;
+    canvas.height = 180;
+    canvas.style.aspectRatio = '16 / 9';
+    canvas.style.width = '100%';
+    canvas.style.height = 'auto';
     const ctx = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
     const bars = ['#ebebeb', '#ebeb10', '#10ebeb', '#10eb10', '#eb10eb', '#eb1010', '#1010eb'];
@@ -750,12 +970,12 @@
     bars.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(i * bw, 0, bw + 1, h); });
     ctx.strokeStyle = '#fff';
     ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(w / 2, h / 2, 18, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(w / 2, h / 2, 22, 0, Math.PI * 2); ctx.stroke();
     ctx.fillStyle = 'rgba(2,6,23,0.72)';
-    ctx.fillRect(6, h - 22, 122, 17);
+    ctx.fillRect(6, h - 22, 134, 17);
     ctx.fillStyle = '#38bdf8';
     ctx.font = '10px monospace';
-    ctx.fillText('SIM CAM ' + cfg.media.cameraFacing.toUpperCase(), 10, h - 10);
+    ctx.fillText('SIM CAM ' + cfg.media.cameraFacing.toUpperCase() + ' 16:9', 10, h - 10);
   }
 
   function stopMicCapture() {
@@ -873,6 +1093,22 @@
       .hw-telemetry { background:#020617; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:8px 10px; font-family:var(--mono, monospace); font-size:11px; line-height:1.55; color:#7dd3fc; }
       .hw-vu { height:8px; background:#020617; border-radius:999px; overflow:hidden; border:1px solid rgba(148,163,184,0.2); }
       .hw-vu-bar { height:100%; width:12%; background:linear-gradient(90deg,#22c55e,#eab308,#ef4444); transition:width 0.1s; }
+      .hw-map-wrap { position:relative; width:100%; height:196px; border-radius:10px; overflow:hidden; border:1px solid rgba(148,163,184,0.26); background:#0b1222; cursor:grab; user-select:none; touch-action:none; }
+      .hw-map-wrap:active { cursor:grabbing; }
+      .hw-map-canvas { width:100%; height:100%; display:block; }
+      .hw-map-pin { position:absolute; left:50%; top:50%; transform:translate(-50%,-100%); pointer-events:none; filter:drop-shadow(0 2px 4px rgba(0,0,0,0.55)); }
+      .hw-map-bar { position:absolute; top:6px; left:6px; right:6px; display:flex; justify-content:space-between; align-items:center; gap:4px; pointer-events:none; }
+      .hw-map-bar > * { pointer-events:auto; }
+      .hw-map-pill { display:inline-flex; gap:2px; padding:2px; border-radius:7px; background:rgba(15,23,42,0.82); backdrop-filter:blur(6px); border:1px solid rgba(148,163,184,0.28); flex-shrink:0; }
+      .hw-map-btn { border:none; background:transparent; color:#e2e8f0; font-size:10.5px; font-weight:700; padding:3px 6px; border-radius:5px; cursor:pointer; text-decoration:none; white-space:nowrap; display:inline-flex; align-items:center; gap:2px; }
+      .hw-map-btn:hover { background:rgba(56,189,248,0.24); color:#fff; }
+      .hw-map-btn.active { background:#2563eb; color:#fff; }
+      .hw-map-zoom { position:absolute; right:6px; bottom:24px; display:flex; flex-direction:column; gap:3px; }
+      .hw-map-zbtn { width:24px; height:24px; border-radius:6px; border:1px solid rgba(148,163,184,0.3); background:rgba(15,23,42,0.86); color:#f8fafc; font-weight:700; cursor:pointer; display:grid; place-items:center; }
+      .hw-map-zbtn:hover { background:#2563eb; }
+      .hw-map-foot { position:absolute; left:6px; right:6px; bottom:4px; display:flex; justify-content:space-between; align-items:center; font-size:10px; color:#e2e8f0; pointer-events:none; }
+      .hw-map-badge { background:rgba(15,23,42,0.8); padding:2px 6px; border-radius:5px; font-family:var(--mono, monospace); }
+      .hw-city-scroll { max-height:92px; overflow-y:auto; padding-right:2px; }
     `;
     document.head.appendChild(style);
   }
@@ -1128,42 +1364,286 @@
         broadcastConfig();
       };
     } else if (activeTab === 'gps') {
+      const loc = cfg.location;
+      const gUrl = `https://www.google.com/maps?q=${loc.latitude},${loc.longitude}`;
+      const bUrl = `https://api.map.baidu.com/marker?location=${loc.latitude},${loc.longitude}&title=WasmAny&output=html`;
+      const activeSrc = (loc.mapSource && loc.mapSource !== 'carto') ? loc.mapSource : 'osm';
       body.innerHTML = `
+        <div class="hw-map-wrap" id="hwGpsMapWrap">
+          <canvas class="hw-map-canvas" id="hwGpsMapCanvas"></canvas>
+          <div class="hw-map-pin">
+            <svg width="24" height="30" viewBox="0 0 24 30" fill="none"><path d="M12 1C6.2 1 1.5 5.7 1.5 11.5C1.5 19.2 12 29 12 29C12 29 22.5 19.2 22.5 11.5C22.5 5.7 17.8 1 12 1Z" fill="#ef4444" stroke="#ffffff" stroke-width="2"/><circle cx="12" cy="11.5" r="3.6" fill="#ffffff"/></svg>
+          </div>
+          <div class="hw-map-bar">
+            <div class="hw-map-pill">
+              <button class="hw-map-btn ${activeSrc === 'osm' ? 'active' : ''}" data-mapsrc="osm">${ht('locMapOsm')}</button>
+              <button class="hw-map-btn ${activeSrc === 'amap' ? 'active' : ''}" data-mapsrc="amap">${ht('locMapAmap')}</button>
+              <button class="hw-map-btn ${activeSrc === 'esri' ? 'active' : ''}" data-mapsrc="esri">Esri</button>
+            </div>
+            <div class="hw-map-pill">
+              <a class="hw-map-btn" id="hwOpenGoogleMap" href="${gUrl}" target="_blank" rel="noopener">Google ↗</a>
+              <a class="hw-map-btn" id="hwOpenBaiduMap" href="${bUrl}" target="_blank" rel="noopener">Baidu ↗</a>
+            </div>
+          </div>
+          <div class="hw-map-zoom">
+            <button class="hw-map-zbtn" id="hwMapZoomIn">+</button>
+            <button class="hw-map-zbtn" id="hwMapZoomOut">−</button>
+          </div>
+          <div class="hw-map-foot">
+            <span class="hw-map-badge">${ht('locMapHint')}</span>
+            <span class="hw-map-badge" id="hwMapCoordLbl">${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}</span>
+          </div>
+        </div>
+
         <div class="hw-row">
-          <div class="hw-label"><span>${ht('locPresets')}</span></div>
-          <div class="hw-presets" id="hwGpsChips"></div>
+          <div class="hw-label">
+            <span>${ht('locPresets')} (${GPS_PRESETS.length})</span>
+            <button class="hw-chip" id="hwCityReroll">${ht('locReroll')}</button>
+          </div>
+          <input class="hw-input" id="hwCityFilter" type="text" placeholder="${ht('locSearchPh')}" style="padding:5px 8px;font-family:inherit;" />
+          <div class="hw-presets hw-city-scroll" id="hwGpsChips"></div>
+          <label style="font-size:11px;display:flex;align-items:center;gap:6px;margin-top:2px;">
+            <input type="checkbox" id="hwCityOffsetChk" ${loc.enableCityOffset !== false ? 'checked' : ''} />
+            <span>${ht('locCityOffset')}</span>
+          </label>
+        </div>
+
+        <div class="hw-grid2">
+          <div class="hw-row"><div class="hw-label"><span>${ht('latLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLat" value="${loc.latitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('lngLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLng" value="${loc.longitude}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('latLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLat" value="${cfg.location.latitude}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('lngLbl')}</span></div><input class="hw-input" type="number" step="0.0001" id="hwLng" value="${cfg.location.longitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('altLbl')}</span></div><input class="hw-input" type="number" id="hwAlt" value="${loc.altitude}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('accLbl')}</span></div><input class="hw-input" type="number" id="hwAcc" value="${loc.accuracy}" /></div>
         </div>
         <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('altLbl')}</span></div><input class="hw-input" type="number" id="hwAlt" value="${cfg.location.altitude}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('accLbl')}</span></div><input class="hw-input" type="number" id="hwAcc" value="${cfg.location.accuracy}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('spdLbl')}</span></div><input class="hw-input" type="number" step="0.5" id="hwSpd" value="${loc.speed}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('brgLbl')}</span></div><input class="hw-input" type="number" id="hwBrg" value="${loc.bearing}" /></div>
         </div>
-        <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('spdLbl')}</span></div><input class="hw-input" type="number" step="0.5" id="hwSpd" value="${cfg.location.speed}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('brgLbl')}</span></div><input class="hw-input" type="number" id="hwBrg" value="${cfg.location.bearing}" /></div>
-        </div>
-        <label><input type="checkbox" id="hwGpsDrift" ${cfg.location.enableGpsDrift ? 'checked' : ''} /> ${ht('gpsDrift')}</label>
+        <label><input type="checkbox" id="hwGpsDrift" ${loc.enableGpsDrift ? 'checked' : ''} /> ${ht('gpsDrift')}</label>
         <label style="padding:6px 8px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.2);">
-          <input type="checkbox" id="hwGpsPass" ${cfg.location.passthrough ? 'checked' : ''} /> ${ht('gpsPass')}
+          <input type="checkbox" id="hwGpsPass" ${loc.passthrough ? 'checked' : ''} /> ${ht('gpsPass')}
         </label>
       `;
-      const chips = document.getElementById('hwGpsChips');
-      GPS_PRESETS.forEach((p) => {
-        const b = document.createElement('button');
-        b.className = 'hw-chip';
-        b.textContent = ht(p.key);
-        b.onclick = () => {
-          cfg.location.latitude = p.lat; cfg.location.longitude = p.lng; cfg.location.altitude = p.alt;
-          cfg.location.passthrough = false;
-          updateGeolocationWatch(); broadcastConfig(); renderActiveTab();
+
+      // Interactive Slippy Tile Map (Web Mercator 3857, zero API key, drag to pan, click to pin, wheel/buttons to zoom)
+      const tileCache = window.__wasmanyMapTiles || (window.__wasmanyMapTiles = new Map());
+      const mapWrap = document.getElementById('hwGpsMapWrap');
+      const mapCanvas = document.getElementById('hwGpsMapCanvas');
+      const coordLbl = document.getElementById('hwMapCoordLbl');
+      const gLink = document.getElementById('hwOpenGoogleMap');
+      const bLink = document.getElementById('hwOpenBaiduMap');
+
+      const lat2y = (lat, z) => {
+        const rad = (Math.max(-85, Math.min(85, lat)) * Math.PI) / 180;
+        return ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * Math.pow(2, z) * 256;
+      };
+      const lng2x = (lng, z) => ((lng + 180) / 360) * Math.pow(2, z) * 256;
+      const x2lng = (x, z) => (x / (Math.pow(2, z) * 256)) * 360 - 180;
+      const y2lat = (y, z) => {
+        const n = Math.PI - (2 * Math.PI * y) / (Math.pow(2, z) * 256);
+        return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      };
+      const tileURL = (src, z, x, y) => {
+        const n = Math.pow(2, z);
+        const wx = ((x % n) + n) % n;
+        if (src === 'amap') return `https://webrd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=${wx}&y=${y}&z=${z}`;
+        if (src === 'esri') return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${wx}`;
+        return `https://tile.openstreetmap.org/${z}/${wx}/${y}.png`;
+      };
+
+      const syncCoordUI = () => {
+        const lat = cfg.location.latitude;
+        const lng = cfg.location.longitude;
+        const latEl = document.getElementById('hwLat');
+        const lngEl = document.getElementById('hwLng');
+        if (latEl && document.activeElement !== latEl) latEl.value = String(lat);
+        if (lngEl && document.activeElement !== lngEl) lngEl.value = String(lng);
+        if (coordLbl) coordLbl.textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        if (gLink) gLink.href = `https://www.google.com/maps?q=${lat},${lng}`;
+        if (bLink) bLink.href = `https://api.map.baidu.com/marker?location=${lat},${lng}&title=WasmAny&output=html`;
+      };
+
+      const drawMap = () => {
+        if (!mapCanvas || !mapWrap) return;
+        const cw = Math.max(240, mapWrap.clientWidth || 320);
+        const ch = Math.max(160, mapWrap.clientHeight || 196);
+        if (mapCanvas.width !== cw || mapCanvas.height !== ch) {
+          mapCanvas.width = cw;
+          mapCanvas.height = ch;
+        }
+        const ctx = mapCanvas.getContext('2d');
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, cw, ch);
+        // Subtle offline fallback grid
+        ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+        ctx.lineWidth = 1;
+        for (let gx = 0; gx < cw; gx += 32) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, ch); ctx.stroke(); }
+        for (let gy = 0; gy < ch; gy += 32) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(cw, gy); ctx.stroke(); }
+
+        const z = Math.max(3, Math.min(17, Math.round(cfg.location.mapZoom || 13)));
+        const src = (cfg.location.mapSource && cfg.location.mapSource !== 'carto') ? cfg.location.mapSource : 'osm';
+        const cx = lng2x(cfg.location.longitude, z);
+        const cy = lat2y(cfg.location.latitude, z);
+        const left = cx - cw / 2;
+        const top = cy - ch / 2;
+        const x0 = Math.floor(left / 256);
+        const y0 = Math.floor(top / 256);
+        const x1 = Math.floor((left + cw) / 256);
+        const y1 = Math.floor((top + ch) / 256);
+        const maxT = Math.pow(2, z);
+
+        for (let tx = x0; tx <= x1; tx++) {
+          for (let ty = y0; ty <= y1; ty++) {
+            if (ty < 0 || ty >= maxT) continue;
+            const key = `${src}:${z}:${((tx % maxT) + maxT) % maxT}:${ty}`;
+            let entry = tileCache.get(key);
+            if (!entry) {
+              const img = new Image();
+              img.crossOrigin = 'anonymous';
+              entry = { img, loaded: false };
+              tileCache.set(key, entry);
+              if (tileCache.size > 220) tileCache.delete(tileCache.keys().next().value);
+              img.onload = () => { entry.loaded = true; drawMap(); };
+              img.src = tileURL(src, z, tx, ty);
+            }
+            if (entry.loaded && entry.img.complete && entry.img.naturalWidth > 0) {
+              ctx.drawImage(entry.img, Math.round(tx * 256 - left), Math.round(ty * 256 - top), 256, 256);
+            }
+          }
+        }
+      };
+
+      if (mapCanvas) {
+        let dragging = false, moved = false, sx = 0, sy = 0, origX = 0, origY = 0, mapBroadcastTimer = null;
+        const scheduleBroadcast = () => {
+          if (mapBroadcastTimer) clearTimeout(mapBroadcastTimer);
+          mapBroadcastTimer = setTimeout(() => { broadcastConfig(); }, 150);
         };
-        chips.appendChild(b);
+        mapCanvas.addEventListener('pointerdown', (ev) => {
+          if (ev.button !== 0) return;
+          dragging = true; moved = false;
+          sx = ev.clientX; sy = ev.clientY;
+          const z = Math.max(3, Math.min(17, Math.round(cfg.location.mapZoom || 13)));
+          origX = lng2x(cfg.location.longitude, z);
+          origY = lat2y(cfg.location.latitude, z);
+          const onMove = (me) => {
+            if (!dragging) return;
+            const dx = me.clientX - sx;
+            const dy = me.clientY - sy;
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+            const zNow = Math.max(3, Math.min(17, Math.round(cfg.location.mapZoom || 13)));
+            cfg.location.longitude = Number(x2lng(origX - dx, zNow).toFixed(6));
+            cfg.location.latitude = Number(Math.max(-85, Math.min(85, y2lat(origY - dy, zNow))).toFixed(6));
+            cfg.location.passthrough = false;
+            syncCoordUI();
+            drawMap();
+            scheduleBroadcast();
+          };
+          const onUp = (ue) => {
+            if (dragging && !moved) {
+              // Single click moves pin to clicked map point
+              const rect = mapCanvas.getBoundingClientRect();
+              const dx = ue.clientX - (rect.left + rect.width / 2);
+              const dy = ue.clientY - (rect.top + rect.height / 2);
+              const zNow = Math.max(3, Math.min(17, Math.round(cfg.location.mapZoom || 13)));
+              cfg.location.longitude = Number(x2lng(origX + dx, zNow).toFixed(6));
+              cfg.location.latitude = Number(Math.max(-85, Math.min(85, y2lat(origY + dy, zNow))).toFixed(6));
+              cfg.location.passthrough = false;
+              syncCoordUI();
+              drawMap();
+              broadcastConfig();
+            }
+            dragging = false;
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+        mapCanvas.addEventListener('wheel', (ev) => {
+          ev.preventDefault();
+          const cur = Math.round(cfg.location.mapZoom || 13);
+          cfg.location.mapZoom = Math.max(3, Math.min(17, cur + (ev.deltaY < 0 ? 1 : -1)));
+          saveConfig();
+          drawMap();
+        }, { passive: false });
+        setTimeout(drawMap, 20);
+      }
+
+      document.getElementById('hwMapZoomIn').onclick = () => {
+        cfg.location.mapZoom = Math.min(17, Math.round(cfg.location.mapZoom || 13) + 1);
+        saveConfig(); drawMap();
+      };
+      document.getElementById('hwMapZoomOut').onclick = () => {
+        cfg.location.mapZoom = Math.max(3, Math.round(cfg.location.mapZoom || 13) - 1);
+        saveConfig(); drawMap();
+      };
+      body.querySelectorAll('[data-mapsrc]').forEach((b) => {
+        b.onclick = () => {
+          cfg.location.mapSource = b.dataset.mapsrc;
+          saveConfig();
+          body.querySelectorAll('[data-mapsrc]').forEach((x) => x.classList.toggle('active', x === b));
+          drawMap();
+        };
       });
+
+      const selectCity = (preset, rerollSeed = false) => {
+        if (!preset) return;
+        cfg.location.cityKey = preset.key;
+        if (rerollSeed || !cfg.location.citySeed) cfg.location.citySeed = newCitySeed();
+        const pt = computeCityCoords(preset, cfg.location.citySeed, cfg.location.enableCityOffset !== false);
+        cfg.location.latitude = pt.lat;
+        cfg.location.longitude = pt.lng;
+        cfg.location.altitude = preset.alt;
+        cfg.location.passthrough = false;
+        updateGeolocationWatch();
+        broadcastConfig();
+        syncCoordUI();
+        drawMap();
+        renderCityChips(document.getElementById('hwCityFilter')?.value || '');
+      };
+
+      const renderCityChips = (q = '') => {
+        const chips = document.getElementById('hwGpsChips');
+        if (!chips) return;
+        const ql = q.trim().toLowerCase();
+        chips.innerHTML = '';
+        GPS_PRESETS.forEach((p) => {
+          const label = ht(p.key);
+          const enLabel = (HW_I18N.en[p.key] || '').toLowerCase();
+          if (ql && !label.toLowerCase().includes(ql) && !enLabel.includes(ql)) return;
+          const b = document.createElement('button');
+          b.className = 'hw-chip' + (cfg.location.cityKey === p.key ? ' active' : '');
+          b.textContent = label;
+          b.onclick = () => selectCity(p, false);
+          chips.appendChild(b);
+        });
+      };
+      renderCityChips('');
+      const filterInp = document.getElementById('hwCityFilter');
+      if (filterInp) filterInp.oninput = () => renderCityChips(filterInp.value);
+
+      document.getElementById('hwCityReroll').onclick = () => {
+        const cur = GPS_PRESETS.find((p) => p.key === cfg.location.cityKey) || GPS_PRESETS[0];
+        cfg.location.enableCityOffset = true;
+        const chk = document.getElementById('hwCityOffsetChk');
+        if (chk) chk.checked = true;
+        selectCity(cur, true);
+      };
+      document.getElementById('hwCityOffsetChk').onchange = (e) => {
+        cfg.location.enableCityOffset = e.target.checked;
+        const cur = GPS_PRESETS.find((p) => p.key === cfg.location.cityKey);
+        if (cur) selectCity(cur, false);
+        else broadcastConfig();
+      };
+
       [['hwLat', 'latitude'], ['hwLng', 'longitude'], ['hwAlt', 'altitude'], ['hwAcc', 'accuracy'], ['hwSpd', 'speed'], ['hwBrg', 'bearing']].forEach(([id, k]) => {
-        document.getElementById(id).onchange = (e) => { cfg.location[k] = Number(e.target.value) || 0; broadcastConfig(); };
+        document.getElementById(id).onchange = (e) => {
+          cfg.location[k] = Number(e.target.value) || 0;
+          broadcastConfig();
+          if (k === 'latitude' || k === 'longitude') { syncCoordUI(); drawMap(); }
+        };
       });
       document.getElementById('hwGpsDrift').onchange = (e) => { cfg.location.enableGpsDrift = e.target.checked; broadcastConfig(); };
       document.getElementById('hwGpsPass').onchange = (e) => { cfg.location.passthrough = e.target.checked; updateGeolocationWatch(); broadcastConfig(); };
@@ -1184,7 +1664,9 @@
           </select>
           <input type="file" id="hwCamFile" accept="video/*" style="width:50%;font-size:10.5px;" />
         </div>
-        <canvas id="hwCamPreview" width="320" height="140" style="width:100%;height:110px;border-radius:8px;background:#020617;border:1px solid rgba(148,163,184,0.2);"></canvas>
+        <div style="display:flex;justify-content:center;align-items:center;background:#020617;border-radius:8px;border:1px solid rgba(148,163,184,0.2);overflow:hidden;">
+          <canvas id="hwCamPreview" width="320" height="180" style="width:100%;max-width:100%;height:auto;max-height:280px;aspect-ratio:16/9;display:block;object-fit:contain;"></canvas>
+        </div>
         <div id="hwCamStatus" style="font-size:11px;color:#94a3b8;">${ht('camReady')}</div>
 
         <hr style="border:none;border-top:1px solid rgba(148,163,184,0.14);margin:2px 0;" />
@@ -1205,7 +1687,9 @@
         <div class="hw-vu"><div class="hw-vu-bar" id="hwVuBar"></div></div>
         <div id="hwMicStatus" style="font-size:11px;color:#94a3b8;">${ht('micReady')}</div>
       `;
-      drawSimulatedPreview(document.getElementById('hwCamPreview'));
+      if (cfg.media.cameraMode === 'simulated' || !camStream) {
+        drawSimulatedPreview(document.getElementById('hwCamPreview'));
+      }
       document.getElementById('hwCamMode').onchange = (e) => { cfg.media.cameraMode = e.target.value; broadcastConfig(); startCameraCapture(); };
       document.getElementById('hwCamFacing').onchange = (e) => { cfg.media.cameraFacing = e.target.value; broadcastConfig(); startCameraCapture(); };
       document.getElementById('hwCamFile').onchange = (e) => {

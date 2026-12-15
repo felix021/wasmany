@@ -67,3 +67,56 @@ func TestIOSHardwareSensorsAndSpeechSynthesizer(t *testing.T) {
 		t.Fatalf("expected non-nil identifierForVendor")
 	}
 }
+
+func TestIOSDynamicLogicalViewportAndRelayout(t *testing.T) {
+	m := mem.New()
+	rt := objc.New(m)
+	rt.CPU = arm64.New(m, rt.OnTrap)
+	vfs := NewVFS("")
+	env := NewEnv(rt, vfs)
+	env.RegisterFoundation()
+	env.RegisterUIKit()
+
+	// 1. Boot-time logical viewport (iPhone Duo Inner 626x890 @3x)
+	env.SetLogicalViewport(626, 890, 3.0, false)
+	screenCls := rt.Classes["UIScreen"]
+	scr := rt.CallObjC(screenCls.Addr, "mainScreen")
+	rt.CallObjC(scr, "bounds")
+	_, _, bw, bh := rt.ReadRectRegs()
+	if bw != 626 || bh != 890 {
+		t.Fatalf("expected UIScreen.bounds 626x890, got %.0fx%.0f", bw, bh)
+	}
+	rt.CallObjC(scr, "nativeBounds")
+	_, _, nw, nh := rt.ReadRectRegs()
+	if nw != 1878 || nh != 2670 {
+		t.Fatalf("expected UIScreen.nativeBounds 1878x2670, got %.0fx%.0f", nw, nh)
+	}
+
+	// 2. Responsive VC subclass verifying viewWillLayoutSubviews + viewDidLayoutSubviews on live resize
+	willCount := 0
+	didCount := 0
+	uiUpdates := 0
+	env.OnUIUpdate = func() { uiUpdates++ }
+	rt.RegisterHostClass("TestResponsiveVC", "UIViewController")
+	rt.AddMethod("TestResponsiveVC", "viewWillLayoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {
+		willCount++
+	})
+	rt.AddMethod("TestResponsiveVC", "viewDidLayoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {
+		didCount++
+	})
+	win := rt.AllocHostObj("UIWindow", nil)
+	vc := rt.AllocHostObj("TestResponsiveVC", nil)
+	rt.CallObjC(win, "setRootViewController:", vc)
+	rt.CallObjC(win, "makeKeyAndVisible")
+
+	// Resize to iPhone Duo Cover 466x678
+	willCount, didCount, uiUpdates = 0, 0, 0
+	env.SetLogicalViewport(466, 678, 3.0, true)
+	if willCount != 1 || didCount != 1 || uiUpdates != 1 {
+		t.Fatalf("expected relayout hooks + UIUpdate (1,1,1), got (%d,%d,%d)", willCount, didCount, uiUpdates)
+	}
+	snap := env.ExportUI()
+	if snap.Root == nil || snap.Root.W != 466 || snap.Root.H != 678 {
+		t.Fatalf("expected root snapshot 466x678 after resize, got %+v", snap.Root)
+	}
+}

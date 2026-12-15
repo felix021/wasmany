@@ -64,6 +64,9 @@ type Env struct {
 	Audio         *gpu.AudioBridge
 	SurfaceWidth  int32
 	SurfaceHeight int32
+	LogicalWidth  float64
+	LogicalHeight float64
+	ScreenScale   float64
 	DisplayLinks  []*CADisplayLinkData
 	ActiveMTKView uint64
 	ActiveGLKView uint64

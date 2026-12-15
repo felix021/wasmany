@@ -101,6 +101,13 @@
       savedLocal: '✓ 已保存在本地浏览器',
       logsEmpty: '暂无日志。',
       trayLabel: 'TS',
+      btnCopyDiag: '复制诊断详情',
+      btnOpenHealth: '打开 /healthz ↗',
+      diagTitle: '连接诊断详情',
+      diagHintOldServer: '后端 /healthz 在线，但缺少 /api/tailscale/* 接口（或未返回 features:["tailscale"]）。原因：本机运行的 wasmany-server 版本过旧。解决：拉取最新代码重新编译并重启 wasmany-server。',
+      diagHintPnaPost: '后端 /healthz 可达，但 POST 请求被浏览器拦截（常见于 HTTPS 页面请求本地 HTTP 后端时缺少 Access-Control-Allow-Private-Network: true 响应头，或反代吞掉了 OPTIONS 预检）。解决：升级并重启最新版 wasmany-server，或检查反代 CORS 配置。',
+      diagHintOfflinePna: '无法连上网络后端（/healthz 同样失败）。可能原因：1) wasmany-server 未启动或端口不对；2) HTTPS 页面访问本机/内网 HTTP 后端被 Chrome Private Network Access 拦截（需升级到新版 wasmany-server）；3) 自签 HTTPS 证书未被浏览器信任。',
+      diagHintTls: '无法连上 HTTPS 后端（/healthz 失败）。请点击右侧「打开 /healthz ↗」检查证书信任状态或防火墙连通性。',
     },
     en: {
       winTitle: 'Tailscale',
@@ -196,6 +203,319 @@
       savedLocal: '✓ Saved locally in browser',
       logsEmpty: 'No logs yet.',
       trayLabel: 'TS',
+      btnCopyDiag: 'Copy Diagnostics',
+      btnOpenHealth: 'Open /healthz ↗',
+      diagTitle: 'Connection Diagnostics',
+      diagHintOldServer: 'Backend /healthz is reachable, but /api/tailscale/* returned 404 or lacks Tailscale support. Cause: running an older wasmany-server binary. Fix: pull latest code, rebuild wasmany-server, and restart it.',
+      diagHintPnaPost: 'Backend /healthz is reachable, but the POST request was blocked by the browser (typically missing Access-Control-Allow-Private-Network: true for HTTPS → localhost, or a reverse proxy stripping OPTIONS preflight). Fix: upgrade & restart wasmany-server.',
+      diagHintOfflinePna: 'Cannot reach backend (/healthz also failed). Likely causes: (1) wasmany-server is stopped or wrong port; (2) Chrome Private Network Access blocked HTTPS → local HTTP (upgrade wasmany-server); (3) untrusted TLS certificate.',
+      diagHintTls: 'Cannot reach HTTPS backend (/healthz failed). Click "Open /healthz ↗" to inspect TLS certificate trust or firewall reachability.',
+    },
+    fr: {
+      winTitle: 'Tailscale',
+      state_connected: 'Connecté',
+      state_connecting: 'Connexion…',
+      state_needs_login: 'Approbation requise',
+      state_disconnected: 'Déconnecté',
+      state_error: 'Erreur',
+      btnConnect: 'Connecter',
+      btnDisconnect: 'Déconnecter',
+      btnRefresh: 'Actualiser',
+      btnSave: 'Enregistrer',
+      noBackendBanner: 'Mode navigateur hors-ligne : vous pouvez configurer/exporter DERP localement. Connectez un serveur wasmany-server pour établir un tunnel Tailscale réel.',
+      btnConfigBackend: 'Configurer le serveur',
+      loginBannerTitle: 'Ouvrez le lien ci-dessous pour approuver cet appareil (connexion automatique après validation) :',
+      btnOpenAuth: 'Ouvrir l’autorisation →',
+      btnCopy: 'Copier',
+      copied: '✓ Copié',
+      lblNetwork: 'Serveur de contrôle',
+      netOfficial: 'Tailscale officiel (par défaut)',
+      netHeadscale: 'Headscale auto-hébergé',
+      lblHeadscaleUrl: 'URL Headscale',
+      lblCustomDerp: 'URL DERP personnalisée (optionnel — domaine ou IP:port, séparés par des virgules)',
+      phCustomDerp: 'ex. https://derp.example.com:6443 ou https://203.0.113.10:33445',
+      chkOnlyCustomDerp: 'DERP personnalisé uniquement (ignorer officiel)',
+      btnProbe: '⚡ Sonder',
+      probing: 'Sondage DERP 101 / UDP STUN…',
+      btnCopyAcl: 'Copier ACL derpMap',
+      aclLink: 'Console ACL Tailscale →',
+      aclHint: 'Tailscale officiel applique derpMap via ACL ; Headscale utilise derp.yaml dans Avancé.',
+      lblHostname: 'Nom de l’appareil',
+      lblAuthKey: 'Clé Auth (optionnel — laisser vide pour connexion web)',
+      phAuthKey: 'Vide = approbation par navigateur',
+      peersTitle: 'Pairs (Peers)',
+      noPeers: 'Connecté. Aucun autre pair détecté.',
+      colHost: 'Hôte',
+      colIp: 'IP Tailnet',
+      colRelay: 'Chemin',
+      colAction: 'Ping',
+      advExpand: 'Paramètres avancés (DERP multi-nœuds / Empreinte IP-DERP / Exit Node / Routes / Journaux)',
+      advCollapse: 'Masquer les paramètres avancés',
+      tabDerp: 'DERP / IP-DERP',
+      tabRouting: 'Moteur & Routage',
+      tabLogs: 'Journaux & Ping',
+      derpDefault: 'DERP officiel',
+      derpAppend: 'Ajouter DERP personnalisé',
+      derpCustomOnly: 'DERP personnalisé uniquement',
+      btnAddIpDerp: '+ Nœud IP-DERP',
+      btnAddDomainDerp: '+ DERP Domaine',
+      btnAddStunOnly: '+ STUN seul',
+      noNodes: 'Aucun nœud DERP personnalisé configuré.',
+      lblRegionId: 'RegionID (900-999)',
+      lblRegionCode: 'RegionCode',
+      lblRegionName: 'RegionName',
+      lblNodeName: 'Nom du nœud',
+      lblHostName: 'HostName',
+      lblIPv4: 'IPv4 (IP-DERP)',
+      lblIPv6: 'IPv6 (optionnel)',
+      lblDerpPort: 'Port DERP',
+      lblStunPort: 'STUN UDP (-1 off)',
+      lblCertName: 'CertName (sha256-raw:<64-hex> ou SNI)',
+      chkInsecure: 'InsecureForTests (ignorer TLS auto-signé)',
+      chkStunOnly: 'STUNOnly',
+      chkCanPort80: 'CanPort80',
+      chkAvoid: 'Avoid',
+      btnDelNode: 'Supprimer',
+      btnPinCert: '📌 Épingler SHA-256',
+      pinnedOk: '✓ CertName épinglé',
+      exportTitle: 'Exporter / Importer',
+      btnCopyJson: 'Copier derpMap JSON',
+      btnCopyYaml: 'Copier Headscale YAML',
+      btnImportJson: 'Importer JSON',
+      importPrompt: 'Collez le JSON derpMap Tailscale (avec Regions) :',
+      importOk: '✓ Carte DERP importée',
+      importErr: 'JSON invalide : ',
+      lblEngineMode: 'Mode moteur tunnel',
+      optAuto: 'Auto (tailscaled userspace isolé)',
+      optDaemon: 'tailscaled userspace géré',
+      optSocks: 'Proxy SOCKS5 externe',
+      lblSocksAddr: 'Adresse SOCKS5',
+      lblTags: 'Tags annoncés',
+      lblExitNode: 'Nœud de sortie (Exit Node)',
+      chkRouteTailnet: 'Router Tailnet (100.64.0.0/10 & *.ts.net)',
+      chkRouteAll: 'Router TOUT le trafic via Tailscale',
+      chkAcceptRoutes: 'Accepter les routes sous-réseau',
+      chkAcceptDns: 'Activer MagicDNS',
+      chkEphemeral: 'Nœud éphémère',
+      chkExitLan: 'Autoriser l’accès LAN',
+      lblExtraCidrs: 'CIDR supplémentaires',
+      pingPh: 'IP Tailnet ou nom d’hôte',
+      btnPing: 'Ping',
+      savedOk: '✓ Synchronisé avec le serveur',
+      savedLocal: '✓ Enregistré localement',
+      logsEmpty: 'Aucun journal.',
+      trayLabel: 'TS',
+      btnCopyDiag: 'Copier le diagnostic',
+      btnOpenHealth: 'Ouvrir /healthz ↗',
+      diagTitle: 'Diagnostic de connexion',
+      diagHintOldServer: '/healthz répond mais /api/tailscale/* est absent. Mettez à jour et redémarrez wasmany-server.',
+      diagHintPnaPost: '/healthz répond mais POST est bloqué (PNA/CORS). Mettez à jour wasmany-server pour activer Access-Control-Allow-Private-Network.',
+      diagHintOfflinePna: 'Serveur inaccessible (/healthz échoue). Vérifiez que wasmany-server tourne et est à jour.',
+      diagHintTls: 'Serveur HTTPS inaccessible. Ouvrez /healthz pour vérifier le certificat TLS.',
+    },
+    es: {
+      winTitle: 'Tailscale',
+      state_connected: 'Conectado',
+      state_connecting: 'Conectando…',
+      state_needs_login: 'Esperando aprobación',
+      state_disconnected: 'Desconectado',
+      state_error: 'Error',
+      btnConnect: 'Conectar',
+      btnDisconnect: 'Desconectar',
+      btnRefresh: 'Actualizar',
+      btnSave: 'Guardar',
+      noBackendBanner: 'Modo solo navegador: puedes configurar y exportar DERP localmente. Conecta un backend wasmany-server para establecer un túnel Tailscale real.',
+      btnConfigBackend: 'Configurar backend',
+      loginBannerTitle: 'Abre el enlace para aprobar este dispositivo (se conectará automáticamente):',
+      btnOpenAuth: 'Abrir autorización →',
+      btnCopy: 'Copiar',
+      copied: '✓ Copiado',
+      lblNetwork: 'Servidor de control',
+      netOfficial: 'Tailscale oficial (predeterminado)',
+      netHeadscale: 'Headscale propio',
+      lblHeadscaleUrl: 'URL de Headscale',
+      lblCustomDerp: 'URL DERP personalizada (opcional — dominio o IP:puerto, separados por comas)',
+      phCustomDerp: 'ej. https://derp.example.com:6443 o https://203.0.113.10:33445',
+      chkOnlyCustomDerp: 'Solo DERP personalizado (omitir oficial)',
+      btnProbe: '⚡ Probar',
+      probing: 'Probando DERP 101 / UDP STUN…',
+      btnCopyAcl: 'Copiar ACL derpMap',
+      aclLink: 'Consola ACL Tailscale →',
+      aclHint: 'Tailscale oficial aplica derpMap en ACL; Headscale usa derp.yaml en Avanzado.',
+      lblHostname: 'Nombre del dispositivo',
+      lblAuthKey: 'Auth Key (opcional — vacío para inicio web)',
+      phAuthKey: 'Vacío = aprobación por navegador',
+      peersTitle: 'Nodos (Peers)',
+      noPeers: 'Conectado. Sin otros nodos aún.',
+      colHost: 'Host',
+      colIp: 'IP Tailnet',
+      colRelay: 'Ruta',
+      colAction: 'Ping',
+      advExpand: 'Ajustes avanzados (DERP multinodo / Huella IP-DERP / Exit Node / Rutas / Logs)',
+      advCollapse: 'Ocultar ajustes avanzados',
+      tabDerp: 'DERP / IP-DERP',
+      tabRouting: 'Motor y Rutas',
+      tabLogs: 'Logs y Ping',
+      derpDefault: 'DERP oficial',
+      derpAppend: 'Añadir DERP propio',
+      derpCustomOnly: 'Solo DERP propio',
+      btnAddIpDerp: '+ Nodo IP-DERP',
+      btnAddDomainDerp: '+ DERP Dominio',
+      btnAddStunOnly: '+ Solo STUN',
+      noNodes: 'Sin nodos DERP personalizados configurados.',
+      lblRegionId: 'RegionID (900-999)',
+      lblRegionCode: 'RegionCode',
+      lblRegionName: 'RegionName',
+      lblNodeName: 'Nombre nodo',
+      lblHostName: 'HostName',
+      lblIPv4: 'IPv4 (IP-DERP)',
+      lblIPv6: 'IPv6 (opcional)',
+      lblDerpPort: 'Puerto DERP',
+      lblStunPort: 'STUN UDP (-1 off)',
+      lblCertName: 'CertName (sha256-raw:<64-hex> o SNI)',
+      chkInsecure: 'InsecureForTests (ignorar TLS autofirmado)',
+      chkStunOnly: 'STUNOnly',
+      chkCanPort80: 'CanPort80',
+      chkAvoid: 'Avoid',
+      btnDelNode: 'Eliminar',
+      btnPinCert: '📌 Fijar SHA-256',
+      pinnedOk: '✓ CertName fijado',
+      exportTitle: 'Exportar / Importar',
+      btnCopyJson: 'Copiar derpMap JSON',
+      btnCopyYaml: 'Copiar Headscale YAML',
+      btnImportJson: 'Importar JSON',
+      importPrompt: 'Pega el JSON derpMap de Tailscale (con Regions):',
+      importOk: '✓ Mapa DERP importado',
+      importErr: 'JSON inválido: ',
+      lblEngineMode: 'Modo motor túnel',
+      optAuto: 'Auto (tailscaled userspace aislado)',
+      optDaemon: 'tailscaled userspace gestionado',
+      optSocks: 'Proxy SOCKS5 externo',
+      lblSocksAddr: 'Dirección SOCKS5',
+      lblTags: 'Etiquetas (Tags)',
+      lblExitNode: 'Nodo de salida (Exit Node)',
+      chkRouteTailnet: 'Enrutar Tailnet (100.64.0.0/10 y *.ts.net)',
+      chkRouteAll: 'Enrutar TODO el tráfico por Tailscale',
+      chkAcceptRoutes: 'Aceptar rutas de subred',
+      chkAcceptDns: 'Activar MagicDNS',
+      chkEphemeral: 'Nodo efímero',
+      chkExitLan: 'Permitir acceso LAN',
+      lblExtraCidrs: 'CIDRs adicionales',
+      pingPh: 'IP Tailnet o hostname',
+      btnPing: 'Ping',
+      savedOk: '✓ Sincronizado con el backend',
+      savedLocal: '✓ Guardado localmente',
+      logsEmpty: 'Sin registros.',
+      trayLabel: 'TS',
+      btnCopyDiag: 'Copiar diagnóstico',
+      btnOpenHealth: 'Abrir /healthz ↗',
+      diagTitle: 'Diagnóstico de conexión',
+      diagHintOldServer: '/healthz responde pero falta /api/tailscale/*. Actualiza y reinicia wasmany-server.',
+      diagHintPnaPost: '/healthz responde pero el POST fue bloqueado (PNA/CORS). Actualiza wasmany-server.',
+      diagHintOfflinePna: 'No se puede conectar al backend (/healthz falló). Verifica que wasmany-server esté activo y actualizado.',
+      diagHintTls: 'Backend HTTPS inaccesible. Abre /healthz para comprobar el certificado TLS.',
+    },
+    ru: {
+      winTitle: 'Tailscale',
+      state_connected: 'Подключено',
+      state_connecting: 'Подключение…',
+      state_needs_login: 'Ожидание входа',
+      state_disconnected: 'Отключено',
+      state_error: 'Ошибка',
+      btnConnect: 'Подключить',
+      btnDisconnect: 'Отключить',
+      btnRefresh: 'Обновить',
+      btnSave: 'Сохранить',
+      noBackendBanner: 'Автономный режим браузера: можно настроить и экспортировать DERP. Для реального туннеля Tailscale подключите сервер wasmany-server.',
+      btnConfigBackend: 'Настроить сервер',
+      loginBannerTitle: 'Откройте ссылку ниже, чтобы одобрить это устройство:',
+      btnOpenAuth: 'Открыть авторизацию →',
+      btnCopy: 'Копировать',
+      copied: '✓ Скопировано',
+      lblNetwork: 'Сервер управления',
+      netOfficial: 'Официальный Tailscale',
+      netHeadscale: 'Свой Headscale',
+      lblHeadscaleUrl: 'URL Headscale',
+      lblCustomDerp: 'Свой DERP URL (опционально — домен или IP:порт через запятую)',
+      phCustomDerp: 'напр. https://derp.example.com:6443 или https://203.0.113.10:33445',
+      chkOnlyCustomDerp: 'Только свой DERP (без официальных)',
+      btnProbe: '⚡ Проверить',
+      probing: 'Проверка DERP 101 / UDP STUN…',
+      btnCopyAcl: 'Копировать ACL derpMap',
+      aclLink: 'Консоль ACL Tailscale →',
+      aclHint: 'В официальном Tailscale derpMap задаётся в ACL; в Headscale — через derp.yaml.',
+      lblHostname: 'Имя устройства',
+      lblAuthKey: 'Auth Key (опционально — пусто для веб-входа)',
+      phAuthKey: 'Оставьте пустым для входа через браузер',
+      peersTitle: 'Узлы (Peers)',
+      noPeers: 'Подключено. Другие узлы пока не найдены.',
+      colHost: 'Узел',
+      colIp: 'Tailnet IP',
+      colRelay: 'Маршрут',
+      colAction: 'Ping',
+      advExpand: 'Расширенные настройки (DERP / IP-DERP / Exit Node / Маршруты / Логи)',
+      advCollapse: 'Скрыть расширенные настройки',
+      tabDerp: 'DERP / IP-DERP',
+      tabRouting: 'Движок и маршруты',
+      tabLogs: 'Логи и Ping',
+      derpDefault: 'Официальный DERP',
+      derpAppend: 'Добавить свой DERP',
+      derpCustomOnly: 'Только свой DERP',
+      btnAddIpDerp: '+ IP-DERP узел',
+      btnAddDomainDerp: '+ Домен DERP',
+      btnAddStunOnly: '+ Только STUN',
+      noNodes: 'Свои DERP-узлы пока не добавлены.',
+      lblRegionId: 'RegionID (900-999)',
+      lblRegionCode: 'RegionCode',
+      lblRegionName: 'RegionName',
+      lblNodeName: 'Имя узла',
+      lblHostName: 'HostName',
+      lblIPv4: 'IPv4 (IP-DERP)',
+      lblIPv6: 'IPv6 (опционально)',
+      lblDerpPort: 'Порт DERP',
+      lblStunPort: 'STUN UDP (-1 выкл)',
+      lblCertName: 'CertName (sha256-raw:<64-hex> или SNI)',
+      chkInsecure: 'InsecureForTests (пропустить самоподписанный TLS)',
+      chkStunOnly: 'STUNOnly',
+      chkCanPort80: 'CanPort80',
+      chkAvoid: 'Avoid',
+      btnDelNode: 'Удалить',
+      btnPinCert: '📌 Закрепить SHA-256',
+      pinnedOk: '✓ CertName закреплён',
+      exportTitle: 'Экспорт / Импорт',
+      btnCopyJson: 'Копировать derpMap JSON',
+      btnCopyYaml: 'Копировать Headscale YAML',
+      btnImportJson: 'Импорт JSON',
+      importPrompt: 'Вставьте JSON derpMap Tailscale (с полем Regions):',
+      importOk: '✓ Карта DERP импортирована',
+      importErr: 'Ошибка JSON: ',
+      lblEngineMode: 'Режим туннеля',
+      optAuto: 'Авто (изолированный userspace tailscaled)',
+      optDaemon: 'Управляемый userspace tailscaled',
+      optSocks: 'Внешний SOCKS5 прокси',
+      lblSocksAddr: 'Адрес SOCKS5',
+      lblTags: 'Теги (Advertise Tags)',
+      lblExitNode: 'Exit Node',
+      chkRouteTailnet: 'Маршрутизировать Tailnet (100.64.0.0/10 и *.ts.net)',
+      chkRouteAll: 'Весь трафик через Tailscale (Exit Node)',
+      chkAcceptRoutes: 'Принимать маршруты подсетей',
+      chkAcceptDns: 'Включить MagicDNS',
+      chkEphemeral: 'Эфемерный узел',
+      chkExitLan: 'Разрешить доступ к LAN',
+      lblExtraCidrs: 'Доп. подсети CIDR',
+      pingPh: 'Tailnet IP или хост',
+      btnPing: 'Ping',
+      savedOk: '✓ Синхронизировано с сервером',
+      savedLocal: '✓ Сохранено в браузере',
+      logsEmpty: 'Логов пока нет.',
+      trayLabel: 'TS',
+      btnCopyDiag: 'Копировать диагностику',
+      btnOpenHealth: 'Открыть /healthz ↗',
+      diagTitle: 'Диагностика подключения',
+      diagHintOldServer: '/healthz доступен, но нет /api/tailscale/*. Обновите и перезапустите wasmany-server.',
+      diagHintPnaPost: '/healthz доступен, но POST заблокирован браузером (PNA/CORS). Обновите wasmany-server.',
+      diagHintOfflinePna: 'Бэкенд недоступен (/healthz не отвечает). Проверьте запуск и версию wasmany-server.',
+      diagHintTls: 'HTTPS-бэкенд недоступен. Откройте /healthz, чтобы проверить TLS-сертификат.',
     },
   };
 
@@ -287,6 +607,7 @@
   let exportFormat = 'json';
   let noticeMsg = '';
   let noticeKind = 'info';
+  let lastErrorDiag = null;
   let pingOutput = '';
   let localLogs = [];
   let winEl = null;
@@ -543,6 +864,82 @@
     }
   }
 
+  async function diagnoseFetchError(action, endpointUrl, err, httpStatus, httpBody) {
+    const healthUrl = apiURL('/healthz');
+    const statusUrl = apiURL('/api/tailscale/status');
+    const errText = err ? String((err && err.message) || err) : (`HTTP ${httpStatus || 0}`);
+    const diag = {
+      time: new Date().toISOString(),
+      action,
+      pageOrigin: window.location.origin,
+      endpoint: endpointUrl || '(empty)',
+      healthUrl: healthUrl || '(empty)',
+      error: errText,
+      httpStatus: httpStatus || 0,
+      httpBody: httpBody ? String(httpBody).slice(0, 400) : '',
+      healthz: null,
+      tailscaleStatusProbe: null,
+      hint: '',
+    };
+
+    if (httpStatus === 404 || httpStatus === 405) {
+      diag.hint = tt('diagHintOldServer');
+    } else if (healthUrl) {
+      try {
+        const ac = new AbortController();
+        const tid = setTimeout(() => ac.abort(), 3500);
+        const hr = await fetch(healthUrl, { cache: 'no-store', signal: ac.signal });
+        clearTimeout(tid);
+        const hText = await hr.text();
+        let hJson = null;
+        try { hJson = JSON.parse(hText); } catch (_) {}
+        diag.healthz = { ok: hr.ok, status: hr.status, body: hJson || hText.slice(0, 200) };
+
+        const feats = Array.isArray(hJson && hJson.features) ? hJson.features : [];
+        if (hr.ok && statusUrl) {
+          try {
+            const sr = await fetch(statusUrl, { headers: authHeaders(), cache: 'no-store' });
+            diag.tailscaleStatusProbe = { ok: sr.ok, status: sr.status };
+            if (sr.status === 404 || (!sr.ok && !feats.includes('tailscale'))) {
+              diag.hint = tt('diagHintOldServer');
+            } else {
+              diag.hint = tt('diagHintPnaPost');
+            }
+          } catch (se) {
+            diag.tailscaleStatusProbe = { ok: false, error: String((se && se.message) || se) };
+            diag.hint = !feats.includes('tailscale') ? tt('diagHintOldServer') : tt('diagHintPnaPost');
+          }
+        }
+      } catch (he) {
+        diag.healthz = { ok: false, error: String((he && he.message) || he) };
+        if (endpointUrl && endpointUrl.startsWith('https://')) {
+          diag.hint = tt('diagHintTls');
+        } else {
+          diag.hint = tt('diagHintOfflinePna');
+        }
+      }
+    }
+
+    diag.text = [
+      `=== WasmAny Tailscale Diagnostics ===`,
+      `Time: ${diag.time}`,
+      `Action: ${diag.action}`,
+      `Origin: ${diag.pageOrigin}`,
+      `Endpoint: ${diag.endpoint}`,
+      `Error: ${diag.error}`,
+      diag.httpStatus ? `HTTP Status: ${diag.httpStatus}` : '',
+      diag.httpBody ? `Response: ${diag.httpBody}` : '',
+      `Probe /healthz: ${JSON.stringify(diag.healthz)}`,
+      diag.tailscaleStatusProbe ? `Probe /api/tailscale/status: ${JSON.stringify(diag.tailscaleStatusProbe)}` : '',
+      `DERP Input: ${cfg.customDerpUrls || '(default)'}`,
+      `Diagnosis: ${diag.hint}`,
+    ].filter(Boolean).join('\n');
+
+    lastErrorDiag = diag;
+    addLocalLog(`[ERROR] ${action} -> ${errText} | ${diag.hint || diag.endpoint}`);
+    return diag;
+  }
+
   async function pushConfigToBackend(silent = false) {
     saveLocalConfig();
     const url = apiURL('/api/tailscale/config');
@@ -557,16 +954,20 @@
         body: JSON.stringify(buildPayloadConfig()),
       });
       if (!r.ok) {
+        const bodyTxt = await r.text();
+        await diagnoseFetchError('POST /api/tailscale/config', url, null, r.status, bodyTxt);
         noticeKind = 'err';
-        noticeMsg = (await r.text()) || ('HTTP ' + r.status);
+        noticeMsg = bodyTxt || ('HTTP ' + r.status);
         renderWindowBody();
         return false;
       }
+      lastErrorDiag = null;
       status = Object.assign(status, await r.json());
       updateIndicators();
       if (!silent) { noticeKind = 'ok'; noticeMsg = tt('savedOk'); renderWindowBody(); }
       return true;
     } catch (e) {
+      await diagnoseFetchError('POST /api/tailscale/config', url, e, 0, '');
       if (!silent) { noticeKind = 'err'; noticeMsg = String((e && e.message) || e); renderWindowBody(); }
       return false;
     }
@@ -586,6 +987,8 @@
       return;
     }
     status.state = 'connecting';
+    status.error = '';
+    lastErrorDiag = null;
     noticeMsg = '';
     updateIndicators();
     renderWindowBody();
@@ -596,12 +999,16 @@
         body: JSON.stringify(buildPayloadConfig()),
       });
       if (!r.ok) {
+        const bodyTxt = await r.text();
+        await diagnoseFetchError('POST /api/tailscale/connect', url, null, r.status, bodyTxt);
         status.state = 'error';
-        status.error = (await r.text()) || ('HTTP ' + r.status);
+        status.error = bodyTxt || ('HTTP ' + r.status);
       } else {
+        lastErrorDiag = null;
         status = Object.assign(status, await r.json());
       }
     } catch (e) {
+      await diagnoseFetchError('POST /api/tailscale/connect', url, e, 0, '');
       status.state = 'error';
       status.error = String((e && e.message) || e);
     }
@@ -614,8 +1021,13 @@
     if (!url) return;
     try {
       const r = await fetch(url, { method: 'POST', headers: authHeaders() });
-      if (r.ok) status = Object.assign(status, await r.json());
-    } catch (_) {}
+      if (r.ok) {
+        lastErrorDiag = null;
+        status = Object.assign(status, await r.json());
+      }
+    } catch (e) {
+      await diagnoseFetchError('POST /api/tailscale/disconnect', url, e, 0, '');
+    }
     updateIndicators();
     renderWindowBody();
   }
@@ -639,6 +1051,7 @@
       renderWindowBody();
       return;
     }
+    lastErrorDiag = null;
     noticeKind = 'info';
     noticeMsg = tt('probing');
     renderWindowBody();
@@ -649,8 +1062,10 @@
         body: JSON.stringify({ derpMap: dm }),
       });
       if (!r.ok) {
+        const bodyTxt = await r.text();
+        await diagnoseFetchError('POST /api/tailscale/probe-derp', url, null, r.status, bodyTxt);
         noticeKind = 'err';
-        noticeMsg = await r.text();
+        noticeMsg = bodyTxt || ('HTTP ' + r.status);
       } else {
         const data = await r.json();
         probeResults = Array.isArray(data.results) ? data.results : [];
@@ -659,6 +1074,7 @@
         addLocalLog(`Probed ${probeResults.length} DERP/STUN node(s)`);
       }
     } catch (e) {
+      await diagnoseFetchError('POST /api/tailscale/probe-derp', url, e, 0, '');
       noticeKind = 'err';
       noticeMsg = String((e && e.message) || e);
     }
@@ -894,6 +1310,19 @@
         ` : ''}
         ${status.error ? `<div class="ts-banner err">${esc(status.error)}</div>` : ''}
         ${noticeMsg ? `<div class="ts-notice ${esc(noticeKind)}" style="margin:0;">${esc(noticeMsg)}</div>` : ''}
+        ${lastErrorDiag ? `
+          <div class="ts-banner err" style="flex-direction:column;align-items:stretch;gap:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong>🔍 ${esc(tt('diagTitle'))}</strong>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button class="btn btn-sm" data-ts-act="copyDiag">${esc(tt('btnCopyDiag'))}</button>
+                ${lastErrorDiag.healthUrl && lastErrorDiag.healthUrl.startsWith('http') ? `<a class="btn btn-sm" href="${esc(lastErrorDiag.healthUrl)}" target="_blank" rel="noopener">${esc(tt('btnOpenHealth'))}</a>` : ''}
+              </div>
+            </div>
+            ${lastErrorDiag.hint ? `<div style="font-size:11.5px;line-height:1.45;">${esc(lastErrorDiag.hint)}</div>` : ''}
+            <pre class="ts-code-box" style="max-height:120px;margin:0;font-size:10.5px;">${esc(lastErrorDiag.text)}</pre>
+          </div>
+        ` : ''}
 
         <!-- Simple 3-Field Quick Setup -->
         <div class="ts-card">
@@ -1070,6 +1499,8 @@
           copyWithButton(exportFormat === 'yaml' ? exportHeadscaleYaml() : exportDerpJson(), btn);
         } else if (act === 'copyLogs') {
           copyWithButton([...(status.logs || []), ...localLogs].join('\n'), btn);
+        } else if (act === 'copyDiag') {
+          copyWithButton((lastErrorDiag && lastErrorDiag.text) || '', btn);
         } else if (act === 'pingManual') {
           const inp = body.querySelector('#tsPingTarget');
           if (inp && inp.value.trim()) await pingTarget(inp.value.trim());

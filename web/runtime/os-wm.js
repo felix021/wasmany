@@ -2,27 +2,78 @@
 (function () {
   'use strict';
 
-  // ---- 1. Unified i18n Coordinator (shared by app.js, hw-panel.js, os-fs.js, os-wm.js) ----
+  // ---- 1. Unified 5-Language i18n Coordinator (zh, en, fr, es, ru) ----
   const LANG_KEY = 'wasmany_lang';
-  let currentLang = (() => {
+  const SUPPORTED_LANGS = ['zh', 'en', 'fr', 'es', 'ru'];
+  const LANG_META = {
+    zh: { short: '中文', name: '简体中文', htmlLang: 'zh-CN' },
+    en: { short: 'EN', name: 'English', htmlLang: 'en' },
+    fr: { short: 'FR', name: 'Français', htmlLang: 'fr' },
+    es: { short: 'ES', name: 'Español', htmlLang: 'es' },
+    ru: { short: 'RU', name: 'Русский', htmlLang: 'ru' },
+  };
+  function detectInitialLang() {
     try {
       const saved = localStorage.getItem(LANG_KEY);
-      if (saved === 'zh' || saved === 'en') return saved;
+      if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
     } catch (_) {}
-    return (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
-  })();
+    const nav = (navigator.language || 'en').toLowerCase();
+    if (nav.startsWith('zh')) return 'zh';
+    if (nav.startsWith('fr')) return 'fr';
+    if (nav.startsWith('es')) return 'es';
+    if (nav.startsWith('ru')) return 'ru';
+    return 'en';
+  }
+  let currentLang = detectInitialLang();
   const langListeners = new Set();
 
+  let langMenuEl = null;
+  function closeLangMenu() {
+    if (langMenuEl) { langMenuEl.remove(); langMenuEl = null; }
+  }
+  function openLangMenu(anchorEl) {
+    if (langMenuEl) { closeLangMenu(); return; }
+    const menu = document.createElement('div');
+    menu.className = 'os-ctx-menu os-lang-menu';
+    menu.id = 'osLangMenu';
+    for (const code of SUPPORTED_LANGS) {
+      const btn = document.createElement('button');
+      btn.className = 'os-ctx-item' + (code === currentLang ? ' active' : '');
+      btn.dataset.langCode = code;
+      btn.innerHTML = `<span>${code === currentLang ? '✓' : ''}</span><span>${LANG_META[code].name}</span><span class="os-ctx-tag">${LANG_META[code].short}</span>`;
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        closeLangMenu();
+        i18nBus.setLang(code);
+      };
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    langMenuEl = menu;
+    const rect = anchorEl ? anchorEl.getBoundingClientRect() : { right: window.innerWidth - 16, top: window.innerHeight - 52 };
+    const mw = menu.offsetWidth || 168;
+    const mh = menu.offsetHeight || 180;
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.right - mw)) + 'px';
+    menu.style.top = Math.max(8, rect.top - mh - 8) + 'px';
+    setTimeout(() => {
+      window.addEventListener('click', closeLangMenu, { once: true });
+    }, 0);
+  }
+
   const i18nBus = {
+    languages: SUPPORTED_LANGS,
+    meta: LANG_META,
     getLang: () => currentLang,
+    openLangMenu,
+    cycleLang: () => {
+      const idx = SUPPORTED_LANGS.indexOf(currentLang);
+      i18nBus.setLang(SUPPORTED_LANGS[(idx + 1) % SUPPORTED_LANGS.length]);
+    },
     setLang: (next) => {
-      const normalized = next === 'zh' ? 'zh' : 'en';
-      if (normalized === currentLang) {
-        // Still notify so initial sync is idempotent if requested
-      }
+      const normalized = SUPPORTED_LANGS.includes(next) ? next : 'en';
       currentLang = normalized;
       try { localStorage.setItem(LANG_KEY, currentLang); } catch (_) {}
-      document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+      document.documentElement.lang = LANG_META[currentLang].htmlLang;
       for (const fn of langListeners) {
         try { fn(currentLang); } catch (_) {}
       }
@@ -99,12 +150,30 @@
       wpDaylight: '晴空晨曦',
       wpFrost: '冰川素白',
       wpCustom: '自定义图片',
+      wpTabDark: '🌙 暗色模式壁纸',
+      wpTabLight: '☀️ 亮色模式壁纸',
       winMin: '最小化',
       winMax: '最大化 / 还原',
       winClose: '关闭',
       tileRestore: '还原平铺前布局',
       tileTitle: '平铺窗口',
       noWindows: '桌面就绪',
+      ctxSnapGrid: '对齐到网格',
+      ctxFreeOverlap: '自由叠放（不吸附）',
+      ctxTidyGrid: '整理图标到网格',
+      ctxAlignTitle: '停靠对齐方向',
+      ctxAlignLeft: '靠左对齐',
+      ctxAlignRight: '靠右对齐',
+      ctxAlignTop: '靠上对齐',
+      ctxAlignBottom: '靠下对齐',
+      ctxSizeTitle: '桌面图标尺寸',
+      ctxSizeSm: '小图标',
+      ctxSizeMd: '中图标（默认）',
+      ctxSizeLg: '大图标（显示更长名称）',
+      ctxInstall: '安装 .ipa / .apk',
+      ctxBrowser: '打开浏览器',
+      ctxTerminal: '打开终端',
+      ctxWallpaper: '更换桌面背景',
     },
     en: {
       wallpaperTitle: 'Desktop Wallpaper',
@@ -120,12 +189,69 @@
       wpDaylight: 'Morning Sky',
       wpFrost: 'Arctic Frost',
       wpCustom: 'Custom Image',
+      wpTabDark: '🌙 Dark Mode Wallpaper',
+      wpTabLight: '☀️ Light Mode Wallpaper',
       winMin: 'Minimize',
       winMax: 'Maximize / Restore',
       winClose: 'Close',
       tileRestore: 'Restore Pre-Tile Layout',
       tileTitle: 'Tile Windows',
       noWindows: 'Desktop Ready',
+      ctxSnapGrid: 'Snap Icons to Grid',
+      ctxFreeOverlap: 'Free Placement (Overlap)',
+      ctxTidyGrid: 'Clean Up to Grid',
+      ctxAlignTitle: 'Align Icons To',
+      ctxAlignLeft: 'Align Left',
+      ctxAlignRight: 'Align Right',
+      ctxAlignTop: 'Align Top',
+      ctxAlignBottom: 'Align Bottom',
+      ctxSizeTitle: 'Icon Size',
+      ctxSizeSm: 'Small Icons',
+      ctxSizeMd: 'Medium Icons',
+      ctxSizeLg: 'Large Icons (Long Names)',
+      ctxInstall: 'Install .ipa / .apk',
+      ctxBrowser: 'Open Browser',
+      ctxTerminal: 'Open Terminal',
+      ctxWallpaper: 'Change Wallpaper',
+    },
+    fr: {
+      wallpaperTitle: 'Fond d\'écran', wallpaperDesc: 'Choisissez un thème intégré ou importez une image locale comme fond d\'écran WasmAny OS.',
+      wpUploadBtn: 'Importer une image', wpResetBtn: 'Réinitialiser',
+      wpAurora: 'Aurore', wpOcean: 'Océan profond', wpSunset: 'Crépuscule', wpEmerald: 'Émeraude',
+      wpSlate: 'Ardoise', wpGrid: 'Grille cyber', wpDaylight: 'Matin clair', wpFrost: 'Givre polaire', wpCustom: 'Image perso',
+      wpTabDark: '🌙 Mode sombre', wpTabLight: '☀️ Mode clair',
+      winMin: 'Réduire', winMax: 'Agrandir / Restaurer', winClose: 'Fermer',
+      tileRestore: 'Restaurer la disposition', tileTitle: 'Mosaïque', noWindows: 'Bureau prêt',
+      ctxSnapGrid: 'Aligner sur la grille', ctxFreeOverlap: 'Placement libre', ctxTidyGrid: 'Ranger sur la grille',
+      ctxAlignTitle: 'Alignement', ctxAlignLeft: 'À gauche', ctxAlignRight: 'À droite', ctxAlignTop: 'En haut', ctxAlignBottom: 'En bas',
+      ctxSizeTitle: 'Taille des icônes', ctxSizeSm: 'Petites', ctxSizeMd: 'Moyennes', ctxSizeLg: 'Grandes (noms longs)',
+      ctxInstall: 'Installer .ipa / .apk', ctxBrowser: 'Ouvrir le navigateur', ctxTerminal: 'Ouvrir le terminal', ctxWallpaper: 'Changer le fond',
+    },
+    es: {
+      wallpaperTitle: 'Fondo de pantalla', wallpaperDesc: 'Elige un tema integrado o sube una imagen local como fondo de escritorio de WasmAny OS.',
+      wpUploadBtn: 'Subir imagen personalizada', wpResetBtn: 'Restablecer',
+      wpAurora: 'Aurora', wpOcean: 'Océano profundo', wpSunset: 'Atardecer', wpEmerald: 'Esmeralda',
+      wpSlate: 'Pizarra', wpGrid: 'Rejilla cyber', wpDaylight: 'Cielo claro', wpFrost: 'Escarcha', wpCustom: 'Imagen propia',
+      wpTabDark: '🌙 Modo oscuro', wpTabLight: '☀️ Modo claro',
+      winMin: 'Minimizar', winMax: 'Maximizar / Restaurar', winClose: 'Cerrar',
+      tileRestore: 'Restaurar ventanas', tileTitle: 'Mosaico', noWindows: 'Escritorio listo',
+      ctxSnapGrid: 'Ajustar a cuadrícula', ctxFreeOverlap: 'Colocación libre', ctxTidyGrid: 'Ordenar en cuadrícula',
+      ctxAlignTitle: 'Alinear iconos', ctxAlignLeft: 'Izquierda', ctxAlignRight: 'Derecha', ctxAlignTop: 'Arriba', ctxAlignBottom: 'Abajo',
+      ctxSizeTitle: 'Tamaño de iconos', ctxSizeSm: 'Pequeños', ctxSizeMd: 'Medianos', ctxSizeLg: 'Grandes (nombres largos)',
+      ctxInstall: 'Instalar .ipa / .apk', ctxBrowser: 'Abrir navegador', ctxTerminal: 'Abrir terminal', ctxWallpaper: 'Cambiar fondo',
+    },
+    ru: {
+      wallpaperTitle: 'Обои рабочего стола', wallpaperDesc: 'Выберите встроенную тему или загрузите локальное изображение для рабочего стола WasmAny OS.',
+      wpUploadBtn: 'Загрузить свои обои', wpResetBtn: 'Сбросить',
+      wpAurora: 'Северное сияние', wpOcean: 'Глубокий океан', wpSunset: 'Закат', wpEmerald: 'Изумруд',
+      wpSlate: 'Графит', wpGrid: 'Кибер-сетка', wpDaylight: 'Утреннее небо', wpFrost: 'Арктический лёд', wpCustom: 'Своё фото',
+      wpTabDark: '🌙 Тёмная тема', wpTabLight: '☀️ Светлая тема',
+      winMin: 'Свернуть', winMax: 'Развернуть / Восстановить', winClose: 'Закрыть',
+      tileRestore: 'Восстановить окна', tileTitle: 'Плитка', noWindows: 'Рабочий стол готов',
+      ctxSnapGrid: 'Привязка к сетке', ctxFreeOverlap: 'Свободное размещение', ctxTidyGrid: 'Упорядочить по сетке',
+      ctxAlignTitle: 'Выравнивание', ctxAlignLeft: 'По левому краю', ctxAlignRight: 'По правому краю', ctxAlignTop: 'По верхнему краю', ctxAlignBottom: 'По нижнему краю',
+      ctxSizeTitle: 'Размер значков', ctxSizeSm: 'Мелкие', ctxSizeMd: 'Средние', ctxSizeLg: 'Крупные (длинные имена)',
+      ctxInstall: 'Установить .ipa / .apk', ctxBrowser: 'Открыть браузер', ctxTerminal: 'Открыть терминал', ctxWallpaper: 'Сменить обои',
     },
   };
   const wt = (k) => (WM_I18N[i18nBus.getLang()] || WM_I18N.en)[k] || k;
@@ -175,10 +301,12 @@
     },
   ];
 
-  const WP_STORAGE_KEY = 'wasmany_os_wallpaper_v1';
+  const WP_STORAGE_KEY_DARK = 'wasmany_os_wallpaper_dark_v2';
+  const WP_STORAGE_KEY_LIGHT = 'wasmany_os_wallpaper_light_v2';
   const WP_DB_NAME = 'wasmany_os_prefs_v1';
-  let currentWallpaperId = 'aurora';
-  let customWallpaperUrl = '';
+  const wallpaperIds = { dark: 'aurora', light: 'daylight' };
+  const customWallpaperUrls = { dark: '', light: '' };
+  let wpPickerMode = currentTheme;
 
   function openPrefsDB() {
     return new Promise((resolve, reject) => {
@@ -192,24 +320,24 @@
     });
   }
 
-  async function saveCustomWallpaperBlob(blob) {
+  async function saveCustomWallpaperBlob(mode, blob) {
     try {
       const db = await openPrefsDB();
       await new Promise((resolve, reject) => {
         const tx = db.transaction('kv', 'readwrite');
-        tx.objectStore('kv').put(blob, 'wallpaper_blob');
+        tx.objectStore('kv').put(blob, 'wallpaper_blob_' + mode);
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { db.close(); reject(tx.error); };
       });
     } catch (_) {}
   }
 
-  async function loadCustomWallpaperBlob() {
+  async function loadCustomWallpaperBlob(mode) {
     try {
       const db = await openPrefsDB();
       return await new Promise((resolve) => {
         const tx = db.transaction('kv', 'readonly');
-        const req = tx.objectStore('kv').get('wallpaper_blob');
+        const req = tx.objectStore('kv').get('wallpaper_blob_' + mode);
         req.onsuccess = () => { db.close(); resolve(req.result || null); };
         req.onerror = () => { db.close(); resolve(null); };
       });
@@ -221,17 +349,20 @@
   function applyWallpaper() {
     const desktop = document.getElementById('osDesktop');
     if (!desktop) return;
-    if (currentWallpaperId === 'custom' && customWallpaperUrl) {
-      desktop.style.backgroundImage = `linear-gradient(rgba(7,11,20,0.22), rgba(7,11,20,0.34)), url("${customWallpaperUrl}")`;
+    const mode = currentTheme === 'light' ? 'light' : 'dark';
+    const curId = wallpaperIds[mode] || (mode === 'light' ? 'daylight' : 'aurora');
+    const customUrl = customWallpaperUrls[mode];
+    if (curId === 'custom' && customUrl) {
+      const scrim = mode === 'light'
+        ? 'linear-gradient(rgba(255,255,255,0.10), rgba(255,255,255,0.18))'
+        : 'linear-gradient(rgba(7,11,20,0.22), rgba(7,11,20,0.34))';
+      desktop.style.backgroundImage = `${scrim}, url("${customUrl}")`;
       desktop.style.backgroundSize = 'cover';
       desktop.style.backgroundPosition = 'center';
       return;
     }
-    let effId = currentWallpaperId;
-    if (effId === 'aurora' && currentTheme === 'light') {
-      effId = 'daylight';
-    }
-    const preset = WALLPAPER_PRESETS.find((p) => p.id === effId) || WALLPAPER_PRESETS[0];
+    const fallback = mode === 'light' ? 'daylight' : 'aurora';
+    const preset = WALLPAPER_PRESETS.find((p) => p.id === curId) || WALLPAPER_PRESETS.find((p) => p.id === fallback) || WALLPAPER_PRESETS[0];
     desktop.style.backgroundImage = preset.bg;
     desktop.style.backgroundSize = preset.bgSize || 'auto';
     desktop.style.backgroundPosition = 'center';
@@ -239,34 +370,40 @@
 
   async function initWallpaper() {
     try {
-      const saved = localStorage.getItem(WP_STORAGE_KEY);
-      if (saved) currentWallpaperId = saved;
+      const savedDark = localStorage.getItem(WP_STORAGE_KEY_DARK);
+      const savedLight = localStorage.getItem(WP_STORAGE_KEY_LIGHT);
+      if (savedDark) wallpaperIds.dark = savedDark;
+      if (savedLight) wallpaperIds.light = savedLight;
     } catch (_) {}
-    if (currentWallpaperId === 'custom') {
-      const blob = await loadCustomWallpaperBlob();
-      if (blob) {
-        customWallpaperUrl = URL.createObjectURL(blob);
-      } else {
-        currentWallpaperId = 'aurora';
+    for (const mode of ['dark', 'light']) {
+      if (wallpaperIds[mode] === 'custom') {
+        const blob = await loadCustomWallpaperBlob(mode);
+        if (blob) {
+          customWallpaperUrls[mode] = URL.createObjectURL(blob);
+        } else {
+          wallpaperIds[mode] = mode === 'light' ? 'daylight' : 'aurora';
+        }
       }
     }
     applyWallpaper();
   }
 
-  function setWallpaperPreset(id) {
-    currentWallpaperId = id;
-    try { localStorage.setItem(WP_STORAGE_KEY, id); } catch (_) {}
+  function setWallpaperPreset(id, targetMode) {
+    const mode = targetMode === 'light' || targetMode === 'dark' ? targetMode : currentTheme;
+    wallpaperIds[mode] = id;
+    try { localStorage.setItem(mode === 'light' ? WP_STORAGE_KEY_LIGHT : WP_STORAGE_KEY_DARK, id); } catch (_) {}
     applyWallpaper();
     renderWallpaperPickerBody();
   }
 
-  async function setCustomWallpaperFile(file) {
+  async function setCustomWallpaperFile(file, targetMode) {
     if (!file) return;
-    if (customWallpaperUrl) URL.revokeObjectURL(customWallpaperUrl);
-    customWallpaperUrl = URL.createObjectURL(file);
-    currentWallpaperId = 'custom';
-    try { localStorage.setItem(WP_STORAGE_KEY, 'custom'); } catch (_) {}
-    await saveCustomWallpaperBlob(file);
+    const mode = targetMode === 'light' || targetMode === 'dark' ? targetMode : currentTheme;
+    if (customWallpaperUrls[mode]) URL.revokeObjectURL(customWallpaperUrls[mode]);
+    customWallpaperUrls[mode] = URL.createObjectURL(file);
+    wallpaperIds[mode] = 'custom';
+    try { localStorage.setItem(mode === 'light' ? WP_STORAGE_KEY_LIGHT : WP_STORAGE_KEY_DARK, 'custom'); } catch (_) {}
+    await saveCustomWallpaperBlob(mode, file);
     applyWallpaper();
     renderWallpaperPickerBody();
   }
@@ -711,11 +848,18 @@
     updateWindowTitle('os-wallpaper', wt('wallpaperTitle'), 'tool');
     const body = wpWinEl.querySelector('[data-wp="body"]');
     if (!body) return;
+    const activeWpId = wallpaperIds[wpPickerMode] || (wpPickerMode === 'light' ? 'daylight' : 'aurora');
     body.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <div class="ts-seg">
+          <button class="ts-seg-btn ${wpPickerMode === 'dark' ? 'active' : ''}" data-wpmode="dark">${wt('wpTabDark')}</button>
+          <button class="ts-seg-btn ${wpPickerMode === 'light' ? 'active' : ''}" data-wpmode="light">${wt('wpTabLight')}</button>
+        </div>
+      </div>
       <div style="font-size:12px;color:#94a3b8;line-height:1.5;margin-bottom:10px;">${wt('wallpaperDesc')}</div>
       <div class="wp-grid">
         ${WALLPAPER_PRESETS.map((p) => `
-          <button class="wp-swatch ${currentWallpaperId === p.id ? 'active' : ''}" data-wpid="${p.id}">
+          <button class="wp-swatch ${activeWpId === p.id ? 'active' : ''}" data-wpid="${p.id}">
             <div class="wp-preview" style="background-image:${p.bg};${p.bgSize ? 'background-size:' + p.bgSize : ''}"></div>
             <span>${wt(p.i18n)}</span>
           </button>
@@ -729,20 +873,27 @@
         <button class="btn btn-sm" id="osWpResetBtn">${wt('wpResetBtn')}</button>
       </div>
     `;
+    body.querySelectorAll('[data-wpmode]').forEach((b) => {
+      b.onclick = () => {
+        wpPickerMode = b.dataset.wpmode;
+        renderWallpaperPickerBody();
+      };
+    });
     body.querySelectorAll('[data-wpid]').forEach((b) => {
-      b.onclick = () => setWallpaperPreset(b.dataset.wpid);
+      b.onclick = () => setWallpaperPreset(b.dataset.wpid, wpPickerMode);
     });
     const fileIn = body.querySelector('#osWpFileInput');
     if (fileIn) {
       fileIn.onchange = () => {
-        if (fileIn.files && fileIn.files[0]) setCustomWallpaperFile(fileIn.files[0]);
+        if (fileIn.files && fileIn.files[0]) setCustomWallpaperFile(fileIn.files[0], wpPickerMode);
       };
     }
     const resetBtn = body.querySelector('#osWpResetBtn');
-    if (resetBtn) resetBtn.onclick = () => setWallpaperPreset('aurora');
+    if (resetBtn) resetBtn.onclick = () => setWallpaperPreset(wpPickerMode === 'light' ? 'daylight' : 'aurora', wpPickerMode);
   }
 
   function openWallpaperPicker() {
+    wpPickerMode = currentTheme === 'light' ? 'light' : 'dark';
     if (wpWinEl && windows.has('os-wallpaper')) {
       restoreWindow('os-wallpaper');
       renderWallpaperPickerBody();
@@ -787,6 +938,282 @@
       wpWinEl = null;
     };
     renderWallpaperPickerBody();
+  }
+
+  // ---- 4b. Draggable Desktop Icons + Right-Click Desktop Context Menu ----
+  const ICON_PREFS_KEY = 'wasmany_desktop_icons_v1';
+  const ICON_GRID_DIMS = {
+    sm: { w: 78, h: 80 },
+    md: { w: 96, h: 92 },
+    lg: { w: 126, h: 118 },
+  };
+  let iconPrefs = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(ICON_PREFS_KEY) || 'null');
+      if (saved && typeof saved === 'object') {
+        return {
+          snapToGrid: saved.snapToGrid !== false,
+          align: ['left', 'right', 'top', 'bottom'].includes(saved.align) ? saved.align : 'left',
+          size: ['sm', 'md', 'lg'].includes(saved.size) ? saved.size : 'md',
+          positions: saved.positions && typeof saved.positions === 'object' ? saved.positions : {},
+        };
+      }
+    } catch (_) {}
+    return { snapToGrid: true, align: 'left', size: 'md', positions: {} };
+  })();
+
+  function saveIconPrefs() {
+    try { localStorage.setItem(ICON_PREFS_KEY, JSON.stringify(iconPrefs)); } catch (_) {}
+  }
+
+  function getDesktopIconNodes() {
+    const root = document.getElementById('osDesktopIcons');
+    if (!root) return [];
+    const out = [];
+    for (const ch of Array.from(root.children)) {
+      if (ch.id === 'osDesktopApps') {
+        for (const appEl of Array.from(ch.children)) out.push(appEl);
+      } else {
+        out.push(ch);
+      }
+    }
+    return out;
+  }
+
+  function getIconId(el, idx) {
+    return el.dataset.iconId || el.id || ('icon-' + idx);
+  }
+
+  function computeAlignedSlot(idx, align, dr, cell) {
+    const pad = 14;
+    const cols = Math.max(1, Math.floor((dr.width - pad * 2) / cell.w));
+    const rows = Math.max(1, Math.floor((dr.height - pad * 2) / cell.h));
+    if (align === 'right') {
+      const col = Math.floor(idx / rows);
+      const row = idx % rows;
+      return {
+        x: Math.max(pad, dr.width - pad - cell.w - col * cell.w),
+        y: pad + row * cell.h,
+      };
+    }
+    if (align === 'top') {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
+      return {
+        x: pad + col * cell.w,
+        y: pad + row * cell.h,
+      };
+    }
+    if (align === 'bottom') {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
+      return {
+        x: pad + col * cell.w,
+        y: Math.max(pad, dr.height - pad - cell.h - row * cell.h),
+      };
+    }
+    // Default: align left (top-to-bottom columns)
+    const col = Math.floor(idx / rows);
+    const row = idx % rows;
+    return {
+      x: pad + col * cell.w,
+      y: pad + row * cell.h,
+    };
+  }
+
+  function snapCoordToFreeGrid(x, y, selfId, dr, cell) {
+    const pad = 14;
+    const maxCol = Math.max(0, Math.floor((dr.width - pad * 2 - cell.w) / cell.w));
+    const maxRow = Math.max(0, Math.floor((dr.height - pad * 2 - cell.h) / cell.h));
+    const baseCol = Math.max(0, Math.min(maxCol, Math.round((x - pad) / cell.w)));
+    const baseRow = Math.max(0, Math.min(maxRow, Math.round((y - pad) / cell.h)));
+    const occupied = new Set();
+    for (const [id, pos] of Object.entries(iconPrefs.positions || {})) {
+      if (id === selfId || !pos) continue;
+      const oc = Math.round((pos.x - pad) / cell.w);
+      const or = Math.round((pos.y - pad) / cell.h);
+      occupied.add(`${oc},${or}`);
+    }
+    const key0 = `${baseCol},${baseRow}`;
+    if (!occupied.has(key0)) {
+      return { x: pad + baseCol * cell.w, y: pad + baseRow * cell.h };
+    }
+    // Spiral search for closest unoccupied cell
+    for (let dist = 1; dist <= Math.max(maxCol, maxRow) + 4; dist++) {
+      for (let dc = -dist; dc <= dist; dc++) {
+        for (let drr = -dist; drr <= dist; drr++) {
+          if (Math.abs(dc) !== dist && Math.abs(drr) !== dist) continue;
+          const nc = baseCol + dc;
+          const nr = baseRow + drr;
+          if (nc < 0 || nr < 0 || nc > maxCol || nr > maxRow) continue;
+          if (!occupied.has(`${nc},${nr}`)) {
+            return { x: pad + nc * cell.w, y: pad + nr * cell.h };
+          }
+        }
+      }
+    }
+    return { x: pad + baseCol * cell.w, y: pad + baseRow * cell.h };
+  }
+
+  function applyDesktopIconSizeClass() {
+    const root = document.getElementById('osDesktopIcons');
+    if (!root) return;
+    root.classList.remove('icon-size-sm', 'icon-size-md', 'icon-size-lg');
+    root.classList.add('icon-size-' + (iconPrefs.size || 'md'));
+  }
+
+  function attachIconDrag(el, iconId) {
+    if (el.dataset.dragBound === '1') return;
+    el.dataset.dragBound = '1';
+    let suppressClick = false;
+    el.addEventListener('click', (ev) => {
+      if (suppressClick) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        suppressClick = false;
+      }
+    }, true);
+    el.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      if (ev.target && ev.target.closest('.os-desk-mini-btn')) return;
+      const sx = ev.clientX;
+      const sy = ev.clientY;
+      const origX = parseFloat(el.style.left) || 14;
+      const origY = parseFloat(el.style.top) || 14;
+      let moved = false;
+      const onMove = (me) => {
+        const dx = me.clientX - sx;
+        const dy = me.clientY - sy;
+        if (!moved && Math.hypot(dx, dy) < 6) return;
+        moved = true;
+        suppressClick = true;
+        el.classList.add('dragging');
+        const dr = getDesktopRect();
+        const cell = ICON_GRID_DIMS[iconPrefs.size] || ICON_GRID_DIMS.md;
+        const nx = Math.max(6, Math.min(dr.width - cell.w + 4, origX + dx));
+        const ny = Math.max(6, Math.min(dr.height - cell.h + 4, origY + dy));
+        el.style.left = Math.round(nx) + 'px';
+        el.style.top = Math.round(ny) + 'px';
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        if (!moved) return;
+        el.classList.remove('dragging');
+        const dr = getDesktopRect();
+        const cell = ICON_GRID_DIMS[iconPrefs.size] || ICON_GRID_DIMS.md;
+        let fx = parseFloat(el.style.left) || origX;
+        let fy = parseFloat(el.style.top) || origY;
+        if (iconPrefs.snapToGrid) {
+          const snapped = snapCoordToFreeGrid(fx, fy, iconId, dr, cell);
+          fx = snapped.x;
+          fy = snapped.y;
+        }
+        el.style.left = Math.round(fx) + 'px';
+        el.style.top = Math.round(fy) + 'px';
+        iconPrefs.positions[iconId] = { x: Math.round(fx), y: Math.round(fy) };
+        saveIconPrefs();
+        setTimeout(() => { suppressClick = false; }, 60);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  function layoutDesktopIcons(forceRealign = false) {
+    applyDesktopIconSizeClass();
+    const nodes = getDesktopIconNodes();
+    const dr = getDesktopRect();
+    const cell = ICON_GRID_DIMS[iconPrefs.size] || ICON_GRID_DIMS.md;
+    if (forceRealign) iconPrefs.positions = {};
+    nodes.forEach((el, idx) => {
+      const id = getIconId(el, idx);
+      el.classList.add('os-desk-positioned');
+      let pos = iconPrefs.positions[id];
+      if (!pos) {
+        pos = computeAlignedSlot(idx, iconPrefs.align, dr, cell);
+        if (iconPrefs.snapToGrid && !forceRealign) {
+          pos = snapCoordToFreeGrid(pos.x, pos.y, id, dr, cell);
+        }
+        iconPrefs.positions[id] = { x: Math.round(pos.x), y: Math.round(pos.y) };
+      }
+      const cx = Math.max(6, Math.min(Math.max(6, dr.width - cell.w), pos.x));
+      const cy = Math.max(6, Math.min(Math.max(6, dr.height - cell.h), pos.y));
+      el.style.left = Math.round(cx) + 'px';
+      el.style.top = Math.round(cy) + 'px';
+      attachIconDrag(el, id);
+    });
+    saveIconPrefs();
+  }
+
+  let deskCtxMenu = null;
+  function closeDesktopContextMenu() {
+    if (deskCtxMenu) { deskCtxMenu.remove(); deskCtxMenu = null; }
+  }
+  function openDesktopContextMenu(clientX, clientY) {
+    closeDesktopContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'os-ctx-menu';
+    menu.id = 'osDeskCtxMenu';
+    const mkItem = (label, checked, fn, icon = '') => {
+      const b = document.createElement('button');
+      b.className = 'os-ctx-item' + (checked ? ' active' : '');
+      b.innerHTML = `<span class="os-ctx-chk">${checked ? '✓' : icon}</span><span>${label}</span>`;
+      b.onclick = (e) => { e.stopPropagation(); closeDesktopContextMenu(); fn(); };
+      return b;
+    };
+    const mkSec = (label) => {
+      const d = document.createElement('div');
+      d.className = 'os-ctx-sec';
+      d.textContent = label;
+      return d;
+    };
+    const mkSep = () => { const h = document.createElement('div'); h.className = 'os-ctx-sep'; return h; };
+
+    menu.append(
+      mkItem(wt('ctxSnapGrid'), iconPrefs.snapToGrid, () => { iconPrefs.snapToGrid = true; layoutDesktopIcons(true); }),
+      mkItem(wt('ctxFreeOverlap'), !iconPrefs.snapToGrid, () => { iconPrefs.snapToGrid = false; saveIconPrefs(); }),
+      mkItem(wt('ctxTidyGrid'), false, () => layoutDesktopIcons(true), '⊞'),
+      mkSep(),
+      mkSec(wt('ctxAlignTitle')),
+      mkItem(wt('ctxAlignLeft'), iconPrefs.align === 'left', () => { iconPrefs.align = 'left'; layoutDesktopIcons(true); }, '⬅'),
+      mkItem(wt('ctxAlignRight'), iconPrefs.align === 'right', () => { iconPrefs.align = 'right'; layoutDesktopIcons(true); }, '➡'),
+      mkItem(wt('ctxAlignTop'), iconPrefs.align === 'top', () => { iconPrefs.align = 'top'; layoutDesktopIcons(true); }, '⬆'),
+      mkItem(wt('ctxAlignBottom'), iconPrefs.align === 'bottom', () => { iconPrefs.align = 'bottom'; layoutDesktopIcons(true); }, '⬇'),
+      mkSep(),
+      mkSec(wt('ctxSizeTitle')),
+      mkItem(wt('ctxSizeSm'), iconPrefs.size === 'sm', () => { iconPrefs.size = 'sm'; layoutDesktopIcons(true); }),
+      mkItem(wt('ctxSizeMd'), iconPrefs.size === 'md', () => { iconPrefs.size = 'md'; layoutDesktopIcons(true); }),
+      mkItem(wt('ctxSizeLg'), iconPrefs.size === 'lg', () => { iconPrefs.size = 'lg'; layoutDesktopIcons(true); }),
+      mkSep(),
+      mkItem(wt('ctxInstall'), false, () => document.getElementById('fileInput')?.click(), '📲'),
+      mkItem(wt('ctxBrowser'), false, () => window.__wasmanyBrowser && window.__wasmanyBrowser.open(), '🧭'),
+      mkItem(wt('ctxTerminal'), false, () => window.__wasmanyTerminal && window.__wasmanyTerminal.open(), '>_'),
+      mkItem(wt('ctxWallpaper'), false, () => openWallpaperPicker(), '🖼')
+    );
+
+    document.body.appendChild(menu);
+    deskCtxMenu = menu;
+    const mw = menu.offsetWidth || 210;
+    const mh = menu.offsetHeight || 360;
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, clientX)) + 'px';
+    menu.style.top = Math.max(8, Math.min(window.innerHeight - mh - 56, clientY)) + 'px';
+    setTimeout(() => {
+      window.addEventListener('click', closeDesktopContextMenu, { once: true });
+    }, 0);
+  }
+
+  function initDesktopIcons() {
+    layoutDesktopIcons(false);
+    const desk = document.getElementById('osDesktop');
+    if (desk && !desk.dataset.ctxBound) {
+      desk.dataset.ctxBound = '1';
+      desk.addEventListener('contextmenu', (ev) => {
+        if (ev.target && ev.target.closest('.os-window, .os-menubar, .os-launchpad-panel')) return;
+        ev.preventDefault();
+        openDesktopContextMenu(ev.clientX, ev.clientY);
+      });
+    }
   }
 
   // ---- 5. OS Clock + Window Viewport Clamping on Browser Resize ----
@@ -839,6 +1266,13 @@
     arrangeCascade,
     openWallpaperPicker,
     setWallpaperPreset,
+    layoutDesktopIcons,
+    getDesktopIconPrefs: () => JSON.parse(JSON.stringify(iconPrefs)),
+    setDesktopIconPrefs: (patch, realign = true) => {
+      iconPrefs = Object.assign(iconPrefs, patch || {});
+      layoutDesktopIcons(realign);
+    },
+    openDesktopContextMenu,
     getWindows: () => [...windows.values()],
     refreshLayout: () => {
       for (const w of windows.values()) {
@@ -861,6 +1295,7 @@
   const bootWM = () => {
     initWallpaper();
     startClock();
+    initDesktopIcons();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootWM);
   else bootWM();
