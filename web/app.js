@@ -619,7 +619,22 @@
         const pr = await fetch(clean + '/api/net-policy', { cache: 'no-store' });
         if (pr.ok) policy = await pr.json();
       } catch (_) {}
-      return { ok: true, origin: clean, policy };
+      // Check whether this backend serves the exact same build commit so workers can fast-load Wasm locally.
+      let runtimeBaseMatch = '';
+      try {
+        const myCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+        if (myCommit && clean !== location.origin) {
+          const vr = await fetch(clean + '/version.js', { cache: 'no-store' });
+          if (vr.ok) {
+            const txt = await vr.text();
+            const m = txt.match(/commit\s*:\s*["']([^"']+)["']/);
+            if (m && m[1] === myCommit) {
+              runtimeBaseMatch = clean + '/runtime/';
+            }
+          }
+        }
+      } catch (_) {}
+      return { ok: true, origin: clean, policy, runtimeBaseMatch };
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e) };
     }
@@ -2185,10 +2200,13 @@
         }
         if (offGL) transfers.push(offGL);
         if (off2D) transfers.push(off2D);
+        const buildCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
         const snapJSON = await this.callWorker(
           'boot',
           {
             runtimeBase: new URL('./runtime/', location.href).href,
+            buildCommit,
+            localRuntimeBase: backendState.runtimeBaseMatch || '',
             platform: this.spec.platform || '',
             bytes: copy.buffer,
             splits: splitTransfers,
@@ -4292,6 +4310,7 @@
           origin: res.origin,
           sameOriginAvailable: backendState.sameOriginAvailable,
           policy: res.policy,
+          runtimeBaseMatch: res.runtimeBaseMatch || '',
         };
         renderBackendUI();
         await refreshAuthStatus();
@@ -4346,6 +4365,7 @@
           origin: res.origin,
           sameOriginAvailable: backendState.sameOriginAvailable,
           policy: res.policy,
+          runtimeBaseMatch: res.runtimeBaseMatch || '',
         };
         renderBackendUI();
         await refreshAuthStatus();
@@ -4391,18 +4411,51 @@
     } else if (customBackendURL) {
       const customProbe = await probeBackend(customBackendURL);
       if (customProbe.ok) {
-        backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy };
+        backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy, runtimeBaseMatch: customProbe.runtimeBaseMatch || '' };
       } else if (localProbe.ok) {
-        backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+        backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy, runtimeBaseMatch: '' };
       } else {
-        backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+        backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null, runtimeBaseMatch: '' };
       }
     } else if (localProbe.ok) {
-      backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+      backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy, runtimeBaseMatch: '' };
     } else {
-      backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+      backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null, runtimeBaseMatch: '' };
     }
     renderBackendUI();
+
+    // Gently pre-warm core Wasm binaries into versioned Cache Storage while idle on the desktop.
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function' && typeof DecompressionStream === 'function') {
+      setTimeout(async () => {
+        try {
+          const commitTag = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+          const versionQ = commitTag ? ('?v=' + encodeURIComponent(commitTag)) : '';
+          const cacheName = 'wasmany-wasm-v1-' + (commitTag || 'dev');
+          const cache = await caches.open(cacheName);
+          const base = new URL('./runtime/', location.href).href;
+          const localBase = backendState.runtimeBaseMatch || '';
+          const targets = ['sql-wasm.wasm.gz', 'arm64_core.wasm.gz', 'dalvik_core.wasm.gz'];
+          if (window.__wasmanyFS && window.__wasmanyFS.listInstalledApps) {
+            const installed = await window.__wasmanyFS.listInstalledApps();
+            if (installed.some((a) => a.platform === 'android')) targets.push('wasmany-android.wasm.gz');
+            if (installed.some((a) => a.platform === 'ios')) targets.push('wasmany-ios.wasm.gz');
+          }
+          for (const file of targets) {
+            const key = base + file + versionQ;
+            const hit = await cache.match(key);
+            if (hit && hit.ok) continue;
+            const srcUrl = (localBase ? (localBase + file + versionQ) : key);
+            const r = await fetch(srcUrl).catch(() => null);
+            if (r && r.ok) {
+              const raw = new Uint8Array(await r.arrayBuffer());
+              if (raw.byteLength > 0) {
+                await cache.put(key, new Response(raw, { status: 200, headers: { 'Content-Type': 'application/gzip' } }));
+              }
+            }
+          }
+        } catch (_) {}
+      }, 2500);
+    }
 
     await refreshAuthStatus();
     const catalogURL = apiURL('/api/catalog');

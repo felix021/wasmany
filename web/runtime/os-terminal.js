@@ -268,24 +268,49 @@
   }
 
   async function fetchAndDecompressWasm(url) {
+    const commitTag = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+    const versionedUrl = commitTag ? `${url}${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(commitTag)}` : url;
+    const cacheKey = new URL(versionedUrl, location.href).href;
+    const cacheName = 'wasmany-wasm-v1-' + (commitTag || 'dev');
+    let cache = null;
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function') {
+      try { cache = await caches.open(cacheName); } catch (_) {}
+    }
+
+    const decodeMaybeGzip = async (raw) => {
+      if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+        if (typeof DecompressionStream !== 'function') {
+          throw new Error('Browser lacks DecompressionStream("gzip")');
+        }
+        const ds = new DecompressionStream('gzip');
+        const stream = new Blob([raw]).stream().pipeThrough(ds);
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+      }
+      return raw;
+    };
+
+    if (cache) {
+      try {
+        const hit = await cache.match(cacheKey);
+        if (hit && hit.ok) {
+          return await decodeMaybeGzip(new Uint8Array(await hit.arrayBuffer()));
+        }
+      } catch (_) {}
+    }
+
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const ac = typeof AbortController === 'function' ? new AbortController() : null;
       const tid = ac ? setTimeout(() => ac.abort(), 30000) : null;
       try {
-        const resp = await fetch(url, { cache: attempt === 0 ? 'force-cache' : 'reload', signal: ac ? ac.signal : undefined });
+        const resp = await fetch(versionedUrl, { cache: attempt === 0 ? 'default' : 'reload', signal: ac ? ac.signal : undefined });
         if (tid) clearTimeout(tid);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${versionedUrl}`);
         const raw = new Uint8Array(await resp.arrayBuffer());
-        if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-          if (typeof DecompressionStream !== 'function') {
-            throw new Error('Browser lacks DecompressionStream("gzip")');
-          }
-          const ds = new DecompressionStream('gzip');
-          const stream = new Blob([raw]).stream().pipeThrough(ds);
-          return new Uint8Array(await new Response(stream).arrayBuffer());
+        if (cache && raw.byteLength > 0) {
+          cache.put(cacheKey, new Response(raw, { status: 200, headers: { 'Content-Type': 'application/gzip' } })).catch(() => {});
         }
-        return raw;
+        return await decodeMaybeGzip(raw);
       } catch (e) {
         if (tid) clearTimeout(tid);
         lastErr = e;

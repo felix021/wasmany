@@ -151,12 +151,25 @@ function detectZipPlatform(bytes) {
   return '';
 }
 
-async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) {
+async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, buildCommit, localRuntimeBase) {
   if (readyPromise) return readyPromise;
   const plat = (platform === 'ios' || platform === 'android') ? platform : '';
   loadedPlatform = plat;
   readyPromise = (async () => {
     const base = (runtimeBase || './runtime/').replace(/\/?$/, '/');
+    const localBase = (localRuntimeBase && localRuntimeBase !== base) ? localRuntimeBase.replace(/\/?$/, '/') : '';
+    const commitTag = String(buildCommit || '').trim();
+    const versionQ = commitTag ? ('?v=' + encodeURIComponent(commitTag)) : '';
+    const wasmCachePrefix = 'wasmany-wasm-v1-';
+    const wasmCacheName = wasmCachePrefix + (commitTag || 'dev');
+
+    // Prune stale commit caches in the background so browser storage stays clean across releases.
+    if (typeof caches !== 'undefined' && caches && typeof caches.keys === 'function') {
+      caches.keys().then((keys) => Promise.all(
+        keys.filter((k) => k.startsWith(wasmCachePrefix) && k !== wasmCacheName).map((k) => caches.delete(k))
+      )).catch(() => {});
+    }
+
     const scripts = [
       base + 'wasm_exec.js',
       base + 'sql-wasm.js',
@@ -174,14 +187,20 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
 
     const postBootStatus = (msg) => self.postMessage({ type: 'bootStatus', text: msg });
 
-    const fetchBytesWithProgress = async (url, onProgress) => {
+    const openWasmCache = async () => {
+      if (typeof caches === 'undefined' || !caches || typeof caches.open !== 'function') return null;
+      try { return await caches.open(wasmCacheName); } catch (_) { return null; }
+    };
+
+    const fetchBytesWithProgress = async (url, onProgress, timeoutMs) => {
       let lastErr = null;
+      const stallMs = timeoutMs || 35000;
       for (let attempt = 0; attempt < 2; attempt++) {
         const ac = typeof AbortController === 'function' ? new AbortController() : null;
         let stallTimer = null;
         const armStallTimer = () => {
           if (stallTimer) clearTimeout(stallTimer);
-          if (ac) stallTimer = setTimeout(() => ac.abort(), 35000);
+          if (ac) stallTimer = setTimeout(() => ac.abort(), stallMs);
         };
         armStallTimer();
         try {
@@ -246,19 +265,49 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
     };
 
     const loadWasmResource = async (file, importObject, onProgress) => {
-      const url = base + file;
       const t0 = performance.now();
+      const cache = await openWasmCache();
+      const canGz = typeof DecompressionStream === 'function';
+      const primaryGzKey = base + file + '.gz' + versionQ;
+      const primaryRawKey = base + file + versionQ;
       let rawBytes = null;
       let usedFile = file;
+      let sourceTag = 'network';
       let gzStatus = 0;
 
-      // Prefer pre-compressed .wasm.gz FIRST (~4x smaller on static hosts like GitHub Pages that don't gzip application/wasm).
-      if (typeof DecompressionStream === 'function') {
+      // 1. Check persistent versioned Cache Storage first (~1-5ms, 0 bytes network).
+      if (cache) {
         try {
-          const rGz = await fetchBytesWithProgress(url + '.gz', onProgress);
+          const hitGz = canGz ? await cache.match(primaryGzKey) : null;
+          const hit = (hitGz && hitGz.ok) ? hitGz : await cache.match(primaryRawKey);
+          if (hit && hit.ok) {
+            rawBytes = new Uint8Array(await hit.arrayBuffer());
+            usedFile = (hit === hitGz) ? (file + '.gz') : file;
+            sourceTag = 'cache';
+          }
+        } catch (_) {}
+      }
+
+      // 2. If connected to a same-commit local wasmany-server, pull from localhost first (~10ms).
+      if (!rawBytes && localBase && canGz) {
+        try {
+          const rLocal = await fetchBytesWithProgress(localBase + file + '.gz' + versionQ, onProgress, 6000);
+          if (rLocal.ok && rLocal.bytes && rLocal.bytes.byteLength > 0) {
+            rawBytes = rLocal.bytes;
+            usedFile = file + '.gz';
+            sourceTag = 'local';
+          }
+        } catch (_) {}
+      }
+
+      // 3. Prefer pre-compressed .wasm.gz FIRST from primary CDN/origin (~4x smaller).
+      if (!rawBytes && canGz) {
+        try {
+          const rGz = await fetchBytesWithProgress(primaryGzKey, onProgress);
           if (rGz.ok) {
             rawBytes = rGz.bytes;
             usedFile = file + '.gz';
+            sourceTag = 'network';
           } else {
             gzStatus = rGz.status || 0;
           }
@@ -266,12 +315,23 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
       }
 
       if (!rawBytes) {
-        const rRaw = await fetchBytesWithProgress(url, onProgress);
+        const rRaw = await fetchBytesWithProgress(primaryRawKey, onProgress);
         if (!rRaw.ok) {
           throw new Error('Failed to load ' + file + ' (gz ' + gzStatus + ' / raw ' + (rRaw.status || 0) + ')');
         }
         rawBytes = rRaw.bytes;
         usedFile = file;
+        sourceTag = 'network';
+      }
+
+      // Persist into versioned Cache Storage for instant subsequent boots.
+      if (cache && sourceTag !== 'cache' && rawBytes && rawBytes.byteLength > 0) {
+        const storeKey = usedFile.endsWith('.gz') ? primaryGzKey : primaryRawKey;
+        const resp = new Response(rawBytes, {
+          status: 200,
+          headers: { 'Content-Type': usedFile.endsWith('.gz') ? 'application/gzip' : 'application/wasm' },
+        });
+        cache.put(storeKey, resp).catch(() => {});
       }
 
       const wireBytes = rawBytes.byteLength;
@@ -279,7 +339,7 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
       const res = importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
       const elapsedMs = Math.round(performance.now() - t0);
       if (importObject) {
-        return { res, usedFile, wireBytes, rawSize: buf.byteLength, elapsedMs };
+        return { res, usedFile, wireBytes, rawSize: buf.byteLength, elapsedMs, sourceTag };
       }
       return res;
     };
@@ -300,12 +360,12 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
       try {
         const loaded = await loadWasmResource(targetWasm, go.importObject, onProg);
         postBootStatus('Starting WasmAny ' + (plat || 'unified') + ' runtime…');
-        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs };
+        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs, sourceTag: loaded.sourceTag };
       } catch (primaryErr) {
         if (targetWasm === 'wasmany.wasm') throw primaryErr;
         const loaded = await loadWasmResource('wasmany.wasm', go.importObject, onProg);
         postBootStatus('Starting WasmAny runtime…');
-        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs };
+        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs, sourceTag: loaded.sourceTag };
       }
     };
 
@@ -336,7 +396,7 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
     const result = mainLoaded.res;
     const wireMB = mainLoaded.wireBytes ? (mainLoaded.wireBytes / (1024 * 1024)).toFixed(2) : '?';
     const rawMB = mainLoaded.rawSize ? (mainLoaded.rawSize / (1024 * 1024)).toFixed(2) : '?';
-    self.postMessage({ type: 'log', line: `[runtime] loaded ${mainLoaded.file} (${wireMB} MB -> ${rawMB} MB in ${mainLoaded.elapsedMs || 0}ms)` });
+    self.postMessage({ type: 'log', line: `[runtime] loaded ${mainLoaded.file} (${wireMB} MB -> ${rawMB} MB in ${mainLoaded.elapsedMs || 0}ms, src=${mainLoaded.sourceTag || 'network'})` });
 
     // Initialize zero-copy C++ Tier-1 + Tier-2 DBT engines sharing Go's WebAssembly.Memory
     const goMem = result.instance.exports.mem;
@@ -411,7 +471,9 @@ self.onmessage = async (ev) => {
         msg.runtimeBase,
         plat,
         msg.options && msg.options.arm64Mode,
-        msg.options && msg.options.dalvikMode
+        msg.options && msg.options.dalvikMode,
+        msg.buildCommit || '',
+        msg.localRuntimeBase || ''
       );
       initWorkerGPU(msg.offscreenGL || null, msg.offscreen2D || null, msg.surfaceWidth || 760, msg.surfaceHeight || 1448);
       const splits = Array.isArray(msg.splits)

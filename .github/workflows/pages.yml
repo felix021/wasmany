@@ -61,6 +61,18 @@ jobs:
           touch _site/.nojekyll
           cat _site/version.js
           ls -lh _site _site/runtime
+          ls -la _site/_headers
+
+      - name: Deploy to Cloudflare Pages (wasmany.com)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            npx --yes wrangler@4 pages deploy _site --project-name=wasmany --branch=main --commit-dirty=true
+          else
+            echo "Cloudflare secrets not configured; skipping Cloudflare Pages deploy."
+          fi
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
