@@ -999,9 +999,28 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		return vm.BoolVal(false), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/Semaphore;", "acquire", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dec := int32(1)
+		if len(args) > 0 {
+			dec = args[0].Int()
+		}
 		p := self.GetField("_permits").Int()
-		if p > 0 {
-			self.SetField("_permits", vm.IntVal(p-1))
+		if p >= dec {
+			self.SetField("_permits", vm.IntVal(p-dec))
+		} else {
+			self.SetField("_permits", vm.IntVal(0))
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/Semaphore;", "acquireUninterruptibly", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dec := int32(1)
+		if len(args) > 0 {
+			dec = args[0].Int()
+		}
+		p := self.GetField("_permits").Int()
+		if p >= dec {
+			self.SetField("_permits", vm.IntVal(p-dec))
+		} else {
+			self.SetField("_permits", vm.IntVal(0))
 		}
 		return vm.NullVal(), nil
 	})

@@ -7,38 +7,7 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body class="os-body">
-  <header class="topbar os-menubar">
-    <div class="os-bar-left">
-      <div class="brand">
-        <div class="brand-logo">W</div>
-        <div class="brand-text">
-          <div class="brand-title">WasmAny OS</div>
-        </div>
-      </div>
-      <a class="btn btn-sm btn-ghost" id="btnHomeLink" href="../" style="display:none;" data-i18n="homeLink">← 主页</a>
-      <label class="btn btn-sm btn-primary" for="fileInput" id="btnUploadLabel">
-        <span>+</span>
-        <span data-i18n="uploadBtn">安装 .ipa / .apk</span>
-      </label>
-      <input id="fileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
-      <button class="btn btn-sm" id="btnOpenFiles" data-i18n="filesBtn">📁 文件</button>
-      <button class="btn btn-sm" id="btnOpenWallpaper" data-i18n="wallpaperBtn">🖼 壁纸</button>
-      <div id="catalogButtons" class="toolbar"></div>
-    </div>
-
-    <div class="os-taskbar-windows" id="osTaskbarWindows"></div>
-
-    <div class="toolbar os-bar-right" id="osRightToolbar">
-      <button class="btn btn-sm btn-ghost" id="btnArrangeTile" data-i18n="arrangeTile" title="Tile Windows">⊞ 平铺</button>
-      <button class="btn btn-sm btn-ghost" id="btnArrangeCascade" data-i18n="arrangeCascade" title="Cascade Windows">❐ 层叠</button>
-      <button class="btn btn-sm" id="btnCopyAllDiag" data-i18n="copyDiag">复制诊断</button>
-      <div id="backendSlot" class="auth-slot"></div>
-      <div id="authSlot" class="auth-slot" style="display:none;"></div>
-      <button class="btn btn-sm" id="btnLang">EN</button>
-      <a class="os-build-badge" id="osBuildBadge" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener" style="display:none;"></a>
-      <span class="os-clock" id="osClock">00:00</span>
-    </div>
-  </header>
+  <input id="fileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
 
   <main class="os-workspace" id="osWorkspace">
     <section class="os-desktop" id="osDesktop">
@@ -51,23 +20,33 @@
           <div class="os-desk-glyph">📁</div>
           <span data-i18n="desktopFiles">文件管理器</span>
         </button>
-        <button class="os-desk-icon" id="deskIconWallpaper">
-          <div class="os-desk-glyph">🖼</div>
-          <span data-i18n="desktopWallpaper">桌面背景</span>
-        </button>
         <button class="os-desk-icon" id="deskIconDevices">
           <div class="os-desk-glyph">🎛</div>
           <span data-i18n="desktopDevices">设备管理器</span>
         </button>
+        <button class="os-desk-icon" id="deskIconBackend">
+          <div class="os-desk-glyph" style="position:relative;">🌐<span class="os-desk-dot" id="deskBackendDot"></span></div>
+          <span data-i18n="desktopBackend">网络后端</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconWallpaper">
+          <div class="os-desk-glyph">🖼</div>
+          <span data-i18n="desktopWallpaper">桌面背景</span>
+        </button>
+        <a class="os-desk-icon" id="deskIconHome" href="../" style="display:none;text-decoration:none;">
+          <div class="os-desk-glyph">🏠</div>
+          <span data-i18n="desktopHome">WasmAny 主页</span>
+        </a>
+        <div class="os-desk-apps" id="osDesktopApps"></div>
       </div>
 
       <div class="empty-drop" id="emptyState">
         <h2 data-i18n="emptyTitle">拖放或选择 .ipa / .apk 即可在浏览器桌面运行</h2>
-        <p data-i18n="emptyDesc">每个应用在独立 Web Worker 沙箱与隔离文件系统内并行运行，支持窗口自由拖动缩放、分辨率切换、共享目录映射（Android Downloads / iOS Files）与可固定设备传感器侧栏。</p>
+        <p data-i18n="emptyDesc">上传的应用自动保存在 /Applications 目录下，刷新页面即可直接启动；每个应用在独立沙箱内并行运行，支持自定义分辨率、共享目录映射与纯净真机环境模拟。</p>
         <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;" id="emptyActions"></div>
         <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
           <label class="btn btn-primary btn-sm" for="fileInput" style="cursor:pointer;">+ <span data-i18n="uploadBtn">安装 .ipa / .apk</span></label>
           <button class="btn btn-sm" id="emptyOpenFilesBtn" data-i18n="desktopFiles">文件管理器</button>
+          <button class="btn btn-sm" id="emptyOpenDevicesBtn" data-i18n="desktopDevices">设备管理器</button>
           <button class="btn btn-sm" id="emptyOpenWpBtn" data-i18n="desktopWallpaper">桌面背景</button>
         </div>
         <div id="emptyBackendHint" style="margin-top:14px;font-size:12px;color:#94a3b8;display:none;line-height:1.6;"></div>
@@ -76,6 +55,62 @@
       <div class="devices-grid os-windows-layer" id="devicesGrid"></div>
     </section>
   </main>
+
+  <footer class="topbar os-menubar os-dockbar" id="osBottomBar">
+    <div class="os-bar-left">
+      <button class="os-launcher-btn" id="btnOsLauncher" title="WasmAny Applications &amp; Settings">
+        <span class="brand-logo os-launcher-logo">W</span>
+        <span class="os-launcher-name">WasmAny</span>
+      </button>
+      <div id="catalogButtons" class="toolbar"></div>
+    </div>
+
+    <div class="os-taskbar-windows" id="osTaskbarWindows"></div>
+
+    <div class="toolbar os-bar-right" id="osRightToolbar">
+      <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeTile" title="Tile Windows">⊞</button>
+      <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeCascade" title="Cascade Windows">❐</button>
+      <div id="backendSlot" class="auth-slot" style="display:none;"></div>
+      <div id="authSlot" class="auth-slot" style="display:none;"></div>
+      <button class="btn btn-sm btn-ghost" id="btnLang">EN</button>
+      <a class="os-build-badge" id="osBuildBadge" href="https://github.com/felix021/wasmany" target="_blank" rel="noopener" style="display:none;"></a>
+      <span class="os-clock" id="osClock">00:00</span>
+    </div>
+  </footer>
+
+  <!-- macOS-style Launchpad Overlay -->
+  <div class="os-launchpad-backdrop" id="osLaunchpad" style="display:none;">
+    <div class="os-launchpad-panel" id="osLaunchpadPanel">
+      <div class="os-lp-search-row">
+        <span class="os-lp-search-icon">🔍</span>
+        <input class="os-lp-search" id="osLpSearch" type="text" autocomplete="off" />
+        <button class="btn btn-sm btn-ghost" id="btnCloseLaunchpad">&times;</button>
+      </div>
+      <div class="os-lp-section-title" data-i18n="lpAppsTitle">已安装应用 (/Applications)</div>
+      <div class="os-lp-grid" id="osLpAppsGrid"></div>
+      <div class="os-lp-section-title" data-i18n="lpQuickTitle">系统工具与常用设置</div>
+      <div class="os-lp-quick" id="osLpQuickGrid"></div>
+    </div>
+  </div>
+
+  <!-- Duplicate App / Clone Prompt Modal -->
+  <div class="modal-bg" id="cloneModal">
+    <div class="modal-card" style="max-width:440px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong id="cloneModalTitle"></strong>
+        <button class="btn btn-sm btn-ghost" id="btnCloseClone">&times;</button>
+      </div>
+      <div id="cloneModalDesc" style="font-size:12.5px;color:#cbd5e1;line-height:1.55;"></div>
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <label id="cloneNameLabel" style="font-size:11.5px;color:#94a3b8;font-weight:600;"></label>
+        <input id="cloneNameInput" type="text" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:#020617;color:#f8fafc;font-size:13px;outline:none;" />
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px;">
+        <button class="btn btn-sm" id="btnCloneOpenOrig"></button>
+        <button class="btn btn-primary btn-sm" id="btnCloneCreate"></button>
+      </div>
+    </div>
+  </div>
 
   <div class="modal-bg" id="authModal">
     <div class="modal-card" style="max-width:440px;">

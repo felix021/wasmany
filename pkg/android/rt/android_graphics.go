@@ -2206,6 +2206,53 @@ func (e *Env) registerInputAndAudio() {
 		}
 		return vm.IntVal(0), nil
 	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "getAudioSessionId", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(1), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "getSampleRate", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && cfg.sampleRate > 0 {
+			return vm.IntVal(int32(cfg.sampleRate)), nil
+		}
+		return vm.IntVal(44100), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "setVolume", "(F)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "setStereoVolume", "(FF)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "write", "(Ljava/nio/ByteBuffer;II)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		sz := int(a[1].Int())
+		if sz <= 0 {
+			return vm.IntVal(0), nil
+		}
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			ch := cfg.channels
+			if ch <= 0 {
+				ch = 2
+			}
+			cfg.written += sz / (2 * ch)
+		}
+		return vm.IntVal(int32(sz)), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([BII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		cnt := int(a[2].Int())
+		if cnt <= 0 {
+			return vm.IntVal(0), nil
+		}
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			ch := cfg.channels
+			if ch <= 0 {
+				ch = 2
+			}
+			cfg.written += cnt / (2 * ch)
+		}
+		return vm.IntVal(int32(cnt)), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "<init>", "(Landroid/media/AudioAttributes;Landroid/media/AudioFormat;III)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.Data = &audioTrackCfg{sampleRate: 44100, channels: 2, encoding: 2, speed: 1.0}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/media/AudioTrack;", "setPlaybackParams", "(Landroid/media/PlaybackParams;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && a[0].Ref != nil {
 			if sp := a[0].Ref.GetField("_speed").Float(); sp > 0 {

@@ -16,6 +16,7 @@
       navFiles: 'Files（iOS 文件）',
       navDocuments: 'Documents（文档）',
       navPictures: 'Pictures（图片）',
+      navApplications: 'Applications（已安装应用）',
       navSharedRoot: '全部共享 (/Shared)',
       navMounts: '共享目录映射管理',
       noRunningApps: '暂无运行中的应用',
@@ -27,10 +28,24 @@
       colName: '名称',
       colSize: '大小',
       colActions: '操作',
-      actPreview: '预览',
+      actPreview: '打开',
+      actEdit: '编辑',
       actDownload: '导出',
       actCopyShared: '复制到共享',
       actDelete: '删除',
+      viewerModeEdit: '编辑',
+      viewerModePreview: '渲染预览',
+      viewerModeSplit: '分屏',
+      viewerSave: '保存',
+      viewerSaved: '已保存',
+      viewerOpenTab: '浏览器 / 系统打开',
+      viewerFormatJson: '格式化 JSON',
+      viewerJsonValid: 'JSON 语法有效',
+      viewerJsonInvalid: 'JSON 语法错误',
+      viewerZoomFit: '适应',
+      viewerPdfHint: '使用浏览器内置 PDF 阅读器渲染；如浏览器不支持嵌入，可点击右上角「浏览器 / 系统打开」。',
+      viewerDocHint: '此文档/二进制文件可调用浏览器新标签页或导出使用本机应用打开。',
+      appsBanner: '已安装应用目录 (/Applications) — 上传的 .apk / .ipa 持久化保存在此，刷新页面可直接启动',
       emptyDir: '此目录为空 — 可拖入或点击「上传文件」添加文件',
       promptFolder: '输入新文件夹名称：',
       promptFile: '输入新文件名（如 note.txt）：',
@@ -67,6 +82,7 @@
       navFiles: 'Files (iOS)',
       navDocuments: 'Documents',
       navPictures: 'Pictures',
+      navApplications: 'Applications',
       navSharedRoot: 'All Shared (/Shared)',
       navMounts: 'Shared Mount Manager',
       noRunningApps: 'No running apps yet',
@@ -78,10 +94,24 @@
       colName: 'Name',
       colSize: 'Size',
       colActions: 'Actions',
-      actPreview: 'Preview',
+      actPreview: 'Open',
+      actEdit: 'Edit',
       actDownload: 'Download',
       actCopyShared: 'Copy to Shared',
       actDelete: 'Delete',
+      viewerModeEdit: 'Edit',
+      viewerModePreview: 'Preview',
+      viewerModeSplit: 'Split',
+      viewerSave: 'Save',
+      viewerSaved: 'Saved',
+      viewerOpenTab: 'Open in Browser / OS',
+      viewerFormatJson: 'Format JSON',
+      viewerJsonValid: 'Valid JSON',
+      viewerJsonInvalid: 'Invalid JSON',
+      viewerZoomFit: 'Fit',
+      viewerPdfHint: 'Rendered via browser native PDF viewer. Use "Open in Browser / OS" if embedded viewing is blocked.',
+      viewerDocHint: 'Open this document in a new browser tab or download to view with your OS app.',
+      appsBanner: 'Installed Applications (/Applications) — uploaded .apk / .ipa packages persist here across reloads',
       emptyDir: 'Empty folder — click Upload or create a file',
       promptFolder: 'Enter new folder name:',
       promptFile: 'Enter new file name (e.g. note.txt):',
@@ -247,7 +277,7 @@
     if (fsReadyPromise) return fsReadyPromise;
     fsReadyPromise = (async () => {
       await dbLoadAll();
-      const seedDirs = ['/', '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures'];
+      const seedDirs = ['/', '/Applications', '/Shared', '/Shared/Downloads', '/Shared/Files', '/Shared/Documents', '/Shared/Pictures'];
       for (const d of seedDirs) {
         if (!memNodes.has(d)) {
           await dbPut({ path: d, isDir: true, bytes: null, mtime: Date.now() });
@@ -503,17 +533,405 @@
   function fileIcon(ent) {
     if (ent.isDir) return '📁';
     const lo = ent.name.toLowerCase();
-    if (/\.(png|jpg|jpeg|webp|gif|svg)$/.test(lo)) return '🖼';
-    if (/\.(mp4|webm|mov|mkv)$/.test(lo)) return '🎬';
-    if (/\.(mp3|wav|ogg|m4a)$/.test(lo)) return '🎵';
-    if (/\.(json|xml|plist|txt|md|log|html|css|js|sh|cfg|ini)$/.test(lo)) return '📄';
+    if (/\.(png|jpg|jpeg|webp|gif|svg|bmp|ico)$/.test(lo)) return '🖼';
+    if (/\.(mp4|webm|mov|mkv|m4v|ogv)$/.test(lo)) return '🎬';
+    if (/\.(mp3|wav|ogg|m4a|aac|flac)$/.test(lo)) return '🎵';
+    if (/\.pdf$/.test(lo)) return '📕';
+    if (/\.(md|markdown)$/.test(lo)) return '📝';
+    if (/\.(json|yaml|yml|toml|xml|plist)$/.test(lo)) return '🧾';
+    if (/\.(txt|log|html|htm|css|js|ts|go|py|c|cpp|h|java|kt|swift|sh|cfg|ini|csv|sql)$/.test(lo)) return '📄';
     if (/\.(db|sqlite|sqlite3)$/.test(lo)) return '🗄';
     if (/\.(apk|ipa|zip|gz|tar)$/.test(lo)) return '📦';
     return '📃';
   }
 
+  function mimeForName(name) {
+    const lo = String(name || '').toLowerCase();
+    if (lo.endsWith('.png')) return 'image/png';
+    if (lo.endsWith('.jpg') || lo.endsWith('.jpeg')) return 'image/jpeg';
+    if (lo.endsWith('.gif')) return 'image/gif';
+    if (lo.endsWith('.webp')) return 'image/webp';
+    if (lo.endsWith('.svg')) return 'image/svg+xml';
+    if (lo.endsWith('.bmp')) return 'image/bmp';
+    if (lo.endsWith('.ico')) return 'image/x-icon';
+    if (lo.endsWith('.mp4') || lo.endsWith('.m4v')) return 'video/mp4';
+    if (lo.endsWith('.webm')) return 'video/webm';
+    if (lo.endsWith('.mov')) return 'video/quicktime';
+    if (lo.endsWith('.ogv')) return 'video/ogg';
+    if (lo.endsWith('.mp3')) return 'audio/mpeg';
+    if (lo.endsWith('.wav')) return 'audio/wav';
+    if (lo.endsWith('.ogg')) return 'audio/ogg';
+    if (lo.endsWith('.m4a')) return 'audio/mp4';
+    if (lo.endsWith('.aac')) return 'audio/aac';
+    if (lo.endsWith('.flac')) return 'audio/flac';
+    if (lo.endsWith('.pdf')) return 'application/pdf';
+    if (lo.endsWith('.html') || lo.endsWith('.htm')) return 'text/html;charset=utf-8';
+    if (lo.endsWith('.json')) return 'application/json;charset=utf-8';
+    if (lo.endsWith('.md') || lo.endsWith('.markdown')) return 'text/markdown;charset=utf-8';
+    if (lo.endsWith('.yaml') || lo.endsWith('.yml')) return 'text/yaml;charset=utf-8';
+    if (lo.endsWith('.xml') || lo.endsWith('.plist')) return 'application/xml;charset=utf-8';
+    if (lo.endsWith('.txt') || lo.endsWith('.log')) return 'text/plain;charset=utf-8';
+    return 'application/octet-stream';
+  }
+
+  function classifyFile(name, bytes) {
+    const lo = String(name || '').toLowerCase();
+    if (/\.(png|jpg|jpeg|webp|gif|svg|bmp|ico)$/.test(lo)) return 'image';
+    if (/\.(mp4|webm|mov|m4v|ogv)$/.test(lo)) return 'video';
+    if (/\.(mp3|wav|ogg|m4a|aac|flac)$/.test(lo)) return 'audio';
+    if (/\.pdf$/.test(lo)) return 'pdf';
+    if (/\.(md|markdown)$/.test(lo)) return 'markdown';
+    if (/\.json$/.test(lo)) return 'json';
+    if (/\.(yaml|yml)$/.test(lo)) return 'yaml';
+    if (/\.(html|htm)$/.test(lo)) return 'html';
+    if (/\.(txt|log|js|mjs|cjs|ts|tsx|jsx|go|py|rs|c|cc|cpp|h|hpp|java|kt|swift|xml|plist|css|scss|sh|bash|zsh|ini|conf|cfg|toml|csv|tsv|sql|gradle|properties|env|gitignore)$/.test(lo)) return 'text';
+    if (bytes && bytes.byteLength <= 512 * 1024) {
+      const sample = bytes.subarray(0, Math.min(bytes.byteLength, 1024));
+      let nul = 0;
+      for (let i = 0; i < sample.length; i++) if (sample[i] === 0) nul++;
+      if (nul === 0) return 'text';
+    }
+    return 'document';
+  }
+
+  // ---- Built-in Rich Renderers: Markdown, JSON, YAML, Code ----
+  function renderMarkdownHtml(src) {
+    const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let inCode = false;
+    let codeLang = '';
+    let codeBuf = [];
+    let inList = null; // 'ul' | 'ol'
+    let inTable = false;
+    let tableRows = [];
+
+    const inlineFmt = (s) => {
+      let h = escHtml(s);
+      h = h.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
+      h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      h = h.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+      h = h.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+      h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:#38bdf8;">$1</a>');
+      return h;
+    };
+    const flushList = () => { if (inList) { out.push(`</${inList}>`); inList = null; } };
+    const flushTable = () => {
+      if (!inTable || tableRows.length === 0) { inTable = false; tableRows = []; return; }
+      let html = '<table class="md-table"><thead><tr>';
+      tableRows[0].forEach((c) => { html += `<th>${inlineFmt(c)}</th>`; });
+      html += '</tr></thead><tbody>';
+      for (let i = 1; i < tableRows.length; i++) {
+        html += '<tr>' + tableRows[i].map((c) => `<td>${inlineFmt(c)}</td>`).join('') + '</tr>';
+      }
+      html += '</tbody></table>';
+      out.push(html);
+      inTable = false;
+      tableRows = [];
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const fence = line.match(/^```(.*)$/);
+      if (fence) {
+        flushList(); flushTable();
+        if (!inCode) { inCode = true; codeLang = fence[1].trim(); codeBuf = []; }
+        else {
+          out.push(`<pre class="md-code"><code>${escHtml(codeBuf.join('\n'))}</code></pre>`);
+          inCode = false; codeLang = ''; codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) { codeBuf.push(line); continue; }
+
+      if (/^\s*\|.+\|\s*$/.test(line)) {
+        flushList();
+        const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+        if (cells.every((c) => /^:?-+:?$/.test(c))) continue; // separator row
+        inTable = true;
+        tableRows.push(cells);
+        continue;
+      } else if (inTable) {
+        flushTable();
+      }
+
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { flushList(); out.push('<hr class="md-hr" />'); continue; }
+      const hm = line.match(/^(#{1,6})\s+(.+)$/);
+      if (hm) { flushList(); const lvl = hm[1].length; out.push(`<h${lvl} class="md-h${lvl}">${inlineFmt(hm[2])}</h${lvl}>`); continue; }
+      const bq = line.match(/^>\s?(.*)$/);
+      if (bq) { flushList(); out.push(`<blockquote class="md-bq">${inlineFmt(bq[1])}</blockquote>`); continue; }
+      const ul = line.match(/^\s*[-*+]\s+(.+)$/);
+      if (ul) {
+        if (inList !== 'ul') { flushList(); inList = 'ul'; out.push('<ul class="md-ul">'); }
+        const item = ul[1].replace(/^\[( |x|X)\]\s+/, (_, chk) => `<input type="checkbox" disabled ${chk.trim() ? 'checked' : ''} /> `);
+        out.push(`<li>${inlineFmt(item)}</li>`);
+        continue;
+      }
+      const ol = line.match(/^\s*\d+\.\s+(.+)$/);
+      if (ol) {
+        if (inList !== 'ol') { flushList(); inList = 'ol'; out.push('<ol class="md-ol">'); }
+        out.push(`<li>${inlineFmt(ol[1])}</li>`);
+        continue;
+      }
+      if (!line.trim()) { flushList(); continue; }
+      flushList();
+      out.push(`<p class="md-p">${inlineFmt(line)}</p>`);
+    }
+    if (inCode) out.push(`<pre class="md-code"><code>${escHtml(codeBuf.join('\n'))}</code></pre>`);
+    flushList();
+    flushTable();
+    return out.join('\n');
+  }
+
+  function highlightJSON(text) {
+    let pretty = text;
+    let valid = true;
+    let errMsg = '';
+    try {
+      pretty = JSON.stringify(JSON.parse(text), null, 2);
+    } catch (e) {
+      valid = false;
+      errMsg = (e && e.message) || String(e);
+    }
+    const html = escHtml(pretty).replace(
+      /("(\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
+      (m) => {
+        if (m.startsWith('"')) {
+          if (m.endsWith(':')) return `<span class="syn-key">${m}</span>`;
+          return `<span class="syn-str">${m}</span>`;
+        }
+        if (/^(true|false)$/.test(m)) return `<span class="syn-bool">${m}</span>`;
+        if (m === 'null') return `<span class="syn-null">${m}</span>`;
+        return `<span class="syn-num">${m}</span>`;
+      }
+    );
+    return { html, valid, errMsg, pretty };
+  }
+
+  function highlightYAML(text) {
+    return String(text || '').replace(/\r\n/g, '\n').split('\n').map((line) => {
+      const esc = escHtml(line);
+      if (/^\s*#/.test(line)) return `<span class="syn-cmt">${esc}</span>`;
+      const m = esc.match(/^(\s*(?:-\s+)?)([^:#]+?)(:\s*)(.*)$/);
+      if (m) {
+        const [, lead, key, colon, rest] = m;
+        let val = rest;
+        if (/^(true|false|yes|no|on|off)$/i.test(rest.trim())) val = `<span class="syn-bool">${rest}</span>`;
+        else if (/^(null|~)$/i.test(rest.trim())) val = `<span class="syn-null">${rest}</span>`;
+        else if (/^-?\d+(?:\.\d+)?$/.test(rest.trim())) val = `<span class="syn-num">${rest}</span>`;
+        else if (rest.trim().startsWith('#')) val = `<span class="syn-cmt">${rest}</span>`;
+        else if (rest.trim()) val = `<span class="syn-str">${rest}</span>`;
+        return `${lead}<span class="syn-key">${key}</span>${colon}${val}`;
+      }
+      if (/^\s*-\s+/.test(esc)) {
+        return esc.replace(/^(\s*-\s+)(.*)$/, '$1<span class="syn-str">$2</span>');
+      }
+      return esc;
+    }).join('\n');
+  }
+
+  function renderNumberedCode(text) {
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    return lines.map((l, i) => `<div class="code-line"><span class="code-ln">${i + 1}</span><span class="code-tx">${escHtml(l) || ' '}</span></div>`).join('');
+  }
+
+  // ---- Persistent /Applications App Store Helpers ----
+  const appStoreListeners = new Set();
+  function emitInstalledAppsChanged() {
+    for (const fn of appStoreListeners) { try { fn(); } catch (_) {} }
+    refreshFMIfOpen();
+  }
+
+  async function sha256Hex(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (window.crypto && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      try {
+        const digest = await crypto.subtle.digest('SHA-256', u8);
+        return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      } catch (_) {}
+    }
+    // Pure-JS deterministic FNV/SHA-fallback for non-HTTPS origins
+    let h1 = 0xdeadbeef ^ u8.length, h2 = 0x41c6ce57 ^ u8.length;
+    for (let i = 0; i < u8.length; i++) {
+      h1 = Math.imul(h1 ^ u8[i], 2654435761);
+      h2 = Math.imul(h2 ^ u8[i], 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0') + u8.length.toString(16).padStart(8, '0');
+  }
+
+  function sanitizeAppFolderName(name) {
+    return String(name || 'App').replace(/[\\/:"*?<>|]+/g, ' ').replace(/\s+/g, ' ').trim() || 'App';
+  }
+
+  function deriveDisplayName(fileName) {
+    let s = String(fileName || 'App').replace(/\.(apk|ipa)$/i, '');
+    // Trim common release suffixes like -v1.2.3-arm64-release-resign
+    s = s.replace(/[-_ ](v?\d+\.\d+[\w.-]*|arm64|armv8|x86_64|universal|free|release|debug|resign|signed)+$/gi, '').trim();
+    return s || String(fileName || 'App').replace(/\.(apk|ipa)$/i, '');
+  }
+
+  async function listInstalledApps() {
+    await ensureFSReady();
+    const dirs = await osListDir('/Applications');
+    const apps = [];
+    for (const d of dirs) {
+      if (!d.isDir) continue;
+      const metaBytes = await osReadFile(d.path + '/app.json');
+      if (!metaBytes) continue;
+      try {
+        const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+        meta.appDir = d.path;
+        apps.push(meta);
+      } catch (_) {}
+    }
+    apps.sort((a, b) => (a.installedAt || 0) - (b.installedAt || 0));
+    return apps;
+  }
+
+  async function findAppsByHash(hash) {
+    const all = await listInstalledApps();
+    return all.filter((a) => a.hash && a.hash === hash);
+  }
+
+  async function nextCloneName(baseName) {
+    const all = await listInstalledApps();
+    const used = new Set(all.map((a) => a.name.toLowerCase()));
+    const cleanBase = sanitizeAppFolderName(baseName).replace(/\s*\(\d+\)$/, '').trim() || 'App';
+    let idx = 1;
+    while (used.has(`${cleanBase} (${idx})`.toLowerCase())) idx++;
+    return { name: `${cleanBase} (${idx})`, cloneIndex: idx };
+  }
+
+  async function uniqueAppName(desired) {
+    const all = await listInstalledApps();
+    const used = new Set(all.map((a) => a.name.toLowerCase()));
+    const clean = sanitizeAppFolderName(desired);
+    if (!used.has(clean.toLowerCase())) return clean;
+    let idx = 1;
+    while (used.has(`${clean} (${idx})`.toLowerCase())) idx++;
+    return `${clean} (${idx})`;
+  }
+
+  async function installApp({ name, originalName, platform, bundleId, hash, bytes, isClone = false, cloneIndex = 0 }) {
+    await ensureFSReady();
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const finalName = await uniqueAppName(name || deriveDisplayName(originalName));
+    const appDir = normPath('/Applications/' + finalName);
+    const ext = platform === 'ios' ? 'ipa' : 'apk';
+    const pkgPath = `${appDir}/package.${ext}`;
+    const meta = {
+      id: 'app_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+      name: finalName,
+      originalName: originalName || `${finalName}.${ext}`,
+      platform: platform === 'ios' ? 'ios' : 'android',
+      bundleId: bundleId || '',
+      hash: hash || (await sha256Hex(u8)),
+      size: u8.byteLength,
+      appDir,
+      pkgPath,
+      dataDir: `${appDir}/data`,
+      installedAt: Date.now(),
+      isClone: !!isClone,
+      cloneIndex: cloneIndex || 0,
+      userRenamed: false,
+    };
+    await osMkdir(appDir);
+    await osMkdir(meta.dataDir);
+    await dbPut({ path: pkgPath, isDir: false, bytes: u8, mtime: Date.now() });
+    await dbPut({ path: `${appDir}/app.json`, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
+    emitInstalledAppsChanged();
+    return meta;
+  }
+
+  async function loadInstalledAppBytes(metaOrDir) {
+    await ensureFSReady();
+    const appDir = typeof metaOrDir === 'string' ? normPath(metaOrDir) : metaOrDir.appDir;
+    const metaBytes = await osReadFile(appDir + '/app.json');
+    if (!metaBytes) return null;
+    const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    const pkgBytes = await osReadFile(meta.pkgPath);
+    return pkgBytes ? { meta, bytes: pkgBytes } : null;
+  }
+
+  async function updateInstalledAppMeta(appDir, patch) {
+    if (!appDir) return null;
+    await ensureFSReady();
+    const nDir = normPath(appDir);
+    const metaBytes = await osReadFile(nDir + '/app.json');
+    if (!metaBytes) return null;
+    const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    let changed = false;
+    if (patch.bundleId && patch.bundleId !== meta.bundleId) {
+      meta.bundleId = patch.bundleId;
+      changed = true;
+    }
+    if (patch.displayName && !meta.userRenamed && !meta.isClone && patch.displayName !== meta.name) {
+      // Only auto-rename if clean display name differs and no collision
+      const clean = sanitizeAppFolderName(patch.displayName);
+      const targetDir = normPath('/Applications/' + clean);
+      if (clean && targetDir !== nDir && !memNodes.has(targetDir)) {
+        return await renameInstalledApp(nDir, clean, false);
+      }
+    }
+    if (changed) {
+      await dbPut({ path: nDir + '/app.json', isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
+      emitInstalledAppsChanged();
+    }
+    return meta;
+  }
+
+  async function renameInstalledApp(oldAppDir, newName, markUserRenamed = true) {
+    await ensureFSReady();
+    const oldDir = normPath(oldAppDir);
+    const clean = sanitizeAppFolderName(newName);
+    if (!clean) return null;
+    const newDir = normPath('/Applications/' + clean);
+    const metaBytes = await osReadFile(oldDir + '/app.json');
+    if (!metaBytes) return null;
+    const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    if (newDir === oldDir) {
+      meta.name = clean;
+      if (markUserRenamed) meta.userRenamed = true;
+      await dbPut({ path: oldDir + '/app.json', isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
+      emitInstalledAppsChanged();
+      return meta;
+    }
+    if (memNodes.has(newDir)) {
+      throw new Error('An application with that name already exists');
+    }
+    // Move all nodes under oldDir -> newDir
+    const prefix = oldDir + '/';
+    const toMove = [];
+    for (const [k, node] of memNodes.entries()) {
+      if (k === oldDir || k.startsWith(prefix)) toMove.push(node);
+    }
+    for (const node of toMove) {
+      const nextPath = node.path === oldDir ? newDir : (newDir + node.path.slice(oldDir.length));
+      await dbPut({ ...node, path: nextPath, mtime: Date.now() });
+    }
+    for (const node of toMove) {
+      await dbDelete(node.path);
+    }
+    const ext = meta.platform === 'ios' ? 'ipa' : 'apk';
+    meta.name = clean;
+    meta.appDir = newDir;
+    meta.pkgPath = `${newDir}/package.${ext}`;
+    meta.dataDir = `${newDir}/data`;
+    if (markUserRenamed) meta.userRenamed = true;
+    await dbPut({ path: newDir + '/app.json', isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
+    emitInstalledAppsChanged();
+    return meta;
+  }
+
+  async function uninstallApp(appDir) {
+    await osDelete(appDir);
+    emitInstalledAppsChanged();
+  }
+
   function downloadBytes(name, bytes) {
-    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const blob = new Blob([bytes], { type: mimeForName(name) });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -522,40 +940,286 @@
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
-  function showPreview(name, bytes) {
-    if (!fmWinEl) return;
-    const prev = fmWinEl.querySelector('[data-fm="preview"]');
-    if (!prev) return;
-    prev.style.display = 'flex';
-    const lo = name.toLowerCase();
-    let inner = '';
-    if (/\.(png|jpg|jpeg|webp|gif|svg)$/.test(lo)) {
-      const mime = lo.endsWith('.svg') ? 'image/svg+xml' : ('image/' + lo.split('.').pop().replace('jpg', 'jpeg'));
-      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      inner = `<img src="${url}" style="max-width:100%;max-height:240px;border-radius:8px;object-fit:contain;" />`;
-    } else if (/\.(mp4|webm|mov)$/.test(lo)) {
-      const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
-      inner = `<video src="${url}" controls style="max-width:100%;max-height:240px;border-radius:8px;"></video>`;
-    } else if (/\.(mp3|wav|ogg|m4a)$/.test(lo)) {
-      const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
-      inner = `<audio src="${url}" controls style="width:100%;"></audio>`;
-    } else if (bytes.byteLength <= 256 * 1024 && !bytes.slice(0, 512).includes(0)) {
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-      inner = `<pre class="fm-preview-text">${escHtml(text.slice(0, 16000))}</pre>`;
-    } else {
-      inner = `<div style="color:#94a3b8;font-size:12px;">${escHtml(ft('previewBinary'))} (${fmtSize(bytes.byteLength)})</div>`;
-    }
-    prev.innerHTML = `
-      <div class="fm-preview-head">
-        <strong>${escHtml(ft('previewTitle'))}: ${escHtml(name)}</strong>
-        <button class="btn btn-sm btn-ghost" data-fm="closePreview">${escHtml(ft('previewClose'))} &times;</button>
-      </div>
-      <div class="fm-preview-content">${inner}</div>
-    `;
-    prev.querySelector('[data-fm="closePreview"]').onclick = () => {
-      prev.style.display = 'none';
-      prev.innerHTML = '';
+  // ---- Standalone File Viewer / Text Editor OS Window ----
+  let viewerSeq = 1;
+  function openFileViewer({ name, path, bytes, scope, activeInst, onSaved }) {
+    const desk = document.getElementById('osDesktop');
+    if (!desk || !window.__wasmanyWM) return;
+    const vid = 'os-viewer-' + (viewerSeq++);
+    const kind = classifyFile(name, bytes);
+    const isTextual = kind === 'markdown' || kind === 'json' || kind === 'yaml' || kind === 'html' || kind === 'text';
+    let curBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let curText = isTextual ? new TextDecoder('utf-8', { fatal: false }).decode(curBytes) : '';
+    let viewMode = (kind === 'markdown') ? 'split' : ((kind === 'json' || kind === 'yaml' || kind === 'html') ? 'preview' : 'edit');
+    let imgZoom = 1;
+    let blobUrl = '';
+    const ensureBlobUrl = () => {
+      if (!blobUrl) blobUrl = URL.createObjectURL(new Blob([curBytes], { type: mimeForName(name) }));
+      return blobUrl;
     };
+
+    const win = document.createElement('div');
+    win.className = 'os-tool-win os-viewer-win';
+    win.innerHTML = `
+      <div class="os-win-titlebar">
+        <div class="os-win-title-group">
+          <span>${fileIcon({ name, isDir: false })}</span>
+          <span class="os-win-title" title="${escHtml(path || name)}">${escHtml(name)}</span>
+          <span class="os-viewer-meta">${fmtSize(curBytes.byteLength)}</span>
+        </div>
+        <div class="os-win-controls">
+          <button class="os-win-btn" data-vw="min" title="${escHtml(ft('winMin'))}">—</button>
+          <button class="os-win-btn" data-vw="max" title="${escHtml(ft('winMax'))}">□</button>
+          <button class="os-win-btn os-win-btn-close" data-vw="close" title="${escHtml(ft('winClose'))}">&times;</button>
+        </div>
+      </div>
+      <div class="os-viewer-toolbar" data-vw="toolbar"></div>
+      <div class="os-viewer-body" data-vw="body"></div>
+    `;
+    desk.appendChild(win);
+
+    const wW = kind === 'pdf' || kind === 'markdown' ? 840 : (kind === 'video' || kind === 'image' ? 740 : 720);
+    const wH = kind === 'pdf' ? 620 : 540;
+    window.__wasmanyWM.registerWindow({
+      id: vid,
+      el: win,
+      title: name,
+      platform: 'tool',
+      width: wW,
+      height: wH,
+      minWidth: 420,
+      minHeight: 300,
+    });
+
+    const closeViewer = () => {
+      if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = ''; }
+      window.__wasmanyWM.unregisterWindow(vid);
+      win.remove();
+    };
+    win.querySelector('[data-vw="min"]').onclick = () => window.__wasmanyWM.minimizeWindow(vid);
+    win.querySelector('[data-vw="max"]').onclick = () => window.__wasmanyWM.toggleMaximize(vid);
+    win.querySelector('[data-vw="close"]').onclick = closeViewer;
+
+    const tb = win.querySelector('[data-vw="toolbar"]');
+    const body = win.querySelector('[data-vw="body"]');
+    const metaEl = win.querySelector('.os-viewer-meta');
+
+    const saveCurrentText = async (btnEl) => {
+      const enc = new TextEncoder().encode(curText);
+      curBytes = enc;
+      if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = ''; }
+      if (metaEl) metaEl.textContent = fmtSize(curBytes.byteLength);
+      if (scope && scope.type === 'shared' && path) {
+        await osWriteFile(path, enc);
+      } else if (scope && scope.type === 'app' && activeInst && path) {
+        const cp = new Uint8Array(enc);
+        await activeInst.callWorker('writeVfsFile', { path, bytes: cp.buffer }, [cp.buffer]);
+        await handleAppVFSChange(activeInst, 'write', path, enc);
+      }
+      if (typeof onSaved === 'function') onSaved();
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = '✓ ' + ft('viewerSaved');
+        setTimeout(() => { btnEl.textContent = orig; }, 1400);
+      }
+    };
+
+    const renderViewer = () => {
+      if (isTextual) {
+        const canRender = kind === 'markdown' || kind === 'json' || kind === 'yaml' || kind === 'html' || kind === 'text';
+        const jsonStatus = kind === 'json' ? highlightJSON(curText) : null;
+        tb.innerHTML = `
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <button class="btn btn-sm ${viewMode === 'edit' ? 'btn-active' : ''}" data-vmode="edit">${escHtml(ft('viewerModeEdit'))}</button>
+            ${canRender ? `<button class="btn btn-sm ${viewMode === 'preview' ? 'btn-active' : ''}" data-vmode="preview">${escHtml(ft('viewerModePreview'))}</button>` : ''}
+            ${(kind === 'markdown' || kind === 'json' || kind === 'yaml' || kind === 'html') ? `<button class="btn btn-sm ${viewMode === 'split' ? 'btn-active' : ''}" data-vmode="split">${escHtml(ft('viewerModeSplit'))}</button>` : ''}
+            ${kind === 'json' ? `<button class="btn btn-sm" data-vact="fmtJson">${escHtml(ft('viewerFormatJson'))}</button>` : ''}
+            ${jsonStatus ? `<span style="font-size:11px;color:${jsonStatus.valid ? '#34d399' : '#f87171'};">${escHtml(jsonStatus.valid ? ft('viewerJsonValid') : ft('viewerJsonInvalid'))}</span>` : ''}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-primary btn-sm" data-vact="save">💾 ${escHtml(ft('viewerSave'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        tb.querySelectorAll('[data-vmode]').forEach((b) => {
+          b.onclick = () => { viewMode = b.dataset.vmode; renderViewer(); };
+        });
+        const fmtBtn = tb.querySelector('[data-vact="fmtJson"]');
+        if (fmtBtn) {
+          fmtBtn.onclick = () => {
+            try { curText = JSON.stringify(JSON.parse(curText), null, 2); renderViewer(); } catch (_) {}
+          };
+        }
+        const saveBtn = tb.querySelector('[data-vact="save"]');
+        if (saveBtn) saveBtn.onclick = () => saveCurrentText(saveBtn);
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, new TextEncoder().encode(curText));
+
+        const buildPreviewEl = () => {
+          const pane = document.createElement('div');
+          pane.className = 'os-viewer-rendered';
+          if (kind === 'markdown') {
+            pane.classList.add('md-body');
+            pane.innerHTML = renderMarkdownHtml(curText);
+          } else if (kind === 'json') {
+            const j = highlightJSON(curText);
+            pane.innerHTML = `<pre class="syn-pre">${j.html}</pre>`;
+          } else if (kind === 'yaml') {
+            pane.innerHTML = `<pre class="syn-pre">${highlightYAML(curText)}</pre>`;
+          } else if (kind === 'html') {
+            const ifr = document.createElement('iframe');
+            ifr.setAttribute('sandbox', 'allow-scripts');
+            ifr.style.cssText = 'width:100%;height:100%;border:none;background:#fff;border-radius:6px;';
+            ifr.srcdoc = curText;
+            pane.style.padding = '0';
+            pane.appendChild(ifr);
+          } else {
+            pane.innerHTML = `<div class="code-view">${renderNumberedCode(curText)}</div>`;
+          }
+          return pane;
+        };
+
+        body.innerHTML = '';
+        body.className = 'os-viewer-body' + (viewMode === 'split' ? ' split' : '');
+        if (viewMode === 'edit' || viewMode === 'split') {
+          const ta = document.createElement('textarea');
+          ta.className = 'os-viewer-editor';
+          ta.spellcheck = false;
+          ta.value = curText;
+          ta.oninput = () => {
+            curText = ta.value;
+            if (viewMode === 'split') {
+              const oldP = body.querySelector('.os-viewer-rendered');
+              if (oldP) oldP.replaceWith(buildPreviewEl());
+            }
+          };
+          ta.onkeydown = (ev) => {
+            if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+              ev.preventDefault();
+              saveCurrentText(tb.querySelector('[data-vact="save"]'));
+            }
+          };
+          body.appendChild(ta);
+        }
+        if (viewMode === 'preview' || viewMode === 'split') {
+          body.appendChild(buildPreviewEl());
+        }
+      } else if (kind === 'image') {
+        const url = ensureBlobUrl();
+        tb.innerHTML = `
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-sm" data-zoom="out">−</button>
+            <button class="btn btn-sm" data-zoom="fit">${escHtml(ft('viewerZoomFit'))}</button>
+            <button class="btn btn-sm" data-zoom="100">100%</button>
+            <button class="btn btn-sm" data-zoom="in">+</button>
+            <span data-vw="imgDim" style="font-size:11px;color:#94a3b8;font-family:var(--mono);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-sm" data-vact="openTab">↗ ${escHtml(ft('viewerOpenTab'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        body.className = 'os-viewer-body media-center';
+        body.innerHTML = `<img src="${url}" class="os-viewer-img" />`;
+        const img = body.querySelector('img');
+        const dimEl = tb.querySelector('[data-vw="imgDim"]');
+        img.onload = () => { if (dimEl) dimEl.textContent = `${img.naturalWidth} × ${img.naturalHeight}`; };
+        const applyZoom = (mode) => {
+          if (mode === 'fit') { img.style.maxWidth = '100%'; img.style.maxHeight = '100%'; img.style.width = ''; imgZoom = 1; return; }
+          if (mode === '100') imgZoom = 1;
+          else if (mode === 'in') imgZoom = Math.min(4, imgZoom * 1.25);
+          else if (mode === 'out') imgZoom = Math.max(0.25, imgZoom / 1.25);
+          img.style.maxWidth = 'none';
+          img.style.maxHeight = 'none';
+          img.style.width = Math.round((img.naturalWidth || 400) * imgZoom) + 'px';
+        };
+        tb.querySelectorAll('[data-zoom]').forEach((b) => { b.onclick = () => applyZoom(b.dataset.zoom); });
+        tb.querySelector('[data-vact="openTab"]').onclick = () => window.open(url, '_blank', 'noopener');
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, curBytes);
+      } else if (kind === 'video') {
+        const url = ensureBlobUrl();
+        tb.innerHTML = `
+          <div style="display:flex;align-items:center;gap:6px;">
+            <select class="os-res-select" data-vw="vspeed">
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2.0×</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-sm" data-vact="openTab">↗ ${escHtml(ft('viewerOpenTab'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        body.className = 'os-viewer-body media-center';
+        body.innerHTML = `<video src="${url}" controls autoplay playsinline style="max-width:100%;max-height:100%;border-radius:8px;background:#000;"></video>`;
+        const vid = body.querySelector('video');
+        tb.querySelector('[data-vw="vspeed"]').onchange = (e) => { vid.playbackRate = Number(e.target.value) || 1; };
+        tb.querySelector('[data-vact="openTab"]').onclick = () => window.open(url, '_blank', 'noopener');
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, curBytes);
+      } else if (kind === 'audio') {
+        const url = ensureBlobUrl();
+        tb.innerHTML = `
+          <span style="font-size:11.5px;color:#94a3b8;">${escHtml(mimeForName(name))}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-sm" data-vact="openTab">↗ ${escHtml(ft('viewerOpenTab'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        body.className = 'os-viewer-body media-center';
+        body.innerHTML = `
+          <div class="os-audio-card">
+            <div style="font-size:42px;">🎵</div>
+            <div style="font-weight:700;font-size:14px;">${escHtml(name)}</div>
+            <div style="font-size:11.5px;color:#94a3b8;">${fmtSize(curBytes.byteLength)}</div>
+            <audio src="${url}" controls autoplay style="width:100%;margin-top:8px;"></audio>
+          </div>
+        `;
+        tb.querySelector('[data-vact="openTab"]').onclick = () => window.open(url, '_blank', 'noopener');
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, curBytes);
+      } else if (kind === 'pdf') {
+        const url = ensureBlobUrl();
+        tb.innerHTML = `
+          <span style="font-size:11.5px;color:#94a3b8;">📕 PDF · ${escHtml(ft('viewerPdfHint'))}</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button class="btn btn-primary btn-sm" data-vact="openTab">↗ ${escHtml(ft('viewerOpenTab'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        body.className = 'os-viewer-body';
+        body.innerHTML = `<iframe src="${url}" class="os-pdf-frame" title="${escHtml(name)}"></iframe>`;
+        tb.querySelector('[data-vact="openTab"]').onclick = () => window.open(url, '_blank', 'noopener');
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, curBytes);
+      } else {
+        const url = ensureBlobUrl();
+        tb.innerHTML = `
+          <span style="font-size:11.5px;color:#94a3b8;">${escHtml(mimeForName(name))} · ${fmtSize(curBytes.byteLength)}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-primary btn-sm" data-vact="openTab">↗ ${escHtml(ft('viewerOpenTab'))}</button>
+            <button class="btn btn-sm" data-vact="dl">${escHtml(ft('actDownload'))}</button>
+          </div>
+        `;
+        body.className = 'os-viewer-body media-center';
+        const headHex = Array.from(curBytes.subarray(0, 128), (b) => b.toString(16).padStart(2, '0')).join(' ');
+        body.innerHTML = `
+          <div class="os-audio-card" style="max-width:460px;">
+            <div style="font-size:40px;">${fileIcon({ name, isDir: false })}</div>
+            <div style="font-weight:700;font-size:14px;">${escHtml(name)}</div>
+            <div style="font-size:12px;color:#94a3b8;line-height:1.5;text-align:center;">${escHtml(ft('viewerDocHint'))}</div>
+            <pre style="width:100%;max-height:100px;overflow:auto;font-family:var(--mono);font-size:10.5px;color:#64748b;background:#020617;padding:8px;border-radius:8px;white-space:pre-wrap;word-break:break-all;">${escHtml(headHex)}</pre>
+          </div>
+        `;
+        tb.querySelector('[data-vact="openTab"]').onclick = () => window.open(url, '_blank', 'noopener');
+        tb.querySelector('[data-vact="dl"]').onclick = () => downloadBytes(name, curBytes);
+      }
+    };
+
+    renderViewer();
+    return vid;
+  }
+
+  function showPreview(name, bytes, meta) {
+    openFileViewer({ name, bytes, ...(meta || {}) });
   }
 
   async function renderFileManager() {
@@ -579,6 +1243,7 @@
 
     nav.innerHTML = `
       <div class="fm-nav-sec">${escHtml(ft('secShared'))}</div>
+      <button class="fm-nav-item ${isNavActive('shared', '/Applications') ? 'active' : ''}" data-go="shared:/Applications">📦 ${escHtml(ft('navApplications'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Downloads') ? 'active' : ''}" data-go="shared:/Shared/Downloads">📥 ${escHtml(ft('navDownloads'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Files') ? 'active' : ''}" data-go="shared:/Shared/Files">📂 ${escHtml(ft('navFiles'))}</button>
       <button class="fm-nav-item ${isNavActive('shared', '/Shared/Documents') ? 'active' : ''}" data-go="shared:/Shared/Documents">📄 ${escHtml(ft('navDocuments'))}</button>
@@ -717,7 +1382,9 @@
       }
     }
 
-    const bannerText = fmScope.type === 'app' ? ft('sandboxBanner') : ft('sharedBanner');
+    const bannerText = fmScope.type === 'app'
+      ? ft('sandboxBanner')
+      : (fmScope.path.startsWith('/Applications') ? ft('appsBanner') : ft('sharedBanner'));
     const curPath = normPath(fmScope.path);
 
     main.innerHTML = `
@@ -819,7 +1486,7 @@
           renderFileManager();
         } else {
           const bytes = await readEntryBytes(ent);
-          if (bytes) showPreview(ent.name, bytes);
+          if (bytes) openFileViewer({ name: ent.name, path: ent.path, bytes, scope: { ...fmScope }, activeInst, onSaved: () => renderFileManager() });
         }
       };
     });
@@ -828,7 +1495,7 @@
         const ent = entries[Number(b.dataset.preview)];
         if (!ent) return;
         const bytes = await readEntryBytes(ent);
-        if (bytes) showPreview(ent.name, bytes);
+        if (bytes) openFileViewer({ name: ent.name, path: ent.path, bytes, scope: { ...fmScope }, activeInst, onSaved: () => renderFileManager() });
       };
     });
     main.querySelectorAll('[data-dl]').forEach((b) => {
@@ -930,6 +1597,18 @@
     syncAppOnBoot,
     handleAppVFSChange,
     openFileManager,
+    openFileViewer,
+    sha256Hex,
+    deriveDisplayName,
+    listInstalledApps,
+    findAppsByHash,
+    nextCloneName,
+    installApp,
+    loadInstalledAppBytes,
+    updateInstalledAppMeta,
+    renameInstalledApp,
+    uninstallApp,
+    onInstalledAppsChange: (fn) => { appStoreListeners.add(fn); return () => appStoreListeners.delete(fn); },
     getMounts: () => JSON.parse(JSON.stringify(mounts)),
     notifyAppsChanged: () => refreshFMIfOpen(),
   };

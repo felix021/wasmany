@@ -462,7 +462,79 @@ const { initWasmAnyDalvikEngine } = require(cfg.engineJSPath);
   if (st.compiledBlocks < 2 || st.tier2Steps < 1000000 || st.compileErrors !== 0) {
     throw new Error('Expected Tier-2 DBT execution, got stats=' + JSON.stringify(st));
   }
-  console.log(JSON.stringify(st));
+
+  // (C) Regression test: Tier-2 DBT compiled loop where v0 holds a live object ref (777)
+  // at entry, one branch bails out early (array-length on unpinned ref v2), and another
+  // branch overwrites v0 with a primitive int. Verify BOTH:
+  //   1) Early bailout preserves live ref_id[0] === 777n (does not clobber to 0).
+  //   2) Taking the primitive write path clears ref_id[0] === 0n.
+  // pc=0 (w=2): if-nez v4, +5 (pc=5, bailout branch)
+  // pc=2 (w=2): add-int/lit8 v3, v3, -1
+  // pc=4 (w=2): if-gtz v3, -4 (pc=0, hot backward branch!)
+  // pc=6 (w=1): const/4 v0, 0 (primitive write to v0)
+  // pc=7 (w=1): return v0
+  // pc=8 (w=1): array-length v1, v2 (unpinned -> early bailout!)
+  // pc=9 (w=1): return v1
+  const insnsBail = [
+    0x0439, 0x0008, // pc=0: if-nez v4, +8 -> pc=8
+    0x03d8, 0xff03, // pc=2: add-int/lit8 v3, v3, -1
+    0x033c, 0xfffc, // pc=4: if-gtz v3, -4 -> pc=0
+    0x0012,         // pc=6: const/4 v0, 0
+    0x000f,         // pc=7: return v0
+    0x2121,         // pc=8: array-length v1, v2
+    0x010f,         // pc=9: return v1
+  ];
+  // Warm up methodKey=3 with v3=64 so backward branch to pc=0 compiles to Tier-2 DBT
+  const beforeBlocks = eng.stats().compiledBlocks;
+  const rw = runCase(3, insnsBail, 5, (dv, _u8, ST) => {
+    dv.setBigUint64(ST + 0x800 + 0 * 8, 777n, true); // v0 = live ref
+    dv.setBigInt64(ST + 3 * 8, 64n, true);           // v3 = 64 iters -> triggers DBT at 32
+    dv.setBigInt64(ST + 4 * 8, 0n, true);            // v4 = 0 -> takes const/4 v0, 0 at end
+  }, 5000);
+  const gotRef0AfterWrite = dv.getBigUint64(ST + 0x800 + 0 * 8, true);
+  if (rw.reason !== 3 || gotRef0AfterWrite !== 0n) {
+    throw new Error('Primitive write path failed to clear ref_id[0]: reason=' + rw.reason + ' gotRef0=' + gotRef0AfterWrite);
+  }
+  const stAfterWarm = eng.stats();
+  if (stAfterWarm.compiledBlocks <= beforeBlocks) {
+    throw new Error('Expected bailout regression method to compile to Tier-2 DBT, stats=' + JSON.stringify(stAfterWarm));
+  }
+  // Now execute the compiled Tier-2 Wasm block along the early bailout path (v4=1, entered via pc=0 backward branch)
+  // First trigger the compiled PC by running 1 loop iteration with v4=0? Better: jump directly via pc=0 on a second loop iter:
+  // Actually, if we call with v3=2, v4=1, pc=0 runs in Tier-1? Wait: Tier-1 checks profile on backward branch!
+  // So let's use a tiny 1-iter pre-branch: pc=0 is already compiled in jitCache; when Tier-1 hits backward branch to pc=0
+  // with v4=1 on the 2nd iteration, it enters Tier-2 Wasm at pc=0 and IMMEDIATELY hits array-length bailout!
+  // Let's set v4 = v3 == 1? Even simpler: insnsBail2 where pc=0 is entered on backward branch when v3==1 -> v4=1!
+  // Instead, test with v3=2 and v4=1 directly: wait, if pc=0 is compiled, let's check if Tier-1 runs pc=0..5 -> backward branch to pc=0!
+  // If v4=1 on entry, pc=0 jumps to pc=8 in Tier-1. To enter Tier-2 at pc=0 AND bail out in Tier-2, flip v4 inside loop:
+  // Actually: use v3=50 with v4=0? No, we can test: if v3 <= 1 -> goto pc=8 (array-length)!
+  // Let's run a second test where v3 counts down from 50: iters 50..18 warm up + compile Tier-2 at pc=0,
+  // then inside Tier-2 when v3 reaches 0 -> array-length v1, v2 bails out while v0 STILL holds live ref 777!
+  const insnsBailLoop = [
+    0x033b, 0x0005, // pc=0: if-ge v3? No, 0x3b is if-gez? 0x3d is if-lez v3, +5 -> pc=5 (bailout when v3<=0)
+    0x03d8, 0xff03, // pc=2: add-int/lit8 v3, v3, -1
+    0xfc28,         // pc=4: goto -4 -> pc=0 (hot backward branch!)
+    0x2121,         // pc=5: array-length v1, v2 (unpinned -> early bailout INSIDE Tier-2!)
+    0x0012,         // pc=6: const/4 v0, 0 (later in same compiled block!)
+    0x000f,         // pc=7: return v0
+  ];
+  insnsBailLoop[0] = 0x033d; // if-lez v3, +5 -> pc=5
+  const beforeT2 = eng.stats().tier2Calls;
+  const rb = runCase(4, insnsBailLoop, 4, (dv, _u8, ST) => {
+    dv.setBigUint64(ST + 0x800 + 0 * 8, 777n, true); // v0 = live Comparator ref
+    dv.setBigUint64(ST + 0x800 + 2 * 8, 888n, true); // v2 = unpinned String[] ref
+    dv.setBigInt64(ST + 3 * 8, 50n, true);           // v3 = 50 -> compiles at 32, enters Tier-2, reaches 0 inside Tier-2 -> bails at pc=5!
+    dv.setUint32(ST + 0x101C, 0, true);              // arr_count = 0
+  }, 5000);
+  const gotRef0 = dv.getBigUint64(ST + 0x800 + 0 * 8, true);
+  const stAfterBail = eng.stats();
+  if (stAfterBail.tier2Calls <= beforeT2) {
+    throw new Error('Expected Tier-2 DBT execution on bailout path, stats=' + JSON.stringify(stAfterBail));
+  }
+  if (rb.reason !== 1 || gotRef0 !== 777n) {
+    throw new Error('Tier-2 DBT bailout clobbered live ref_id[0]! reason=' + rb.reason + ' gotRef0=' + gotRef0);
+  }
+  console.log(JSON.stringify(stAfterBail));
 })().catch((e) => { console.error(e); process.exit(1); });
 `
 	cmd := exec.Command("node", "-e", nodeScript, string(payload))

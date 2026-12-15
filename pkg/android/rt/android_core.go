@@ -664,17 +664,91 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.RefVal(mainLooper), nil
 	})
 
+	v.RegisterHostClass("Landroid/os/ConditionVariable;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/os/ConditionVariable;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			self.SetField("_open", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/ConditionVariable;", "open", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_open", vm.BoolVal(true))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/ConditionVariable;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_open", vm.BoolVal(false))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/ConditionVariable;", "block", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			return vm.BoolVal(true), nil
+		}
+		return vm.NullVal(), nil
+	})
+
 	v.RegisterHostClass("Landroid/os/Message;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/os/Message;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/os/Message;", "obtain", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m := v.NewObject("Landroid/os/Message;")
-		if len(args) >= 2 {
-			m.SetField("what", args[1])
+		if len(args) == 1 && args[0].Ref != nil {
+			if args[0].Ref.Class != nil && args[0].Ref.Class.Descriptor == "Landroid/os/Message;" {
+				orig := args[0].Ref
+				for _, f := range []string{"what", "arg1", "arg2", "obj", "target", "callback", "data"} {
+					m.SetField(f, orig.GetField(f))
+				}
+				return vm.RefVal(m), nil
+			}
+			m.SetField("target", args[0])
+			return vm.RefVal(m), nil
 		}
-		if len(args) >= 3 {
+		if len(args) >= 1 && args[0].Ref != nil {
+			m.SetField("target", args[0])
+		}
+		if len(args) == 2 {
+			if args[1].Ref != nil {
+				m.SetField("callback", args[1])
+			} else {
+				m.SetField("what", args[1])
+			}
+		} else if len(args) == 3 {
+			m.SetField("what", args[1])
 			m.SetField("obj", args[2])
+		} else if len(args) == 4 {
+			m.SetField("what", args[1])
+			m.SetField("arg1", args[2])
+			m.SetField("arg2", args[3])
+		} else if len(args) >= 5 {
+			m.SetField("what", args[1])
+			m.SetField("arg1", args[2])
+			m.SetField("arg2", args[3])
+			m.SetField("obj", args[4])
 		}
 		return vm.RefVal(m), nil
+	})
+	v.RegisterNative("Landroid/os/Message;", "sendToTarget", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if target := self.GetField("target").Ref; target != nil {
+			_, exc := v.CallVirtual(target, "sendMessage", "(Landroid/os/Message;)Z", vm.RefVal(self))
+			return vm.NullVal(), exc
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Message;", "getTarget", "()Landroid/os/Handler;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("target"), nil
+	})
+	v.RegisterNative("Landroid/os/Message;", "setTarget", "(Landroid/os/Handler;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("target", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Message;", "copyFrom", "(Landroid/os/Message;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if orig := args[0].Ref; orig != nil {
+			for _, f := range []string{"what", "arg1", "arg2", "obj", "data"} {
+				self.SetField(f, orig.GetField(f))
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Message;", "recycle", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/os/Message;", "getData", "()Landroid/os/Bundle;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		b := self.GetField("data").Ref
@@ -787,6 +861,12 @@ func (e *Env) RegisterAndroidCore() {
 			if cut, ok := hs.cancelled[what]; ok && gen <= cut {
 				return
 			}
+			if cb := msg.GetField("callback").Ref; cb != nil {
+				if _, exc := v.CallVirtual(cb, "run", "()V"); exc != nil {
+					v.Log("[handler-msg-cb-exc] %s", v.FormatException(exc))
+				}
+				return
+			}
 			if hs.cb != nil {
 				handled, exc := v.CallVirtual(hs.cb, "handleMessage", "(Landroid/os/Message;)Z", vm.RefVal(msg))
 				if exc == nil && handled.Bool() {
@@ -811,7 +891,8 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.BoolVal(true), nil
 	})
 	v.RegisterNative("Landroid/os/Handler;", "sendMessageAtTime", "(Landroid/os/Message;J)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		delay := args[1].Long() - time.Since(e.StartTime).Milliseconds()
+		nowUptime := time.Since(e.StartTime).Milliseconds() + 60_000
+		delay := args[1].Long() - nowUptime
 		if delay < 0 {
 			delay = 0
 		}
@@ -833,7 +914,8 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/os/Handler;", "sendEmptyMessageAtTime", "(IJ)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m := v.NewObject("Landroid/os/Message;")
 		m.SetField("what", args[0])
-		delay := args[1].Long() - time.Since(e.StartTime).Milliseconds()
+		nowUptime := time.Since(e.StartTime).Milliseconds() + 60_000
+		delay := args[1].Long() - nowUptime
 		if delay < 0 {
 			delay = 0
 		}

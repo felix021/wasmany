@@ -1810,17 +1810,270 @@ func (e *Env) RegisterAndroidUIMedia() {
 		return vm.BoolVal(ok), nil
 	})
 
-	v.RegisterHostClass("Landroid/media/MediaCodecInfo$CodecCapabilities;", "Ljava/lang/Object;")
-	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecCapabilities;", "FEATURE_LowLatency", "Ljava/lang/String;", vm.RefVal(v.NewString("low-latency")))
-	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "isFeatureSupported", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	// android.util.Range & android.util.SparseBooleanArray
+	v.RegisterHostClass("Landroid/util/Range;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/util/Range;", "<init>", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_lo", args[0])
+		self.SetField("_hi", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/Range;", "create", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Landroid/util/Range;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := v.NewObject("Landroid/util/Range;")
+		r.SetField("_lo", args[0])
+		r.SetField("_hi", args[1])
+		return vm.RefVal(r), nil
+	})
+	v.RegisterNative("Landroid/util/Range;", "getLower", "()Ljava/lang/Comparable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_lo"), nil
+	})
+	v.RegisterNative("Landroid/util/Range;", "getUpper", "()Ljava/lang/Comparable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_hi"), nil
+	})
+	v.RegisterNative("Landroid/util/Range;", "contains", "(Ljava/lang/Comparable;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(true), nil
 	})
+	newIntRange := func(lo, hi int32) *vm.Object {
+		r := v.NewObject("Landroid/util/Range;")
+		loObj := v.NewObject("Ljava/lang/Integer;")
+		loObj.SetField("value", vm.IntVal(lo))
+		hiObj := v.NewObject("Ljava/lang/Integer;")
+		hiObj.SetField("value", vm.IntVal(hi))
+		r.SetField("_lo", vm.RefVal(loObj))
+		r.SetField("_hi", vm.RefVal(hiObj))
+		return r
+	}
+
+	v.RegisterHostClass("Landroid/util/SparseBooleanArray;", "Ljava/lang/Object;")
+	getSBA := func(o *vm.Object) map[int32]bool {
+		if m, ok := o.Data.(map[int32]bool); ok {
+			return m
+		}
+		m := map[int32]bool{}
+		o.Data = m
+		return m
+	}
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = map[int32]bool{}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "put", "(IZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getSBA(self)[args[0].Int()] = args[1].Bool()
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "get", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(getSBA(self)[args[0].Int()]), nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "get", "(IZ)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := getSBA(self)[args[0].Int()]; ok {
+			return vm.BoolVal(val), nil
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "delete", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		delete(getSBA(self), args[0].Int())
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "clear", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = map[int32]bool{}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/SparseBooleanArray;", "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(len(getSBA(self)))), nil
+	})
+
+	type codecDesc struct {
+		name      string
+		mime      string
+		isEncoder bool
+		profiles  [][2]int32
+	}
+	standardCodecs := []codecDesc{
+		{
+			name: "OMX.google.h264.decoder", mime: "video/avc",
+			profiles: [][2]int32{{1, 65536}, {2, 65536}, {8, 65536}}, // Baseline, Main, High @ Level 5.2
+		},
+		{
+			name: "OMX.google.hevc.decoder", mime: "video/hevc",
+			profiles: [][2]int32{{1, 65536}, {2, 65536}},
+		},
+		{
+			name: "OMX.google.vp8.decoder", mime: "video/x-vnd.on2.vp8",
+			profiles: [][2]int32{{1, 8}},
+		},
+		{
+			name: "OMX.google.vp9.decoder", mime: "video/x-vnd.on2.vp9",
+			profiles: [][2]int32{{1, 4096}, {2, 4096}},
+		},
+		{
+			name: "OMX.google.aac.decoder", mime: "audio/mp4a-latm",
+			profiles: [][2]int32{{2, 0}, {5, 0}, {29, 0}}, // AAC LC / HE-AAC
+		},
+		{
+			name: "OMX.google.mp3.decoder", mime: "audio/mpeg",
+		},
+		{
+			name: "OMX.google.opus.decoder", mime: "audio/opus",
+		},
+		{
+			name: "OMX.google.vorbis.decoder", mime: "audio/vorbis",
+		},
+		{
+			name: "OMX.google.raw.decoder", mime: "audio/raw",
+		},
+	}
+
+	v.RegisterHostClass("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "Ljava/lang/Object;")
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "AVCProfileBaseline", "I", vm.IntVal(1))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "AVCProfileMain", "I", vm.IntVal(2))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "AVCProfileHigh", "I", vm.IntVal(8))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "AVCLevel52", "I", vm.IntVal(65536))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecProfileLevel;", "AACObjectLC", "I", vm.IntVal(2))
+
+	v.RegisterHostClass("Landroid/media/MediaCodecInfo$VideoCapabilities;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "isSizeSupported", "(II)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		w, h := args[0].Int(), args[1].Int()
+		return vm.BoolVal(w > 0 && h > 0 && w <= 4096 && h <= 4096), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "areSizeAndRateSupported", "(IID)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		w, h := args[0].Int(), args[1].Int()
+		return vm.BoolVal(w > 0 && h > 0 && w <= 4096 && h <= 4096), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "getSupportedWidths", "()Landroid/util/Range;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newIntRange(16, 4096)), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "getSupportedHeights", "()Landroid/util/Range;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newIntRange(16, 4096)), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "getWidthAlignment", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(2), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "getHeightAlignment", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(2), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$VideoCapabilities;", "getBitrateRange", "()Landroid/util/Range;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newIntRange(1, 100000000)), nil
+	})
+
+	v.RegisterHostClass("Landroid/media/MediaCodecInfo$AudioCapabilities;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/MediaCodecInfo$AudioCapabilities;", "isSampleRateSupported", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		sr := args[0].Int()
+		return vm.BoolVal(sr >= 8000 && sr <= 192000), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$AudioCapabilities;", "getMaxInputChannelCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(8), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$AudioCapabilities;", "getBitrateRange", "()Landroid/util/Range;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newIntRange(1, 2000000)), nil
+	})
+
+	v.RegisterHostClass("Landroid/media/MediaCodecInfo$CodecCapabilities;", "Ljava/lang/Object;")
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecCapabilities;", "FEATURE_LowLatency", "Ljava/lang/String;", vm.RefVal(v.NewString("low-latency")))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecCapabilities;", "FEATURE_AdaptivePlayback", "Ljava/lang/String;", vm.RefVal(v.NewString("adaptive-playback")))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecCapabilities;", "FEATURE_SecurePlayback", "Ljava/lang/String;", vm.RefVal(v.NewString("secure-playback")))
+	v.RegisterStaticField("Landroid/media/MediaCodecInfo$CodecCapabilities;", "FEATURE_TunneledPlayback", "Ljava/lang/String;", vm.RefVal(v.NewString("tunneled-playback")))
+	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "isFeatureSupported", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		feat := v.GoString(args[0].Ref)
+		if feat == "secure-playback" || feat == "tunneled-playback" {
+			return vm.BoolVal(false), nil
+		}
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "isFeatureRequired", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "getVideoCapabilities", "()Landroid/media/MediaCodecInfo$VideoCapabilities;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/media/MediaCodecInfo$VideoCapabilities;")), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "getAudioCapabilities", "()Landroid/media/MediaCodecInfo$AudioCapabilities;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/media/MediaCodecInfo$AudioCapabilities;")), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo$CodecCapabilities;", "getMimeType", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if m, ok := self.Data.(string); ok && m != "" {
+			return vm.RefVal(v.NewString(m)), nil
+		}
+		return vm.RefVal(v.NewString("video/avc")), nil
+	})
+
+	newCodecCaps := func(cd codecDesc) *vm.Object {
+		caps := v.NewObjectWithData("Landroid/media/MediaCodecInfo$CodecCapabilities;", cd.mime)
+		plArr := v.NewArray("[Landroid/media/MediaCodecInfo$CodecProfileLevel;", len(cd.profiles))
+		for i, pl := range cd.profiles {
+			o := v.NewObject("Landroid/media/MediaCodecInfo$CodecProfileLevel;")
+			o.SetField("profile", vm.IntVal(pl[0]))
+			o.SetField("level", vm.IntVal(pl[1]))
+			plArr.ArrRef[i] = o
+		}
+		caps.SetField("profileLevels", vm.RefVal(plArr))
+		cfArr := v.NewArray("[I", 2)
+		cfArr.ArrInt[0] = 21 // COLOR_FormatYUV420SemiPlanar
+		cfArr.ArrInt[1] = 2130708361 // COLOR_FormatSurface
+		caps.SetField("colorFormats", vm.RefVal(cfArr))
+		return caps
+	}
+
 	v.RegisterHostClass("Landroid/media/MediaCodecInfo;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/media/MediaCodecInfo;", "getCapabilitiesForType", "(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Landroid/media/MediaCodecInfo$CodecCapabilities;")), nil
+		if cd, ok := self.Data.(codecDesc); ok {
+			return vm.RefVal(newCodecCaps(cd)), nil
+		}
+		return vm.RefVal(newCodecCaps(standardCodecs[0])), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodecInfo;", "getName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString("c2.wasmany.avc.decoder")), nil
+		if cd, ok := self.Data.(codecDesc); ok {
+			return vm.RefVal(v.NewString(cd.name)), nil
+		}
+		return vm.RefVal(v.NewString("OMX.google.h264.decoder")), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo;", "isEncoder", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cd, ok := self.Data.(codecDesc); ok {
+			return vm.BoolVal(cd.isEncoder), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo;", "getSupportedTypes", "()[Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr := v.NewArray("[Ljava/lang/String;", 1)
+		mime := "video/avc"
+		if cd, ok := self.Data.(codecDesc); ok {
+			mime = cd.mime
+		}
+		arr.ArrRef[0] = v.NewString(mime)
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo;", "isHardwareAccelerated", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo;", "isSoftwareOnly", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecInfo;", "isVendor", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+
+	buildCodecInfoArray := func() *vm.Object {
+		arr := v.NewArray("[Landroid/media/MediaCodecInfo;", len(standardCodecs))
+		for i, cd := range standardCodecs {
+			arr.ArrRef[i] = v.NewObjectWithData("Landroid/media/MediaCodecInfo;", cd)
+		}
+		return arr
+	}
+	v.RegisterHostClass("Landroid/media/MediaCodecList;", "Ljava/lang/Object;")
+	v.RegisterStaticField("Landroid/media/MediaCodecList;", "REGULAR_CODECS", "I", vm.IntVal(0))
+	v.RegisterStaticField("Landroid/media/MediaCodecList;", "ALL_CODECS", "I", vm.IntVal(1))
+	v.RegisterNative("Landroid/media/MediaCodecList;", "<init>", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecList;", "getCodecInfos", "()[Landroid/media/MediaCodecInfo;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(buildCodecInfoArray()), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecList;", "getCodecCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(len(standardCodecs))), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodecList;", "getCodecInfoAt", "(I)Landroid/media/MediaCodecInfo;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		if idx < 0 || idx >= len(standardCodecs) {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/media/MediaCodecInfo;", standardCodecs[idx])), nil
 	})
 
 	type mediaCodecPkt struct {
@@ -1833,6 +2086,9 @@ func (e *Env) RegisterAndroidUIMedia() {
 	type mediaCodecState struct {
 		mu         sync.Mutex
 		mime       string
+		codecName  string
+		isEncoder  bool
+		hasSurface bool
 		width      int32
 		height     int32
 		formatObj  *vm.Object
@@ -1843,15 +2099,39 @@ func (e *Env) RegisterAndroidUIMedia() {
 		closeOnce  sync.Once
 		frameCount int64
 		totalBytes int64
+		sentOutFmt bool
 	}
-	newMediaCodec := func(mime string) *vm.Object {
+	inferMimeFromName := func(name string) string {
+		ln := strings.ToLower(name)
+		switch {
+		case strings.Contains(ln, "h264") || strings.Contains(ln, "avc"):
+			return "video/avc"
+		case strings.Contains(ln, "hevc") || strings.Contains(ln, "h265"):
+			return "video/hevc"
+		case strings.Contains(ln, "vp8"):
+			return "video/x-vnd.on2.vp8"
+		case strings.Contains(ln, "vp9"):
+			return "video/x-vnd.on2.vp9"
+		case strings.Contains(ln, "aac"):
+			return "audio/mp4a-latm"
+		case strings.Contains(ln, "mp3"):
+			return "audio/mpeg"
+		case strings.Contains(ln, "opus"):
+			return "audio/opus"
+		default:
+			return name
+		}
+	}
+	newMediaCodec := func(mime, codecName string, isEnc bool) *vm.Object {
 		const nBufs = 4
 		st := &mediaCodecState{
-			mime:   mime,
-			inBufs: make([]*vm.Object, nBufs),
-			freeIn: make(chan int32, nBufs),
-			outQ:   make(chan mediaCodecPkt, 32),
-			closed: make(chan struct{}),
+			mime:      mime,
+			codecName: codecName,
+			isEncoder: isEnc,
+			inBufs:    make([]*vm.Object, nBufs),
+			freeIn:    make(chan int32, nBufs),
+			outQ:      make(chan mediaCodecPkt, 32),
+			closed:    make(chan struct{}),
 		}
 		for i := 0; i < nBufs; i++ {
 			arr := v.NewByteArray(make([]byte, 2*1024*1024))
@@ -1879,43 +2159,144 @@ func (e *Env) RegisterAndroidUIMedia() {
 	v.RegisterStaticField("Landroid/media/MediaCodec;", "BUFFER_FLAG_KEY_FRAME", "I", vm.IntVal(1))
 	v.RegisterStaticField("Landroid/media/MediaCodec;", "INFO_TRY_AGAIN_LATER", "I", vm.IntVal(-1))
 	v.RegisterStaticField("Landroid/media/MediaCodec;", "INFO_OUTPUT_FORMAT_CHANGED", "I", vm.IntVal(-2))
+	v.RegisterStaticField("Landroid/media/MediaCodec;", "INFO_OUTPUT_BUFFERS_CHANGED", "I", vm.IntVal(-3))
+	v.RegisterStaticField("Landroid/media/MediaCodec;", "VIDEO_SCALING_MODE_SCALE_TO_FIT", "I", vm.IntVal(1))
+	v.RegisterStaticField("Landroid/media/MediaCodec;", "VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING", "I", vm.IntVal(2))
 	v.RegisterNative("Landroid/media/MediaCodec;", "createDecoderByType", "(Ljava/lang/String;)Landroid/media/MediaCodec;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(newMediaCodec(v.GoString(args[0].Ref))), nil
+		m := v.GoString(args[0].Ref)
+		return vm.RefVal(newMediaCodec(m, "", false)), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "createEncoderByType", "(Ljava/lang/String;)Landroid/media/MediaCodec;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(newMediaCodec(v.GoString(args[0].Ref))), nil
+		m := v.GoString(args[0].Ref)
+		return vm.RefVal(newMediaCodec(m, "", true)), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "createByCodecName", "(Ljava/lang/String;)Landroid/media/MediaCodec;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(newMediaCodec(v.GoString(args[0].Ref))), nil
+		name := v.GoString(args[0].Ref)
+		isEnc := strings.Contains(strings.ToLower(name), "encoder")
+		return vm.RefVal(newMediaCodec(inferMimeFromName(name), name, isEnc)), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "getCodecInfo", "()Landroid/media/MediaCodecInfo;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Landroid/media/MediaCodecInfo;")), nil
+		return vm.RefVal(v.NewObjectWithData("Landroid/media/MediaCodecInfo;", standardCodecs[0])), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "configure", "(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if st := getMC(self); st != nil && args[0].Ref != nil {
-			st.formatObj = args[0].Ref
-			mf := getMF(args[0].Ref)
-			mf.mu.RLock()
-			if w, ok := mf.vals["width"].(int32); ok {
-				st.width = w
+		if st := getMC(self); st != nil {
+			if len(args) >= 2 && args[1].Ref != nil {
+				st.hasSurface = true
 			}
-			if h, ok := mf.vals["height"].(int32); ok {
-				st.height = h
+			if len(args) >= 4 && (args[3].Int()&1) != 0 {
+				st.isEncoder = true
 			}
-			mf.mu.RUnlock()
+			if args[0].Ref != nil {
+				st.formatObj = args[0].Ref
+				mf := getMF(args[0].Ref)
+				mf.mu.RLock()
+				if m, ok := mf.vals["mime"].(string); ok && m != "" {
+					st.mime = m
+				}
+				if w, ok := mf.vals["width"].(int32); ok {
+					st.width = w
+				}
+				if h, ok := mf.vals["height"].(int32); ok {
+					st.height = h
+				}
+				mf.mu.RUnlock()
+			}
+			v.Log("[mediacodec] configure(%s, %dx%d, surface=%v, enc=%v)", st.mime, st.width, st.height, st.hasSurface, st.isEncoder)
 		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodec;", "setOutputSurface", "(Landroid/view/Surface;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st := getMC(self); st != nil && len(args) > 0 && args[0].Ref != nil {
+			st.hasSurface = true
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodec;", "setVideoScalingMode", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "getOutputFormat", "()Landroid/media/MediaFormat;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if st := getMC(self); st != nil && st.formatObj != nil {
-			return vm.RefVal(st.formatObj), nil
+		if st := getMC(self); st != nil {
+			out := v.NewObject("Landroid/media/MediaFormat;")
+			outMF := getMF(out)
+			outMF.mu.Lock()
+			if st.formatObj != nil {
+				inMF := getMF(st.formatObj)
+				inMF.mu.RLock()
+				for k, val := range inMF.vals {
+					outMF.vals[k] = val
+				}
+				inMF.mu.RUnlock()
+			}
+			if !st.isEncoder && strings.HasPrefix(st.mime, "audio/") {
+				outMF.vals["mime"] = "audio/raw"
+				outMF.vals["pcm-encoding"] = int32(2) // AudioFormat.ENCODING_PCM_16BIT
+				if _, ok := outMF.vals["sample-rate"]; !ok {
+					outMF.vals["sample-rate"] = int32(44100)
+				}
+				if _, ok := outMF.vals["channel-count"]; !ok {
+					outMF.vals["channel-count"] = int32(2)
+				}
+			}
+			outMF.mu.Unlock()
+			return vm.RefVal(out), nil
 		}
 		return vm.RefVal(v.NewObject("Landroid/media/MediaFormat;")), nil
 	})
+	v.RegisterNative("Landroid/media/MediaCodec;", "getInputBuffers", "()[Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getMC(self)
+		if st == nil {
+			return vm.RefVal(v.NewArray("[Ljava/nio/ByteBuffer;", 0)), nil
+		}
+		arr := v.NewArray("[Ljava/nio/ByteBuffer;", len(st.inBufs))
+		copy(arr.ArrRef, st.inBufs)
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Landroid/media/MediaCodec;", "getOutputBuffers", "()[Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getMC(self)
+		if st == nil {
+			return vm.RefVal(v.NewArray("[Ljava/nio/ByteBuffer;", 0)), nil
+		}
+		arr := v.NewArray("[Ljava/nio/ByteBuffer;", len(st.inBufs))
+		copy(arr.ArrRef, st.inBufs)
+		return vm.RefVal(arr), nil
+	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "start", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st := getMC(self); st != nil && !st.isEncoder && strings.HasPrefix(st.mime, "video/") && st.hasSurface {
+			if ok, isDir := e.VFS.Exists(e.LastOpenedVideoPath); e.LastOpenedVideoPath != "" && ok && !isDir {
+				v.Log("[mediacodec] Presenting video decoder surface -> %s (%s %dx%d)", e.LastOpenedVideoPath, st.mime, st.width, st.height)
+				if e.PresentedActivity == nil {
+					actCls := ""
+					if e.TopAct != nil && e.TopAct.Class != nil {
+						actCls = vm.DescriptorToClassName(e.TopAct.Class.Descriptor)
+					}
+					e.PresentedActivity = &ActivityPresentation{
+						ActivityClass: actCls,
+						ActivityObj:   e.TopAct,
+					}
+				}
+				e.PresentedActivity.VideoURL = e.LastOpenedVideoPath
+				e.PresentedActivity.VideoEnded = false
+				if e.OnUIUpdate != nil {
+					e.OnUIUpdate()
+				}
+			}
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/media/MediaCodec;", "flush", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st := getMC(self); st != nil {
+			for {
+				select {
+				case pkt := <-st.outQ:
+					select {
+					case st.freeIn <- pkt.idx:
+					default:
+					}
+				default:
+					return vm.NullVal(), nil
+				}
+			}
+		}
 		return vm.NullVal(), nil
 	})
 	stopMC := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2017,6 +2398,13 @@ func (e *Env) RegisterAndroidUIMedia() {
 		if st == nil {
 			return vm.IntVal(-1), nil
 		}
+		st.mu.Lock()
+		if !st.sentOutFmt && st.frameCount > 0 {
+			st.sentOutFmt = true
+			st.mu.Unlock()
+			return vm.IntVal(-2), nil // INFO_OUTPUT_FORMAT_CHANGED
+		}
+		st.mu.Unlock()
 		info := args[0].Ref
 		timeoutUs := args[1].Long()
 		var pkt mediaCodecPkt

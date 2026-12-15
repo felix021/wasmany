@@ -2755,6 +2755,24 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	v.RegisterNative("Landroid/app/Application;", "getProcessName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(e.PkgName)), nil
 	})
+	v.RegisterNative("Landroid/app/Dialog;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			self.SetField("_context", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "getContext", "()Landroid/content/Context;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if ctx := self.GetField("_context").Ref; ctx != nil {
+			return vm.RefVal(ctx), nil
+		}
+		if e.TopAct != nil {
+			return vm.RefVal(e.TopAct), nil
+		}
+		if e.MainAct != nil {
+			return vm.RefVal(e.MainAct), nil
+		}
+		return vm.RefVal(e.AppObj), nil
+	})
 	v.RegisterNative("Landroid/app/Dialog;", "requestWindowFeature", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(true), nil
 	})

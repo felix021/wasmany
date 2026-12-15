@@ -486,7 +486,8 @@ type Env struct {
 	// UI & Ad Presentation state
 	RootView      *ViewNode
 	ActiveDialog  *DialogState
-	PresentedActivity *ActivityPresentation
+	PresentedActivity   *ActivityPresentation
+	LastOpenedVideoPath string
 	ActiveWebHTML   string
 	ActiveWebURL    string
 	ActiveWebView   *vm.Object
@@ -889,6 +890,19 @@ func (e *Env) dispatchLifecycleCallbacks(act *vm.Object, method, desc string, ar
 				e.VM.Log("[lifecycle] %s.%s exc: %s", cb.Class.Descriptor, method, e.VM.FormatException(exc))
 			}
 		}
+	}
+}
+
+func (e *Env) NoteOpenedMediaFile(p string, data []byte) {
+	if p == "" || len(data) < 12 {
+		return
+	}
+	// Detect standard container magic bytes: ISO BMFF / MP4 / MOV ('ftyp' at offset 4)
+	// or Matroska / WebM (EBML header 0x1A 0x45 0xDF 0xA3).
+	isMP4 := data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p'
+	isWebM := data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3
+	if isMP4 || isWebM {
+		e.LastOpenedVideoPath = e.VFS.Norm(p)
 	}
 }
 

@@ -76,12 +76,42 @@
       desktopFiles: '文件管理器',
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
+      desktopBackend: '网络后端',
+      desktopHome: 'WasmAny 主页',
       openSandboxFS: '查看此应用沙箱文件',
       resCustom: '自定义分辨率…',
       resApply: '应用',
       winMin: '最小化',
       winMax: '最大化 / 还原',
       winClose: '关闭',
+      winInfo: '应用详情',
+      winSettings: '窗口设置',
+      infoName: '应用名称',
+      infoPkg: '包名 / Bundle ID',
+      infoEngine: '运行引擎',
+      infoHash: '安装包 SHA-256',
+      infoPath: '安装路径',
+      infoSteps: '运行步数',
+      infoRename: '重命名',
+      setResolution: '窗口分辨率',
+      setRoundedFrame: '圆角真机边框（含状态栏）',
+      setSandboxBtn: '打开应用沙箱目录',
+      lpSearchPh: '搜索已安装应用或系统设置…',
+      lpAppsTitle: '已安装应用 (/Applications)',
+      lpQuickTitle: '系统工具与常用设置',
+      lpNoApps: '暂未安装应用，点击下方「安装应用」或直接拖入 .apk / .ipa',
+      lpRename: '重命名',
+      lpDelete: '卸载',
+      lpBackend: '网络后端设置',
+      lpLang: '切换语言 (中/EN)',
+      lpCopyDiag: '复制全部诊断',
+      cloneTitle: '检测到重复安装包',
+      cloneDesc: '已安装相同哈希的安装包「{name}」（SHA-256: {hash}）。是否开启独立分身（独立沙箱数据），或直接打开原应用？',
+      cloneNameLabel: '分身名称（可自定义重命名）',
+      cloneOpenOrig: '直接打开原应用',
+      cloneCreate: '开启独立分身',
+      renamePrompt: '输入新的应用名称：',
+      uninstallConfirm: '确定要从 /Applications 卸载「{name}」及其数据吗？',
     },
     en: {
       subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
@@ -156,12 +186,42 @@
       desktopFiles: 'File Manager',
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
+      desktopBackend: 'Backend',
+      desktopHome: 'WasmAny Home',
       openSandboxFS: 'Browse App Sandbox Files',
       resCustom: 'Custom…',
       resApply: 'Apply',
       winMin: 'Minimize',
       winMax: 'Maximize / Restore',
       winClose: 'Close',
+      winInfo: 'App Info',
+      winSettings: 'Window Settings',
+      infoName: 'App Name',
+      infoPkg: 'Package / Bundle ID',
+      infoEngine: 'Runtime Engine',
+      infoHash: 'Package SHA-256',
+      infoPath: 'Install Path',
+      infoSteps: 'Execution Steps',
+      infoRename: 'Rename',
+      setResolution: 'Resolution',
+      setRoundedFrame: 'Rounded Device Frame (w/ Statusbar)',
+      setSandboxBtn: 'Open App Sandbox Folder',
+      lpSearchPh: 'Search installed apps or settings…',
+      lpAppsTitle: 'Applications (/Applications)',
+      lpQuickTitle: 'System Tools & Settings',
+      lpNoApps: 'No installed apps yet — click Install App or drop an .apk / .ipa here',
+      lpRename: 'Rename',
+      lpDelete: 'Uninstall',
+      lpBackend: 'Network Backend',
+      lpLang: 'Language (ZH/EN)',
+      lpCopyDiag: 'Copy Diagnostics',
+      cloneTitle: 'Duplicate Package Detected',
+      cloneDesc: 'An app with the same package hash "{name}" (SHA-256: {hash}) is already installed. Launch the original app or create an independent clone?',
+      cloneNameLabel: 'Clone Display Name (editable)',
+      cloneOpenOrig: 'Open Original',
+      cloneCreate: 'Create Clone',
+      renamePrompt: 'Enter new application name:',
+      uninstallConfirm: 'Uninstall "{name}" and remove it from /Applications?',
     },
   };
 
@@ -169,6 +229,16 @@
     ? window.__wasmanyI18n.getLang()
     : ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
   const t = (k) => (I18N[lang] && I18N[lang][k]) || I18N.en[k] || k;
+
+  const ANDROID_ICON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18a.5.5 0 00-.18-.68.5.5 0 00-.68.18l-1.88 3.25a11.43 11.43 0 00-9.4 0L5.42 5.8a.5.5 0 00-.68-.18.5.5 0 00-.18.68L6.4 9.48A10.78 10.78 0 001.5 18h21a10.78 10.78 0 00-4.9-8.52zM7.5 14.5a1 1 0 110-2 1 1 0 010 2zm9 0a1 1 0 110-2 1 1 0 010 2z"/></svg>';
+  const IOS_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.71-1.15 1.86-1 2.97 1.07.08 2.16-.54 2.82-1.34z"/></svg>';
+  const INFO_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
+  const SETTINGS_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>';
+
+  const ROUNDED_FRAME_KEY = 'wasmany_rounded_frame_v1';
+  function defaultRoundedFrame() {
+    try { return localStorage.getItem(ROUNDED_FRAME_KEY) === '1'; } catch (_) { return false; }
+  }
 
   const RESOLUTION_PRESETS = [
     { id: '390x844', label: '390×844 (iPhone)', w: 390, h: 844 },
@@ -247,6 +317,10 @@
       btn.innerHTML = `<span class="auth-dot ${dotCls}"></span><span>${escapeHtml(label)}</span>`;
       btn.onclick = () => openBackendModal();
       slot.appendChild(btn);
+      const deskDot = document.getElementById('deskBackendDot');
+      if (deskDot) deskDot.className = 'os-desk-dot ' + dotCls;
+      const deskBtn = document.getElementById('deskIconBackend');
+      if (deskBtn) deskBtn.title = label + (backendState.origin ? ' · ' + backendState.origin : '');
     }
     const hint = document.getElementById('emptyBackendHint');
     if (hint) {
@@ -548,10 +622,13 @@
       this.fallbackGL = null;
       this.fallback2D = null;
       this.audio = typeof WasmAnyAudio === 'function' ? new WasmAnyAudio() : null;
-      this.logicalWidth = 392;
+      this.logicalWidth = 390;
       this.logicalHeight = 766;
-      this.surfaceWidth = 760;
-      this.surfaceHeight = 1448;
+      this.surfaceWidth = 780;
+      this.surfaceHeight = 1532;
+      this.roundedFrame = defaultRoundedFrame();
+      this.displayName = this.spec.displayName || (window.__wasmanyFS ? window.__wasmanyFS.deriveDisplayName(this.spec.name) : (this.spec.name || 'App'));
+      this.openPopover = null; // 'info' | 'settings' | null
 
       // Structured diagnostics & anomaly tracking
       this.exceptions = [];
@@ -567,43 +644,59 @@
 
     buildDOM() {
       const card = document.createElement('div');
-      card.className = 'device-card';
+      card.className = 'device-card ' + (this.roundedFrame ? 'rounded-window' : 'rect-window');
       card.dataset.instanceId = String(this.id);
 
       card.innerHTML = `
         <div class="device-header">
           <div class="device-header-top os-win-titlebar">
             <div class="device-meta">
-              <span class="platform-pill" data-role="pill">...</span>
-              <div style="min-width:0">
-                <div class="device-title" data-role="title"></div>
-                <div class="device-sub" data-role="sub"></div>
-              </div>
+              <span class="platform-icon" data-role="pill"></span>
+              <span class="device-title" data-role="title"></span>
             </div>
             <div class="os-win-controls">
-              <button class="os-win-btn" data-action="openFS" title="Files">📁</button>
-              <button class="os-win-btn" data-action="minimize" title="Minimize">—</button>
-              <button class="os-win-btn" data-action="maximize" title="Maximize">□</button>
-              <button class="os-win-btn os-win-btn-close" data-action="close" title="Close">&times;</button>
+              <button class="os-win-btn" data-action="mute" style="display:none;" title="Mute / Unmute">🔊</button>
+              <button class="os-win-btn" data-action="info">${INFO_ICON_SVG}</button>
+              <button class="os-win-btn" data-action="settings">${SETTINGS_ICON_SVG}</button>
+              <button class="os-win-btn" data-action="minimize">—</button>
+              <button class="os-win-btn" data-action="maximize">□</button>
+              <button class="os-win-btn os-win-btn-close" data-action="close">&times;</button>
             </div>
           </div>
-          <div class="device-actions">
-            <select class="os-res-select" data-action="resSelect"></select>
-            <button class="btn btn-sm" data-action="mute" style="display:none;">🔊</button>
-            <button class="btn btn-sm" data-action="copyDiag"></button>
-            <button class="btn btn-sm" data-action="reportIssue"></button>
-            <button class="btn btn-sm" data-action="console"></button>
-            <button class="btn btn-sm" data-action="restart"></button>
+
+          <div class="os-win-popover" data-role="infoPop" style="display:none;">
+            <div class="os-pop-grid" data-role="infoBody"></div>
+            <div class="os-pop-actions">
+              <button class="btn btn-sm" data-action="renameApp"></button>
+              <button class="btn btn-sm" data-action="copyDiag"></button>
+              <button class="btn btn-sm" data-action="reportIssue"></button>
+              <button class="btn btn-sm" data-action="console"></button>
+            </div>
           </div>
-          <div class="os-res-custom" data-role="resCustom">
-            <input type="number" min="240" max="1920" value="390" data-role="resW" />
-            <span>×</span>
-            <input type="number" min="240" max="1920" value="844" data-role="resH" />
-            <button class="btn btn-sm btn-primary" data-action="resApply"></button>
+
+          <div class="os-win-popover" data-role="settingsPop" style="display:none;">
+            <div class="os-pop-row">
+              <span class="os-pop-lbl" data-role="lblRes"></span>
+              <select class="os-res-select" data-action="resSelect"></select>
+            </div>
+            <div class="os-res-custom" data-role="resCustom">
+              <input type="number" min="240" max="1920" value="390" data-role="resW" />
+              <span>×</span>
+              <input type="number" min="240" max="1920" value="844" data-role="resH" />
+              <button class="btn btn-sm btn-primary" data-action="resApply"></button>
+            </div>
+            <label class="os-pop-check">
+              <input type="checkbox" data-action="roundedToggle" />
+              <span data-role="lblRounded"></span>
+            </label>
+            <div class="os-pop-actions">
+              <button class="btn btn-sm" data-action="openFS"></button>
+              <button class="btn btn-sm" data-action="restart"></button>
+            </div>
           </div>
         </div>
         <div class="os-bezel-stage" data-role="bezelStage">
-        <div class="phone-bezel" data-role="bezel">
+        <div class="phone-bezel ${this.roundedFrame ? '' : 'rect-frame'}" data-role="bezel">
           <div class="phone-statusbar">
             <span>9:41</span>
             <div data-role="cameraCutout"></div>
@@ -641,17 +734,25 @@
       this.el = card;
       this.elBezelStage = card.querySelector('[data-role="bezelStage"]');
       this.elBezel = card.querySelector('[data-role="bezel"]');
+      this.elInfoPop = card.querySelector('[data-role="infoPop"]');
+      this.elInfoBody = card.querySelector('[data-role="infoBody"]');
+      this.elSettingsPop = card.querySelector('[data-role="settingsPop"]');
+      this.elLblRes = card.querySelector('[data-role="lblRes"]');
+      this.elLblRounded = card.querySelector('[data-role="lblRounded"]');
+      this.elRoundedToggle = card.querySelector('[data-action="roundedToggle"]');
       this.elResSelect = card.querySelector('[data-action="resSelect"]');
       this.elResCustom = card.querySelector('[data-role="resCustom"]');
       this.elResW = card.querySelector('[data-role="resW"]');
       this.elResH = card.querySelector('[data-role="resH"]');
       this.btnResApply = card.querySelector('[data-action="resApply"]');
+      this.btnInfo = card.querySelector('[data-action="info"]');
+      this.btnSettings = card.querySelector('[data-action="settings"]');
+      this.btnRenameApp = card.querySelector('[data-action="renameApp"]');
       this.btnOpenFS = card.querySelector('[data-action="openFS"]');
       this.btnMinimize = card.querySelector('[data-action="minimize"]');
       this.btnMaximize = card.querySelector('[data-action="maximize"]');
       this.elPill = card.querySelector('[data-role="pill"]');
       this.elTitle = card.querySelector('[data-role="title"]');
-      this.elSub = card.querySelector('[data-role="sub"]');
       this.elCameraCutout = card.querySelector('[data-role="cameraCutout"]');
       this.elBusyBar = card.querySelector('[data-role="busyBar"]');
       this.elScreen = card.querySelector('[data-role="screen"]');
@@ -701,17 +802,74 @@
       }
       this._bindGPUInput();
 
+      const togglePopover = (which) => {
+        this.openPopover = (this.openPopover === which) ? null : which;
+        this.elInfoPop.style.display = this.openPopover === 'info' ? 'flex' : 'none';
+        this.elSettingsPop.style.display = this.openPopover === 'settings' ? 'flex' : 'none';
+        this.btnInfo.classList.toggle('active', this.openPopover === 'info');
+        this.btnSettings.classList.toggle('active', this.openPopover === 'settings');
+        if (this.openPopover === 'info') this.renderInfoPopover();
+      };
+      this.closePopovers = () => {
+        if (!this.openPopover) return;
+        this.openPopover = null;
+        this.elInfoPop.style.display = 'none';
+        this.elSettingsPop.style.display = 'none';
+        this.btnInfo.classList.remove('active');
+        this.btnSettings.classList.remove('active');
+      };
+      this.btnInfo.onclick = (ev) => { ev.stopPropagation(); togglePopover('info'); };
+      this.btnSettings.onclick = (ev) => { ev.stopPropagation(); togglePopover('settings'); };
+      this.elBezelStage.addEventListener('pointerdown', () => this.closePopovers());
+
+      if (this.btnRenameApp) {
+        this.btnRenameApp.onclick = async () => {
+          const next = prompt(t('renamePrompt'), this.displayName);
+          if (!next || !next.trim()) return;
+          const clean = next.trim();
+          try {
+            if (this.spec.appDir && window.__wasmanyFS) {
+              const updated = await window.__wasmanyFS.renameInstalledApp(this.spec.appDir, clean, true);
+              if (updated) {
+                this.spec.appDir = updated.appDir;
+                this.spec.displayName = updated.name;
+                this.spec.userRenamed = true;
+                this.displayName = updated.name;
+              }
+            } else {
+              this.displayName = clean;
+              this.spec.displayName = clean;
+              this.spec.userRenamed = true;
+            }
+            this.elTitle.textContent = this.displayName;
+            if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.displayName, this.platform);
+            this.renderInfoPopover();
+          } catch (e) {
+            alert((e && e.message) || String(e));
+          }
+        };
+      }
+
+      if (this.elRoundedToggle) {
+        this.elRoundedToggle.checked = this.roundedFrame;
+        this.elRoundedToggle.onchange = () => {
+          this.setRoundedFrame(this.elRoundedToggle.checked);
+        };
+      }
+
       this.btnCopyDiag.onclick = () => copyTextWithFeedback(this.exportDiagnostics(), this.btnCopyDiag);
       this.btnReportIssue.onclick = () => this.copyDiagAndOpenIssue(this.btnReportIssue);
       this.btnConsole.onclick = () => {
         this.showConsole = !this.showConsole;
         this.elConsole.classList.toggle('hidden', !this.showConsole);
+        this.closePopovers();
         this.fitBezelToWindow();
       };
-      this.btnRestart.onclick = () => this.start();
+      this.btnRestart.onclick = () => { this.closePopovers(); this.start(); };
       this.btnClose.onclick = () => removeInstance(this.id);
       if (this.btnOpenFS) {
         this.btnOpenFS.onclick = () => {
+          this.closePopovers();
           if (window.__wasmanyFS) {
             window.__wasmanyFS.openFileManager({ type: 'app', instanceId: this.id, path: '/' });
           }
@@ -730,7 +888,6 @@
             this.elResCustom.classList.add('open');
             this.elResW.value = String(this.logicalWidth);
             this.elResH.value = String(this.logicalHeight);
-            this.fitBezelToWindow();
           } else {
             this.elResCustom.classList.remove('open');
             const p = RESOLUTION_PRESETS.find((x) => x.id === val);
@@ -747,8 +904,40 @@
         };
       }
 
-      this.elTitle.textContent = this.spec.name || 'App';
+      this.elTitle.textContent = this.displayName;
+      this.elTitle.title = this.spec.bundleId || this.spec.name || '';
       this.refreshLabels();
+    }
+
+    setRoundedFrame(rounded) {
+      this.roundedFrame = !!rounded;
+      try { localStorage.setItem(ROUNDED_FRAME_KEY, this.roundedFrame ? '1' : '0'); } catch (_) {}
+      if (this.el) {
+        this.el.classList.toggle('rounded-window', this.roundedFrame);
+        this.el.classList.toggle('rect-window', !this.roundedFrame);
+      }
+      if (this.elBezel) {
+        this.elBezel.classList.toggle('rect-frame', !this.roundedFrame);
+        this.elBezel.style.borderRadius = this.roundedFrame ? (this.logicalWidth > 550 ? '18px' : '30px') : '0px';
+      }
+      this.fitBezelToWindow();
+    }
+
+    renderInfoPopover() {
+      if (!this.elInfoBody) return;
+      const pkgId = (this.snapshot && this.snapshot.bundleId) || this.spec.bundleId || '—';
+      const engine = this.platform === 'ios' ? 'iOS ARM64 (Wasm DBT)' : 'Android Dalvik + ARM64 (Wasm DBT)';
+      const hashStr = this.spec.hash ? this.spec.hash.slice(0, 16) + '…' : '—';
+      const appPath = this.spec.appDir || '—';
+      const steps = `Dalvik ${this.runtimeStats.dalvikSteps || 0} · ARM64 ${this.runtimeStats.arm64Steps || 0}`;
+      this.elInfoBody.innerHTML = `
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoName'))}</span><strong>${escapeHtml(this.displayName)}</strong></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoPkg'))}</span><code title="${escapeHtml(pkgId)}">${escapeHtml(pkgId)}</code></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoEngine'))}</span><span>${escapeHtml(engine)}</span></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoHash'))}</span><code title="${escapeHtml(this.spec.hash || '')}">${escapeHtml(hashStr)}</code></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoPath'))}</span><code title="${escapeHtml(appPath)}">${escapeHtml(appPath)}</code></div>
+        <div class="os-pop-kv"><span>${escapeHtml(t('infoSteps'))}</span><code>${escapeHtml(steps)}</code></div>
+      `;
     }
 
     applyResolution(w, h, resizeWin = false) {
@@ -757,20 +946,20 @@
       if (this.elBezel) {
         this.elBezel.style.width = this.logicalWidth + 'px';
         this.elBezel.style.height = this.logicalHeight + 'px';
-        this.elBezel.style.borderRadius = (this.logicalWidth > 550 ? '18px' : '34px');
+        this.elBezel.style.borderRadius = this.roundedFrame ? (this.logicalWidth > 550 ? '18px' : '34px') : '0px';
       }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const surfW = Math.round(Math.max(120, this.logicalWidth - 12) * dpr);
-      const surfH = Math.round(Math.max(120, this.logicalHeight - 42) * dpr);
+      const surfW = Math.round(Math.max(120, this.logicalWidth) * dpr);
+      const surfH = Math.round(Math.max(120, this.logicalHeight - (this.roundedFrame ? 30 : 0)) * dpr);
       this.surfaceWidth = surfW;
       this.surfaceHeight = surfH;
       if (this.worker) {
         this.worker.postMessage({ cmd: 'resize', width: surfW, height: surfH });
       }
       if (resizeWin && window.__wasmanyWM) {
-        const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 78) + (this.showConsole ? 168 : 0) + 20;
-        const targetW = Math.min(Math.max(320, this.logicalWidth + 24), Math.max(360, window.innerWidth - 140));
-        const targetH = Math.min(Math.max(380, this.logicalHeight + chromeH), Math.max(420, window.innerHeight - 76));
+        const chromeH = (this.el.querySelector('.device-header')?.offsetHeight || 38) + (this.showConsole ? 168 : 0) + 12;
+        const targetW = Math.min(Math.max(300, this.logicalWidth + 12), Math.max(360, window.innerWidth - 140));
+        const targetH = Math.min(Math.max(360, this.logicalHeight + chromeH), Math.max(420, window.innerHeight - 66));
         window.__wasmanyWM.resizeWindowTo('app-' + this.id, targetW, targetH);
       }
       this.fitBezelToWindow();
@@ -778,8 +967,25 @@
 
     fitBezelToWindow() {
       if (!this.elBezelStage || !this.elBezel) return;
-      const availW = Math.max(120, this.elBezelStage.clientWidth - 16);
-      const availH = Math.max(120, this.elBezelStage.clientHeight - 16);
+      if (!this.roundedFrame) {
+        // Flush edge-to-edge rectangular viewport (no extra outer wrapper)
+        this.elBezel.style.width = '';
+        this.elBezel.style.height = '';
+        this.elBezel.style.transform = '';
+        const cw = Math.max(200, Math.round(this.elBezelStage.clientWidth));
+        const ch = Math.max(200, Math.round(this.elBezelStage.clientHeight));
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const sw = Math.round(cw * dpr);
+        const sh = Math.round(ch * dpr);
+        if (this.worker && (Math.abs(sw - this.surfaceWidth) > 8 || Math.abs(sh - this.surfaceHeight) > 8)) {
+          this.surfaceWidth = sw;
+          this.surfaceHeight = sh;
+          this.worker.postMessage({ cmd: 'resize', width: sw, height: sh });
+        }
+        return;
+      }
+      const availW = Math.max(120, this.elBezelStage.clientWidth - 12);
+      const availH = Math.max(120, this.elBezelStage.clientHeight - 12);
       const scale = Math.min(availW / this.logicalWidth, availH / this.logicalHeight, 1.5);
       this.elBezel.style.width = this.logicalWidth + 'px';
       this.elBezel.style.height = this.logicalHeight + 'px';
@@ -787,10 +993,15 @@
     }
 
     refreshLabels() {
+      if (this.btnRenameApp) this.btnRenameApp.textContent = '✎ ' + t('infoRename');
       this.btnCopyDiag.textContent = t('copyDiag');
       if (this.btnReportIssue) this.btnReportIssue.textContent = t('reportIssue');
       this.btnConsole.textContent = t('console');
-      if (this.btnOpenFS) this.btnOpenFS.title = t('openSandboxFS');
+      if (this.btnInfo) this.btnInfo.title = t('winInfo');
+      if (this.btnSettings) this.btnSettings.title = t('winSettings');
+      if (this.btnOpenFS) this.btnOpenFS.textContent = '📁 ' + t('setSandboxBtn');
+      if (this.elLblRes) this.elLblRes.textContent = t('setResolution');
+      if (this.elLblRounded) this.elLblRounded.textContent = t('setRoundedFrame');
       if (this.btnMinimize) this.btnMinimize.title = t('winMin');
       if (this.btnMaximize) this.btnMaximize.title = t('winMax');
       if (this.btnClose) this.btnClose.title = t('winClose');
@@ -802,18 +1013,20 @@
           `<option value="custom">${escapeHtml(t('resCustom'))}</option>`;
         this.elResSelect.value = RESOLUTION_PRESETS.some((p) => p.id === cur) || cur === 'custom' ? cur : '390x844';
       }
-      this.btnRestart.textContent = t('restart');
-      this.btnClose.title = t('close');
+      this.btnRestart.textContent = '↻ ' + t('restart');
       if (this.elSimDone) this.elSimDone.textContent = t('simBrowserDone');
       if (this.platform === 'ios') {
-        this.elPill.textContent = 'iOS ARM64';
-        this.elPill.className = 'platform-pill pill-ios';
+        this.elPill.innerHTML = IOS_ICON_SVG;
+        this.elPill.className = 'platform-icon icon-ios';
+        this.elPill.title = 'iOS';
         this.elCameraCutout.className = 'phone-notch';
       } else if (this.platform === 'android') {
-        this.elPill.textContent = 'Android Dalvik';
-        this.elPill.className = 'platform-pill pill-android';
+        this.elPill.innerHTML = ANDROID_ICON_SVG;
+        this.elPill.className = 'platform-icon icon-android';
+        this.elPill.title = 'Android';
         this.elCameraCutout.className = 'phone-punch';
       }
+      if (this.openPopover === 'info') this.renderInfoPopover();
       if (this.snapshot) {
         this.renderSnapshot(this.snapshot);
       }
@@ -1468,14 +1681,35 @@
 
         this.applySnapshotJSON(snapJSON, true);
         this.platform = this.snapshot.platform;
-        this.elTitle.textContent = this.spec.name || this.snapshot.appName || 'App';
-        this.elSub.textContent = this.snapshot.bundleId || '';
+        const rawAppName = (this.snapshot.appName || '').trim();
+        const looksGeneric = !rawAppName || rawAppName.includes('.') || /Activity$/i.test(rawAppName);
+        const reportedName = looksGeneric ? '' : rawAppName;
+        if (!this.spec.userRenamed && !this.spec.isClone && reportedName) {
+          this.displayName = reportedName;
+        }
+        this.elTitle.textContent = this.displayName;
+        this.elTitle.title = this.snapshot.bundleId || this.spec.bundleId || this.spec.name || '';
         this.bootCompleted = true;
         this.refreshLabels();
         if (window.__wasmanyWM) {
-          window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.elTitle.textContent, this.platform);
+          window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.displayName, this.platform);
         }
         if (window.__wasmanyFS) {
+          if (this.spec.appDir) {
+            window.__wasmanyFS.updateInstalledAppMeta(this.spec.appDir, {
+              bundleId: this.snapshot.bundleId || '',
+              displayName: reportedName,
+            }).then((updated) => {
+              if (updated && updated.appDir) {
+                this.spec.appDir = updated.appDir;
+                if (!this.spec.userRenamed && !this.spec.isClone) {
+                  this.displayName = updated.name;
+                  this.elTitle.textContent = this.displayName;
+                  if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.displayName, this.platform);
+                }
+              }
+            }).catch(() => {});
+          }
           window.__wasmanyFS.syncAppOnBoot(this).catch(() => {});
         }
         this.elBootCover.style.display = 'none';
@@ -2487,7 +2721,7 @@
       window.__wasmanyWM.registerWindow({
         id: 'app-' + inst.id,
         el: inst.el,
-        title: spec.name || 'App',
+        title: inst.displayName || spec.name || 'App',
         platform: spec.platform || 'android',
         width: initW,
         height: initH,
@@ -2616,20 +2850,312 @@
       });
     }
 
-    // Wire OS desktop icons & menubar controls
+    // Wire OS desktop icons, bottom bar, Launchpad, & /Applications persistent app store
     const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
-    bindClick('btnOpenFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
-    bindClick('btnOpenWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('deskIconInstall', () => document.getElementById('fileInput')?.click());
     bindClick('deskIconDevices', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
+    bindClick('deskIconBackend', () => openBackendModal());
+    bindClick('emptyOpenDevicesBtn', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
     bindClick('btnArrangeTile', () => window.__wasmanyWM && window.__wasmanyWM.arrangeTile());
     bindClick('btnArrangeCascade', () => window.__wasmanyWM && window.__wasmanyWM.arrangeCascade());
 
-    // Render Build Version + Commit Hash badge in OS menubar
+    // Show Desktop Home icon when Studio is served under /studio/
+    const deskHome = document.getElementById('deskIconHome');
+    if (deskHome && /\/studio(\/|$)/.test(location.pathname)) {
+      deskHome.style.display = 'flex';
+    }
+
+    // ---- Duplicate Upload / Clone Modal ----
+    function promptCloneOrOpen(existingApp, suggestedCloneName, hash) {
+      return new Promise((resolve) => {
+        const modal = document.getElementById('cloneModal');
+        const titleEl = document.getElementById('cloneModalTitle');
+        const descEl = document.getElementById('cloneModalDesc');
+        const lblEl = document.getElementById('cloneNameLabel');
+        const inpEl = document.getElementById('cloneNameInput');
+        const btnOrig = document.getElementById('btnCloneOpenOrig');
+        const btnClone = document.getElementById('btnCloneCreate');
+        const btnClose = document.getElementById('btnCloseClone');
+        if (!modal) return resolve({ action: 'open', app: existingApp });
+
+        titleEl.textContent = t('cloneTitle');
+        descEl.textContent = t('cloneDesc')
+          .replace('{name}', existingApp.name)
+          .replace('{hash}', (hash || '').slice(0, 12));
+        lblEl.textContent = t('cloneNameLabel');
+        inpEl.value = suggestedCloneName;
+        btnOrig.textContent = t('cloneOpenOrig');
+        btnClone.textContent = t('cloneCreate');
+
+        const finish = (res) => {
+          modal.classList.remove('open');
+          btnOrig.onclick = null;
+          btnClone.onclick = null;
+          btnClose.onclick = null;
+          resolve(res);
+        };
+        btnOrig.onclick = () => finish({ action: 'open', app: existingApp });
+        btnClone.onclick = () => finish({ action: 'clone', name: (inpEl.value || suggestedCloneName).trim() || suggestedCloneName });
+        btnClose.onclick = () => finish({ action: 'cancel' });
+        modal.classList.add('open');
+        inpEl.focus();
+        inpEl.select();
+      });
+    }
+
+    async function launchInstalledApp(meta) {
+      if (!meta || !window.__wasmanyFS) return null;
+      // If already running from this exact appDir, focus it!
+      for (const inst of instances.values()) {
+        if (inst.spec && inst.spec.appDir && inst.spec.appDir === meta.appDir) {
+          if (window.__wasmanyWM) window.__wasmanyWM.restoreWindow('app-' + inst.id);
+          return inst;
+        }
+      }
+      const loaded = await window.__wasmanyFS.loadInstalledAppBytes(meta.appDir);
+      if (!loaded) return null;
+      return addInstance({
+        name: loaded.meta.originalName || loaded.meta.name,
+        displayName: loaded.meta.name,
+        platform: loaded.meta.platform,
+        bundleId: loaded.meta.bundleId || '',
+        hash: loaded.meta.hash || '',
+        appDir: loaded.meta.appDir,
+        isClone: !!loaded.meta.isClone,
+        userRenamed: !!loaded.meta.userRenamed,
+        bytes: loaded.bytes,
+      });
+    }
+
+    async function handleIncomingPackageFile(file, opts = {}) {
+      const lower = (file.name || '').toLowerCase();
+      const platform = lower.endsWith('.ipa') ? 'ios' : 'android';
+      if (!window.__wasmanyFS) {
+        return addInstance({ name: file.name, platform, file });
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const hash = await window.__wasmanyFS.sha256Hex(bytes);
+      const matches = await window.__wasmanyFS.findAppsByHash(hash);
+      if (matches.length > 0) {
+        const orig = matches[0];
+        const nextClone = await window.__wasmanyFS.nextCloneName(orig.name);
+        const choice = opts.autoAction
+          ? { action: opts.autoAction, app: orig, name: opts.cloneName || nextClone.name }
+          : await promptCloneOrOpen(orig, nextClone.name, hash);
+        if (!choice || choice.action === 'cancel') return null;
+        if (choice.action === 'open') {
+          return launchInstalledApp(orig);
+        }
+        const cloneMeta = await window.__wasmanyFS.installApp({
+          name: choice.name || nextClone.name,
+          originalName: file.name,
+          platform,
+          bundleId: orig.bundleId || '',
+          hash,
+          bytes,
+          isClone: true,
+          cloneIndex: nextClone.cloneIndex,
+        });
+        return launchInstalledApp(cloneMeta);
+      }
+      const meta = await window.__wasmanyFS.installApp({
+        name: window.__wasmanyFS.deriveDisplayName(file.name),
+        originalName: file.name,
+        platform,
+        hash,
+        bytes,
+      });
+      return launchInstalledApp(meta);
+    }
+
+    // ---- Render Installed /Applications on Desktop & macOS Launchpad ----
+    let launchpadOpen = false;
+    function setLaunchpadOpen(open) {
+      launchpadOpen = !!open;
+      const el = document.getElementById('osLaunchpad');
+      const btn = document.getElementById('btnOsLauncher');
+      if (el) el.style.display = launchpadOpen ? 'flex' : 'none';
+      if (btn) btn.classList.toggle('active', launchpadOpen);
+      if (launchpadOpen) {
+        renderLaunchpad();
+        const s = document.getElementById('osLpSearch');
+        if (s) { s.value = ''; s.placeholder = t('lpSearchPh'); s.focus(); }
+      }
+    }
+
+    async function promptRenameInstalledApp(app) {
+      if (!app || !window.__wasmanyFS) return;
+      const next = prompt(t('renamePrompt'), app.name);
+      if (!next || !next.trim() || next.trim() === app.name) return;
+      try {
+        const oldDir = app.appDir;
+        const updated = await window.__wasmanyFS.renameInstalledApp(oldDir, next.trim(), true);
+        if (updated) {
+          for (const inst of instances.values()) {
+            if (inst.spec && inst.spec.appDir === oldDir) {
+              inst.spec.appDir = updated.appDir;
+              inst.spec.displayName = updated.name;
+              inst.spec.userRenamed = true;
+              inst.displayName = updated.name;
+              inst.elTitle.textContent = updated.name;
+              if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('app-' + inst.id, updated.name, inst.platform);
+            }
+          }
+        }
+      } catch (e) {
+        alert((e && e.message) || String(e));
+      }
+    }
+
+    async function renderDesktopInstalledApps() {
+      const container = document.getElementById('osDesktopApps');
+      if (!container || !window.__wasmanyFS) return;
+      const apps = await window.__wasmanyFS.listInstalledApps();
+      container.innerHTML = '';
+      for (const app of apps) {
+        const wrap = document.createElement('div');
+        wrap.className = 'os-desk-app-wrap';
+        const btn = document.createElement('button');
+        btn.className = 'os-desk-icon os-desk-app-icon';
+        btn.title = app.bundleId ? `${app.name}\n${app.bundleId}` : app.name;
+        const isIOS = app.platform === 'ios';
+        btn.innerHTML = `
+          <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+          <span>${escapeHtml(app.name)}</span>
+        `;
+        btn.onclick = () => launchInstalledApp(app);
+        const acts = document.createElement('div');
+        acts.className = 'os-desk-app-acts';
+        const renBtn = document.createElement('button');
+        renBtn.className = 'os-desk-mini-btn';
+        renBtn.title = t('lpRename');
+        renBtn.textContent = '✎';
+        renBtn.onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
+        const delBtn = document.createElement('button');
+        delBtn.className = 'os-desk-mini-btn danger';
+        delBtn.title = t('lpDelete');
+        delBtn.textContent = '×';
+        delBtn.onclick = async (e) => {
+          e.stopPropagation();
+          if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+            await window.__wasmanyFS.uninstallApp(app.appDir);
+          }
+        };
+        acts.append(renBtn, delBtn);
+        wrap.append(btn, acts);
+        container.appendChild(wrap);
+      }
+    }
+
+    async function renderLaunchpad() {
+      const appsGrid = document.getElementById('osLpAppsGrid');
+      const quickGrid = document.getElementById('osLpQuickGrid');
+      const searchEl = document.getElementById('osLpSearch');
+      if (!appsGrid || !quickGrid) return;
+      const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+      const apps = window.__wasmanyFS ? await window.__wasmanyFS.listInstalledApps() : [];
+      const filteredApps = apps.filter((a) => !q || a.name.toLowerCase().includes(q) || (a.bundleId || '').toLowerCase().includes(q));
+
+      appsGrid.innerHTML = '';
+      if (filteredApps.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'os-lp-empty';
+        empty.textContent = t('lpNoApps');
+        appsGrid.appendChild(empty);
+      } else {
+        for (const app of filteredApps) {
+          const card = document.createElement('div');
+          card.className = 'os-lp-app';
+          const isIOS = app.platform === 'ios';
+          card.innerHTML = `
+            <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+            <div class="os-lp-app-name" title="${escapeHtml(app.bundleId || app.name)}">${escapeHtml(app.name)}</div>
+            <div class="os-lp-app-sub">${escapeHtml(app.bundleId || (app.hash ? app.hash.slice(0, 8) : ''))}</div>
+            <div class="os-lp-app-actions">
+              <button class="os-desk-mini-btn" data-lpact="ren" title="${escapeHtml(t('lpRename'))}">✎</button>
+              <button class="os-desk-mini-btn danger" data-lpact="del" title="${escapeHtml(t('lpDelete'))}">×</button>
+            </div>
+          `;
+          card.onclick = () => { setLaunchpadOpen(false); launchInstalledApp(app); };
+          card.querySelector('[data-lpact="ren"]').onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
+          card.querySelector('[data-lpact="del"]').onclick = async (e) => {
+            e.stopPropagation();
+            if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+              await window.__wasmanyFS.uninstallApp(app.appDir);
+            }
+          };
+          appsGrid.appendChild(card);
+        }
+      }
+
+      const quickItems = [
+        { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
+        { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
+        { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
+        { glyph: '🖼', label: t('desktopWallpaper'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker(); } },
+        { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
+        { glyph: '⊞', label: t('arrangeTile'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.arrangeTile(); } },
+        { glyph: '❐', label: t('arrangeCascade'), fn: () => { setLaunchpadOpen(false); window.__wasmanyWM && window.__wasmanyWM.arrangeCascade(); } },
+        { glyph: '📋', label: t('lpCopyDiag'), fn: (btnEl) => {
+          const all = [...instances.values()].map((i) => i.exportDiagnostics()).join('\n\n');
+          copyTextWithFeedback(all || 'No running instances', btnEl);
+        } },
+        { glyph: '🌍', label: t('lpLang'), fn: () => {
+          const next = lang === 'zh' ? 'en' : 'zh';
+          if (window.__wasmanyI18n) window.__wasmanyI18n.setLang(next);
+        } },
+      ];
+      if (/\/studio(\/|$)/.test(location.pathname)) {
+        quickItems.push({ glyph: '🏠', label: t('desktopHome'), fn: () => { location.href = '../'; } });
+      }
+      quickGrid.innerHTML = '';
+      for (const item of quickItems) {
+        if (q && !item.label.toLowerCase().includes(q)) continue;
+        const b = document.createElement('button');
+        b.className = 'os-lp-quick-btn';
+        b.innerHTML = `<span>${item.glyph}</span><span>${escapeHtml(item.label)}</span>`;
+        b.onclick = () => item.fn(b);
+        quickGrid.appendChild(b);
+      }
+    }
+
+    bindClick('btnOsLauncher', () => setLaunchpadOpen(!launchpadOpen));
+    bindClick('btnCloseLaunchpad', () => setLaunchpadOpen(false));
+    const lpBackdrop = document.getElementById('osLaunchpad');
+    if (lpBackdrop) {
+      lpBackdrop.addEventListener('click', (ev) => {
+        if (ev.target === lpBackdrop) setLaunchpadOpen(false);
+      });
+    }
+    const lpSearch = document.getElementById('osLpSearch');
+    if (lpSearch) lpSearch.addEventListener('input', () => renderLaunchpad());
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && launchpadOpen) setLaunchpadOpen(false);
+    });
+
+    if (window.__wasmanyFS) {
+      window.__wasmanyFS.onInstalledAppsChange(() => {
+        renderDesktopInstalledApps();
+        if (launchpadOpen) renderLaunchpad();
+      });
+      renderDesktopInstalledApps();
+    }
+    if (window.__wasmanyI18n) {
+      window.__wasmanyI18n.onLangChange(() => {
+        renderDesktopInstalledApps();
+        if (launchpadOpen) renderLaunchpad();
+      });
+    }
+
+    window.__wasmanyStudio.handleIncomingPackageFile = handleIncomingPackageFile;
+    window.__wasmanyStudio.launchInstalledApp = launchInstalledApp;
+    window.__wasmanyStudio.setLaunchpadOpen = setLaunchpadOpen;
+
+    // Render Build Version + Commit Hash badge in bottom OS bar
     const buildBadge = document.getElementById('osBuildBadge');
     const bInfo = window.__WASMANY_BUILD__;
     if (buildBadge && bInfo && bInfo.version) {
@@ -2641,10 +3167,9 @@
     }
 
     const fileInput = document.getElementById('fileInput');
-    fileInput.onchange = () => {
-      for (const file of fileInput.files || []) {
-        const platform = file.name.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
-        addInstance({ name: file.name, platform, file });
+    fileInput.onchange = async () => {
+      for (const file of Array.from(fileInput.files || [])) {
+        await handleIncomingPackageFile(file);
       }
       fileInput.value = '';
     };
@@ -2653,26 +3178,20 @@
     window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('drag-active'); });
     window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) document.body.classList.remove('drag-active'); });
     window.addEventListener('dragover', (e) => e.preventDefault());
-    window.addEventListener('drop', (e) => {
+    window.addEventListener('drop', async (e) => {
       e.preventDefault();
       dragDepth = 0;
       document.body.classList.remove('drag-active');
-      for (const file of e.dataTransfer.files || []) {
+      for (const file of Array.from(e.dataTransfer.files || [])) {
         const lower = file.name.toLowerCase();
         if (lower.endsWith('.ipa') || lower.endsWith('.apk')) {
-          addInstance({ name: file.name, platform: lower.endsWith('.ipa') ? 'ios' : 'android', file });
+          await handleIncomingPackageFile(file);
         }
       }
     });
 
     const btnCloseAuth = document.getElementById('btnCloseAuth');
     if (btnCloseAuth) btnCloseAuth.onclick = () => document.getElementById('authModal').classList.remove('open');
-
-    // Show "<- Home" link when Studio is served under /studio/ (GitHub Pages / homepage mode)
-    const homeLink = document.getElementById('btnHomeLink');
-    if (homeLink && /\/studio(\/|$)/.test(location.pathname)) {
-      homeLink.style.display = 'inline-flex';
-    }
 
     // Wire Backend / Relay settings modal
     const btnCloseBackend = document.getElementById('btnCloseBackend');
@@ -2788,8 +3307,7 @@
         });
         if (handed && handed.bytes) {
           const f = new File([handed.bytes], handed.name || 'app.apk');
-          const platform = f.name.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
-          addInstance({ name: f.name, platform, file: f });
+          await handleIncomingPackageFile(f);
           try { history.replaceState(null, '', location.pathname + (qpBackend ? '?backend=' + encodeURIComponent(qpBackend) : '')); } catch (_) {}
         }
       } catch (_) {}

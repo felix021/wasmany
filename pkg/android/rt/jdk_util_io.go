@@ -1464,18 +1464,105 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.RefVal(out), nil
 	})
+	binSearchIntSlice := func(arr []int64, from, to int, key int64) int32 {
+		lo, hi := from, to-1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			mv := arr[mid]
+			if mv < key {
+				lo = mid + 1
+			} else if mv > key {
+				hi = mid - 1
+			} else {
+				return int32(mid)
+			}
+		}
+		return int32(-(lo + 1))
+	}
 	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref == nil {
 			return vm.IntVal(-1), nil
 		}
-		key := int64(args[1].Int())
-		lo, hi := 0, len(args[0].Ref.ArrInt)-1
+		return vm.IntVal(binSearchIntSlice(args[0].Ref.ArrInt, 0, len(args[0].Ref.ArrInt), int64(args[1].Int()))), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([IIII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.IntVal(-1), nil
+		}
+		from, to := int(args[1].Int()), int(args[2].Int())
+		if from < 0 {
+			from = 0
+		}
+		if to > len(args[0].Ref.ArrInt) {
+			to = len(args[0].Ref.ArrInt)
+		}
+		return vm.IntVal(binSearchIntSlice(args[0].Ref.ArrInt, from, to, int64(args[3].Int()))), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([JJ)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.IntVal(-1), nil
+		}
+		return vm.IntVal(binSearchIntSlice(args[0].Ref.ArrInt, 0, len(args[0].Ref.ArrInt), args[1].Long())), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([JIIJ)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.IntVal(-1), nil
+		}
+		from, to := int(args[1].Int()), int(args[2].Int())
+		if from < 0 {
+			from = 0
+		}
+		if to > len(args[0].Ref.ArrInt) {
+			to = len(args[0].Ref.ArrInt)
+		}
+		return vm.IntVal(binSearchIntSlice(args[0].Ref.ArrInt, from, to, args[3].Long())), nil
+	})
+	for _, p := range []struct{ arr, elem string }{{"[S", "S"}, {"[C", "C"}} {
+		ad, ed := p.arr, p.elem
+		v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "("+ad+ed+")I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if args[0].Ref == nil {
+				return vm.IntVal(-1), nil
+			}
+			return vm.IntVal(binSearchIntSlice(args[0].Ref.ArrInt, 0, len(args[0].Ref.ArrInt), int64(args[1].Int()))), nil
+		})
+	}
+	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([BB)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.IntVal(-1), nil
+		}
+		key := int8(args[1].Int())
+		lo, hi := 0, len(args[0].Ref.ArrByte)-1
 		for lo <= hi {
 			mid := (lo + hi) >> 1
-			mv := args[0].Ref.ArrInt[mid]
+			mv := int8(args[0].Ref.ArrByte[mid])
 			if mv < key {
 				lo = mid + 1
 			} else if mv > key {
+				hi = mid - 1
+			} else {
+				return vm.IntVal(int32(mid)), nil
+			}
+		}
+		return vm.IntVal(int32(-(lo + 1))), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "binarySearch", "([Ljava/lang/Object;Ljava/lang/Object;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr, key := args[0].Ref, args[1].Ref
+		if arr == nil {
+			return vm.IntVal(-1), nil
+		}
+		lo, hi := 0, len(arr.ArrRef)-1
+		for lo <= hi {
+			mid := (lo + hi) >> 1
+			a := arr.ArrRef[mid]
+			var cmp int32
+			if a != nil {
+				if r, exc := v.CallVirtual(a, "compareTo", "(Ljava/lang/Object;)I", vm.RefVal(key)); exc == nil {
+					cmp = r.Int()
+				}
+			}
+			if cmp < 0 {
+				lo = mid + 1
+			} else if cmp > 0 {
 				hi = mid - 1
 			} else {
 				return vm.IntVal(int32(mid)), nil
@@ -1655,6 +1742,57 @@ func (e *Env) RegisterJDKUtilIO() {
 					}
 				}
 				return v.GoString(sl[i]) < v.GoString(sl[j])
+			})
+		}
+		return vm.NullVal(), nil
+	})
+	for _, pDesc := range []string{"[I", "[J", "[S", "[C"} {
+		desc := pDesc
+		v.RegisterNative("Ljava/util/Arrays;", "sort", "("+desc+")V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if arr := args[0].Ref; arr != nil && len(arr.ArrInt) > 1 {
+				sort.Slice(arr.ArrInt, func(i, j int) bool { return arr.ArrInt[i] < arr.ArrInt[j] })
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative("Ljava/util/Arrays;", "sort", "("+desc+"II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if arr := args[0].Ref; arr != nil {
+				from, to := int(args[1].Int()), int(args[2].Int())
+				if from >= 0 && to <= len(arr.ArrInt) && from < to {
+					sl := arr.ArrInt[from:to]
+					sort.Slice(sl, func(i, j int) bool { return sl[i] < sl[j] })
+				}
+			}
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Ljava/util/Arrays;", "sort", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil && len(arr.ArrByte) > 1 {
+			sort.Slice(arr.ArrByte, func(i, j int) bool { return int8(arr.ArrByte[i]) < int8(arr.ArrByte[j]) })
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "sort", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil {
+			from, to := int(args[1].Int()), int(args[2].Int())
+			if from >= 0 && to <= len(arr.ArrByte) && from < to {
+				sl := arr.ArrByte[from:to]
+				sort.Slice(sl, func(i, j int) bool { return int8(sl[i]) < int8(sl[j]) })
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "sort", "([F)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil && len(arr.ArrInt) > 1 {
+			sort.Slice(arr.ArrInt, func(i, j int) bool {
+				return math.Float32frombits(uint32(arr.ArrInt[i])) < math.Float32frombits(uint32(arr.ArrInt[j]))
+			})
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Arrays;", "sort", "([D)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if arr := args[0].Ref; arr != nil && len(arr.ArrInt) > 1 {
+			sort.Slice(arr.ArrInt, func(i, j int) bool {
+				return math.Float64frombits(uint64(arr.ArrInt[i])) < math.Float64frombits(uint64(arr.ArrInt[j]))
 			})
 		}
 		return vm.NullVal(), nil
@@ -4404,6 +4542,7 @@ func (e *Env) registerJavaIO() {
 	v.RegisterNative("Ljava/io/RandomAccessFile;", "<init>", "(Ljava/io/File;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := filePath(args[0].Ref)
 		b, _ := e.VFS.ReadFile(p)
+		e.NoteOpenedMediaFile(p, b)
 		r := &rafState{path: p, buf: b}
 		self.Data = r
 		e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })
@@ -4412,6 +4551,7 @@ func (e *Env) registerJavaIO() {
 	v.RegisterNative("Ljava/io/RandomAccessFile;", "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		p := e.VFS.Norm(v.GoString(args[0].Ref))
 		b, _ := e.VFS.ReadFile(p)
+		e.NoteOpenedMediaFile(p, b)
 		r := &rafState{path: p, buf: b}
 		self.Data = r
 		e.VFS.RegisterSyncer(p, func() { r.syncToVFS(e) })

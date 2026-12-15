@@ -168,7 +168,14 @@ struct Compiler {
             slot_written[s] = 0;
             slot_uses_ref[s] = 0;
         }
-        if (write) slot_written[s] = 1;
+        if (write) {
+            slot_written[s] = 1;
+            // Any register written anywhere in the CFG is flushed on every exit
+            // (including early bailouts before the write executes). Always track
+            // its live ref_id from entry so early bailouts / untaken branches never
+            // clobber a live object reference with 0 (null).
+            slot_uses_ref[s] = 1;
+        }
         if (ref_op) slot_uses_ref[s] = 1;
         return static_cast<int>(s);
     }

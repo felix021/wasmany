@@ -75,14 +75,29 @@
       micCustomStatus: '正在将自定义音频作为虚拟麦克风输入',
       micFallback: '麦克风已回退到模拟模式：',
       hideRoot: '纯净真机环境（隐藏 Root / 模拟器特征 / release-keys）',
+      devSubAndroid: 'Android',
+      devSubIos: 'iPhone / iOS',
+      devSubNet: '网络 / 电量',
+      tplAndroid: 'Android 机型模板（独立生效）',
+      tplIos: 'iPhone / iPad 机型模板（独立生效）',
+      randAll: '🎲 一键随机整套纯净真机',
+      randAndroid: '🎲 随机 Android 指纹',
+      randIos: '🎲 随机 iPhone 指纹',
+      randNet: '🎲 随机 Wi-Fi / 电量',
+      andBrand: '品牌 / 厂商',
       andModel: 'Android 机型',
-      andVer: 'Android 系统版本',
+      andVer: 'Android 版本 / API',
+      andFp: 'Build Fingerprint',
+      gaid: 'GAID (广告 ID)',
+      iosName: '设备名称',
       iosMach: 'iOS 硬件标识',
       iosVer: 'iOS 系统版本',
       wifiSsid: 'Wi-Fi 名称 (SSID)',
+      wifiBssid: 'Wi-Fi BSSID',
       carrier: '运营商',
       andId: 'Android ID',
-      imei: 'IMEI',
+      imei: 'IMEI (Luhn 合法)',
+      imsi: 'IMSI',
       idfa: 'IDFA (iOS)',
       idfv: 'IDFV (iOS)',
       battery: '电量',
@@ -156,14 +171,29 @@
       micCustomStatus: 'Streaming custom audio file as virtual microphone',
       micFallback: 'Mic fallback to simulated: ',
       hideRoot: 'Clean Physical Device (Anti-Root / Anti-Emulator / release-keys)',
+      devSubAndroid: 'Android',
+      devSubIos: 'iPhone / iOS',
+      devSubNet: 'Net / Power',
+      tplAndroid: 'Android Templates (Applied to Android Apps)',
+      tplIos: 'iPhone / iPad Templates (Applied to iOS Apps)',
+      randAll: '🎲 Randomize Full Clean Device',
+      randAndroid: '🎲 Randomize Android',
+      randIos: '🎲 Randomize iPhone',
+      randNet: '🎲 Randomize Wi-Fi / Battery',
+      andBrand: 'Brand / Maker',
       andModel: 'Android Model',
-      andVer: 'Android OS Version',
-      iosMach: 'iOS Machine',
+      andVer: 'Android Ver / API',
+      andFp: 'Build Fingerprint',
+      gaid: 'GAID',
+      iosName: 'Device Name',
+      iosMach: 'iOS Machine ID',
       iosVer: 'iOS Version',
       wifiSsid: 'Wi-Fi SSID',
-      carrier: 'Carrier / Operator',
+      wifiBssid: 'Wi-Fi BSSID',
+      carrier: 'Carrier',
       andId: 'Android ID',
-      imei: 'IMEI',
+      imei: 'IMEI (Luhn Valid)',
+      imsi: 'IMSI',
       idfa: 'IDFA (iOS)',
       idfv: 'IDFV (iOS)',
       battery: 'Battery',
@@ -176,35 +206,220 @@
     return (HW_I18N[lang] || HW_I18N.en)[k] || k;
   }
 
-  const DEVICE_PRESETS = {
+  const ANDROID_TEMPLATES = {
     pixel8pro: {
+      label: 'Pixel 8 Pro (14)', tac: '35824005',
       brand: 'google', manufacturer: 'Google', model: 'Pixel 8 Pro', device: 'husky', product: 'husky',
       hardware: 'husky', board: 'husky',
       fingerprint: 'google/husky/husky:14/AP2A.240805.005/12025142:user/release-keys',
       buildTags: 'release-keys', buildType: 'user', buildId: 'AP2A.240805.005',
       androidVersion: '14', sdkInt: 34, securityPatch: '2024-08-05',
       bootloader: 'ripcurrent-14.4-11805411', radioVersion: 'g5300q-240308-240528-B-11898727',
-      iosModel: 'iPhone', iosMachine: 'iPhone16,1', iosVersion: '17.6.1', iosDeviceName: 'iPhone',
+    },
+    pixel9pro: {
+      label: 'Pixel 9 Pro (15)', tac: '35912480',
+      brand: 'google', manufacturer: 'Google', model: 'Pixel 9 Pro', device: 'caiman', product: 'caiman',
+      hardware: 'caiman', board: 'caiman',
+      fingerprint: 'google/caiman/caiman:15/AP3A.241105.008/12485168:user/release-keys',
+      buildTags: 'release-keys', buildType: 'user', buildId: 'AP3A.241105.008',
+      androidVersion: '15', sdkInt: 35, securityPatch: '2024-11-05',
+      bootloader: 'caiman-15.1-12399104', radioVersion: 'g5400c-240918-241011-B-12451120',
     },
     s24ultra: {
+      label: 'Galaxy S24 Ultra', tac: '35478291',
       brand: 'samsung', manufacturer: 'samsung', model: 'SM-S928B', device: 'e3q', product: 'e3qxxx',
       hardware: 'qcom', board: 'pineapple',
       fingerprint: 'samsung/e3qxxx/e3q:14/UP1A.231005.007/S928BXXU3AXFE:user/release-keys',
       buildTags: 'release-keys', buildType: 'user', buildId: 'UP1A.231005.007',
-      androidVersion: '14', sdkInt: 34, securityPatch: '2024-07-01',
+      androidVersion: '14', sdkInt: 34, securityPatch: '2024-09-01',
       bootloader: 'S928BXXU3AXFE', radioVersion: 'S928BXXU3AXFE',
+    },
+    oneplus12: {
+      label: 'OnePlus 12 (14)', tac: '86942106',
+      brand: 'OnePlus', manufacturer: 'OnePlus', model: 'CPH2581', device: 'OP5929L1', product: 'CPH2581',
+      hardware: 'qcom', board: 'pineapple',
+      fingerprint: 'OnePlus/CPH2581/OP5929L1:14/UKQ1.230924.001/U.19d2b57-1:user/release-keys',
+      buildTags: 'release-keys', buildType: 'user', buildId: 'UKQ1.230924.001',
+      androidVersion: '14', sdkInt: 34, securityPatch: '2024-08-05',
+      bootloader: 'unknown', radioVersion: 'Q_V1_P14',
+    },
+    xiaomi14ultra: {
+      label: 'Xiaomi 14 Ultra', tac: '86731207',
+      brand: 'Xiaomi', manufacturer: 'Xiaomi', model: '24030PN60G', device: 'aurora', product: 'aurora_global',
+      hardware: 'qcom', board: 'pineapple',
+      fingerprint: 'Xiaomi/aurora_global/aurora:14/UKQ1.231003.002/V816.0.9.0.UNAMIXM:user/release-keys',
+      buildTags: 'release-keys', buildType: 'user', buildId: 'UKQ1.231003.002',
+      androidVersion: '14', sdkInt: 34, securityPatch: '2024-08-01',
+      bootloader: 'unknown', radioVersion: 'MPSS.DE.5.0-00381',
+    },
+    xperia1vi: {
+      label: 'Xperia 1 VI', tac: '35521874',
+      brand: 'Sony', manufacturer: 'Sony', model: 'XQ-EC72', device: 'XQ-EC72', product: 'XQ-EC72_SEA',
+      hardware: 'qcom', board: 'pineapple',
+      fingerprint: 'Sony/XQ-EC72_SEA/XQ-EC72:14/69.0.A.2.44/069000A002004400:user/release-keys',
+      buildTags: 'release-keys', buildType: 'user', buildId: '69.0.A.2.44',
+      androidVersion: '14', sdkInt: 34, securityPatch: '2024-07-01',
+      bootloader: 's1boot', radioVersion: '69.0.A.2.44',
+    },
+    nothing2a: {
+      label: 'Nothing Phone (2a)', tac: '35648912',
+      brand: 'Nothing', manufacturer: 'Nothing', model: 'A142', device: 'Pacman', product: 'Pacman',
+      hardware: 'mt6886', board: 'Pacman',
+      fingerprint: 'Nothing/Pacman/Pacman:14/UP1A.231005.007/2408281906:user/release-keys',
+      buildTags: 'release-keys', buildType: 'user', buildId: 'UP1A.231005.007',
+      androidVersion: '14', sdkInt: 34, securityPatch: '2024-08-01',
+      bootloader: 'unknown', radioVersion: 'MOLY.NR16.R1',
+    },
+  };
+
+  const IOS_TEMPLATES = {
+    iphone16pro: {
+      label: 'iPhone 16 Pro (18.2)',
+      iosModel: 'iPhone', iosMachine: 'iPhone17,1', iosVersion: '18.2', iosDeviceName: 'iPhone 16 Pro',
+    },
+    iphone16promax: {
+      label: 'iPhone 16 Pro Max',
+      iosModel: 'iPhone', iosMachine: 'iPhone17,2', iosVersion: '18.2', iosDeviceName: 'iPhone 16 Pro Max',
+    },
+    iphone15promax: {
+      label: 'iPhone 15 Pro Max',
       iosModel: 'iPhone', iosMachine: 'iPhone16,2', iosVersion: '17.6.1', iosDeviceName: 'iPhone 15 Pro Max',
     },
     iphone15pro: {
-      brand: 'google', manufacturer: 'Google', model: 'Pixel 8 Pro', device: 'husky', product: 'husky',
-      hardware: 'husky', board: 'husky',
-      fingerprint: 'google/husky/husky:14/AP2A.240805.005/12025142:user/release-keys',
-      buildTags: 'release-keys', buildType: 'user', buildId: 'AP2A.240805.005',
-      androidVersion: '14', sdkInt: 34, securityPatch: '2024-08-05',
-      bootloader: 'ripcurrent-14.4-11805411', radioVersion: 'g5300q-240308-240528-B-11898727',
-      iosModel: 'iPhone', iosMachine: 'iPhone16,1', iosVersion: '17.6.1', iosDeviceName: 'iPhone',
+      label: 'iPhone 15 Pro (17.6)',
+      iosModel: 'iPhone', iosMachine: 'iPhone16,1', iosVersion: '17.6.1', iosDeviceName: 'iPhone 15 Pro',
+    },
+    iphone14pro: {
+      label: 'iPhone 14 Pro (17.5)',
+      iosModel: 'iPhone', iosMachine: 'iPhone15,2', iosVersion: '17.5.1', iosDeviceName: 'iPhone 14 Pro',
+    },
+    iphone13: {
+      label: 'iPhone 13 (17.4)',
+      iosModel: 'iPhone', iosMachine: 'iPhone14,5', iosVersion: '17.4.1', iosDeviceName: 'iPhone 13',
+    },
+    ipadprom4: {
+      label: 'iPad Pro M4 (18.1)',
+      iosModel: 'iPad', iosMachine: 'iPad16,3', iosVersion: '18.1', iosDeviceName: 'iPad Pro',
     },
   };
+
+  const CARRIER_PRESETS = [
+    { name: 'Singtel', op: '52501', mcc: '525', mnc: '01', iso: 'sg', lang: 'en-SG', tz: 'Asia/Singapore' },
+    { name: 'StarHub', op: '52505', mcc: '525', mnc: '05', iso: 'sg', lang: 'en-SG', tz: 'Asia/Singapore' },
+    { name: 'T-Mobile', op: '310260', mcc: '310', mnc: '260', iso: 'us', lang: 'en-US', tz: 'America/Los_Angeles' },
+    { name: 'AT&T', op: '310410', mcc: '310', mnc: '410', iso: 'us', lang: 'en-US', tz: 'America/New_York' },
+    { name: 'SoftBank', op: '44020', mcc: '440', mnc: '20', iso: 'jp', lang: 'ja-JP', tz: 'Asia/Tokyo' },
+    { name: 'Vodafone UK', op: '23415', mcc: '234', mnc: '15', iso: 'gb', lang: 'en-GB', tz: 'Europe/London' },
+    { name: 'China Mobile', op: '46000', mcc: '460', mnc: '00', iso: 'cn', lang: 'zh-CN', tz: 'Asia/Shanghai' },
+  ];
+
+  const WIFI_PREFIXES = ['Home-5G-', 'TP-Link_5G_', 'ASUS_RT_', 'Orbi_Mesh_', 'UniFi-', 'FiberNet_', 'Linksys-'];
+  const IOS_OWNER_NAMES = ['iPhone', "Alex's iPhone", "Sam's iPhone", "Chris's iPhone", "Taylor's iPhone", "Jordan's iPhone"];
+
+  function randBytes(n) {
+    const a = new Uint8Array(n);
+    if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(a);
+    else for (let i = 0; i < n; i++) a[i] = Math.floor(Math.random() * 256);
+    return a;
+  }
+  function randInt(min, max) {
+    const b = randBytes(4);
+    const v = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+    return min + (v % (max - min + 1));
+  }
+  function randPick(arr) { return arr[randInt(0, arr.length - 1)]; }
+  function randHex(len) {
+    const b = randBytes(Math.ceil(len / 2));
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('').slice(0, len);
+  }
+  function randUUID(upper) {
+    const b = randBytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    const u = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+    return upper ? u.toUpperCase() : u;
+  }
+  function randLuhnIMEI(tac) {
+    const base = (tac || '35824005').slice(0, 8);
+    let digits = base;
+    while (digits.length < 14) digits += String(randInt(0, 9));
+    let sum = 0;
+    for (let i = 0; i < 14; i++) {
+      let d = Number(digits[i]);
+      if (i % 2 === 1) { d *= 2; if (d > 9) d -= 9; }
+      sum += d;
+    }
+    const check = (10 - (sum % 10)) % 10;
+    return digits + String(check);
+  }
+  function randBSSID() {
+    const b = randBytes(6);
+    b[0] = (b[0] & 0xfe) | 0x02; // unicast, locally administered
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(':');
+  }
+  function applyAndroidTemplate(key) {
+    const tpl = ANDROID_TEMPLATES[key];
+    if (!tpl) return;
+    const { label, tac, ...fields } = tpl;
+    Object.assign(cfg.device, fields);
+    cfg.device.androidTemplate = key;
+    cfg.device.hideRootAndEmulator = true;
+  }
+  function applyIOSTemplate(key) {
+    const tpl = IOS_TEMPLATES[key];
+    if (!tpl) return;
+    const { label, ...fields } = tpl;
+    Object.assign(cfg.device, fields);
+    cfg.device.iosTemplate = key;
+    cfg.device.hideRootAndEmulator = true;
+  }
+  function randomizeAndroid(pickNewTemplate) {
+    const keys = Object.keys(ANDROID_TEMPLATES);
+    const key = pickNewTemplate ? randPick(keys) : (cfg.device.androidTemplate && ANDROID_TEMPLATES[cfg.device.androidTemplate] ? cfg.device.androidTemplate : randPick(keys));
+    applyAndroidTemplate(key);
+    const tpl = ANDROID_TEMPLATES[key];
+    const car = randPick(CARRIER_PRESETS);
+    cfg.device.androidId = randHex(16);
+    cfg.device.imei = randLuhnIMEI(tpl.tac);
+    cfg.device.imsi = car.op + String(randInt(100000000, 999999999)).slice(0, 15 - car.op.length);
+    cfg.device.gaid = randUUID(false);
+    cfg.device.carrierName = car.name;
+    cfg.device.simOperator = car.op;
+    cfg.device.countryIso = car.iso;
+    cfg.device.language = car.lang;
+    cfg.device.timezone = car.tz;
+    cfg.device.hideRootAndEmulator = true;
+  }
+  function randomizeIOS(pickNewTemplate) {
+    const keys = Object.keys(IOS_TEMPLATES);
+    const key = pickNewTemplate ? randPick(keys) : (cfg.device.iosTemplate && IOS_TEMPLATES[cfg.device.iosTemplate] ? cfg.device.iosTemplate : randPick(keys));
+    applyIOSTemplate(key);
+    const car = randPick(CARRIER_PRESETS);
+    cfg.device.idfa = randUUID(true);
+    cfg.device.idfv = randUUID(true);
+    cfg.device.iosCarrier = car.name;
+    cfg.device.iosMcc = car.mcc;
+    cfg.device.iosMnc = car.mnc;
+    if (cfg.device.iosModel === 'iPhone') {
+      cfg.device.iosDeviceName = randPick(IOS_OWNER_NAMES);
+    }
+    cfg.device.hideRootAndEmulator = true;
+  }
+  function randomizeNetwork() {
+    cfg.device.wifiSsid = randPick(WIFI_PREFIXES) + randHex(4).toUpperCase();
+    cfg.device.wifiBssid = randBSSID();
+    cfg.device.wifiIp = `192.168.${randInt(0, 31)}.${randInt(20, 230)}`;
+    cfg.device.wifiLinkSpeed = randPick([433, 585, 866, 1200]);
+    cfg.device.wifiRssi = -randInt(42, 66);
+    cfg.device.batteryPct = randInt(52, 96);
+    cfg.device.charging = false;
+  }
+  function randomizeAllCleanEnv() {
+    randomizeAndroid(true);
+    randomizeIOS(true);
+    randomizeNetwork();
+  }
 
   const GPS_PRESETS = [
     { key: 'locSG', lat: 1.2834, lng: 103.8607, alt: 15 },
@@ -223,9 +438,14 @@
   ];
 
   function defaultConfig() {
+    const { label: _al, tac: _tac, ...andDef } = ANDROID_TEMPLATES.pixel8pro;
+    const { label: _il, ...iosDef } = IOS_TEMPLATES.iphone16pro;
     return {
       device: {
-        ...DEVICE_PRESETS.pixel8pro,
+        ...andDef,
+        ...iosDef,
+        androidTemplate: 'pixel8pro',
+        iosTemplate: 'iphone16pro',
         androidId: '9f3a8c21e4b760d5',
         imei: '358240051111110',
         imsi: '525010123456789',
@@ -609,8 +829,8 @@
     style.id = 'hwPanelStyles';
     style.textContent = `
       .hw-drawer {
-        position: fixed; top: 54px; right: 12px; width: 360px; max-width: calc(100vw - 24px);
-        max-height: calc(100vh - 68px); background: rgba(15, 23, 42, 0.96);
+        position: fixed; top: 12px; bottom: 60px; right: 12px; width: 360px; max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 72px); background: rgba(15, 23, 42, 0.96);
         border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 14px;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); z-index: 950;
         display: none; flex-direction: column; overflow: hidden; backdrop-filter: blur(16px);
@@ -618,7 +838,7 @@
       }
       .hw-drawer.open { display: flex; }
       .hw-drawer.open.docked {
-        position: relative; top: auto; right: auto;
+        position: relative; top: auto; bottom: auto; right: auto;
         width: 348px; min-width: 310px; max-width: 40vw;
         height: 100%; max-height: none; flex-shrink: 0;
         border-radius: 0; border: none; border-left: 1px solid rgba(148, 163, 184, 0.18);
@@ -637,8 +857,9 @@
       .hw-label { font-size:11px; color:#94a3b8; font-weight:600; display:flex; justify-content:space-between; align-items:center; }
       .hw-input, .hw-select { width:100%; padding:6px 8px; border-radius:7px; border:1px solid rgba(148,163,184,0.25); background:#020617; color:#f8fafc; font-size:11.5px; font-family:var(--mono, monospace); outline:none; }
       .hw-presets { display:flex; flex-wrap:wrap; gap:5px; }
-      .hw-chip { padding:4px 8px; border-radius:999px; border:1px solid rgba(148,163,184,0.28); background:rgba(30,41,59,0.7); color:#cbd5e1; cursor:pointer; font-size:11px; }
+      .hw-chip { padding:4px 8px; border-radius:999px; border:1px solid rgba(148,163,184,0.28); background:rgba(30,41,59,0.7); color:#cbd5e1; cursor:pointer; font-size:11px; white-space:nowrap; }
       .hw-chip:hover { border-color:#38bdf8; color:#38bdf8; }
+      .hw-chip.active { background:rgba(56,189,248,0.2); border-color:rgba(56,189,248,0.65); color:#e0f2fe; font-weight:700; }
       .hw-telemetry { background:#020617; border:1px solid rgba(56,189,248,0.22); border-radius:8px; padding:8px 10px; font-family:var(--mono, monospace); font-size:11px; line-height:1.55; color:#7dd3fc; }
       .hw-vu { height:8px; background:#020617; border-radius:999px; overflow:hidden; border:1px solid rgba(148,163,184,0.2); }
       .hw-vu-bar { height:100%; width:12%; background:linear-gradient(90deg,#22c55e,#eab308,#ef4444); transition:width 0.1s; }
@@ -699,20 +920,6 @@
 
   function buildUI() {
     injectStyles();
-    const toolbar = document.getElementById('osRightToolbar') || document.querySelector('.topbar .toolbar');
-    if (toolbar && !document.getElementById('btnHWPanel')) {
-      const btn = document.createElement('button');
-      btn.className = 'btn btn-sm';
-      btn.id = 'btnHWPanel';
-      btn.addEventListener('click', () => {
-        drawerOpen = !drawerOpen;
-        applyDrawerState();
-      });
-      const langBtn = document.getElementById('btnLang');
-      if (langBtn && langBtn.parentElement === toolbar) toolbar.insertBefore(btn, langBtn);
-      else toolbar.appendChild(btn);
-    }
-
     if (!document.getElementById('hwDrawer')) {
       const dr = document.createElement('aside');
       dr.id = 'hwDrawer';
@@ -952,57 +1159,125 @@
       };
     } else if (activeTab === 'device') {
       const d = cfg.device;
+      if (!cfg._devSubTab) cfg._devSubTab = 'android';
+      const sub = cfg._devSubTab;
+      const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+      let subHtml = '';
+      if (sub === 'android') {
+        subHtml = `
+          <div class="hw-row">
+            <div class="hw-label"><span>${ht('tplAndroid')}</span><button class="hw-chip" id="hwRandAndBtn" style="color:#86efac;border-color:rgba(34,197,94,0.35);">${ht('randAndroid')}</button></div>
+            <div class="hw-presets" id="hwAndChips">
+              ${Object.entries(ANDROID_TEMPLATES).map(([k, v]) => `<button class="hw-chip ${d.androidTemplate === k ? 'active' : ''}" data-andtpl="${k}">${v.label}</button>`).join('')}
+            </div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('andBrand')}</span></div><input class="hw-input" id="hwBrand" value="${esc(d.brand)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('andModel')}</span></div><input class="hw-input" id="hwModel" value="${esc(d.model)}" /></div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('andVer')}</span></div><input class="hw-input" id="hwAndVer" value="${esc(d.androidVersion)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('carrier')}</span></div><input class="hw-input" id="hwCarrier" value="${esc(d.carrierName)}" /></div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('andId')}</span></div><input class="hw-input" id="hwAndId" value="${esc(d.androidId)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('imei')}</span></div><input class="hw-input" id="hwImei" value="${esc(d.imei)}" /></div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('imsi')}</span></div><input class="hw-input" id="hwImsi" value="${esc(d.imsi)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('gaid')}</span></div><input class="hw-input" id="hwGaid" value="${esc(d.gaid)}" /></div>
+          </div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('andFp')}</span></div><input class="hw-input" id="hwFp" value="${esc(d.fingerprint)}" /></div>
+        `;
+      } else if (sub === 'ios') {
+        subHtml = `
+          <div class="hw-row">
+            <div class="hw-label"><span>${ht('tplIos')}</span><button class="hw-chip" id="hwRandIosBtn" style="color:#7dd3fc;border-color:rgba(56,189,248,0.35);">${ht('randIos')}</button></div>
+            <div class="hw-presets" id="hwIosChips">
+              ${Object.entries(IOS_TEMPLATES).map(([k, v]) => `<button class="hw-chip ${d.iosTemplate === k ? 'active' : ''}" data-iostpl="${k}">${v.label}</button>`).join('')}
+            </div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('iosName')}</span></div><input class="hw-input" id="hwIosName" value="${esc(d.iosDeviceName)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('iosMach')}</span></div><input class="hw-input" id="hwIosMach" value="${esc(d.iosMachine)}" /></div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('iosVer')}</span></div><input class="hw-input" id="hwIosVer" value="${esc(d.iosVersion)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('carrier')}</span></div><input class="hw-input" id="hwIosCarrier" value="${esc(d.iosCarrier)}" /></div>
+          </div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('idfa')}</span></div><input class="hw-input" id="hwIdfa" value="${esc(d.idfa)}" /></div>
+          <div class="hw-row"><div class="hw-label"><span>${ht('idfv')}</span></div><input class="hw-input" id="hwIdfv" value="${esc(d.idfv)}" /></div>
+        `;
+      } else {
+        subHtml = `
+          <div class="hw-row">
+            <div class="hw-label"><span>${ht('devSubNet')}</span><button class="hw-chip" id="hwRandNetBtn">${ht('randNet')}</button></div>
+          </div>
+          <div class="hw-grid2">
+            <div class="hw-row"><div class="hw-label"><span>${ht('wifiSsid')}</span></div><input class="hw-input" id="hwWifi" value="${esc(d.wifiSsid)}" /></div>
+            <div class="hw-row"><div class="hw-label"><span>${ht('wifiBssid')}</span></div><input class="hw-input" id="hwBssid" value="${esc(d.wifiBssid)}" /></div>
+          </div>
+          <div class="hw-row-inline">
+            <span>${ht('battery')}: <strong id="hwBatVal">${d.batteryPct}%</strong></span>
+            <input type="range" min="5" max="100" value="${d.batteryPct}" id="hwBat" style="width:45%;" />
+            <label><input type="checkbox" id="hwChg" ${d.charging ? 'checked' : ''} /> ${ht('charging')}</label>
+          </div>
+        `;
+      }
+
       body.innerHTML = `
-        <div class="hw-presets" id="hwDevChips">
-          <button class="hw-chip" data-preset="pixel8pro">Pixel 8 Pro (Android 14)</button>
-          <button class="hw-chip" data-preset="s24ultra">Galaxy S24 Ultra</button>
-          <button class="hw-chip" data-preset="iphone15pro">iPhone 15 Pro (iOS 17.6)</button>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <label style="padding:6px 8px;border-radius:8px;background:rgba(34,197,94,0.1);border:1px solid rgba(34,197,94,0.28);color:#86efac;">
+            <input type="checkbox" id="hwHideRoot" ${d.hideRootAndEmulator ? 'checked' : ''} /> ${ht('hideRoot')}
+          </label>
+          <button class="hw-chip" id="hwRandAllBtn" style="width:100%;padding:7px 10px;text-align:center;font-weight:700;background:linear-gradient(135deg,rgba(59,130,246,0.2),rgba(16,185,129,0.2));border-color:rgba(96,165,250,0.45);color:#e0f2fe;">${ht('randAll')}</button>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;">
+            <button class="hw-chip ${sub === 'android' ? 'active' : ''}" data-devsub="android" style="text-align:center;">🤖 ${ht('devSubAndroid')}</button>
+            <button class="hw-chip ${sub === 'ios' ? 'active' : ''}" data-devsub="ios" style="text-align:center;">🍎 ${ht('devSubIos')}</button>
+            <button class="hw-chip ${sub === 'net' ? 'active' : ''}" data-devsub="net" style="text-align:center;">📶 ${ht('devSubNet')}</button>
+          </div>
         </div>
-        <label style="padding:6px 8px;border-radius:8px;background:rgba(34,197,94,0.1);border:1px solid rgba(34,197,94,0.28);color:#86efac;">
-          <input type="checkbox" id="hwHideRoot" ${d.hideRootAndEmulator ? 'checked' : ''} /> ${ht('hideRoot')}
-        </label>
-        <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('andModel')}</span></div><input class="hw-input" id="hwModel" value="${d.model}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('andVer')}</span></div><input class="hw-input" id="hwAndVer" value="${d.androidVersion}" /></div>
-        </div>
-        <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('iosMach')}</span></div><input class="hw-input" id="hwIosMach" value="${d.iosMachine}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('iosVer')}</span></div><input class="hw-input" id="hwIosVer" value="${d.iosVersion}" /></div>
-        </div>
-        <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('wifiSsid')}</span></div><input class="hw-input" id="hwWifi" value="${d.wifiSsid}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('carrier')}</span></div><input class="hw-input" id="hwCarrier" value="${d.carrierName}" /></div>
-        </div>
-        <div class="hw-grid2">
-          <div class="hw-row"><div class="hw-label"><span>${ht('andId')}</span></div><input class="hw-input" id="hwAndId" value="${d.androidId}" /></div>
-          <div class="hw-row"><div class="hw-label"><span>${ht('imei')}</span></div><input class="hw-input" id="hwImei" value="${d.imei}" /></div>
-        </div>
-        <div class="hw-row"><div class="hw-label"><span>${ht('idfa')}</span></div><input class="hw-input" id="hwIdfa" value="${d.idfa}" /></div>
-        <div class="hw-row"><div class="hw-label"><span>${ht('idfv')}</span></div><input class="hw-input" id="hwIdfv" value="${d.idfv}" /></div>
-        <div class="hw-row-inline">
-          <span>${ht('battery')}: <strong id="hwBatVal">${d.batteryPct}%</strong></span>
-          <input type="range" min="5" max="100" value="${d.batteryPct}" id="hwBat" style="width:45%;" />
-          <label><input type="checkbox" id="hwChg" ${d.charging ? 'checked' : ''} /> ${ht('charging')}</label>
-        </div>
+        ${subHtml}
       `;
-      body.querySelectorAll('[data-preset]').forEach((b) => {
-        b.onclick = () => {
-          Object.assign(cfg.device, DEVICE_PRESETS[b.dataset.preset]);
-          broadcastConfig(); renderActiveTab();
-        };
-      });
-      [['hwModel', 'model'], ['hwAndVer', 'androidVersion'], ['hwIosMach', 'iosMachine'], ['hwIosVer', 'iosVersion'],
-       ['hwWifi', 'wifiSsid'], ['hwCarrier', 'carrierName'], ['hwAndId', 'androidId'], ['hwImei', 'imei'],
-       ['hwIdfa', 'idfa'], ['hwIdfv', 'idfv']].forEach(([id, k]) => {
-        document.getElementById(id).onchange = (e) => { cfg.device[k] = e.target.value.trim(); broadcastConfig(); };
-      });
       document.getElementById('hwHideRoot').onchange = (e) => { cfg.device.hideRootAndEmulator = e.target.checked; broadcastConfig(); };
-      document.getElementById('hwBat').oninput = (e) => {
-        cfg.device.batteryPct = Number(e.target.value);
-        document.getElementById('hwBatVal').textContent = cfg.device.batteryPct + '%';
-        broadcastConfig();
-      };
-      document.getElementById('hwChg').onchange = (e) => { cfg.device.charging = e.target.checked; broadcastConfig(); };
+      document.getElementById('hwRandAllBtn').onclick = () => { randomizeAllCleanEnv(); broadcastConfig(); renderActiveTab(); };
+      body.querySelectorAll('[data-devsub]').forEach((b) => {
+        b.onclick = () => { cfg._devSubTab = b.dataset.devsub; renderActiveTab(); };
+      });
+      if (sub === 'android') {
+        document.getElementById('hwRandAndBtn').onclick = () => { randomizeAndroid(true); broadcastConfig(); renderActiveTab(); };
+        body.querySelectorAll('[data-andtpl]').forEach((b) => {
+          b.onclick = () => { applyAndroidTemplate(b.dataset.andtpl); broadcastConfig(); renderActiveTab(); };
+        });
+        [['hwBrand', 'brand'], ['hwModel', 'model'], ['hwAndVer', 'androidVersion'], ['hwCarrier', 'carrierName'],
+         ['hwAndId', 'androidId'], ['hwImei', 'imei'], ['hwImsi', 'imsi'], ['hwGaid', 'gaid'], ['hwFp', 'fingerprint']].forEach(([id, k]) => {
+          const el = document.getElementById(id);
+          if (el) el.onchange = (e) => { cfg.device[k] = e.target.value.trim(); broadcastConfig(); };
+        });
+      } else if (sub === 'ios') {
+        document.getElementById('hwRandIosBtn').onclick = () => { randomizeIOS(true); broadcastConfig(); renderActiveTab(); };
+        body.querySelectorAll('[data-iostpl]').forEach((b) => {
+          b.onclick = () => { applyIOSTemplate(b.dataset.iostpl); broadcastConfig(); renderActiveTab(); };
+        });
+        [['hwIosName', 'iosDeviceName'], ['hwIosMach', 'iosMachine'], ['hwIosVer', 'iosVersion'],
+         ['hwIosCarrier', 'iosCarrier'], ['hwIdfa', 'idfa'], ['hwIdfv', 'idfv']].forEach(([id, k]) => {
+          const el = document.getElementById(id);
+          if (el) el.onchange = (e) => { cfg.device[k] = e.target.value.trim(); broadcastConfig(); };
+        });
+      } else {
+        document.getElementById('hwRandNetBtn').onclick = () => { randomizeNetwork(); broadcastConfig(); renderActiveTab(); };
+        [['hwWifi', 'wifiSsid'], ['hwBssid', 'wifiBssid']].forEach(([id, k]) => {
+          const el = document.getElementById(id);
+          if (el) el.onchange = (e) => { cfg.device[k] = e.target.value.trim(); broadcastConfig(); };
+        });
+        document.getElementById('hwBat').oninput = (e) => {
+          cfg.device.batteryPct = Number(e.target.value);
+          document.getElementById('hwBatVal').textContent = cfg.device.batteryPct + '%';
+          broadcastConfig();
+        };
+        document.getElementById('hwChg').onchange = (e) => { cfg.device.charging = e.target.checked; broadcastConfig(); };
+      }
     }
   }
 
@@ -1076,6 +1351,18 @@
   window.__wasmanyHWPanel = {
     getConfig: () => JSON.parse(JSON.stringify(cfg)),
     setConfig: (next) => { cfg = { ...cfg, ...next }; broadcastConfig(); renderActiveTab(); },
+    randomizeCleanDevice: (scope = 'all') => {
+      if (scope === 'android') randomizeAndroid(true);
+      else if (scope === 'ios') randomizeIOS(true);
+      else if (scope === 'net') randomizeNetwork();
+      else randomizeAllCleanEnv();
+      broadcastConfig();
+      renderActiveTab();
+      return JSON.parse(JSON.stringify(cfg.device));
+    },
+    applyAndroidTemplate: (key) => { applyAndroidTemplate(key); broadcastConfig(); renderActiveTab(); },
+    applyIOSTemplate: (key) => { applyIOSTemplate(key); broadcastConfig(); renderActiveTab(); },
+    listTemplates: () => ({ android: Object.keys(ANDROID_TEMPLATES), ios: Object.keys(IOS_TEMPLATES) }),
     open: (dock) => {
       if (typeof dock === 'boolean') isDocked = dock;
       drawerOpen = true;
