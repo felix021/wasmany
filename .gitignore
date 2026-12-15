@@ -16,3 +16,4 @@ web/runtime/dalvik_core.wasm
 web/runtime/sql-wasm.wasm
 *.log
 .DS_Store
+web/runtime/vbox/
