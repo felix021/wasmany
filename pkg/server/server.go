@@ -175,7 +175,7 @@ func newHTTPClient(policy *NetPolicy) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   45 * time.Second,
+		Timeout:   120 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return fmt.Errorf("too many redirects")

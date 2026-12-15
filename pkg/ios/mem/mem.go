@@ -2,7 +2,6 @@ package mem
 
 import (
 	"encoding/binary"
-	"fmt"
 	"math"
 	"sync"
 )
@@ -12,7 +11,7 @@ const (
 	HeapBase    uint64 = 0x200000000
 	HeapSize    uint64 = 128 * 1024 * 1024 // 128 MiB guest heap
 	StackBase   uint64 = 0x300000000
-	StackSize   uint64 = 4 * 1024 * 1024 // 4 MiB guest stack
+	StackSize   uint64 = 16 * 1024 * 1024 // 16 MiB guest stack region (top 4 MiB main stack + 12 MiB isolated pthread stacks)
 	TLSBase     uint64 = 0x310000000
 	TLSSize     uint64 = 64 * 1024
 	ImportBase  uint64 = 0x700000000 // Host C/dyld symbol trampolines (4B stride)
@@ -26,6 +25,7 @@ type Region struct {
 	Start uint64
 	Data  []byte
 	Name  string
+	ROEnd uint64 // bytes [0..ROEnd) are read-only (e.g. ELF PT_LOAD R-X code/rodata)
 }
 
 type Memory struct {
@@ -37,8 +37,10 @@ type Memory struct {
 	stack     *Region
 	stackData []byte
 	image     *Region
-	heapPtr   uint64
-	allocs    map[uint64]uint64 // ptr -> size
+	heapPtr     uint64
+	thStackPtr  uint64
+	allocs      map[uint64]uint64   // ptr -> aligned size
+	freeList  map[uint64][]uint64 // aligned size -> reusable ptrs
 	tls       *Region
 	cstrPool  map[string]uint64
 }
@@ -46,6 +48,7 @@ type Memory struct {
 func New() *Memory {
 	m := &Memory{
 		allocs:   make(map[uint64]uint64),
+		freeList: make(map[uint64][]uint64),
 		cstrPool: make(map[string]uint64),
 	}
 	m.heap = m.Map(HeapBase, make([]byte, HeapSize), "heap")
@@ -53,6 +56,7 @@ func New() *Memory {
 	m.heapPtr = HeapBase + 0x1000
 	m.stack = m.Map(StackBase, make([]byte, StackSize), "stack")
 	m.stackData = m.stack.Data
+	m.thStackPtr = StackBase + 0x10000 // leave 64 KiB guard at bottom of StackBase
 	m.tls = m.Map(TLSBase, make([]byte, TLSSize), "tls")
 	m.Map(ObjCClsBase, make([]byte, ObjCClsSize), "objc_host_cls")
 	return m
@@ -73,6 +77,24 @@ func (m *Memory) StackTop() uint64 {
 	return StackBase + StackSize - 0x1000
 }
 
+// AllocThreadStack allocates an isolated guest stack inside StackBase (below the
+// 4 MiB main-thread stack) with a 64 KiB guard gap, keeping thread stacks completely
+// separate from malloc/free heap memory while still hitting the C++ fast stack path.
+func (m *Memory) AllocThreadStack(size uint64) uint64 {
+	aligned := (size + 0xfff) &^ 0xfff
+	const guard uint64 = 0x10000
+	const mainReserve uint64 = 4 * 1024 * 1024
+	m.mu.Lock()
+	if m.thStackPtr+aligned+guard <= StackBase+StackSize-mainReserve {
+		base := m.thStackPtr
+		m.thStackPtr += aligned + guard
+		m.mu.Unlock()
+		return base
+	}
+	m.mu.Unlock()
+	return m.Malloc(aligned)
+}
+
 func (m *Memory) TLSAddr() uint64 {
 	return TLSBase + 0x1000
 }
@@ -84,12 +106,18 @@ func (m *Memory) Malloc(size uint64) uint64 {
 		size = 16
 	}
 	aligned := (size + 15) &^ 15
+	if bucket := m.freeList[aligned]; len(bucket) > 0 {
+		ptr := bucket[len(bucket)-1]
+		m.freeList[aligned] = bucket[:len(bucket)-1]
+		m.allocs[ptr] = aligned
+		return ptr
+	}
 	if m.heapPtr+aligned > HeapBase+HeapSize {
-		panic(fmt.Sprintf("guest heap OOM requesting %d bytes (used %d)", size, m.heapPtr-HeapBase))
+		return 0 // ENOMEM
 	}
 	ptr := m.heapPtr
 	m.heapPtr += aligned
-	m.allocs[ptr] = size
+	m.allocs[ptr] = aligned
 	return ptr
 }
 
@@ -126,9 +154,16 @@ func (m *Memory) Realloc(ptr, newSize uint64) uint64 {
 }
 
 func (m *Memory) Free(ptr uint64) {
-	// Bump allocator for simplicity/safety (no use-after-free corruption)
+	if ptr == 0 {
+		return
+	}
 	m.mu.Lock()
-	delete(m.allocs, ptr)
+	if sz, ok := m.allocs[ptr]; ok {
+		delete(m.allocs, ptr)
+		if sz > 0 && sz <= 4*1024*1024 && len(m.freeList[sz]) < 4096 {
+			m.freeList[sz] = append(m.freeList[sz], ptr)
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -174,6 +209,14 @@ func (m *Memory) CodeRegion() (uint64, []byte) {
 	return 0, nil
 }
 
+// CodeROEnd returns the read-only byte limit of the primary executable image region.
+func (m *Memory) CodeROEnd() uint64 {
+	if img := m.image; img != nil {
+		return img.ROEnd
+	}
+	return 0
+}
+
 func (m *Memory) HeapData() []byte  { return m.heapData }
 func (m *Memory) StackData() []byte { return m.stackData }
 
@@ -196,11 +239,14 @@ func (m *Memory) ReadBytes(addr, size uint64) []byte {
 }
 
 func (m *Memory) WriteBytes(addr uint64, b []byte) bool {
-	sl, ok := m.Slice(addr, uint64(len(b)))
-	if !ok {
+	r, off := m.find(addr)
+	if r == nil || off+uint64(len(b)) > uint64(len(r.Data)) {
 		return false
 	}
-	copy(sl, b)
+	if r.ROEnd > 0 && off < r.ROEnd {
+		return false
+	}
+	copy(r.Data[off:off+uint64(len(b))], b)
 	return true
 }
 
@@ -294,7 +340,7 @@ func (m *Memory) Write8(addr uint64, v uint8) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil {
+	if r != nil && (r.ROEnd == 0 || off >= r.ROEnd) {
 		r.Data[off] = v
 	}
 }
@@ -309,7 +355,7 @@ func (m *Memory) Write16(addr uint64, v uint16) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+2 <= uint64(len(r.Data)) {
+	if r != nil && off+2 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
 		binary.LittleEndian.PutUint16(r.Data[off:off+2], v)
 	}
 }
@@ -324,7 +370,7 @@ func (m *Memory) Write32(addr uint64, v uint32) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+4 <= uint64(len(r.Data)) {
+	if r != nil && off+4 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
 		binary.LittleEndian.PutUint32(r.Data[off:off+4], v)
 	}
 }
@@ -339,7 +385,7 @@ func (m *Memory) Write64(addr uint64, v uint64) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+8 <= uint64(len(r.Data)) {
+	if r != nil && off+8 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
 		binary.LittleEndian.PutUint64(r.Data[off:off+8], v)
 	}
 }

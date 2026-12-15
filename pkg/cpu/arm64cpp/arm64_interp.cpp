@@ -298,6 +298,29 @@ static inline uint8_t* resolve_mem_slow(const WasmAnyMemMap* m, uint64_t addr, u
     return nullptr;
 }
 
+static inline uint8_t* resolve_mem_write_slow(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
+    uint64_t off;
+    off = addr - m->heap.base;
+    if (off <= m->heap.len && size <= m->heap.len - off) return ptr_from_u64(m->heap.ptr) + off;
+    off = addr - m->stack.base;
+    if (off <= m->stack.len && size <= m->stack.len - off) return ptr_from_u64(m->stack.ptr) + off;
+    off = addr - m->img.base;
+    if (off <= m->img.len && size <= m->img.len - off) {
+        if (m->img_ro_end > 0 && off < m->img_ro_end) return nullptr;
+        return ptr_from_u64(m->img.ptr) + off;
+    }
+    uint32_t n = m->extra_count;
+    if (n > WASMANY_MAX_EXTRA_REGIONS) n = WASMANY_MAX_EXTRA_REGIONS;
+    for (uint32_t i = 0; i < n; i++) {
+        off = addr - m->extra[i].base;
+        if (off <= m->extra[i].len && size <= m->extra[i].len - off) {
+            if (m->extra_ro_end[i] > 0 && off < m->extra_ro_end[i]) return nullptr;
+            return ptr_from_u64(m->extra[i].ptr) + off;
+        }
+    }
+    return nullptr;
+}
+
 static inline uint32_t hash_pc(uint64_t pc) {
     uint64_t h = pc >> 2;
     h ^= h >> 17;
@@ -412,6 +435,18 @@ struct Interp {
         return resolve_mem_slow(mem, addr, sz);
     }
 
+    inline uint8_t* resolveWriteFast(uint64_t addr, uint64_t sz) const {
+        uint64_t off = addr - heap_base;
+        if (__builtin_expect(off <= heap_len && sz <= heap_len - off, 1)) {
+            return heap_ptr + off;
+        }
+        off = addr - stack_base;
+        if (__builtin_expect(off <= stack_len && sz <= stack_len - off, 1)) {
+            return stack_ptr + off;
+        }
+        return resolve_mem_write_slow(mem, addr, sz);
+    }
+
     inline uint8_t read8(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 1);
         return p ? *p : 0;
@@ -429,19 +464,19 @@ struct Interp {
         return p ? ld64_le(p) : 0;
     }
     inline void write8(uint64_t addr, uint8_t v) const {
-        uint8_t* p = resolveFast(addr, 1);
+        uint8_t* p = resolveWriteFast(addr, 1);
         if (p) *p = v;
     }
     inline void write16(uint64_t addr, uint16_t v) const {
-        uint8_t* p = resolveFast(addr, 2);
+        uint8_t* p = resolveWriteFast(addr, 2);
         if (p) st16_le(p, v);
     }
     inline void write32(uint64_t addr, uint32_t v) const {
-        uint8_t* p = resolveFast(addr, 4);
+        uint8_t* p = resolveWriteFast(addr, 4);
         if (p) st32_le(p, v);
     }
     inline void write64(uint64_t addr, uint64_t v) const {
-        uint8_t* p = resolveFast(addr, 8);
+        uint8_t* p = resolveWriteFast(addr, 8);
         if (p) st64_le(p, v);
     }
 
@@ -1554,6 +1589,19 @@ struct Interp {
                         }
                         return 0;
                     }
+                    case 4:
+                    case 5: {
+                        if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
+                        double f = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
+                        f = fp_round_away(f);
+                        if (opcode == 4u) {
+                            setX(cpu, rd, sf ? static_cast<uint64_t>(fp_to_i64(f))
+                                             : static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f))));
+                        } else {
+                            setX(cpu, rd, sf ? fp_to_u64(f) : static_cast<uint64_t>(fp_to_u32(f)));
+                        }
+                        return 0;
+                    }
                     case 2:
                     case 3: {
                         uint64_t raw = getX(cpu, rn);
@@ -2619,19 +2667,19 @@ uint64_t wasmany_mem_r64(const WasmAnyMemMap* mem, uint64_t addr) {
     return p ? ld64_le(p) : 0ULL;
 }
 void wasmany_mem_w8(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
-    uint8_t* p = resolve_mem_slow(mem, addr, 1);
+    uint8_t* p = resolve_mem_write_slow(mem, addr, 1);
     if (p) *p = static_cast<uint8_t>(val);
 }
 void wasmany_mem_w16(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
-    uint8_t* p = resolve_mem_slow(mem, addr, 2);
+    uint8_t* p = resolve_mem_write_slow(mem, addr, 2);
     if (p) st16_le(p, static_cast<uint16_t>(val));
 }
 void wasmany_mem_w32(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
-    uint8_t* p = resolve_mem_slow(mem, addr, 4);
+    uint8_t* p = resolve_mem_write_slow(mem, addr, 4);
     if (p) st32_le(p, val);
 }
 void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
-    uint8_t* p = resolve_mem_slow(mem, addr, 8);
+    uint8_t* p = resolve_mem_write_slow(mem, addr, 8);
     if (p) st64_le(p, val);
 }
 
@@ -2783,8 +2831,8 @@ uint32_t wasmany_arm64_run(
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
             uint64_t addr = base + (static_cast<uint64_t>((ins >> 10) & 0xfffu) << size);
             uint64_t bytes = 1ULL << size;
-            uint8_t* p = I.resolveFast(addr, bytes);
             if (opc == 0u) {
+                uint8_t* p = I.resolveWriteFast(addr, bytes);
                 if (p) {
                     uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
                     switch (size) {
@@ -2795,6 +2843,7 @@ uint32_t wasmany_arm64_run(
                     }
                 }
             } else {
+                uint8_t* p = I.resolveFast(addr, bytes);
                 uint64_t v = 0;
                 if (p) {
                     switch (size) {
@@ -2820,8 +2869,8 @@ uint32_t wasmany_arm64_run(
             if ((ins >> 12) & 1u) idx <<= size;
             uint64_t addr = base + idx;
             uint64_t bytes = 1ULL << size;
-            uint8_t* p = I.resolveFast(addr, bytes);
             if (opc == 0u) {
+                uint8_t* p = I.resolveWriteFast(addr, bytes);
                 if (p) {
                     uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
                     switch (size) {
@@ -2832,6 +2881,7 @@ uint32_t wasmany_arm64_run(
                     }
                 }
             } else {
+                uint8_t* p = I.resolveFast(addr, bytes);
                 uint64_t v = 0;
                 if (p) {
                     switch (size) {
@@ -2854,8 +2904,8 @@ uint32_t wasmany_arm64_run(
             int64_t simm9 = sext((ins >> 12) & 0x1ffu, 9);
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
             uint64_t bytes = 1ULL << size;
-            uint8_t* p = I.resolveFast(base, bytes);
             if (opc == 0u) {
+                uint8_t* p = I.resolveWriteFast(base, bytes);
                 if (p) {
                     uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
                     switch (size) {
@@ -2866,6 +2916,7 @@ uint32_t wasmany_arm64_run(
                     }
                 }
             } else {
+                uint8_t* p = I.resolveFast(base, bytes);
                 uint64_t v = 0;
                 if (p) {
                     switch (size) {

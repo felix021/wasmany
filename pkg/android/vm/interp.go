@@ -3,6 +3,9 @@ package vm
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"strings"
+	"sync/atomic"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 )
@@ -26,6 +29,18 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 	if m == nil {
 		return NullVal(), nil
 	}
+	if (m.AccessFlags & (dex.AccSynchronized | 0x20000)) != 0 {
+		var syncObj *Object
+		if m.IsStatic() {
+			syncObj = v.ClassObject(m.Class)
+		} else {
+			syncObj = self
+		}
+		if syncObj != nil {
+			v.MonitorEnter(syncObj)
+			defer v.MonitorExit(syncObj)
+		}
+	}
 	if m.Native != nil {
 		if v.TraceMethods {
 			v.Log("[vm-nat] %s.%s%s", m.Class.Descriptor, m.Name, m.Descriptor)
@@ -39,8 +54,32 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		}
 		return defaultRetVal(m.Descriptor), nil
 	}
-	if v.TraceMethods {
-		v.Log("[vm] %s.%s%s", m.Class.Descriptor, m.Name, m.Descriptor)
+	if v.Profile != nil {
+		startSteps := v.Steps
+		key := m.Class.Descriptor + "." + m.Name
+		defer func() { v.Profile[key] += v.Steps - startSteps }()
+	}
+	if v.TraceMethods || (v.TraceFilter != "" && strings.Contains(m.Class.Descriptor, v.TraceFilter)) {
+		if v.TraceFilter != "" && len(args) > 0 {
+			var sa []string
+			for _, a := range args {
+				if a.Ref != nil {
+					if s, ok := a.Ref.Data.(string); ok {
+						if len(s) > 48 {
+							s = s[:48] + "..."
+						}
+						sa = append(sa, fmt.Sprintf("%q", s))
+					}
+				}
+			}
+			if len(sa) > 0 {
+				v.Log("[vm] %s.%s%s [%s]", m.Class.Descriptor, m.Name, m.Descriptor, strings.Join(sa, ", "))
+			} else {
+				v.Log("[vm] %s.%s%s", m.Class.Descriptor, m.Name, m.Descriptor)
+			}
+		} else {
+			v.Log("[vm] %s.%s%s", m.Class.Descriptor, m.Name, m.Descriptor)
+		}
 	}
 
 	regs := make([]Val, code.RegistersSize)
@@ -83,12 +122,18 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 					for _, h := range ti.Handlers {
 						catchCls := v.ResolveClass(h.Type)
 						if exc.Class != nil && v.IsAssignableFrom(exc.Class, catchCls) {
+							if v.TraceExceptions && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
+								v.Log("[caught] %s in %s.%s@%d", v.FormatException(exc), m.Class.Descriptor, m.Name, throwPC)
+							}
 							lastExc = exc
 							pc = h.Addr
 							return true
 						}
 					}
 					if ti.CatchAll >= 0 {
+						if v.TraceExceptions && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
+							v.Log("[caught-all] %s in %s.%s@%d", v.FormatException(exc), m.Class.Descriptor, m.Name, throwPC)
+						}
 						lastExc = exc
 						pc = uint32(ti.CatchAll)
 						return true
@@ -109,6 +154,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 
 	for int(pc) < len(insns) {
 		v.Steps++
+		if (v.Steps&0x3fff) == 0 && atomic.LoadInt32(&v.gilWaiters) > 0 {
+			v.YieldGIL(func() { runtime.Gosched() })
+		}
 		if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
 			frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, pc)
 			exc := v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d) at %s", v.MaxSteps, frame))
@@ -202,13 +250,25 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			pc += 2
 		case 0x1a: // const-string vAA, string@BBBB (21c)
 			dst := (w0 >> 8) & 0xff
-			idx := insns[pc+1]
-			regs[dst] = RefVal(v.NewString(dFile.Strings[idx]))
+			idx := uint32(insns[pc+1])
+			so := v.NewString(dFile.Strings[idx])
+			if dFile.StringsUTF16 != nil {
+				if u16, ok := dFile.StringsUTF16[idx]; ok {
+					so.UTF16 = u16
+				}
+			}
+			regs[dst] = RefVal(so)
 			pc += 2
 		case 0x1b: // const-string/jumbo vAA, string@BBBBBBBB (31c)
 			dst := (w0 >> 8) & 0xff
 			idx := uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16)
-			regs[dst] = RefVal(v.NewString(dFile.Strings[idx]))
+			so := v.NewString(dFile.Strings[idx])
+			if dFile.StringsUTF16 != nil {
+				if u16, ok := dFile.StringsUTF16[idx]; ok {
+					so.UTF16 = u16
+				}
+			}
+			regs[dst] = RefVal(so)
 			pc += 3
 		case 0x1c: // const-class vAA, type@BBBB (21c)
 			dst := (w0 >> 8) & 0xff
@@ -217,7 +277,17 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			pc += 2
 
 		// --- monitors ---
-		case 0x1d, 0x1e: // monitor-enter, monitor-exit (11x)
+		case 0x1d: // monitor-enter (11x)
+			reg := (w0 >> 8) & 0xff
+			if regs[reg].Ref != nil {
+				v.MonitorEnter(regs[reg].Ref)
+			}
+			pc++
+		case 0x1e: // monitor-exit (11x)
+			reg := (w0 >> 8) & 0xff
+			if regs[reg].Ref != nil {
+				v.MonitorExit(regs[reg].Ref)
+			}
 			pc++
 
 		// --- type & object ops ---
@@ -650,7 +720,7 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		case 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58: // iget*
 			dst := (w0 >> 8) & 0xf
 			obj := regs[(w0>>12)&0xf].Ref
-			fid := dFile.Fields[insns[pc+1]]
+			fid := &dFile.Fields[insns[pc+1]]
 			if obj == nil {
 				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iget "+fid.Name+" on null")
 				if handleExc(curPC, exc) {
@@ -658,12 +728,17 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				}
 				return NullVal(), exc
 			}
-			regs[dst] = obj.GetField(fid.Name)
+			key := fid.ResolvedKey
+			if key == "" {
+				key = v.ResolveInstanceFieldKey(fid.Class, fid.Name)
+				fid.ResolvedKey = key
+			}
+			regs[dst] = obj.GetField(key)
 			pc += 2
 		case 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f: // iput*
 			src := (w0 >> 8) & 0xf
 			obj := regs[(w0>>12)&0xf].Ref
-			fid := dFile.Fields[insns[pc+1]]
+			fid := &dFile.Fields[insns[pc+1]]
 			if obj == nil {
 				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iput "+fid.Name+" on null")
 				if handleExc(curPC, exc) {
@@ -671,7 +746,12 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				}
 				return NullVal(), exc
 			}
-			obj.SetField(fid.Name, regs[src])
+			key := fid.ResolvedKey
+			if key == "" {
+				key = v.ResolveInstanceFieldKey(fid.Class, fid.Name)
+				fid.ResolvedKey = key
+			}
+			obj.SetField(key, regs[src])
 			pc += 2
 
 		// --- static field get/put (21c) ---
@@ -758,7 +838,7 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 					return NullVal(), exc
 				}
 				target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
-			case 0x6f: // super
+			case 0x6f: // super (supports both superclass & Java 8/Kotlin interface default methods)
 				if receiver == nil {
 					exc := v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-super "+mid.Name+" on null")
 					if handleExc(curPC, exc) {
@@ -766,11 +846,20 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 					}
 					return NullVal(), exc
 				}
-				superCls := m.Class.Super
-				if superCls == nil {
-					superCls = v.ResolveClass(mid.Class)
+				midCls := v.ResolveClass(mid.Class)
+				if midCls != nil && (midCls.AccessFlags&0x0200) != 0 {
+					target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
 				}
-				target = v.LookupVirtual(superCls, mid.Name, mid.Descriptor)
+				if target == nil {
+					superCls := m.Class.Super
+					if superCls == nil {
+						superCls = midCls
+					}
+					target = v.LookupVirtual(superCls, mid.Name, mid.Descriptor)
+				}
+				if target == nil && midCls != nil {
+					target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
+				}
 			default: // 0x6e virtual, 0x72 interface
 				if receiver == nil {
 					exc := v.NewThrowable("Ljava/lang/NullPointerException;", "invoke "+mid.Class+"."+mid.Name+" on null")
@@ -780,6 +869,11 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 					return NullVal(), exc
 				}
 				target = v.LookupVirtual(receiver.Class, mid.Name, mid.Descriptor)
+				if target == nil && kind == 0x72 {
+					if midCls := v.ResolveClass(mid.Class); midCls != nil {
+						target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
+					}
+				}
 			}
 
 			if target == nil {

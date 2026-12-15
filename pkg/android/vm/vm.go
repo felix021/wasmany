@@ -6,12 +6,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 )
 
 type PendingTask struct {
 	DelayMs int64
+	DueAt   time.Time
 	Fn      func()
 }
 
@@ -21,20 +23,41 @@ type VM struct {
 	DexFiles     []*dex.File
 	nextObjID    uint64
 	Steps        uint64
-	MaxSteps     uint64
-	TraceMethods bool
+	MaxSteps        uint64
+	TraceMethods    bool
+	TraceFilter     string
+	TraceExceptions bool
+	Profile         map[string]uint64
 
 	// Native method overrides (classDesc -> methodKey -> NativeFunc)
 	// Applied to both host and DEX classes (allows hooking okhttp3, etc.)
 	Overrides map[string]map[string]NativeFunc
 
 	// Cooperative queues for Handler/Looper/Thread execution (safe for single-threaded Wasm too)
-	qMu       sync.Mutex
-	MainQueue []PendingTask
-	BgQueue   []PendingTask
+	qMu        sync.Mutex
+	MainQueue  []PendingTask
+	BgQueue    []PendingTask
+	drainDepth int
+
+	// Reentrant VM GIL & real Java monitor/thread synchronization
+	gilMu          sync.Mutex
+	gilOwner       int64
+	gilDepth       int32
+	gilWaiters     int32
+	runnableBg     int32
+	activeBg       int32
+	bgGids         sync.Map
+	OnYieldSave    func() any
+	OnYieldRestore func(any)
+	Done           chan struct{}
+	doneOnce       sync.Once
+	monMu          sync.Mutex
+	monitors       map[uint64]*objMonitor
 
 	// NativeFallback handles DEX ACC_NATIVE methods without a Go override (e.g. ARM64 ELF JNI).
 	NativeFallback func(m *Method, self *Object, args []Val) (Val, *Object)
+	// OnMainTask wraps every MainQueue task execution so the runtime can ensure main-thread identity.
+	OnMainTask func(fn func())
 
 	LogFunc       func(msg string)
 	MissingLogged map[string]bool
@@ -47,6 +70,8 @@ func New() *VM {
 		Overrides:     make(map[string]map[string]NativeFunc),
 		MissingLogged: make(map[string]bool),
 		MaxSteps:      200_000_000,
+		Done:          make(chan struct{}),
+		monitors:      make(map[uint64]*objMonitor),
 	}
 	// Register primitive pseudo-classes
 	for _, p := range []string{"Z", "B", "S", "C", "I", "J", "F", "D", "V"} {
@@ -87,32 +112,35 @@ func (v *VM) LoadDex(f *dex.File) {
 	v.DexFiles = append(v.DexFiles, f)
 	for _, cd := range f.Classes {
 		cls := &Class{
-			Descriptor:   cd.Descriptor,
-			AccessFlags:  cd.AccessFlags,
-			SuperName:    cd.SuperClass,
-			Interfaces:   cd.Interfaces,
-			Annotations:  cd.Annotations,
-			StaticFields: make(map[string]Val),
-			FieldDefs:    make(map[string]*Field),
-			Methods:      make(map[string]*Method),
+			Descriptor:        cd.Descriptor,
+			AccessFlags:       cd.AccessFlags,
+			SuperName:         cd.SuperClass,
+			Interfaces:        cd.Interfaces,
+			Annotations:       cd.Annotations,
+			ParsedAnnotations: cd.ParsedAnnotations,
+			StaticFields:      make(map[string]Val),
+			FieldDefs:         make(map[string]*Field),
+			Methods:           make(map[string]*Method),
 		}
 		for _, sf := range cd.StaticFields {
 			fld := &Field{
-				Class:       cls,
-				Name:        sf.ID.Name,
-				Type:        sf.ID.Type,
-				AccessFlags: sf.AccessFlags,
-				StaticVal:   sf.StaticVal,
+				Class:             cls,
+				Name:              sf.ID.Name,
+				Type:              sf.ID.Type,
+				AccessFlags:       sf.AccessFlags,
+				StaticVal:         sf.StaticVal,
+				ParsedAnnotations: sf.ParsedAnnotations,
 			}
 			cls.FieldDefs[sf.ID.Name] = fld
 			cls.FieldOrder = append(cls.FieldOrder, fld)
 		}
 		for _, inf := range cd.InstanceFields {
 			fld := &Field{
-				Class:       cls,
-				Name:        inf.ID.Name,
-				Type:        inf.ID.Type,
-				AccessFlags: inf.AccessFlags,
+				Class:             cls,
+				Name:              inf.ID.Name,
+				Type:              inf.ID.Type,
+				AccessFlags:       inf.AccessFlags,
+				ParsedAnnotations: inf.ParsedAnnotations,
 			}
 			cls.FieldDefs[inf.ID.Name] = fld
 			cls.FieldOrder = append(cls.FieldOrder, fld)
@@ -121,15 +149,17 @@ func (v *VM) LoadDex(f *dex.File) {
 			for _, em := range list {
 				key := em.ID.Name + em.ID.Descriptor
 				m := &Method{
-					Class:       cls,
-					Name:        em.ID.Name,
-					Descriptor:  em.ID.Descriptor,
-					Params:      em.ID.Proto.Params,
-					ReturnType:  em.ID.Proto.ReturnType,
-					AccessFlags: em.AccessFlags,
-					Code:        em.Code,
-					Dex:         em.Dex,
-					Annotations: em.Annotations,
+					Class:             cls,
+					Name:              em.ID.Name,
+					Descriptor:        em.ID.Descriptor,
+					Params:            em.ID.Proto.Params,
+					ReturnType:        em.ID.Proto.ReturnType,
+					AccessFlags:       em.AccessFlags,
+					Code:              em.Code,
+					Dex:               em.Dex,
+					Annotations:       em.Annotations,
+					ParsedAnnotations: em.ParsedAnnotations,
+					ParamAnnotations:  em.ParamAnnotations,
 				}
 				cls.Methods[key] = m
 				cls.MethodList = append(cls.MethodList, m)
@@ -146,12 +176,19 @@ func (v *VM) LoadDex(f *dex.File) {
 	}
 }
 
+func (v *VM) RegisterHostInterface(desc string, superIfaces ...string) *Class {
+	c := v.RegisterHostClass(desc, "Ljava/lang/Object;", superIfaces...)
+	c.AccessFlags |= 0x0601 // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+	return c
+}
+
 func (v *VM) RegisterHostClass(desc, superDesc string, ifaces ...string) *Class {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if c, ok := v.Classes[desc]; ok {
-		if superDesc != "" && c.SuperName == "" {
+		if superDesc != "" && (c.SuperName == "" || (c.SuperName == "Ljava/lang/Object;" && superDesc != "Ljava/lang/Object;")) {
 			c.SuperName = superDesc
+			c.Super = nil
 		}
 		if len(ifaces) > 0 {
 			c.Interfaces = append(c.Interfaces, ifaces...)
@@ -270,10 +307,16 @@ func (v *VM) ResolveClass(desc string) *Class {
 			Methods:      make(map[string]*Method),
 		}
 	} else {
-		// Auto-stub unknown framework class inheriting from java.lang.Object
+		// Auto-stub unknown framework class; infer standard Throwable superclasses for *Exception / *Error
+		superName := "Ljava/lang/Object;"
+		if strings.HasSuffix(desc, "Exception;") {
+			superName = "Ljava/lang/RuntimeException;"
+		} else if strings.HasSuffix(desc, "Error;") {
+			superName = "Ljava/lang/Error;"
+		}
 		c = &Class{
 			Descriptor:   desc,
-			SuperName:    "Ljava/lang/Object;",
+			SuperName:    superName,
 			IsHost:       true,
 			InitState:    2,
 			StaticFields: make(map[string]Val),
@@ -528,8 +571,166 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 	return walk(sub)
 }
 
+func (v *VM) NewAnnotationObject(ann dex.Annotation) *Object {
+	proxyDesc := "L$Ann$" + strings.TrimSuffix(strings.TrimPrefix(ann.Type, "L"), ";") + ";"
+	cls := v.RegisterHostClass(proxyDesc, "Ljava/lang/Object;", ann.Type, "Ljava/lang/annotation/Annotation;")
+	cls.IsAnnotationProxy = true
+	return v.NewObjectWithData(proxyDesc, ann)
+}
+
+func (v *VM) annotationValToVM(raw any, retType string) Val {
+	switch retType {
+	case "Ljava/lang/String;":
+		if s, ok := raw.(string); ok {
+			return RefVal(v.NewString(s))
+		}
+		return RefVal(v.NewString(""))
+	case "Z":
+		if iv, ok := raw.(int64); ok {
+			return BoolVal(iv != 0)
+		}
+		return BoolVal(false)
+	case "I", "S", "B", "C":
+		if iv, ok := raw.(int64); ok {
+			return IntVal(int32(iv))
+		}
+		return IntVal(0)
+	case "J":
+		if iv, ok := raw.(int64); ok {
+			return LongVal(iv)
+		}
+		return LongVal(0)
+	case "F":
+		if fv, ok := raw.(float64); ok {
+			return FloatVal(float32(fv))
+		}
+		return FloatVal(0)
+	case "D":
+		if fv, ok := raw.(float64); ok {
+			return DoubleVal(fv)
+		}
+		return DoubleVal(0)
+	case "Ljava/lang/Class;":
+		if tr, ok := raw.(dex.TypeRef); ok {
+			return RefVal(v.ClassObject(v.ResolveClass(string(tr))))
+		}
+		return NullVal()
+	case "[Ljava/lang/String;":
+		if sl, ok := raw.([]any); ok {
+			arr := v.NewArray("[Ljava/lang/String;", len(sl))
+			for i, it := range sl {
+				s, _ := it.(string)
+				arr.ArrRef[i] = v.NewString(s)
+			}
+			return RefVal(arr)
+		}
+		return RefVal(v.NewArray("[Ljava/lang/String;", 0))
+	}
+	if strings.HasPrefix(retType, "[") {
+		if sl, ok := raw.([]any); ok {
+			arr := v.NewArray(retType, len(sl))
+			elemType := retType[1:]
+			for i, it := range sl {
+				ev := v.annotationValToVM(it, elemType)
+				if len(elemType) == 1 {
+					arr.ArrInt[i] = ev.I
+				} else {
+					arr.ArrRef[i] = ev.Ref
+				}
+			}
+			return RefVal(arr)
+		}
+		return RefVal(v.NewArray(retType, 0))
+	}
+	return NullVal()
+}
+
 func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 	key := name + desc
+	if cls != nil && cls.IsAnnotationProxy && name != "<init>" && name != "getClass" {
+		params, ret := ParseMethodParams(desc)
+		return &Method{
+			Class:      cls,
+			Name:       name,
+			Descriptor: desc,
+			Params:     params,
+			ReturnType: ret,
+			Native: func(v *VM, self *Object, args []Val) (Val, *Object) {
+				ann, _ := self.Data.(dex.Annotation)
+				switch name {
+				case "annotationType":
+					return RefVal(v.ClassObject(v.ResolveClass(ann.Type))), nil
+				case "toString":
+					return RefVal(v.NewString("@" + DescriptorToClassName(ann.Type))), nil
+				case "hashCode":
+					return IntVal(int32(self.ID)), nil
+				case "equals":
+					return BoolVal(len(args) > 0 && args[0].Ref == self), nil
+				}
+				if ann.Elements != nil {
+					if raw, ok := ann.Elements[name]; ok {
+						return v.annotationValToVM(raw, ret), nil
+					}
+				}
+				return v.annotationValToVM(nil, ret), nil
+			},
+		}
+	}
+	if cls != nil && cls.SuperName == "Ljava/lang/reflect/Proxy;" && name != "<init>" && name != "getClass" && name != "notify" && name != "notifyAll" && name != "wait" {
+		params, ret := ParseMethodParams(desc)
+		var ifaceMethod *Method
+		for _, iname := range cls.Interfaces {
+			ic := v.ResolveClass(iname)
+			if m, ok := ic.Methods[key]; ok {
+				ifaceMethod = m
+				break
+			}
+		}
+		if ifaceMethod == nil {
+			ifaceMethod = &Method{Class: cls, Name: name, Descriptor: desc, Params: params, ReturnType: ret}
+		}
+		return &Method{
+			Class:      cls,
+			Name:       name,
+			Descriptor: desc,
+			Params:     params,
+			ReturnType: ret,
+			Native: func(v *VM, self *Object, args []Val) (Val, *Object) {
+				handler := self.GetField("h").Ref
+				if handler == nil {
+					handler, _ = self.Data.(*Object)
+				}
+				if handler == nil {
+					return defaultRetVal(desc), nil
+				}
+				mObj := v.NewObjectWithData("Ljava/lang/reflect/Method;", ifaceMethod)
+				var argsArrVal Val
+				if len(args) > 0 {
+					arr := v.NewArray("[Ljava/lang/Object;", len(args))
+					for i, a := range args {
+						pt := "Ljava/lang/Object;"
+						if i < len(params) {
+							pt = params[i]
+						}
+						arr.ArrRef[i] = BoxValue(v, pt, a)
+					}
+					argsArrVal = RefVal(arr)
+				}
+				res, exc := v.CallVirtual(handler, "invoke", "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;", RefVal(self), RefVal(mObj), argsArrVal)
+				if exc != nil {
+					return NullVal(), exc
+				}
+				if ret == "V" {
+					return NullVal(), nil
+				}
+				if len(ret) == 1 {
+					return UnboxValue(ret, res.Ref), nil
+				}
+				return res, nil
+			},
+		}
+	}
+	var abstractFallback *Method
 	for cur := cls; cur != nil; cur = cur.Super {
 		v.linkSuper(cur)
 		if ov, ok := v.Overrides[cur.Descriptor]; ok {
@@ -543,7 +744,12 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 			}
 		}
 		if m, ok := cur.Methods[key]; ok {
-			return m
+			if m.Code != nil || m.Native != nil || m.AccessFlags&0x0400 == 0 {
+				return m
+			}
+			if abstractFallback == nil {
+				abstractFallback = m
+			}
 		}
 		if m, ok := cur.Methods[name]; ok && m.Native != nil {
 			return m
@@ -557,6 +763,7 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 			return nil
 		}
 		visited[c.Descriptor] = true
+		v.linkSuper(c)
 		for _, iname := range c.Interfaces {
 			ic := v.ResolveClass(iname)
 			if m, ok := ic.Methods[key]; ok && (m.Code != nil || m.Native != nil) {
@@ -571,7 +778,10 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 		}
 		return nil
 	}
-	return walkIfaces(cls)
+	if m := walkIfaces(cls); m != nil {
+		return m
+	}
+	return abstractFallback
 }
 
 func (v *VM) LookupDirectOrStatic(classDesc, name, desc string) *Method {
@@ -597,6 +807,21 @@ func (v *VM) LookupDirectOrStatic(classDesc, name, desc string) *Method {
 		}
 	}
 	return nil
+}
+
+// ResolveInstanceFieldKey resolves the storage key for an instance field referenced via (classDesc, name).
+// DEX-declared fields are qualified by their actual declaring class descriptor so private/shadowed fields
+// in subclasses never overwrite superclass fields with the same obfuscated name.
+func (v *VM) ResolveInstanceFieldKey(classDesc, name string) string {
+	for c := v.ResolveClass(classDesc); c != nil; c = c.Super {
+		if f, ok := c.FieldDefs[name]; ok && (f.AccessFlags&dex.AccStatic) == 0 {
+			if !c.IsHost {
+				return c.Descriptor + "." + name
+			}
+			return name
+		}
+	}
+	return name
 }
 
 func (v *VM) GetStaticField(classDesc, name string) Val {
@@ -628,36 +853,55 @@ func (v *VM) SetStaticField(classDesc, name string, val Val) {
 }
 
 func (v *VM) PostMain(delayMs int64, fn func()) {
+	var due time.Time
+	if delayMs > 0 {
+		due = time.Now().Add(time.Duration(delayMs) * time.Millisecond)
+	}
 	v.qMu.Lock()
-	v.MainQueue = append(v.MainQueue, PendingTask{DelayMs: delayMs, Fn: fn})
+	v.MainQueue = append(v.MainQueue, PendingTask{DelayMs: delayMs, DueAt: due, Fn: fn})
 	v.qMu.Unlock()
 }
 
 func (v *VM) PostBg(delayMs int64, fn func()) {
+	var due time.Time
+	if delayMs > 0 {
+		due = time.Now().Add(time.Duration(delayMs) * time.Millisecond)
+	}
 	v.qMu.Lock()
-	v.BgQueue = append(v.BgQueue, PendingTask{DelayMs: delayMs, Fn: fn})
+	v.BgQueue = append(v.BgQueue, PendingTask{DelayMs: delayMs, DueAt: due, Fn: fn})
 	v.qMu.Unlock()
 }
 
-// DrainQueues cooperatively drains immediate & short-delay tasks on MainQueue and BgQueue.
-// Long keep-alive/timeout guards (> maxDelayMs) are preserved rather than fired at T=0.
+// DrainQueues cooperatively drains immediate, wall-clock-due, and short-delay tasks on MainQueue and BgQueue,
+// and yields the GIL so any runnable background Java threads can make progress until they complete or block.
 func (v *VM) DrainQueues(maxDelayMs int64) {
+	v.LockGIL()
+	defer v.UnlockGIL()
+	if v.drainDepth >= 2 {
+		return
+	}
+	v.drainDepth++
+	defer func() { v.drainDepth-- }()
+	yields := 0
 	for iter := 0; iter < 500; iter++ {
+		now := time.Now()
 		var task *PendingTask
+		isMain := false
 		v.qMu.Lock()
-		// 1. Immediate MainQueue tasks
+		// 1. Immediate or wall-clock-due MainQueue tasks
 		for i, t := range v.MainQueue {
-			if t.DelayMs <= 0 {
+			if t.DelayMs <= 0 || (!t.DueAt.IsZero() && !now.Before(t.DueAt)) {
 				tk := t
 				v.MainQueue = append(v.MainQueue[:i], v.MainQueue[i+1:]...)
 				task = &tk
+				isMain = true
 				break
 			}
 		}
-		// 2. Immediate BgQueue tasks
+		// 2. Immediate or wall-clock-due BgQueue tasks
 		if task == nil {
 			for i, t := range v.BgQueue {
-				if t.DelayMs <= 0 {
+				if t.DelayMs <= 0 || (!t.DueAt.IsZero() && !now.Before(t.DueAt)) {
 					tk := t
 					v.BgQueue = append(v.BgQueue[:i], v.BgQueue[i+1:]...)
 					task = &tk
@@ -672,6 +916,7 @@ func (v *VM) DrainQueues(maxDelayMs int64) {
 					tk := t
 					v.MainQueue = append(v.MainQueue[:i], v.MainQueue[i+1:]...)
 					task = &tk
+					isMain = true
 					break
 				}
 			}
@@ -688,10 +933,19 @@ func (v *VM) DrainQueues(maxDelayMs int64) {
 		}
 		v.qMu.Unlock()
 		if task == nil {
+			if atomic.LoadInt32(&v.runnableBg) > 0 && yields < 120 {
+				yields++
+				v.YieldGIL(func() { time.Sleep(2 * time.Millisecond) })
+				continue
+			}
 			break
 		}
 		if task.Fn != nil {
-			task.Fn()
+			if isMain && v.OnMainTask != nil {
+				v.OnMainTask(task.Fn)
+			} else {
+				task.Fn()
+			}
 		}
 	}
 }

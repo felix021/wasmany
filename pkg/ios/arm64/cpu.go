@@ -24,6 +24,7 @@ type CPU struct {
 	TLSAddr  uint64
 	ThreadID uint64
 	OnTrap   TrapHandler
+	OnSVC    func(cpu *CPU, imm16 uint32) error
 	Steps    uint64
 	MaxSteps uint64
 
@@ -1100,6 +1101,9 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 	if (ins & 0xff000000) == 0xd4000000 {
 		opc := (ins >> 21) & 7
 		imm16 := (ins >> 5) & 0xffff
+		if opc == 0 && c.OnSVC != nil { // SVC #imm16
+			return c.OnSVC(c, imm16)
+		}
 		if opc == 1 { // BRK
 			return fmt.Errorf("guest BRK #0x%x", imm16)
 		}
@@ -2353,6 +2357,59 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					}
 				}
 				return nil
+			case 4, 5: // FCVTAS (4) / FCVTAU (5) - round ties away from zero
+				if rmode != 0 {
+					return fmt.Errorf("unhandled FP<->Int opcode=%d rmode=%d", opcode, rmode)
+				}
+				var f float64
+				if ftype == 1 {
+					f = c.GetD(rn)
+				} else {
+					f = float64(c.GetS(rn))
+				}
+				f = math.Round(f)
+				if opcode == 4 {
+					if sf {
+						if math.IsNaN(f) {
+							c.setX(rd, 0)
+						} else if f >= 9223372036854775808.0 {
+							c.setX(rd, 0x7fffffffffffffff)
+						} else if f <= -9223372036854775808.0 {
+							c.setX(rd, 0x8000000000000000)
+						} else {
+							c.setX(rd, uint64(int64(f)))
+						}
+					} else {
+						if math.IsNaN(f) {
+							c.setX(rd, 0)
+						} else if f >= 2147483647.0 {
+							c.setX(rd, 0x7fffffff)
+						} else if f <= -2147483648.0 {
+							c.setX(rd, 0x80000000)
+						} else {
+							c.setX(rd, uint64(uint32(int32(f))))
+						}
+					}
+				} else {
+					if sf {
+						if math.IsNaN(f) || f <= 0 {
+							c.setX(rd, 0)
+						} else if f >= 18446744073709551616.0 {
+							c.setX(rd, 0xffffffffffffffff)
+						} else {
+							c.setX(rd, uint64(f))
+						}
+					} else {
+						if math.IsNaN(f) || f <= 0 {
+							c.setX(rd, 0)
+						} else if f >= 4294967295.0 {
+							c.setX(rd, 0xffffffff)
+						} else {
+							c.setX(rd, uint64(uint32(f)))
+						}
+					}
+				}
+				return nil
 			case 2, 3: // SCVTF (2) / UCVTF (3)
 				raw := c.getX(rn)
 				var f float64
@@ -2955,7 +3012,28 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 		matched := true
 		var acc uint64
+		outMask := mask
 		switch {
+		case op == 0x03 && u == 1: // UADDLV (widening unsigned add across lanes)
+			for _, v := range vals {
+				acc += v
+			}
+			if esize*2 < 64 {
+				outMask = (uint64(1) << (esize * 2)) - 1
+			} else {
+				outMask = ^uint64(0)
+			}
+		case op == 0x03 && u == 0: // SADDLV (widening signed add across lanes)
+			var sacc int64
+			for _, v := range vals {
+				sacc += signExt(v)
+			}
+			acc = uint64(sacc)
+			if esize*2 < 64 {
+				outMask = (uint64(1) << (esize * 2)) - 1
+			} else {
+				outMask = ^uint64(0)
+			}
 		case op == 0x0a && u == 1: // UMAXV
 			acc = vals[0]
 			for _, v := range vals[1:] {
@@ -2990,11 +3068,47 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			for _, v := range vals {
 				acc = (acc + v) & mask
 			}
+		case (op == 0x0c || op == 0x0f) && u == 1 && q == 1 && (size == 0 || size == 2): // FMAXNMV / FMINNMV / FMAXV / FMINV (.4S)
+			var fvals [4]float32
+			fvals[0] = math.Float32frombits(uint32(c.V[rn][0]))
+			fvals[1] = math.Float32frombits(uint32(c.V[rn][0] >> 32))
+			fvals[2] = math.Float32frombits(uint32(c.V[rn][1]))
+			fvals[3] = math.Float32frombits(uint32(c.V[rn][1] >> 32))
+			isMin := size == 2
+			ignoreNaN := op == 0x0c
+			res := fvals[0]
+			for i := 1; i < 4; i++ {
+				fv := fvals[i]
+				if ignoreNaN {
+					if math.IsNaN(float64(res)) {
+						res = fv
+						continue
+					}
+					if math.IsNaN(float64(fv)) {
+						continue
+					}
+				} else if math.IsNaN(float64(res)) || math.IsNaN(float64(fv)) {
+					res = float32(math.NaN())
+					break
+				}
+				if isMin {
+					if fv < res || (fv == 0 && res == 0 && math.Signbit(float64(fv))) {
+						res = fv
+					}
+				} else {
+					if fv > res || (fv == 0 && res == 0 && !math.Signbit(float64(fv))) {
+						res = fv
+					}
+				}
+			}
+			c.V[rd][0] = uint64(math.Float32bits(res))
+			c.V[rd][1] = 0
+			return nil
 		default:
 			matched = false
 		}
 		if matched {
-			c.V[rd][0] = acc & mask
+			c.V[rd][0] = acc & outMask
 			c.V[rd][1] = 0
 			return nil
 		}
@@ -3006,6 +3120,80 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		u := (ins >> 29) & 1
 		size := (ins >> 22) & 3
 		op := (ins >> 12) & 0x1f
+		// Narrowing extract: XTN/XTN2 (u=0,op=0x12), SQXTUN/SQXTUN2 (u=1,op=0x12), SQXTN/SQXTN2 (u=0,op=0x14), UQXTN/UQXTN2 (u=1,op=0x14)
+		if (op == 0x12 || op == 0x14) && size <= 2 {
+			dstBits := uint(8 << size)
+			srcBits := dstBits * 2
+			lanes := uint(64) / dstBits // 8, 4, or 2 lanes -> always produces 64 bits
+			dstMask := (uint64(1) << dstBits) - 1
+			var srcMask uint64 = ^uint64(0)
+			if srcBits < 64 {
+				srcMask = (uint64(1) << srcBits) - 1
+			}
+			minS := -(int64(1) << (dstBits - 1))
+			maxS := (int64(1) << (dstBits - 1)) - 1
+			var out uint64
+			for l := uint(0); l < lanes; l++ {
+				bitOff := l * srcBits
+				w := bitOff / 64
+				inOff := bitOff % 64
+				raw := (c.V[rn][w] >> inOff) & srcMask
+				var v uint64
+				switch {
+				case op == 0x12 && u == 0: // XTN / XTN2
+					v = raw & dstMask
+				case op == 0x12 && u == 1: // SQXTUN / SQXTUN2 (signed -> unsigned sat)
+					sv := int64(raw<<(64-srcBits)) >> (64 - srcBits)
+					if sv < 0 {
+						v = 0
+					} else if uint64(sv) > dstMask {
+						v = dstMask
+					} else {
+						v = uint64(sv)
+					}
+				case op == 0x14 && u == 0: // SQXTN / SQXTN2 (signed -> signed sat)
+					sv := int64(raw<<(64-srcBits)) >> (64 - srcBits)
+					if sv < minS {
+						sv = minS
+					} else if sv > maxS {
+						sv = maxS
+					}
+					v = uint64(sv) & dstMask
+				case op == 0x14 && u == 1: // UQXTN / UQXTN2 (unsigned -> unsigned sat)
+					if raw > dstMask {
+						v = dstMask
+					} else {
+						v = raw
+					}
+				}
+				out |= (v & dstMask) << (l * dstBits)
+			}
+			if q == 1 {
+				c.V[rd][1] = out
+			} else {
+				c.V[rd][0] = out
+				c.V[rd][1] = 0
+			}
+			return nil
+		}
+		if op == 0x16 && u == 0 && size == 1 { // FCVTN / FCVTN2 (2xF64 -> 2xF32)
+			f0 := math.Float32bits(float32(math.Float64frombits(c.V[rn][0])))
+			f1 := math.Float32bits(float32(math.Float64frombits(c.V[rn][1])))
+			packed := uint64(f0) | (uint64(f1) << 32)
+			if q == 1 {
+				c.V[rd][1] = packed
+			} else {
+				c.V[rd][0] = packed
+				c.V[rd][1] = 0
+			}
+			return nil
+		}
+		if op == 0x17 && u == 0 && size == 1 { // FCVTL / FCVTL2 (2xF32 -> 2xF64)
+			src := c.V[rn][q]
+			c.V[rd][0] = math.Float64bits(float64(math.Float32frombits(uint32(src))))
+			c.V[rd][1] = math.Float64bits(float64(math.Float32frombits(uint32(src >> 32))))
+			return nil
+		}
 		// Bitwise NOT / RBIT (size=00, op=0x05)
 		if (op == 0x00 && size <= 2) || (op == 0x01 && u == 0 && size == 0) { // REV64 (u=0,op=0) / REV32 (u=1,op=0) / REV16 (u=0,op=1)
 			containerBits := uint(64)
@@ -3320,6 +3508,148 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 								}
 							}
 							res |= uint64(math.Float32bits(r)) << (l * 32)
+						}
+						out[w] = res
+					}
+					c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				}
+				return nil
+			}
+		}
+		// Advanced SIMD float 3-same pairwise (FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP on 2S/4S/2D)
+		if u == 1 && (opcode == 0x18 || opcode == 0x1e || (opcode == 0x1a && (size&2) == 0)) {
+			isF64 := (size & 1) != 0
+			hi := (size & 2) != 0
+			if !isF64 || q == 1 {
+				pairOp := func(a, b float64) float64 {
+					switch {
+					case opcode == 0x1a: // FADDP
+						return a + b
+					case opcode == 0x18: // FMAXNMP / FMINNMP
+						if math.IsNaN(a) {
+							return b
+						}
+						if math.IsNaN(b) {
+							return a
+						}
+						if hi {
+							return math.Min(a, b)
+						}
+						return math.Max(a, b)
+					default: // FMAXP / FMINP
+						if hi {
+							return math.Min(a, b)
+						}
+						return math.Max(a, b)
+					}
+				}
+				if isF64 {
+					r0 := pairOp(math.Float64frombits(c.V[rn][0]), math.Float64frombits(c.V[rn][1]))
+					r1 := pairOp(math.Float64frombits(c.V[rm][0]), math.Float64frombits(c.V[rm][1]))
+					c.V[rd][0] = math.Float64bits(r0)
+					c.V[rd][1] = math.Float64bits(r1)
+				} else {
+					getS := func(reg uint32, idx int) float64 {
+						return float64(math.Float32frombits(uint32(c.V[reg][idx>>1] >> ((idx & 1) * 32))))
+					}
+					if q == 0 {
+						p0 := float32(pairOp(getS(rn, 0), getS(rn, 1)))
+						p1 := float32(pairOp(getS(rm, 0), getS(rm, 1)))
+						c.V[rd][0] = uint64(math.Float32bits(p0)) | (uint64(math.Float32bits(p1)) << 32)
+						c.V[rd][1] = 0
+					} else {
+						p0 := float32(pairOp(getS(rn, 0), getS(rn, 1)))
+						p1 := float32(pairOp(getS(rn, 2), getS(rn, 3)))
+						p2 := float32(pairOp(getS(rm, 0), getS(rm, 1)))
+						p3 := float32(pairOp(getS(rm, 2), getS(rm, 3)))
+						c.V[rd][0] = uint64(math.Float32bits(p0)) | (uint64(math.Float32bits(p1)) << 32)
+						c.V[rd][1] = uint64(math.Float32bits(p2)) | (uint64(math.Float32bits(p3)) << 32)
+					}
+				}
+				return nil
+			}
+		}
+		// Advanced SIMD float 3-same compare & misc (FCMEQ/FCMGE/FCMGT/FACGE/FACGT/FABD/FMULX/FRECPS/FRSQRTS on 2S/4S/2D)
+		if (opcode == 0x1c && (u == 1 || (size&2) == 0)) ||
+			(opcode == 0x1d && u == 1) ||
+			(opcode == 0x1a && u == 1 && (size&2) != 0) ||
+			(opcode == 0x1b && u == 0 && (size&2) == 0) ||
+			(opcode == 0x1f && u == 0) {
+			isF64 := (size & 1) != 0
+			hi := (size & 2) != 0
+			if !isF64 || q == 1 {
+				evalOp := func(a, b float64) (uint64, bool, float64) {
+					switch {
+					case opcode == 0x1c && u == 0 && !hi: // FCMEQ
+						if a == b {
+							return ^uint64(0), true, 0
+						}
+						return 0, true, 0
+					case opcode == 0x1c && u == 1 && !hi: // FCMGE
+						if a >= b {
+							return ^uint64(0), true, 0
+						}
+						return 0, true, 0
+					case opcode == 0x1c && u == 1 && hi: // FCMGT
+						if a > b {
+							return ^uint64(0), true, 0
+						}
+						return 0, true, 0
+					case opcode == 0x1d && u == 1 && !hi: // FACGE
+						if math.Abs(a) >= math.Abs(b) {
+							return ^uint64(0), true, 0
+						}
+						return 0, true, 0
+					case opcode == 0x1d && u == 1 && hi: // FACGT
+						if math.Abs(a) > math.Abs(b) {
+							return ^uint64(0), true, 0
+						}
+						return 0, true, 0
+					case opcode == 0x1a && u == 1 && hi: // FABD
+						return 0, false, math.Abs(a - b)
+					case opcode == 0x1b && u == 0 && !hi: // FMULX
+						if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
+							return 0, false, 2.0
+						}
+						return 0, false, a * b
+					case opcode == 0x1f && u == 0 && !hi: // FRECPS
+						return 0, false, 2.0 - a*b
+					default: // FRSQRTS (opcode==0x1f && u==0 && hi)
+						return 0, false, (3.0 - a*b) / 2.0
+					}
+				}
+				if isF64 {
+					var out [2]uint64
+					for p := 0; p < 2; p++ {
+						a := math.Float64frombits(c.V[rn][p])
+						b := math.Float64frombits(c.V[rm][p])
+						maskBits, isMask, fv := evalOp(a, b)
+						if isMask {
+							out[p] = maskBits
+						} else {
+							out[p] = math.Float64bits(fv)
+						}
+					}
+					c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				} else {
+					var out [2]uint64
+					words := 1
+					if q == 1 {
+						words = 2
+					}
+					for w := 0; w < words; w++ {
+						var res uint64
+						for l := 0; l < 2; l++ {
+							a := float64(math.Float32frombits(uint32(c.V[rn][w] >> (l * 32))))
+							b := float64(math.Float32frombits(uint32(c.V[rm][w] >> (l * 32))))
+							maskBits, isMask, fv := evalOp(a, b)
+							var bits32 uint32
+							if isMask {
+								bits32 = uint32(maskBits)
+							} else {
+								bits32 = math.Float32bits(float32(fv))
+							}
+							res |= uint64(bits32) << (l * 32)
 						}
 						out[w] = res
 					}
@@ -3753,17 +4083,213 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 
+	// Advanced SIMD scalar pairwise: ADDP (0x5eb1b800), FADDP (0x7e30d800), FMAXNMP/FMINNMP (0x7e30c800/0x7eb0c800), FMAXP/FMINP (0x7e30f800/0x7eb0f800)
+	if (ins & 0xfffffc00) == 0x5eb1b800 { // ADDP Dd, Vn.2D
+		c.V[rd][0] = c.V[rn][0] + c.V[rn][1]
+		c.V[rd][1] = 0
+		return nil
+	}
+	if (ins&0xff3ffc00) == 0x7e30c800 || (ins&0xffbffc00) == 0x7e30d800 || (ins&0xff3ffc00) == 0x7e30f800 {
+		b23 := (ins >> 23) & 1
+		sz := (ins >> 22) & 1
+		op := (ins >> 12) & 0x1f
+		pairOp := func(a, b float64) float64 {
+			switch op {
+			case 0x0d: // FADDP
+				return a + b
+			case 0x0c: // FMAXNMP / FMINNMP
+				if math.IsNaN(a) {
+					return b
+				}
+				if math.IsNaN(b) {
+					return a
+				}
+				if b23 != 0 {
+					return math.Min(a, b)
+				}
+				return math.Max(a, b)
+			default: // FMAXP / FMINP
+				if b23 != 0 {
+					return math.Min(a, b)
+				}
+				return math.Max(a, b)
+			}
+		}
+		if sz == 1 {
+			r := pairOp(math.Float64frombits(c.V[rn][0]), math.Float64frombits(c.V[rn][1]))
+			c.V[rd][0] = math.Float64bits(r)
+		} else {
+			a := float64(math.Float32frombits(uint32(c.V[rn][0])))
+			b := float64(math.Float32frombits(uint32(c.V[rn][0] >> 32)))
+			c.V[rd][0] = uint64(math.Float32bits(float32(pairOp(a, b))))
+		}
+		c.V[rd][1] = 0
+		return nil
+	}
+
+	// Advanced SIMD 2-reg misc FP compare against zero (vector & scalar):
+	// FCMGT (u=0,op=0x0c), FCMGE (u=1,op=0x0c), FCMEQ (u=0,op=0x0d), FCMLE (u=1,op=0x0d), FCMLT (u=0,op=0x0e)
+	if (ins&0x8fbffc00) == 0x0ea0c800 || (ins&0x8fbffc00) == 0x0ea0d800 || (ins&0xafbffc00) == 0x0ea0e800 {
+		q := (ins >> 30) & 1
+		u := (ins >> 29) & 1
+		isScalar := ((ins >> 28) & 1) == 1
+		sz := (ins >> 22) & 1
+		op := (ins >> 12) & 0x1f
+		cmpZero := func(f float64) bool {
+			switch {
+			case u == 0 && op == 0x0c: // FCMGT
+				return f > 0
+			case u == 1 && op == 0x0c: // FCMGE
+				return f >= 0
+			case u == 0 && op == 0x0d: // FCMEQ
+				return f == 0
+			case u == 1 && op == 0x0d: // FCMLE
+				return f <= 0
+			case u == 0 && op == 0x0e: // FCMLT
+				return f < 0
+			}
+			return false
+		}
+		if isScalar {
+			if sz == 1 {
+				if cmpZero(math.Float64frombits(c.V[rn][0])) {
+					c.V[rd][0] = ^uint64(0)
+				} else {
+					c.V[rd][0] = 0
+				}
+			} else {
+				if cmpZero(float64(math.Float32frombits(uint32(c.V[rn][0])))) {
+					c.V[rd][0] = 0xffffffff
+				} else {
+					c.V[rd][0] = 0
+				}
+			}
+			c.V[rd][1] = 0
+			return nil
+		}
+		if sz == 1 && q == 1 {
+			var out [2]uint64
+			for p := 0; p < 2; p++ {
+				if cmpZero(math.Float64frombits(c.V[rn][p])) {
+					out[p] = ^uint64(0)
+				}
+			}
+			c.V[rd][0], c.V[rd][1] = out[0], out[1]
+			return nil
+		}
+		if sz == 0 {
+			words := 1
+			if q == 1 {
+				words = 2
+			}
+			var out [2]uint64
+			for w := 0; w < words; w++ {
+				var res uint64
+				for l := 0; l < 2; l++ {
+					f := float64(math.Float32frombits(uint32(c.V[rn][w] >> (l * 32))))
+					if cmpZero(f) {
+						res |= uint64(0xffffffff) << (l * 32)
+					}
+				}
+				out[w] = res
+			}
+			c.V[rd][0], c.V[rd][1] = out[0], out[1]
+			return nil
+		}
+	}
+
+	// Advanced SIMD 2-reg misc vector FRINT{N,P,M,Z,A,X,I} and vector/scalar FRECPE/FRSQRTE
+	if (ins&0x9f3ffc00) == 0x0e218800 || (ins&0x9f3ffc00) == 0x0e219800 || (ins&0x8fbffc00) == 0x0ea1d800 {
+		q := (ins >> 30) & 1
+		u := (ins >> 29) & 1
+		isScalar := ((ins >> 28) & 1) == 1
+		b23 := (ins >> 23) & 1
+		sz := (ins >> 22) & 1
+		op := (ins >> 12) & 0x1f
+		evalUnary := func(f float64) float64 {
+			if op == 0x1d && b23 == 1 { // FRECPE / FRSQRTE
+				if u == 0 {
+					return 1.0 / f
+				}
+				return 1.0 / math.Sqrt(f)
+			}
+			switch {
+			case u == 0 && b23 == 0 && op == 0x18: // FRINTN
+				return math.RoundToEven(f)
+			case u == 0 && b23 == 1 && op == 0x18: // FRINTP
+				return math.Ceil(f)
+			case u == 0 && b23 == 0 && op == 0x19: // FRINTM
+				return math.Floor(f)
+			case u == 0 && b23 == 1 && op == 0x19: // FRINTZ
+				return math.Trunc(f)
+			case u == 1 && b23 == 0 && op == 0x18: // FRINTA
+				return math.Round(f)
+			default: // FRINTX / FRINTI
+				return math.RoundToEven(f)
+			}
+		}
+		if isScalar && op == 0x1d {
+			if sz == 1 {
+				c.V[rd][0] = math.Float64bits(evalUnary(math.Float64frombits(c.V[rn][0])))
+			} else {
+				c.V[rd][0] = uint64(math.Float32bits(float32(evalUnary(float64(math.Float32frombits(uint32(c.V[rn][0])))))))
+			}
+			c.V[rd][1] = 0
+			return nil
+		}
+		if !isScalar && !(u == 1 && b23 == 1 && op == 0x18) {
+			if sz == 1 && q == 1 {
+				c.V[rd][0] = math.Float64bits(evalUnary(math.Float64frombits(c.V[rn][0])))
+				c.V[rd][1] = math.Float64bits(evalUnary(math.Float64frombits(c.V[rn][1])))
+				return nil
+			}
+			if sz == 0 {
+				words := 1
+				if q == 1 {
+					words = 2
+				}
+				var out [2]uint64
+				for w := 0; w < words; w++ {
+					var res uint64
+					for l := 0; l < 2; l++ {
+						f := float64(math.Float32frombits(uint32(c.V[rn][w] >> (l * 32))))
+						res |= uint64(math.Float32bits(float32(evalUnary(f)))) << (l * 32)
+					}
+					out[w] = res
+				}
+				c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				return nil
+			}
+		}
+	}
+
 	// Advanced SIMD 2-reg misc vector float convert & unary:
-	// SCVTF/UCVTF (0x0e21d800), FCVTZS/FCVTZU (0x0ea1b800), FABS (0x0ea0f800), FNEG (0x2ea0f800), FSQRT (0x2ea1f800)
-	if (ins&0x9fbffc00) == 0x0e21d800 || (ins&0x9fbffc00) == 0x0ea1b800 ||
+	// SCVTF/UCVTF (0x0e21d800), FCVT{N,P,M,Z,A}{S,U} (0x0e21a800/0x0ea1a800/0x0e21b800/0x0ea1b800/0x0e21c800),
+	// FABS (0x0ea0f800), FNEG (0x2ea0f800), FSQRT (0x2ea1f800)
+	if (ins&0x9fbffc00) == 0x0e21d800 ||
+		(ins&0x9f3ffc00) == 0x0e21a800 || (ins&0x9f3ffc00) == 0x0e21b800 || (ins&0x9fbffc00) == 0x0e21c800 ||
 		(ins&0x9fbffc00) == 0x0ea0f800 || (ins&0xbfbffc00) == 0x2ea1f800 {
 		q := (ins >> 30) & 1
 		u := (ins >> 29) & 1
 		sz := (ins >> 22) & 1
 		isCvtToF := (ins & 0x9fbffc00) == 0x0e21d800
-		isCvtToI := (ins & 0x9fbffc00) == 0x0ea1b800
+		isCvtToI := (ins&0x9f3ffc00) == 0x0e21a800 || (ins&0x9f3ffc00) == 0x0e21b800 || (ins&0x9fbffc00) == 0x0e21c800
 		isAbsNeg := (ins & 0x9fbffc00) == 0x0ea0f800
 		isSqrt := (ins & 0xbfbffc00) == 0x2ea1f800
+		roundMode := func(f float64) float64 {
+			switch ins & 0x00bffc00 {
+			case 0x0021a800: // FCVTNS/FCVTNU
+				return math.RoundToEven(f)
+			case 0x00a1a800: // FCVTPS/FCVTPU
+				return math.Ceil(f)
+			case 0x0021b800: // FCVTMS/FCVTMU
+				return math.Floor(f)
+			case 0x0021c800: // FCVTAS/FCVTAU
+				return math.Round(f)
+			default: // FCVTZS/FCVTZU
+				return math.Trunc(f)
+			}
+		}
 		if sz == 1 && q == 1 {
 			for p := 0; p < 2; p++ {
 				v := c.V[rn][p]
@@ -3776,11 +4302,25 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 						out = math.Float64bits(float64(v))
 					}
 				case isCvtToI:
-					f := math.Float64frombits(v)
+					f := roundMode(math.Float64frombits(v))
 					if u == 0 {
-						out = uint64(int64(f))
-					} else if f > 0 {
-						out = uint64(f)
+						if math.IsNaN(f) {
+							out = 0
+						} else if f >= float64(math.MaxInt64) {
+							out = uint64(math.MaxInt64)
+						} else if f <= float64(math.MinInt64) {
+							out = 1 << 63
+						} else {
+							out = uint64(int64(f))
+						}
+					} else {
+						if math.IsNaN(f) || f <= 0 {
+							out = 0
+						} else if f >= 18446744073709551616.0 {
+							out = math.MaxUint64
+						} else {
+							out = uint64(f)
+						}
 					}
 				case isAbsNeg:
 					f := math.Float64frombits(v)
@@ -3815,11 +4355,25 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 							ob = math.Float32bits(float32(bits))
 						}
 					case isCvtToI:
-						f := math.Float32frombits(bits)
+						f := roundMode(float64(math.Float32frombits(bits)))
 						if u == 0 {
-							ob = uint32(int32(f))
-						} else if f > 0 {
-							ob = uint32(f)
+							if math.IsNaN(f) {
+								ob = 0
+							} else if f >= float64(math.MaxInt32) {
+								ob = uint32(math.MaxInt32)
+							} else if f <= float64(math.MinInt32) {
+								ob = 1 << 31
+							} else {
+								ob = uint32(int32(f))
+							}
+						} else {
+							if math.IsNaN(f) || f <= 0 {
+								ob = 0
+							} else if f >= float64(math.MaxUint32) {
+								ob = math.MaxUint32
+							} else {
+								ob = uint32(f)
+							}
 						}
 					case isAbsNeg:
 						f := math.Float32frombits(bits)
@@ -3925,6 +4479,72 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			minS := -(int64(1) << (esize - 1))
 			maxS := (int64(1) << (esize - 1)) - 1
 			sb := signExt(b)
+			// Long variants: SMLAL/UMLAL (op=2), SMLSL/UMLSL (op=6), SMULL/UMULL (op=a), SQDMLAL/SQDMLSL/SQDMULL (u=0, op=3/7/b)
+			if opcode == 0x2 || opcode == 0x6 || opcode == 0xa || (u == 0 && (opcode == 0x3 || opcode == 0x7 || opcode == 0xb)) {
+				dsize := esize * 2
+				var dmask uint64 = ^uint64(0)
+				if dsize < 64 {
+					dmask = (uint64(1) << dsize) - 1
+				}
+				src := c.V[rn][q]
+				lanes := uint(64) / esize
+				var out [2]uint64
+				for l := uint(0); l < lanes; l++ {
+					a := (src >> (l * esize)) & mask
+					dw := (l * dsize) / 64
+					dsh := (l * dsize) % 64
+					d := (c.V[rd][dw] >> dsh) & dmask
+					var r uint64
+					switch opcode {
+					case 0x2: // SMLAL / UMLAL
+						if u == 0 {
+							r = uint64(int64(d) + signExt(a)*sb)
+						} else {
+							r = d + a*b
+						}
+					case 0x6: // SMLSL / UMLSL
+						if u == 0 {
+							r = uint64(int64(d) - signExt(a)*sb)
+						} else {
+							r = d - a*b
+						}
+					case 0xa: // SMULL / UMULL
+						if u == 0 {
+							r = uint64(signExt(a) * sb)
+						} else {
+							r = a * b
+						}
+					case 0x3, 0x7, 0xb: // SQDMLAL / SQDMLSL / SQDMULL
+						sa := signExt(a)
+						dmin := -(int64(1) << (dsize - 1))
+						dmax := (int64(1) << (dsize - 1)) - 1
+						prod := 2 * sa * sb
+						if sa == minS && sb == minS {
+							prod = dmax
+						}
+						var acc int64
+						if opcode == 0xb {
+							acc = prod
+						} else {
+							sd := int64(d<<(64-dsize)) >> (64 - dsize)
+							if opcode == 0x3 {
+								acc = sd + prod
+							} else {
+								acc = sd - prod
+							}
+						}
+						if acc > dmax {
+							acc = dmax
+						} else if acc < dmin {
+							acc = dmin
+						}
+						r = uint64(acc)
+					}
+					out[dw] |= (r & dmask) << dsh
+				}
+				c.V[rd][0], c.V[rd][1] = out[0], out[1]
+				return nil
+			}
 			words := 1
 			if q == 1 {
 				words = 2
@@ -3976,6 +4596,108 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			if ok {
 				c.V[rd][0] = out[0]
 				c.V[rd][1] = out[1]
+				return nil
+			}
+		}
+	}
+
+	// Advanced SIMD scalar three-same FP: FABD / FMULX / FCMEQ / FCMGE / FCMGT / FACGE / FACGT / FRECPS / FRSQRTS
+	if (ins & 0xdf200400) == 0x5e200400 {
+		u := (ins >> 29) & 1
+		b23 := (ins >> 23) & 1
+		sz := (ins >> 22) & 1
+		op := (ins >> 11) & 0x1f
+		rm := (ins >> 16) & 31
+		if sz == 0 {
+			a := float64(math.Float32frombits(uint32(c.V[rn][0])))
+			b := float64(math.Float32frombits(uint32(c.V[rm][0])))
+			ok := true
+			var out uint32
+			switch {
+			case u == 1 && b23 == 1 && op == 0x1a: // FABD (S)
+				out = math.Float32bits(float32(math.Abs(a - b)))
+			case u == 0 && b23 == 0 && op == 0x1b: // FMULX (S)
+				if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
+					out = math.Float32bits(2.0)
+				} else {
+					out = math.Float32bits(float32(a * b))
+				}
+			case u == 0 && b23 == 0 && op == 0x1c: // FCMEQ (S)
+				if a == b {
+					out = 0xffffffff
+				}
+			case u == 1 && b23 == 0 && op == 0x1c: // FCMGE (S)
+				if a >= b {
+					out = 0xffffffff
+				}
+			case u == 1 && b23 == 1 && op == 0x1c: // FCMGT (S)
+				if a > b {
+					out = 0xffffffff
+				}
+			case u == 1 && b23 == 0 && op == 0x1d: // FACGE (S)
+				if math.Abs(a) >= math.Abs(b) {
+					out = 0xffffffff
+				}
+			case u == 1 && b23 == 1 && op == 0x1d: // FACGT (S)
+				if math.Abs(a) > math.Abs(b) {
+					out = 0xffffffff
+				}
+			case u == 0 && b23 == 0 && op == 0x1f: // FRECPS (S)
+				out = math.Float32bits(float32(2.0 - a*b))
+			case u == 0 && b23 == 1 && op == 0x1f: // FRSQRTS (S)
+				out = math.Float32bits(float32((3.0 - a*b) / 2.0))
+			default:
+				ok = false
+			}
+			if ok {
+				c.V[rd][0] = uint64(out)
+				c.V[rd][1] = 0
+				return nil
+			}
+		} else {
+			a := math.Float64frombits(c.V[rn][0])
+			b := math.Float64frombits(c.V[rm][0])
+			ok := true
+			var out uint64
+			switch {
+			case u == 1 && b23 == 1 && op == 0x1a: // FABD (D)
+				out = math.Float64bits(math.Abs(a - b))
+			case u == 0 && b23 == 0 && op == 0x1b: // FMULX (D)
+				if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
+					out = math.Float64bits(2.0)
+				} else {
+					out = math.Float64bits(a * b)
+				}
+			case u == 0 && b23 == 0 && op == 0x1c: // FCMEQ (D)
+				if a == b {
+					out = ^uint64(0)
+				}
+			case u == 1 && b23 == 0 && op == 0x1c: // FCMGE (D)
+				if a >= b {
+					out = ^uint64(0)
+				}
+			case u == 1 && b23 == 1 && op == 0x1c: // FCMGT (D)
+				if a > b {
+					out = ^uint64(0)
+				}
+			case u == 1 && b23 == 0 && op == 0x1d: // FACGE (D)
+				if math.Abs(a) >= math.Abs(b) {
+					out = ^uint64(0)
+				}
+			case u == 1 && b23 == 1 && op == 0x1d: // FACGT (D)
+				if math.Abs(a) > math.Abs(b) {
+					out = ^uint64(0)
+				}
+			case u == 0 && b23 == 0 && op == 0x1f: // FRECPS (D)
+				out = math.Float64bits(2.0 - a*b)
+			case u == 0 && b23 == 1 && op == 0x1f: // FRSQRTS (D)
+				out = math.Float64bits((3.0 - a*b) / 2.0)
+			default:
+				ok = false
+			}
+			if ok {
+				c.V[rd][0] = out
+				c.V[rd][1] = 0
 				return nil
 			}
 		}

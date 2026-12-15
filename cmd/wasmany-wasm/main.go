@@ -6,8 +6,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/felix021/wasmany/pkg/android/elfjni"
 	androidrt "github.com/felix021/wasmany/pkg/android/rt"
 	androidvm "github.com/felix021/wasmany/pkg/android/vm"
+	"github.com/felix021/wasmany/pkg/hwsim"
 	iosfw "github.com/felix021/wasmany/pkg/ios/frameworks"
 	"github.com/felix021/wasmany/pkg/ios/macho"
 	"github.com/felix021/wasmany/pkg/ios/mem"
@@ -274,6 +277,7 @@ func (s *appSession) logLine(msg string) {
 }
 
 func main() {
+	sharedHW := hwsim.New()
 	api := js.Global().Get("Object").New()
 
 	// boot(pkgUint8Array, options) -> Promise<unifiedSnapshotJSON>
@@ -405,6 +409,7 @@ func main() {
 				rt.LogFunc = s.logLine
 
 				env := iosfw.NewEnv(rt, vfs)
+				env.HW = sharedHW
 				s.iosEnv = env
 				s.bundleID = env.BundleID
 				if len(processArgs) > 0 {
@@ -457,6 +462,9 @@ func main() {
 				v.LogFunc = s.logLine
 				vfs := androidrt.NewVFS("")
 				env := androidrt.NewEnv(v, vfs)
+				env.HW = sharedHW
+				vfs.HW = sharedHW
+				env.RefreshBuildProfile()
 				natRT := elfjni.New(v, env)
 				natRT.EnableVSyncPacing(true)
 				env.SurfaceWidth = surfW
@@ -472,6 +480,9 @@ func main() {
 					dialer.SetAuthToken(authToken)
 					natRT.NetDialer = dialer
 					s.wsDialer = dialer
+					env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
+						return dialer.DialTCP(host, port)
+					}
 				}
 				env.LoadNativeLibrary = natRT.LoadFromAPK
 				v.NativeFallback = natRT.InvokeJNI
@@ -653,8 +664,10 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
+				sess.iosEnv.PumpSensors()
 				sess.iosEnv.TickTimers()
 			} else {
+				sess.andEnv.PumpSensors()
 				sess.andVM.DrainQueues(500)
 			}
 			return sess.snapshotJSON(), nil
@@ -847,6 +860,92 @@ func main() {
 			out["glTris"] = sess.andEnv.GLES.TotalTriangles
 			out["c2dFrames"] = sess.andEnv.Canvas2D.FrameCount
 			out["audioPackets"] = sess.andEnv.Audio.Packets
+		}
+		b, _ := json.Marshal(out)
+		return string(b)
+	}))
+
+	api.Set("getHWConfig", js.FuncOf(func(this js.Value, args []js.Value) any {
+		b, _ := json.Marshal(sharedHW.GetConfig())
+		return string(b)
+	}))
+
+	api.Set("setHWConfig", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if len(args) < 1 || args[0].Type() != js.TypeString {
+			return false
+		}
+		var cfg hwsim.Config
+		if err := json.Unmarshal([]byte(args[0].String()), &cfg); err != nil {
+			return false
+		}
+		sharedHW.SetConfig(cfg)
+		if sess != nil && sess.platform == "android" && sess.andEnv != nil {
+			sess.andEnv.RefreshBuildProfile()
+		}
+		return true
+	}))
+
+	api.Set("triggerShake", js.FuncOf(func(this js.Value, args []js.Value) any {
+		sharedHW.TriggerShake()
+		return true
+	}))
+
+	api.Set("pushHardwareSensor", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if len(args) < 1 || args[0].Type() != js.TypeString {
+			return false
+		}
+		var sample hwsim.SensorSample
+		if err := json.Unmarshal([]byte(args[0].String()), &sample); err != nil {
+			return false
+		}
+		sharedHW.PushHardwareSensor(sample)
+		return true
+	}))
+
+	api.Set("pushCameraFrame", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if len(args) < 1 {
+			return false
+		}
+		u8 := args[0]
+		n := u8.Get("byteLength").Int()
+		if n <= 0 {
+			return false
+		}
+		buf := make([]byte, n)
+		js.CopyBytesToGo(buf, u8)
+		w, h := 640, 480
+		if len(args) >= 3 {
+			w, h = args[1].Int(), args[2].Int()
+		}
+		sharedHW.PushCameraFrame(buf, nil, w, h)
+		return true
+	}))
+
+	api.Set("pushMicPCM16", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if len(args) < 1 {
+			return false
+		}
+		u8 := args[0]
+		n := u8.Get("byteLength").Int()
+		if n < 2 {
+			return false
+		}
+		raw := make([]byte, n)
+		js.CopyBytesToGo(raw, u8)
+		samples := make([]int16, n/2)
+		for i := range samples {
+			samples[i] = int16(binary.LittleEndian.Uint16(raw[i*2:]))
+		}
+		sharedHW.PushMicPCM16(samples)
+		return true
+	}))
+
+	api.Set("sampleSensors", js.FuncOf(func(this js.Value, args []js.Value) any {
+		now := time.Now()
+		out := map[string]any{
+			"sensor":   sharedHW.SampleSensors(now),
+			"location": sharedHW.SampleLocation(now),
+			"media":    sharedHW.GetConfig().Media,
 		}
 		b, _ := json.Marshal(out)
 		return string(b)

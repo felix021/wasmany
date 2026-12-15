@@ -1166,6 +1166,14 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 	} {
 		rt.RegisterSymbol(s, noopVoid)
 	}
+	// ARM64 register-specialized ARC entry points emitted by modern Apple clang/Swift toolchains
+	for reg := 0; reg <= 28; reg++ {
+		rIdx := reg
+		rt.RegisterSymbol(fmt.Sprintf("_objc_retain_x%d", rIdx), func(rt *Runtime) {
+			rt.CPU.X[0] = rt.CPU.X[rIdx]
+		})
+		rt.RegisterSymbol(fmt.Sprintf("_objc_release_x%d", rIdx), noopVoid)
+	}
 	rt.RegisterSymbol("_objc_autoreleasePoolPush", func(rt *Runtime) { rt.CPU.X[0] = 1 })
 
 	rt.RegisterSymbol("_objc_storeStrong", func(rt *Runtime) {

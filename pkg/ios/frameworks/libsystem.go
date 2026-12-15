@@ -6,7 +6,9 @@ import (
 	"compress/zlib"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"hash"
@@ -625,7 +627,11 @@ func (e *Env) RegisterLibSystem() {
 			writeField(256, "iPhone")
 			writeField(512, "23.0.0")
 			writeField(768, "Darwin Kernel Version 23.0.0")
-			writeField(1024, "iPhone15,2")
+			mach := "iPhone16,1"
+			if e.HW != nil && e.HW.GetConfig().Device.IOSMachine != "" {
+				mach = e.HW.GetConfig().Device.IOSMachine
+			}
+			writeField(1024, mach)
 		}
 		rt.CPU.X[0] = 0
 	})
@@ -637,7 +643,10 @@ func (e *Env) RegisterLibSystem() {
 		isInt := false
 		switch name {
 		case "hw.machine", "hw.model":
-			val = "iPhone15,2"
+			val = "iPhone16,1"
+			if e.HW != nil && e.HW.GetConfig().Device.IOSMachine != "" {
+				val = e.HW.GetConfig().Device.IOSMachine
+			}
 		case "kern.osversion":
 			val = "21A329"
 		case "kern.osrelease":
@@ -709,6 +718,12 @@ func (e *Env) RegisterLibSystem() {
 	})
 	rt.RegisterSymbol("_abort", func(rt *objc.Runtime) {
 		rt.Log("[sys] WARNING: abort() called from LR=0x%x", rt.CPU.X[30])
+	})
+	rt.RegisterSymbol("_exit", func(rt *objc.Runtime) {
+		rt.CPU.X[30] = 0x7FFF_00000
+	})
+	rt.RegisterSymbol("__exit", func(rt *objc.Runtime) {
+		rt.CPU.X[30] = 0x7FFF_00000
 	})
 
 	// CommonCrypto (MD5, SHA256, SHA384, AES CCCrypt)
@@ -980,6 +995,220 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_inflateEnd", func(rt *objc.Runtime) {
 		delete(zStreams, rt.CPU.X[0])
 		rt.CPU.X[0] = 0
+	})
+
+	// Additional CommonCrypto: CC_SHA1, CC_SHA512, CCHmac
+	rt.RegisterSymbol("_CC_SHA1", func(rt *objc.Runtime) {
+		b := rt.Mem.ReadBytes(rt.CPU.X[0], rt.CPU.X[1])
+		sum := sha1.Sum(b)
+		if rt.CPU.X[2] != 0 {
+			rt.Mem.WriteBytes(rt.CPU.X[2], sum[:])
+		}
+		rt.CPU.X[0] = rt.CPU.X[2]
+	})
+	rt.RegisterSymbol("_CC_SHA512", func(rt *objc.Runtime) {
+		b := rt.Mem.ReadBytes(rt.CPU.X[0], rt.CPU.X[1])
+		sum := sha512.Sum512(b)
+		if rt.CPU.X[2] != 0 {
+			rt.Mem.WriteBytes(rt.CPU.X[2], sum[:])
+		}
+		rt.CPU.X[0] = rt.CPU.X[2]
+	})
+	rt.RegisterSymbol("_CCHmac", func(rt *objc.Runtime) {
+		alg := rt.CPU.X[0]
+		key := rt.Mem.ReadBytes(rt.CPU.X[1], rt.CPU.X[2])
+		data := rt.Mem.ReadBytes(rt.CPU.X[3], rt.CPU.X[4])
+		macOut := rt.CPU.X[5]
+		var hf func() hash.Hash
+		switch alg {
+		case 0: // kCCHmacAlgSHA1
+			hf = sha1.New
+		case 1: // kCCHmacAlgMD5
+			hf = md5.New
+		case 2: // kCCHmacAlgSHA256
+			hf = sha256.New
+		case 3: // kCCHmacAlgSHA384
+			hf = sha512.New384
+		case 4: // kCCHmacAlgSHA512
+			hf = sha512.New
+		default:
+			hf = sha256.New
+		}
+		hm := hmac.New(hf, key)
+		_, _ = hm.Write(data)
+		sum := hm.Sum(nil)
+		if macOut != 0 {
+			rt.Mem.WriteBytes(macOut, sum)
+		}
+	})
+
+	// Security.framework Keychain (in-memory store per sandbox session)
+	keychainStore := make(map[string][]byte)
+	dictGet := func(dictPtr uint64, k string) uint64 {
+		if ho := rt.GetHostObj(dictPtr); ho != nil {
+			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
+				return d.Vals[k]
+			}
+		}
+		return 0
+	}
+	keychainKey := func(qPtr uint64) string {
+		svc := rt.GoString(dictGet(qPtr, "svce"))
+		acct := rt.GoString(dictGet(qPtr, "acct"))
+		if svc == "" && acct == "" {
+			svc = "default"
+		}
+		return svc + "::" + acct
+	}
+	rt.RegisterSymbol("_SecItemAdd", func(rt *objc.Runtime) {
+		k := keychainKey(rt.CPU.X[0])
+		if vPtr := dictGet(rt.CPU.X[0], "v_Data"); vPtr != 0 {
+			keychainStore[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
+		}
+		rt.CPU.X[0] = 0 // errSecSuccess
+	})
+	rt.RegisterSymbol("_SecItemUpdate", func(rt *objc.Runtime) {
+		k := keychainKey(rt.CPU.X[0])
+		if vPtr := dictGet(rt.CPU.X[1], "v_Data"); vPtr != 0 {
+			keychainStore[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_SecItemCopyMatching", func(rt *objc.Runtime) {
+		k := keychainKey(rt.CPU.X[0])
+		outPtr := rt.CPU.X[1]
+		if data, ok := keychainStore[k]; ok {
+			if outPtr != 0 {
+				rt.Mem.Write64(outPtr, e.MakeNSData(data))
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = ^uint64(25299) // errSecItemNotFound (-25300)
+	})
+	rt.RegisterSymbol("_SecItemDelete", func(rt *objc.Runtime) {
+		delete(keychainStore, keychainKey(rt.CPU.X[0]))
+		rt.CPU.X[0] = 0
+	})
+
+	// Basic Swift ABI runtime primitives (safe memory / once / refcount support)
+	rt.RegisterSymbol("_swift_once", func(rt *objc.Runtime) {
+		pred, fn, ctx := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
+		if pred != 0 && rt.Mem.Read64(pred) == 0 {
+			rt.Mem.Write64(pred, 1)
+			if fn != 0 {
+				_, _ = rt.CPU.Call(fn, ctx)
+			}
+		}
+	})
+	rt.RegisterSymbol("_swift_allocObject", func(rt *objc.Runtime) {
+		meta, sz := rt.CPU.X[0], rt.CPU.X[1]
+		if sz < 16 {
+			sz = 16
+		}
+		p := rt.Mem.Calloc(1, sz)
+		rt.Mem.Write64(p, meta)
+		rt.CPU.X[0] = p
+	})
+	for _, sym := range []string{"_swift_retain", "_swift_bridgeObjectRetain", "_swift_retain_n"} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {}) // preserves X0
+	}
+	for _, sym := range []string{"_swift_release", "_swift_bridgeObjectRelease", "_swift_release_n", "_swift_deallocObject", "_swift_deallocClassInstance"} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
+	}
+	rt.RegisterSymbol("_swift_getObjCClassFromMetadata", func(rt *objc.Runtime) {
+		// On ARM64, ObjC-compatible Swift class metadata pointers act as Class pointers.
+	})
+	rt.RegisterSymbol("_swift_getObjCClassMetadata", func(rt *objc.Runtime) {
+		// Identity for ObjC Class -> Swift metadata pointer.
+	})
+	rt.RegisterSymbol("_swift_dynamicCastClass", func(rt *objc.Runtime) {
+		obj, clsAddr := rt.CPU.X[0], rt.CPU.X[1]
+		target := rt.ClassByAddr[clsAddr]
+		if obj != 0 && target != nil && rt.IsKindOfClass(obj, target) {
+			rt.CPU.X[0] = obj
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_swift_getWitnessTable", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.Mem.Calloc(1, 64)
+	})
+	rt.RegisterSymbol("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", func(rt *objc.Runtime) {
+		// Swift String (X0=countAndFlagsOrSmallLo, X1=objectOrSmallHi) -> NSString*
+		lo, hi := rt.CPU.X[0], rt.CPU.X[1]
+		var s string
+		if (hi & (1 << 61)) != 0 {
+			// Small Swift String (up to 15 UTF-8 bytes packed in lo[0..7], hi[0..6]; length in low nibble of hi>>56)
+			n := int((hi >> 56) & 0x0f)
+			if n > 15 {
+				n = 15
+			}
+			var buf [16]byte
+			for i := 0; i < 8; i++ {
+				buf[i] = byte(lo >> (i * 8))
+				buf[8+i] = byte(hi >> (i * 8))
+			}
+			s = string(buf[:n])
+		} else if (hi & (1 << 63)) != 0 {
+			// Bridged NSString tagged pointer
+			s = rt.GoString(hi &^ (uint64(1) << 63))
+		} else if hi != 0 {
+			n := int(lo & 0x0000ffffffffffff)
+			if n > 0 && n < 1<<20 {
+				s = string(rt.Mem.ReadBytes(hi&0x0000ffffffffffff+32, uint64(n)))
+			}
+		}
+		rt.CPU.X[0] = rt.MakeNSString(s)
+	})
+	makeSwiftOpaqueMeta := func(rt *objc.Runtime, size uint64) uint64 {
+		vwt := rt.Mem.Calloc(1, 128)
+		rt.Mem.Write64(vwt+64, size)
+		rt.Mem.Write64(vwt+72, size)
+		rt.Mem.Write32(vwt+80, 7)
+		meta := rt.Mem.Calloc(1, 64)
+		rt.Mem.Write64(meta, vwt)
+		return meta + 8
+	}
+	for _, metaSym := range []string{
+		"_$s10Foundation3URLVMa",
+		"_$s8Dispatch0A13WorkItemFlagsVMa",
+		"_$s8Dispatch0A3QoSVMa",
+		"_$s8Dispatch0A3QoSV0B6SClassOMa",
+	} {
+		rt.RegisterSymbol(metaSym, func(rt *objc.Runtime) {
+			rt.CPU.X[0] = makeSwiftOpaqueMeta(rt, 16)
+			rt.CPU.X[1] = 0
+		})
+	}
+	rt.RegisterSymbol("___chkstk_darwin", func(rt *objc.Runtime) {
+		// Darwin stack probe helper (preserves all registers).
+	})
+	rt.RegisterSymbol("_swift_dynamicCastObjCClass", func(rt *objc.Runtime) {
+		obj, clsAddr := rt.CPU.X[0], rt.CPU.X[1]
+		target := rt.ClassByAddr[clsAddr]
+		if obj != 0 && target != nil && rt.IsKindOfClass(obj, target) {
+			rt.CPU.X[0] = obj
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.RegisterSymbol("_$ss11CommandLineO4argcs5Int32VvgZ", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 1
+	})
+	rt.RegisterSymbol("_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ", func(rt *objc.Runtime) {
+		arg0 := rt.Mem.Calloc(1, 8)
+		_ = rt.Mem.WriteBytes(arg0, []byte("app\x00"))
+		argv := rt.Mem.Calloc(2, 8)
+		rt.Mem.Write64(argv, arg0)
+		rt.CPU.X[0] = argv
+	})
+	rt.RegisterSymbol("_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ", func(rt *objc.Runtime) {
+		// Bridge NSString* (X0) into Swift String (X0=countAndFlags, X1=tagged NSString pointer)
+		ns := rt.CPU.X[0]
+		s := rt.GoString(ns)
+		rt.CPU.X[0] = uint64(len(s))
+		rt.CPU.X[1] = ns | (1 << 63) // tag as bridged NSString object
 	})
 }
 

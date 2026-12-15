@@ -1,0 +1,764 @@
+package elfjni
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/felix021/wasmany/pkg/hwsim"
+	"github.com/felix021/wasmany/pkg/ios/arm64"
+)
+
+// handleLinuxSVC dispatches direct Linux AArch64 SVC #0 syscalls (X8 = __NR_*, X0..X5 = args, X0 = result/-errno).
+// Many native Android/Linux libraries (BoringSSL, Rust/musl, Go, anti-tamper SDKs) issue inline SVC #0 directly.
+func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
+	const (
+		ePERM        = 1
+		eNOENT       = 2
+		eBADF        = 9
+		eAGAIN       = 11
+		eACCES       = 13
+		eINVAL       = 22
+		eNOSYS       = 38
+		eCONNREFUSED = 111
+	)
+	negErr := func(e int64) uint64 { return uint64(-e) }
+
+	resolveAt := func(dirfd int32, p string) string {
+		if !strings.HasPrefix(p, "/") && dirfd >= 0 {
+			if df := r.getFD(dirfd); df != nil && df.Path != "" {
+				return path.Join(df.Path, p)
+			}
+		}
+		return p
+	}
+	writeAArch64Stat := func(buf uint64, p string, size int64, isDir bool) {
+		if buf == 0 {
+			return
+		}
+		// Zero 128-byte struct stat
+		_ = r.Mem.WriteBytes(buf, make([]byte, 128))
+		var mode uint32 = 0100644 // S_IFREG | 0644
+		var nlink uint32 = 1
+		if isDir {
+			mode = 0040755 // S_IFDIR | 0755
+			nlink = 2
+		}
+		devMaj, devMin, uid, gid, ino := r.statMetaForPath(p)
+		stDev := (uint64(devMaj) << 8) | uint64(devMin)
+		aSec, aNsec, _, _, mSec, mNsec, cSec, cNsec := r.statTimesForPath(p)
+		r.Mem.Write64(buf+0, stDev)         // st_dev
+		r.Mem.Write64(buf+8, ino)           // st_ino
+		r.Mem.Write32(buf+16, mode)         // st_mode
+		r.Mem.Write32(buf+20, nlink)        // st_nlink
+		r.Mem.Write32(buf+24, uid)          // st_uid
+		r.Mem.Write32(buf+28, gid)          // st_gid
+		r.Mem.Write64(buf+48, uint64(size)) // st_size
+		r.Mem.Write32(buf+56, 4096)         // st_blksize
+		r.Mem.Write64(buf+64, uint64((size+511)/512))
+		r.Mem.Write64(buf+72, aSec)         // st_atime
+		r.Mem.Write64(buf+80, uint64(aNsec)) // st_atime_nsec
+		r.Mem.Write64(buf+88, mSec)         // st_mtime
+		r.Mem.Write64(buf+96, uint64(mNsec)) // st_mtime_nsec
+		r.Mem.Write64(buf+104, cSec)        // st_ctime
+		r.Mem.Write64(buf+112, uint64(cNsec)) // st_ctime_nsec
+	}
+	writeAArch64Statx := func(sb uint64, p string, size int64, isDir bool) {
+		if sb == 0 {
+			return
+		}
+		_ = r.Mem.WriteBytes(sb, make([]byte, 256))
+		var mode uint16 = 0100644
+		var nlink uint32 = 1
+		if isDir {
+			mode = 0040755
+			nlink = 2
+		}
+		devMaj, devMin, uid, gid, ino := r.statMetaForPath(p)
+		aSec, aNsec, bSec, bNsec, mSec, mNsec, cSec, cNsec := r.statTimesForPath(p)
+		r.Mem.Write32(sb+0, 0x0fff)        // stx_mask (STATX_BASIC_STATS | STATX_BTIME)
+		r.Mem.Write32(sb+4, 4096)          // stx_blksize
+		r.Mem.Write32(sb+16, nlink)        // stx_nlink
+		r.Mem.Write32(sb+20, uid)          // stx_uid
+		r.Mem.Write32(sb+24, gid)          // stx_gid
+		r.Mem.Write16(sb+28, mode)         // stx_mode
+		r.Mem.Write64(sb+32, ino)          // stx_ino
+		r.Mem.Write64(sb+40, uint64(size)) // stx_size
+		r.Mem.Write64(sb+48, uint64((size+511)/512))
+		r.Mem.Write64(sb+64, aSec)          // stx_atime.tv_sec
+		r.Mem.Write32(sb+72, aNsec)         // stx_atime.tv_nsec
+		r.Mem.Write64(sb+80, bSec)          // stx_btime.tv_sec
+		r.Mem.Write32(sb+88, bNsec)         // stx_btime.tv_nsec
+		r.Mem.Write64(sb+96, cSec)          // stx_ctime.tv_sec
+		r.Mem.Write32(sb+104, cNsec)        // stx_ctime.tv_nsec
+		r.Mem.Write64(sb+112, mSec)         // stx_mtime.tv_sec
+		r.Mem.Write32(sb+120, mNsec)        // stx_mtime.tv_nsec
+		r.Mem.Write32(sb+136, devMaj)       // stx_dev_major
+		r.Mem.Write32(sb+140, devMin)       // stx_dev_minor
+	}
+
+	nr := cpu.X[8]
+	// Evaluate installed Linux seccomp-BPF filters before executing the syscall.
+	if scRes := r.evalSeccomp(cpu); (scRes & seccompRetActionFull) != seccompRetAllow && (scRes & seccompRetActionFull) != seccompRetLog {
+		action := scRes & seccompRetActionFull
+		data := uint16(scRes & seccompRetDataMask)
+		switch action {
+		case seccompRetTrap:
+			if r.deliverSeccompSIGSYS(cpu, data) {
+				return nil
+			}
+			cpu.X[0] = negErr(ePERM)
+			return nil
+		case seccompRetErrno:
+			cpu.X[0] = negErr(int64(data))
+			return nil
+		}
+	}
+	switch nr {
+	case 25: // fcntl
+		cpu.X[0] = 0
+		return nil
+	case 29: // ioctl
+		cpu.X[0] = 0
+		return nil
+	case 43: // statfs(path, buf)
+		p := r.Mem.ReadCString(cpu.X[0])
+		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		r.writeAArch64Statfs(cpu.X[1], p)
+		cpu.X[0] = 0
+		return nil
+	case 44: // fstatfs(fd, buf)
+		f := r.getFD(int32(cpu.X[0]))
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		r.writeAArch64Statfs(cpu.X[1], f.Path)
+		cpu.X[0] = 0
+		return nil
+	case 48, 439: // faccessat, faccessat2
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		if r.Env != nil && r.Env.VFS != nil {
+			if _, ok := r.Env.VFS.ReadFileView(p); ok {
+				cpu.X[0] = 0
+				return nil
+			}
+			if ex, _ := r.Env.VFS.Exists(p); ex {
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+
+	case 56: // openat(dirfd, pathname, flags, mode)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		flags := int(cpu.X[2])
+		if p == "/dev/null" {
+			cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Kind: "devnull", Flags: flags}))
+			return nil
+		}
+		if p == "/dev/urandom" || p == "/dev/random" {
+			cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Kind: "urandom", Flags: flags}))
+			return nil
+		}
+		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		const oCreat = 0x40
+		const oTrunc = 0x200
+		const oDirectory = 0x4000
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFileView(p); ok {
+				if (flags & oTrunc) != 0 {
+					data = nil
+					_ = r.Env.VFS.WriteFile(p, nil)
+				}
+				cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Data: data, Flags: flags}))
+				return nil
+			}
+			if ex, isDir := r.Env.VFS.Exists(p); (ex && isDir) || (flags&oDirectory) != 0 {
+				entries := r.Env.VFS.ListDir(p)
+				cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, IsDir: true, DirEnt: entries, Flags: flags}))
+				return nil
+			}
+			if (flags & oCreat) != 0 {
+				_ = r.Env.VFS.WriteFile(p, nil)
+				cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Data: []byte{}, Flags: flags}))
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+
+	case 57: // close(fd)
+		fd := int32(cpu.X[0])
+		r.fdMu.Lock()
+		f := r.fds[fd]
+		delete(r.fds, fd)
+		r.fdMu.Unlock()
+		if f != nil {
+			f.mu.Lock()
+			if f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
+				_ = r.Env.VFS.WriteFile(f.Path, append([]byte(nil), f.Data...))
+			}
+			f.Closed = true
+			f.mu.Unlock()
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 61: // getdents64(fd, dirp, count)
+		f := r.getFD(int32(cpu.X[0]))
+		buf, count := cpu.X[1], int(cpu.X[2])
+		if f == nil || !f.IsDir {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		written := 0
+		for f.DirIdx < len(f.DirEnt) {
+			name := f.DirEnt[f.DirIdx]
+			recLen := (19 + len(name) + 1 + 7) &^ 7
+			if written+recLen > count {
+				break
+			}
+			rec := make([]byte, recLen)
+			binary.LittleEndian.PutUint64(rec[0:8], uint64(1000+f.DirIdx))
+			binary.LittleEndian.PutUint64(rec[8:16], uint64(f.DirIdx+1))
+			binary.LittleEndian.PutUint16(rec[16:18], uint16(recLen))
+			rec[18] = 8 // DT_REG
+			copy(rec[19:], name)
+			_ = r.Mem.WriteBytes(buf+uint64(written), rec)
+			written += recLen
+			f.DirIdx++
+		}
+		cpu.X[0] = uint64(written)
+		return nil
+
+	case 62: // lseek(fd, offset, whence)
+		f := r.getFD(int32(cpu.X[0]))
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		off := int64(cpu.X[1])
+		whence := int(cpu.X[2])
+		f.mu.Lock()
+		switch whence {
+		case 0:
+			f.Offset = off
+		case 1:
+			f.Offset += off
+		case 2:
+			f.Offset = int64(len(f.Data)) + off
+		}
+		if f.Offset < 0 {
+			f.Offset = 0
+		}
+		pos := f.Offset
+		f.mu.Unlock()
+		cpu.X[0] = uint64(pos)
+		return nil
+
+	case 63: // read(fd, buf, count)
+		f := r.getFD(int32(cpu.X[0]))
+		buf, count := cpu.X[1], int(cpu.X[2])
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		if f.Kind == "devnull" {
+			cpu.X[0] = 0
+			return nil
+		}
+		if f.Kind == "urandom" {
+			b := make([]byte, count)
+			_, _ = rand.Read(b)
+			_ = r.Mem.WriteBytes(buf, b)
+			cpu.X[0] = uint64(len(b))
+			return nil
+		}
+		f.mu.Lock()
+		if f.Offset >= int64(len(f.Data)) {
+			f.mu.Unlock()
+			cpu.X[0] = 0
+			return nil
+		}
+		avail := len(f.Data) - int(f.Offset)
+		if count > avail {
+			count = avail
+		}
+		chunk := append([]byte(nil), f.Data[f.Offset:f.Offset+int64(count)]...)
+		f.Offset += int64(count)
+		f.mu.Unlock()
+		_ = r.Mem.WriteBytes(buf, chunk)
+		cpu.X[0] = uint64(count)
+		return nil
+
+	case 64: // write(fd, buf, count)
+		f := r.getFD(int32(cpu.X[0]))
+		buf, count := cpu.X[1], int(cpu.X[2])
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		data := r.Mem.ReadBytes(buf, uint64(count))
+		if f.Kind == "stdout" || f.Kind == "stderr" || f.Kind == "devnull" {
+			cpu.X[0] = uint64(len(data))
+			return nil
+		}
+		f.mu.Lock()
+		end := int(f.Offset) + len(data)
+		if end > len(f.Data) {
+			grown := make([]byte, end)
+			copy(grown, f.Data)
+			f.Data = grown
+		}
+		copy(f.Data[f.Offset:], data)
+		f.Offset = int64(end)
+		p := f.Path
+		snap := append([]byte(nil), f.Data...)
+		f.mu.Unlock()
+		if p != "" && r.Env != nil && r.Env.VFS != nil {
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = uint64(len(data))
+		return nil
+
+	case 67: // pread64(fd, buf, count, offset)
+		f := r.getFD(int32(cpu.X[0]))
+		buf, count, off := cpu.X[1], int(cpu.X[2]), int64(cpu.X[3])
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		f.mu.Lock()
+		if off < 0 || off >= int64(len(f.Data)) {
+			f.mu.Unlock()
+			cpu.X[0] = 0
+			return nil
+		}
+		avail := len(f.Data) - int(off)
+		if count > avail {
+			count = avail
+		}
+		chunk := append([]byte(nil), f.Data[off:off+int64(count)]...)
+		f.mu.Unlock()
+		_ = r.Mem.WriteBytes(buf, chunk)
+		cpu.X[0] = uint64(count)
+		return nil
+
+	case 78: // readlinkat(dirfd, pathname, buf, bufsiz)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		buf, bufsiz := cpu.X[2], int(cpu.X[3])
+		target, ok := r.resolveReadlink(p)
+		if !ok {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		if bufsiz < 0 {
+			bufsiz = 0
+		}
+		if len(target) > bufsiz {
+			target = target[:bufsiz]
+		}
+		_ = r.Mem.WriteBytes(buf, []byte(target))
+		cpu.X[0] = uint64(len(target))
+		return nil
+
+	case 79: // newfstatat(dirfd, pathname, statbuf, flags)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		statbuf := cpu.X[2]
+		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFileView(p); ok {
+				writeAArch64Stat(statbuf, p, int64(len(data)), false)
+				cpu.X[0] = 0
+				return nil
+			}
+			if ex, isDir := r.Env.VFS.Exists(p); ex {
+				writeAArch64Stat(statbuf, p, 4096, isDir)
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+
+	case 80: // fstat(fd, statbuf)
+		f := r.getFD(int32(cpu.X[0]))
+		if f == nil {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		f.mu.Lock()
+		fp, sz, isDir := f.Path, int64(len(f.Data)), f.IsDir
+		f.mu.Unlock()
+		writeAArch64Stat(cpu.X[1], fp, sz, isDir)
+		cpu.X[0] = 0
+		return nil
+
+	case 93, 94: // exit, exit_group
+		cpu.X[30] = 0
+		cpu.X[0] = 0
+		return fmt.Errorf("guest syscall exit(%d)", cpu.X[0])
+
+	case 96: // set_tid_address
+		cpu.X[0] = cpu.ThreadID
+		return nil
+
+	case 98: // futex
+		res, errno := r.doFutex(cpu.X[0], int32(cpu.X[1]), uint32(cpu.X[2]), cpu.X[3])
+		if errno != 0 {
+			cpu.X[0] = negErr(int64(errno))
+		} else {
+			cpu.X[0] = uint64(res)
+		}
+		return nil
+
+	case 101: // nanosleep
+		if req := cpu.X[0]; req != 0 {
+			sec := int64(r.Mem.Read64(req))
+			nsec := int64(r.Mem.Read64(req + 8))
+			if sec > 0 || nsec > 0 {
+				d := time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond
+				if d > 5*time.Second {
+					d = 5 * time.Second
+				}
+				select {
+				case <-time.After(d):
+				case <-r.closedCh:
+					cpu.X[0] = negErr(4) // EINTR
+					return nil
+				}
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 113: // clock_gettime(clk_id, tp)
+		clkID := int(cpu.X[0])
+		if tp := cpu.X[1]; tp != 0 {
+			switch clkID {
+			case 1, 4, 6, 7: // CLOCK_MONOTONIC / BOOTTIME
+				d := r.monoNow()
+				r.Mem.Write64(tp, uint64(d/time.Second))
+				r.Mem.Write64(tp+8, uint64(d%time.Second))
+			default:
+				now := time.Now()
+				r.Mem.Write64(tp, uint64(now.Unix()))
+				r.Mem.Write64(tp+8, uint64(now.Nanosecond()))
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 114: // clock_getres
+		if tp := cpu.X[1]; tp != 0 {
+			r.Mem.Write64(tp, 0)
+			r.Mem.Write64(tp+8, 1)
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 117: // ptrace
+		cpu.X[0] = negErr(ePERM)
+		return nil
+
+	case 129, 130, 131: // kill, tkill, tgkill
+		cpu.X[0] = 0
+		return nil
+
+	case 134, 135: // rt_sigaction, rt_sigprocmask
+		cpu.X[0] = 0
+		return nil
+
+	case 160: // uname
+		if buf := cpu.X[0]; buf != 0 {
+			_ = r.Mem.WriteBytes(buf, make([]byte, 65*6))
+			writeField := func(idx uint64, s string) {
+				_ = r.Mem.WriteBytes(buf+idx*65, append([]byte(s), 0))
+			}
+			writeField(0, "Linux")
+			writeField(1, "localhost")
+			writeField(2, "6.1.75-android14-11-g2a8f4c1")
+			writeField(3, "#1 SMP PREEMPT Thu Aug 1 12:00:00 UTC 2024")
+			writeField(4, "aarch64")
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 167: // prctl
+		cpu.X[0] = 0
+		return nil
+
+	case 169: // gettimeofday(tv, tz)
+		if tv := cpu.X[0]; tv != 0 {
+			now := time.Now()
+			r.Mem.Write64(tv, uint64(now.Unix()))
+			r.Mem.Write64(tv+8, uint64(now.Nanosecond()/1000))
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 172: // getpid
+		cpu.X[0] = 4821
+		return nil
+	case 173: // getppid
+		cpu.X[0] = 1024
+		return nil
+	case 174, 175, 176, 177: // getuid, geteuid, getgid, getegid
+		cpu.X[0] = 10214
+		return nil
+	case 178: // gettid
+		if cpu.ThreadID != 0 {
+			cpu.X[0] = cpu.ThreadID
+		} else {
+			cpu.X[0] = 4821
+		}
+		return nil
+
+	case 198: // socket
+		cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: "socket", Kind: "devnull"}))
+		return nil
+	case 203: // connect
+		cpu.X[0] = negErr(eCONNREFUSED)
+		return nil
+	case 206, 207: // sendto, recvfrom
+		cpu.X[0] = negErr(eAGAIN)
+		return nil
+
+	case 215: // munmap
+		cpu.X[0] = 0
+		return nil
+	case 222: // mmap(addr, length, prot, flags, fd, offset)
+		length := cpu.X[1]
+		if length == 0 {
+			length = 4096
+		}
+		ptr := r.Mem.Calloc(1, (length+4095)&^4095)
+		fd := int32(cpu.X[4])
+		off := int64(cpu.X[5])
+		if fd >= 0 {
+			if f := r.getFD(fd); f != nil {
+				f.mu.Lock()
+				if off >= 0 && off < int64(len(f.Data)) {
+					n := int64(length)
+					if off+n > int64(len(f.Data)) {
+						n = int64(len(f.Data)) - off
+					}
+					_ = r.Mem.WriteBytes(ptr, f.Data[off:off+n])
+				}
+				f.mu.Unlock()
+			}
+		}
+		cpu.X[0] = ptr
+		return nil
+	case 226, 233: // mprotect, madvise
+		cpu.X[0] = 0
+		return nil
+
+	case 278: // getrandom(buf, buflen, flags)
+		buf, n := cpu.X[0], int(cpu.X[1])
+		if n > 0 && n <= 1<<20 && buf != 0 {
+			b := make([]byte, n)
+			_, _ = rand.Read(b)
+			_ = r.Mem.WriteBytes(buf, b)
+		}
+		cpu.X[0] = uint64(n)
+		return nil
+
+	case 291: // statx(dirfd, pathname, flags, mask, statxbuf)
+		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		if r.Env != nil && r.Env.VFS != nil {
+			if data, ok := r.Env.VFS.ReadFileView(p); ok {
+				writeAArch64Statx(cpu.X[4], p, int64(len(data)), false)
+				cpu.X[0] = 0
+				return nil
+			}
+			if ex, isDir := r.Env.VFS.Exists(p); ex {
+				writeAArch64Statx(cpu.X[4], p, 4096, isDir)
+				cpu.X[0] = 0
+				return nil
+			}
+		}
+		cpu.X[0] = negErr(eNOENT)
+		return nil
+
+	case 277: // seccomp(operation, flags, args)
+		if cpu.X[0] == seccompSetModeFilter {
+			if err := r.installSeccompFilter(cpu.X[2]); err != nil {
+				cpu.X[0] = negErr(eINVAL)
+				return nil
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+
+	default:
+		key := fmt.Sprintf("svc:%d", nr)
+		r.mu.Lock()
+		logged := r.unimplLogged[key]
+		r.unimplLogged[key] = true
+		r.mu.Unlock()
+		if !logged {
+			r.log("[svc-unimpl] Linux AArch64 syscall nr=%d (X0=0x%x X1=0x%x PC=0x%x)", nr, cpu.X[0], cpu.X[1], cpu.PC)
+		}
+		cpu.X[0] = negErr(eNOSYS)
+		return nil
+	}
+}
+
+// statMetaForPath returns consistent Linux device, uid/gid, and inode metadata shared by stat/fstat/fstatat/statx.
+func (r *Runtime) statMetaForPath(p string) (devMaj, devMin, uid, gid uint32, ino uint64) {
+	cp := path.Clean(p)
+	switch {
+	case cp == "/sys" || strings.HasPrefix(cp, "/sys/"):
+		devMaj, devMin, uid, gid = 0, 20, 0, 0
+	case cp == "/proc" || strings.HasPrefix(cp, "/proc/"):
+		devMaj, devMin, uid, gid = 0, 4, 0, 0
+	case cp == "/dev" || strings.HasPrefix(cp, "/dev/"):
+		devMaj, devMin, uid, gid = 0, 5, 0, 0
+	case cp == "/system" || strings.HasPrefix(cp, "/system/") || cp == "/etc" || strings.HasPrefix(cp, "/etc/") || cp == "/system_ext" || strings.HasPrefix(cp, "/system_ext/") || cp == "/product" || strings.HasPrefix(cp, "/product/") || cp == "/apex" || strings.HasPrefix(cp, "/apex/") || cp == "/bin" || cp == "/sbin" || cp == "/":
+		devMaj, devMin, uid, gid = 253, 0, 0, 0
+	case cp == "/vendor" || strings.HasPrefix(cp, "/vendor/") || cp == "/odm" || strings.HasPrefix(cp, "/odm/"):
+		devMaj, devMin, uid, gid = 253, 1, 0, 0
+	case cp == "/storage" || strings.HasPrefix(cp, "/storage/") || cp == "/sdcard" || strings.HasPrefix(cp, "/sdcard/"):
+		devMaj, devMin, uid, gid = 0, 65, 0, 1028
+	case cp == "/data" || cp == "/data/data" || cp == "/data/user" || cp == "/data/user/0" || cp == "/data/app" || cp == "/data/local" || cp == "/data/local/tmp":
+		devMaj, devMin, uid, gid = 253, 2, 1000, 1000
+	default:
+		devMaj, devMin, uid, gid = 253, 2, 10214, 10214
+	}
+	switch cp {
+	case "/sys", "/proc":
+		ino = 1 // Linux KERNFS_ROOT_INO / PROC_ROOT_INO
+	case "/":
+		ino = 2 // Linux EXT4_ROOT_INO
+	default:
+		var h uint64 = 14695981039346656037
+		for i := 0; i < len(cp); i++ {
+			h ^= uint64(cp[i])
+			h *= 1099511628211
+		}
+		ino = (h & 0x7fffffff) | 4
+	}
+	return
+}
+
+// statTimesForPath returns deterministic, realistic timestamps consistent across stat/lstat/fstat/statx.
+func (r *Runtime) statTimesForPath(p string) (aSec uint64, aNsec uint32, bSec uint64, bNsec uint32, mSec uint64, mNsec uint32, cSec uint64, cNsec uint32) {
+	base := uint64(r.bootMonoStart.Unix())
+	if base < 1700000000 {
+		base = 1735689600
+	}
+	bSec = base - 86400*45
+	mSec = base - 43200
+	cSec = base - 43200
+	aSec = base - 60
+	aNsec = 123456789
+	bNsec = 234567890
+	mNsec = 456789012
+	cNsec = 345678901
+	return
+}
+
+// writeAArch64Statfs writes a realistic Linux AArch64 120-byte struct statfs for path p.
+func (r *Runtime) writeAArch64Statfs(buf uint64, p string) {
+	if buf == 0 {
+		return
+	}
+	_ = r.Mem.WriteBytes(buf, make([]byte, 120))
+	cp := path.Clean(p)
+	var fType uint64 = 0xf2f52010 // F2FS_SUPER_MAGIC (/data default)
+	var blocks uint64 = 32 * 1024 * 1024
+	var bfree uint64 = 18 * 1024 * 1024
+	switch {
+	case cp == "/sys" || strings.HasPrefix(cp, "/sys/"):
+		fType, blocks, bfree = 0x62656572, 0, 0 // SYSFS_MAGIC
+	case cp == "/proc" || strings.HasPrefix(cp, "/proc/"):
+		fType, blocks, bfree = 0x9fa0, 0, 0 // PROC_SUPER_MAGIC
+	case cp == "/dev" || strings.HasPrefix(cp, "/dev/"):
+		fType, blocks, bfree = 0x01021994, 1024*1024, 1020*1024 // TMPFS_MAGIC
+	case cp == "/system" || strings.HasPrefix(cp, "/system/") || cp == "/etc" || strings.HasPrefix(cp, "/etc/") || cp == "/vendor" || strings.HasPrefix(cp, "/vendor/") || cp == "/product" || strings.HasPrefix(cp, "/product/") || cp == "/system_ext" || strings.HasPrefix(cp, "/system_ext/") || cp == "/odm" || strings.HasPrefix(cp, "/odm/") || cp == "/apex" || strings.HasPrefix(cp, "/apex/") || cp == "/":
+		fType, blocks, bfree = 0xef53, 2*1024*1024, 256*1024 // EXT4_SUPER_MAGIC
+	case cp == "/storage" || strings.HasPrefix(cp, "/storage/") || cp == "/sdcard" || strings.HasPrefix(cp, "/sdcard/"):
+		fType, blocks, bfree = 0x65735546, 32*1024*1024, 18*1024*1024 // FUSE_SUPER_MAGIC
+	}
+	r.Mem.Write64(buf+0, fType)          // f_type
+	r.Mem.Write64(buf+8, 4096)           // f_bsize
+	r.Mem.Write64(buf+16, blocks)        // f_blocks
+	r.Mem.Write64(buf+24, bfree)         // f_bfree
+	r.Mem.Write64(buf+32, bfree)         // f_bavail
+	r.Mem.Write64(buf+40, 8*1024*1024)   // f_files
+	r.Mem.Write64(buf+48, 7*1024*1024)   // f_ffree
+	r.Mem.Write32(buf+56, 0x3a7b9104)    // f_fsid[0]
+	r.Mem.Write32(buf+60, 0x5c2e8812)    // f_fsid[1]
+	r.Mem.Write64(buf+64, 255)           // f_namelen
+	r.Mem.Write64(buf+72, 4096)          // f_frsize
+	r.Mem.Write64(buf+80, 0x1020)        // f_flags (ST_VALID | ST_NOATIME)
+}
+
+// resolveReadlink resolves Linux /proc symlinks (/proc/self/exe, /proc/<pid>/exe,
+// /proc/self/fd/<fd>, /proc/<pid>/fd/<fd>) to their canonical paths.
+func (r *Runtime) resolveReadlink(p string) (string, bool) {
+	p = path.Clean(p)
+	if !strings.HasPrefix(p, "/proc/") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(p, "/proc/")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return "", false
+	}
+	who, sub := rest[:slash], rest[slash+1:]
+	if who != "self" {
+		if _, err := strconv.Atoi(who); err != nil {
+			return "", false
+		}
+	}
+	if sub == "exe" {
+		return "/system/bin/app_process64", true
+	}
+	if strings.HasPrefix(sub, "fd/") {
+		fdNum, err := strconv.Atoi(strings.TrimPrefix(sub, "fd/"))
+		if err != nil {
+			return "", false
+		}
+		if f := r.getFD(int32(fdNum)); f != nil {
+			if f.Path != "" {
+				return f.Path, true
+			}
+			switch f.Kind {
+			case "stdin", "stdout", "stderr":
+				return "/dev/pts/0", true
+			case "devnull":
+				return "/dev/null", true
+			case "urandom":
+				return "/dev/urandom", true
+			}
+		}
+	}
+	return "", false
+}

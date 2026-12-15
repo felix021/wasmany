@@ -276,6 +276,7 @@ func (e *Env) RegisterAndroidGraphics() {
 
 func (e *Env) registerNIOGameBuffers() {
 	v := e.VM
+	v.RegisterHostClass("Ljava/nio/DirectByteBuffer;", "Ljava/nio/ByteBuffer;")
 	v.RegisterHostClass("Ljava/nio/FloatBuffer;", "Ljava/nio/Buffer;")
 	v.RegisterHostClass("Ljava/nio/ShortBuffer;", "Ljava/nio/Buffer;")
 	v.RegisterHostClass("Ljava/nio/IntBuffer;", "Ljava/nio/Buffer;")
@@ -287,77 +288,163 @@ func (e *Env) registerNIOGameBuffers() {
 		raw := make([]byte, n)
 		return v.NewObjectWithData("Ljava/nio/ByteBuffer;", &nioTypedBuf{raw: raw, lim: n, cap: n, elemSz: 1, little: false})
 	}
+	getBufRaw := func(o *vm.Object) (raw []byte, pos, lim, capN *int, little bool) {
+		if o == nil {
+			return nil, nil, nil, nil, false
+		}
+		if tb, ok := o.Data.(*nioTypedBuf); ok && tb != nil {
+			return tb.raw, &tb.pos, &tb.lim, &tb.cap, tb.little
+		}
+		if bb, ok := o.Data.(*byteBuf); ok && bb != nil {
+			var b []byte
+			if bb.arr != nil {
+				b = bb.arr.ArrByte
+			}
+			isLit := false
+			if bb.order != nil {
+				if s, ok2 := bb.order.Data.(string); ok2 && s == "LITTLE_ENDIAN" {
+					isLit = true
+				}
+			}
+			return b, &bb.pos, &bb.lim, &bb.cap, isLit
+		}
+		return nil, nil, nil, nil, false
+	}
 
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "allocateDirect", "(I)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(newDirect(int(args[0].Int()))), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			if args[0].Ref != nil {
-				if s, ok2 := args[0].Ref.Data.(string); ok2 && s == "LITTLE_ENDIAN" {
-					tb.little = true
-				} else {
-					tb.little = false
-				}
+		isLit := false
+		if args[0].Ref != nil {
+			if s, ok2 := args[0].Ref.Data.(string); ok2 && s == "LITTLE_ENDIAN" {
+				isLit = true
 			}
-			return vm.RefVal(self), nil
+		}
+		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
+			tb.little = isLit
+		} else if bb, ok := self.Data.(*byteBuf); ok && bb != nil {
+			bb.order = args[0].Ref
 		}
 		return vm.RefVal(self), nil
 	})
-	v.RegisterNative("Ljava/nio/ByteBuffer;", "asFloatBuffer", "()Ljava/nio/FloatBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		tb, _ := self.Data.(*nioTypedBuf)
-		if tb == nil {
-			tb = &nioTypedBuf{raw: make([]byte, 0), elemSz: 1, little: true}
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "order", "()Ljava/nio/ByteOrder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		_, _, _, _, lit := getBufRaw(self)
+		if lit {
+			return v.GetStaticField("Ljava/nio/ByteOrder;", "LITTLE_ENDIAN"), nil
 		}
-		cnt := len(tb.raw) / 4
+		return v.GetStaticField("Ljava/nio/ByteOrder;", "BIG_ENDIAN"), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "asFloatBuffer", "()Ljava/nio/FloatBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw == nil {
+			raw = make([]byte, 0)
+		}
+		sub := raw
+		if pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		cnt := len(sub) / 4
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/FloatBuffer;", &nioTypedBuf{
-			raw: tb.raw, lim: cnt, cap: cnt, elemSz: 4, little: tb.little,
+			raw: sub, lim: cnt, cap: cnt, elemSz: 4, little: lit,
 		})), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "asShortBuffer", "()Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		tb, _ := self.Data.(*nioTypedBuf)
-		if tb == nil {
-			tb = &nioTypedBuf{raw: make([]byte, 0), elemSz: 1, little: true}
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw == nil {
+			raw = make([]byte, 0)
 		}
-		cnt := len(tb.raw) / 2
+		sub := raw
+		if pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		cnt := len(sub) / 2
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/ShortBuffer;", &nioTypedBuf{
-			raw: tb.raw, lim: cnt, cap: cnt, elemSz: 2, little: tb.little,
+			raw: sub, lim: cnt, cap: cnt, elemSz: 2, little: lit,
 		})), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "asIntBuffer", "()Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		tb, _ := self.Data.(*nioTypedBuf)
-		if tb == nil {
-			tb = &nioTypedBuf{raw: make([]byte, 0), elemSz: 1, little: true}
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw == nil {
+			raw = make([]byte, 0)
 		}
-		cnt := len(tb.raw) / 4
+		sub := raw
+		if pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		cnt := len(sub) / 4
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/IntBuffer;", &nioTypedBuf{
-			raw: tb.raw, lim: cnt, cap: cnt, elemSz: 4, little: tb.little,
+			raw: sub, lim: cnt, cap: cnt, elemSz: 4, little: lit,
 		})), nil
 	})
 
-	// Common Buffer methods for nioTypedBuf
+	// Common Buffer methods for both nioTypedBuf and byteBuf
+	v.RegisterNative("Ljava/nio/Buffer;", "position", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			return vm.IntVal(int32(*pos)), nil
+		}
+		return vm.IntVal(0), nil
+	})
 	v.RegisterNative("Ljava/nio/Buffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			tb.pos = int(args[0].Int())
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			*pos = int(args[0].Int())
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/Buffer;", "limit", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, _, lim, _, _ := getBufRaw(self); lim != nil {
+			return vm.IntVal(int32(*lim)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/Buffer;", "limit", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); lim != nil {
+			*lim = int(args[0].Int())
+			if *pos > *lim {
+				*pos = *lim
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/Buffer;", "remaining", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); pos != nil && lim != nil {
+			rem := *lim - *pos
+			if rem < 0 {
+				rem = 0
+			}
+			return vm.IntVal(int32(rem)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/Buffer;", "hasRemaining", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); pos != nil && lim != nil {
+			return vm.BoolVal(*pos < *lim), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Ljava/nio/Buffer;", "flip", "()Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); pos != nil && lim != nil {
+			*lim = *pos
+			*pos = 0
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/Buffer;", "rewind", "()Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			tb.pos = 0
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			*pos = 0
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/Buffer;", "clear", "()Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			tb.pos = 0
-			tb.lim = tb.cap
+		if _, pos, lim, capN, _ := getBufRaw(self); pos != nil && lim != nil && capN != nil {
+			*pos = 0
+			*lim = *capN
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/Buffer;", "capacity", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			return vm.IntVal(int32(tb.cap)), nil
+		if _, _, _, capN, _ := getBufRaw(self); capN != nil {
+			return vm.IntVal(int32(*capN)), nil
 		}
 		return vm.IntVal(0), nil
 	})
@@ -423,6 +510,40 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Ljava/nio/ShortBuffer;", "put", "([SII)Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		off := int(args[1].Int())
+		n := int(args[2].Int())
+		if tb != nil && arr != nil && off >= 0 {
+			for i := 0; i < n && off+i < arr.ArrLen && tb.pos < tb.lim; i++ {
+				binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(arr.ArrInt[off+i]))
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ShortBuffer;", "put", "(S)Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil && tb.pos < tb.lim {
+			binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(args[0].Int()))
+			tb.pos++
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ShortBuffer;", "put", "(IS)Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil && idx >= 0 && idx*2+2 <= len(tb.raw) {
+			binary.LittleEndian.PutUint16(tb.raw[idx*2:idx*2+2], uint16(args[1].Int()))
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ShortBuffer;", "get", "(I)S", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil && idx >= 0 && idx*2+2 <= len(tb.raw) {
+			return vm.IntVal(int32(int16(binary.LittleEndian.Uint16(tb.raw[idx*2 : idx*2+2])))), nil
+		}
+		return vm.IntVal(0), nil
+	})
 	v.RegisterNative("Ljava/nio/ShortBuffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
 			tb.pos = int(args[0].Int())
@@ -437,6 +558,13 @@ func (e *Env) registerNIOGameBuffers() {
 	})
 
 	// IntBuffer
+	v.RegisterNative("Ljava/nio/IntBuffer;", "allocate", "(I)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		n := int(args[0].Int())
+		if n < 0 {
+			n = 0
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/IntBuffer;", &nioTypedBuf{raw: make([]byte, n*4), lim: n, cap: n, elemSz: 4, little: true})), nil
+	})
 	v.RegisterNative("Ljava/nio/IntBuffer;", "put", "([I)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		tb, _ := self.Data.(*nioTypedBuf)
 		arr := args[0].Ref
@@ -447,6 +575,55 @@ func (e *Env) registerNIOGameBuffers() {
 			}
 		}
 		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/IntBuffer;", "put", "(I)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		if tb != nil && tb.pos < tb.lim && (tb.pos+1)*4 <= len(tb.raw) {
+			if tb.little {
+				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:], uint32(args[0].Int()))
+			} else {
+				binary.BigEndian.PutUint32(tb.raw[tb.pos*4:], uint32(args[0].Int()))
+			}
+			tb.pos++
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/IntBuffer;", "put", "(II)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		idx := int(args[0].Int())
+		if tb != nil && idx >= 0 && (idx+1)*4 <= len(tb.raw) {
+			if tb.little {
+				binary.LittleEndian.PutUint32(tb.raw[idx*4:], uint32(args[1].Int()))
+			} else {
+				binary.BigEndian.PutUint32(tb.raw[idx*4:], uint32(args[1].Int()))
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/IntBuffer;", "get", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		if tb != nil && tb.pos < tb.lim && (tb.pos+1)*4 <= len(tb.raw) {
+			var u uint32
+			if tb.little {
+				u = binary.LittleEndian.Uint32(tb.raw[tb.pos*4:])
+			} else {
+				u = binary.BigEndian.Uint32(tb.raw[tb.pos*4:])
+			}
+			tb.pos++
+			return vm.IntVal(int32(u)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/IntBuffer;", "get", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		idx := int(args[0].Int())
+		if tb != nil && idx >= 0 && (idx+1)*4 <= len(tb.raw) {
+			if tb.little {
+				return vm.IntVal(int32(binary.LittleEndian.Uint32(tb.raw[idx*4:]))), nil
+			}
+			return vm.IntVal(int32(binary.BigEndian.Uint32(tb.raw[idx*4:]))), nil
+		}
+		return vm.IntVal(0), nil
 	})
 	v.RegisterNative("Ljava/nio/IntBuffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
@@ -460,27 +637,275 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
-	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "([B)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ljava/nio/IntBuffer;", "limit", "(I)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			if src := args[0].Ref; src != nil {
-				n := copy(tb.raw[tb.pos:tb.lim], src.ArrByte)
-				tb.pos += n
+			tb.lim = int(args[0].Int())
+		}
+		return vm.RefVal(self), nil
+	})
+	// Unified ByteBuffer read/write/position/limit methods for both nioTypedBuf and byteBuf
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "get", "()B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos < *lim && *pos < len(raw) {
+			b := int8(raw[*pos])
+			*pos++
+			return vm.IntVal(int32(b)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "get", "(I)B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, _ := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx < len(raw) {
+			return vm.IntVal(int32(int8(raw[idx]))), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "get", "([B)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		dst := args[0].Ref
+		if raw != nil && dst != nil && pos != nil && lim != nil && *pos <= *lim && *lim <= len(raw) {
+			n := copy(dst.ArrByte, raw[*pos:*lim])
+			*pos += n
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "get", "([BII)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		dst := args[0].Ref
+		off, ln := int(args[1].Int()), int(args[2].Int())
+		if raw != nil && dst != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(dst.ArrByte) && *pos+ln <= *lim && *pos+ln <= len(raw) {
+			copy(dst.ArrByte[off:off+ln], raw[*pos:*pos+ln])
+			*pos += ln
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getShort", "()S", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+2 <= *lim && *pos+2 <= len(raw) {
+			var u uint16
+			if lit {
+				u = binary.LittleEndian.Uint16(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint16(raw[*pos:])
 			}
-			return vm.RefVal(self), nil
+			*pos += 2
+			return vm.IntVal(int32(int16(u))), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getInt", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
+			var u uint32
+			if lit {
+				u = binary.LittleEndian.Uint32(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint32(raw[*pos:])
+			}
+			*pos += 4
+			return vm.IntVal(int32(u)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getLong", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
+			var u uint64
+			if lit {
+				u = binary.LittleEndian.Uint64(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint64(raw[*pos:])
+			}
+			*pos += 8
+			return vm.LongVal(int64(u)), nil
+		}
+		return vm.LongVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getFloat", "()F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
+			var u uint32
+			if lit {
+				u = binary.LittleEndian.Uint32(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint32(raw[*pos:])
+			}
+			*pos += 4
+			return vm.FloatVal(math.Float32frombits(u)), nil
+		}
+		return vm.FloatVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getDouble", "()D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
+			var u uint64
+			if lit {
+				u = binary.LittleEndian.Uint64(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint64(raw[*pos:])
+			}
+			*pos += 8
+			return vm.DoubleVal(math.Float64frombits(u)), nil
+		}
+		return vm.DoubleVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "(B)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos < *lim && *pos < len(raw) {
+			raw[*pos] = byte(args[0].Int())
+			*pos++
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "(IB)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, _ := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx < len(raw) {
+			raw[idx] = byte(args[1].Int())
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "([B)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && args[0].Ref != nil && *pos <= *lim && *lim <= len(raw) {
+			n := copy(raw[*pos:*lim], args[0].Ref.ArrByte)
+			*pos += n
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "([BII)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, _ := getBufRaw(self)
+		src := args[0].Ref
+		off, ln := int(args[1].Int()), int(args[2].Int())
+		if raw != nil && src != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(src.ArrByte) && *pos+ln <= *lim && *pos+ln <= len(raw) {
+			copy(raw[*pos:*pos+ln], src.ArrByte[off:off+ln])
+			*pos += ln
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putShort", "(S)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+2 <= *lim && *pos+2 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint16(raw[*pos:], uint16(args[0].Int()))
+			} else {
+				binary.BigEndian.PutUint16(raw[*pos:], uint16(args[0].Int()))
+			}
+			*pos += 2
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putInt", "(I)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint32(raw[*pos:], uint32(args[0].Int()))
+			} else {
+				binary.BigEndian.PutUint32(raw[*pos:], uint32(args[0].Int()))
+			}
+			*pos += 4
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putLong", "(J)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint64(raw[*pos:], uint64(args[0].Long()))
+			} else {
+				binary.BigEndian.PutUint64(raw[*pos:], uint64(args[0].Long()))
+			}
+			*pos += 8
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putFloat", "(F)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+4 <= *lim && *pos+4 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint32(raw[*pos:], math.Float32bits(args[0].Float()))
+			} else {
+				binary.BigEndian.PutUint32(raw[*pos:], math.Float32bits(args[0].Float()))
+			}
+			*pos += 4
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putDouble", "(D)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+8 <= *lim && *pos+8 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint64(raw[*pos:], math.Float64bits(args[0].Double()))
+			} else {
+				binary.BigEndian.PutUint64(raw[*pos:], math.Float64bits(args[0].Double()))
+			}
+			*pos += 8
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			tb.pos = int(args[0].Int())
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			*pos = int(args[0].Int())
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "position", "(I)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
-			tb.pos = int(args[0].Int())
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			*pos = int(args[0].Int())
 		}
 		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "limit", "(I)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); lim != nil {
+			*lim = int(args[0].Int())
+			if *pos > *lim {
+				*pos = *lim
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "flip", "()Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, _, _ := getBufRaw(self); pos != nil && lim != nil {
+			*lim = *pos
+			*pos = 0
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "rewind", "()Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, _, _, _ := getBufRaw(self); pos != nil {
+			*pos = 0
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "clear", "()Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, pos, lim, capN, _ := getBufRaw(self); pos != nil && lim != nil && capN != nil {
+			*pos = 0
+			*lim = *capN
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "slice", "()Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		var sub []byte
+		if raw != nil && pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/ByteBuffer;", &nioTypedBuf{raw: sub, lim: len(sub), cap: len(sub), elemSz: 1, little: lit})), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "duplicate", "()Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, capN, lit := getBufRaw(self)
+		p, l, c := 0, len(raw), len(raw)
+		if pos != nil {
+			p = *pos
+		}
+		if lim != nil {
+			l = *lim
+		}
+		if capN != nil {
+			c = *capN
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/ByteBuffer;", &nioTypedBuf{raw: raw, pos: p, lim: l, cap: c, elemSz: 1, little: lit})), nil
 	})
 }
 
@@ -601,6 +1026,59 @@ func (e *Env) registerJavaGLES() {
 		e.GLES.FrontFace(uint32(a[0].Int()))
 		return vm.NullVal(), nil
 	})
+	glIntParam := func(pname int32) int32 {
+		switch pname {
+		case 0x0D33: // GL_MAX_TEXTURE_SIZE
+			return 4096
+		case 0x8872, 0x8B4D, 0x8B4C: // GL_MAX_TEXTURE_IMAGE_UNITS / COMBINED / VERTEX
+			return 16
+		case 0x8869: // GL_MAX_VERTEX_ATTRIBS
+			return 16
+		case 0x8DFB: // GL_MAX_VERTEX_UNIFORM_VECTORS
+			return 256
+		case 0x8DFD: // GL_MAX_FRAGMENT_UNIFORM_VECTORS
+			return 256
+		case 0x8DFC: // GL_MAX_VARYING_VECTORS
+			return 16
+		case 0x84E8: // GL_MAX_RENDERBUFFER_SIZE
+			return 4096
+		case 0x851C: // GL_MAX_CUBE_MAP_TEXTURE_SIZE
+			return 4096
+		case 0x0D52, 0x0D53, 0x0D54, 0x0D55: // R/G/B/A bits
+			return 8
+		case 0x0D56: // GL_DEPTH_BITS
+			return 24
+		case 0x0D57: // GL_STENCIL_BITS
+			return 8
+		case 0x80A9: // GL_SAMPLES
+			return 0
+		default:
+			return 1
+		}
+	}
+	regGL("glGetIntegerv", "(ILjava/nio/IntBuffer;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		val := glIntParam(a[0].Int())
+		if a[1].Ref != nil {
+			if tb, ok := a[1].Ref.Data.(*nioTypedBuf); ok && tb != nil && (tb.pos+1)*4 <= len(tb.raw) {
+				if tb.little {
+					binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:], uint32(val))
+				} else {
+					binary.BigEndian.PutUint32(tb.raw[tb.pos*4:], uint32(val))
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	regGL("glGetIntegerv", "(I[II)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		val := glIntParam(a[0].Int())
+		if arr := a[1].Ref; arr != nil {
+			off := int(a[2].Int())
+			if off >= 0 && off < len(arr.ArrInt) {
+				arr.ArrInt[off] = int64(val)
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	regGL("glCreateShader", "(I)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		typ := uint32(a[0].Int())
 		id := e.GLES.CreateShader(typ)
@@ -624,6 +1102,15 @@ func (e *Env) registerJavaGLES() {
 		res := e.GLES.GetShaderiv(uint32(a[0].Int()), uint32(a[1].Int()))
 		if arr := a[2].Ref; arr != nil && int(a[3].Int()) < len(arr.ArrInt) {
 			arr.ArrInt[a[3].Int()] = int64(res)
+		}
+		return vm.NullVal(), nil
+	})
+	regGL("glGetShaderiv", "(IILjava/nio/IntBuffer;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		res := e.GLES.GetShaderiv(uint32(a[0].Int()), uint32(a[1].Int()))
+		if buf := a[2].Ref; buf != nil {
+			if tb, ok := buf.Data.(*nioTypedBuf); ok && tb != nil && tb.pos*4+4 <= len(tb.raw) {
+				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(res))
+			}
 		}
 		return vm.NullVal(), nil
 	})
@@ -652,6 +1139,15 @@ func (e *Env) registerJavaGLES() {
 		}
 		return vm.NullVal(), nil
 	})
+	regGL("glGetProgramiv", "(IILjava/nio/IntBuffer;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		res := e.GLES.GetProgramiv(uint32(a[0].Int()), uint32(a[1].Int()))
+		if buf := a[2].Ref; buf != nil {
+			if tb, ok := buf.Data.(*nioTypedBuf); ok && tb != nil && tb.pos*4+4 <= len(tb.raw) {
+				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(res))
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	regGL("glUseProgram", "(I)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		e.GLES.UseProgram(uint32(a[0].Int()))
 		return vm.NullVal(), nil
@@ -665,6 +1161,18 @@ func (e *Env) registerJavaGLES() {
 	})
 	regGL("glGetUniformLocation", "(ILjava/lang/String;)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(e.GLES.GetUniformLocation(uint32(a[0].Int()), v.GoString(a[1].Ref))), nil
+	})
+	regGL("glGetActiveAttrib", "(III[II[II[II[BI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.ArrInt) {
+			a[3].Ref.ArrInt[a[4].Int()] = 0
+		}
+		return vm.NullVal(), nil
+	})
+	regGL("glGetActiveUniform", "(III[II[II[II[BI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.ArrInt) {
+			a[3].Ref.ArrInt[a[4].Int()] = 0
+		}
+		return vm.NullVal(), nil
 	})
 	regGL("glUniform1i", "(II)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		e.GLES.Uniform1i(a[0].Int(), a[1].Int())
@@ -1414,12 +1922,112 @@ func (e *Env) registerInputAndAudio() {
 		return vm.IntVal(0), nil
 	})
 
-	// android.media.AudioTrack -> pkg/gpu.AudioBridge
+	// android.media.AudioAttributes / AudioFormat / PlaybackParams / AudioTrack -> pkg/gpu.AudioBridge
 	type audioTrackCfg struct {
 		sampleRate int
 		channels   int
+		encoding   int
+		speed      float32
+		playing    bool
+		written    int
 	}
+	v.RegisterHostClass("Landroid/media/AudioAttributes;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/media/AudioAttributes$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/AudioAttributes$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	for _, am := range []string{"setUsage", "setContentType", "setFlags", "setLegacyStreamType"} {
+		v.RegisterNative("Landroid/media/AudioAttributes$Builder;", am, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(s), nil
+		})
+	}
+	v.RegisterNative("Landroid/media/AudioAttributes$Builder;", "build", "()Landroid/media/AudioAttributes;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/media/AudioAttributes;")), nil
+	})
+
+	v.RegisterHostClass("Landroid/media/AudioFormat;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/media/AudioFormat$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/AudioFormat$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_sr", vm.IntVal(44100))
+		s.SetField("_ch", vm.IntVal(1))
+		s.SetField("_enc", vm.IntVal(2)) // ENCODING_PCM_16BIT
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/AudioFormat$Builder;", "setEncoding", "(I)Landroid/media/AudioFormat$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_enc", a[0])
+		return vm.RefVal(s), nil
+	})
+	v.RegisterNative("Landroid/media/AudioFormat$Builder;", "setSampleRate", "(I)Landroid/media/AudioFormat$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_sr", a[0])
+		return vm.RefVal(s), nil
+	})
+	v.RegisterNative("Landroid/media/AudioFormat$Builder;", "setChannelMask", "(I)Landroid/media/AudioFormat$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		ch := int32(1)
+		if a[0].Int() == 12 {
+			ch = 2
+		}
+		s.SetField("_ch", vm.IntVal(ch))
+		return vm.RefVal(s), nil
+	})
+	v.RegisterNative("Landroid/media/AudioFormat$Builder;", "build", "()Landroid/media/AudioFormat;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		af := v.NewObject("Landroid/media/AudioFormat;")
+		af.SetField("_sr", s.GetField("_sr"))
+		af.SetField("_ch", s.GetField("_ch"))
+		af.SetField("_enc", s.GetField("_enc"))
+		return vm.RefVal(af), nil
+	})
+
+	v.RegisterHostClass("Landroid/media/PlaybackParams;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/PlaybackParams;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_speed", vm.FloatVal(1.0))
+		s.SetField("_pitch", vm.FloatVal(1.0))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/PlaybackParams;", "setSpeed", "(F)Landroid/media/PlaybackParams;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_speed", a[0])
+		return vm.RefVal(s), nil
+	})
+	v.RegisterNative("Landroid/media/PlaybackParams;", "getSpeed", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return s.GetField("_speed"), nil
+	})
+	v.RegisterNative("Landroid/media/PlaybackParams;", "setPitch", "(F)Landroid/media/PlaybackParams;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_pitch", a[0])
+		return vm.RefVal(s), nil
+	})
+
 	v.RegisterHostClass("Landroid/media/AudioTrack;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/media/AudioTrack$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.Data = &audioTrackCfg{sampleRate: 44100, channels: 1, encoding: 2, speed: 1.0}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "setAudioAttributes", "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(s), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "setAudioFormat", "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && a[0].Ref != nil {
+			if sr := int(a[0].Ref.GetField("_sr").Int()); sr > 0 {
+				cfg.sampleRate = sr
+			}
+			if ch := int(a[0].Ref.GetField("_ch").Int()); ch > 0 {
+				cfg.channels = ch
+			}
+			if enc := int(a[0].Ref.GetField("_enc").Int()); enc > 0 {
+				cfg.encoding = enc
+			}
+		}
+		return vm.RefVal(s), nil
+	})
+	for _, tm := range []string{"setBufferSizeInBytes", "setTransferMode", "setSessionId", "setPerformanceMode"} {
+		v.RegisterNative("Landroid/media/AudioTrack$Builder;", tm, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(s), nil
+		})
+	}
+	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "build", "()Landroid/media/AudioTrack;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		cfg := &audioTrackCfg{sampleRate: 44100, channels: 1, encoding: 2, speed: 1.0}
+		if src, ok := s.Data.(*audioTrackCfg); ok && src != nil {
+			*cfg = *src
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/media/AudioTrack;", cfg)), nil
+	})
 	v.RegisterNative("Landroid/media/AudioTrack;", "getMinBufferSize", "(III)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(4096), nil
 	})
@@ -1432,12 +2040,50 @@ func (e *Env) registerInputAndAudio() {
 		if a[2].Int() == 12 { // CHANNEL_OUT_STEREO
 			ch = 2
 		}
-		s.Data = &audioTrackCfg{sampleRate: sr, channels: ch}
+		s.Data = &audioTrackCfg{sampleRate: sr, channels: ch, encoding: int(a[3].Int()), speed: 1.0}
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "play", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Landroid/media/AudioTrack;", "stop", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/media/AudioTrack;", "play", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			cfg.playing = true
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "pause", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			cfg.playing = false
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "flush", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/media/AudioTrack;", "stop", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			cfg.playing = false
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/media/AudioTrack;", "release", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/media/AudioTrack;", "getState", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(1), nil }) // STATE_INITIALIZED
+	v.RegisterNative("Landroid/media/AudioTrack;", "getPlayState", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && cfg.playing {
+			return vm.IntVal(3), nil // PLAYSTATE_PLAYING
+		}
+		return vm.IntVal(1), nil // PLAYSTATE_STOPPED
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "getPlaybackHeadPosition", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
+			return vm.IntVal(int32(cfg.written)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "setPlaybackParams", "(Landroid/media/PlaybackParams;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && a[0].Ref != nil {
+			if sp := a[0].Ref.GetField("_speed").Float(); sp > 0 {
+				cfg.speed = sp
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([SII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		arr := a[0].Ref
 		off, cnt := int(a[1].Int()), int(a[2].Int())
@@ -1448,6 +2094,7 @@ func (e *Env) registerInputAndAudio() {
 		sr, ch := 44100, 1
 		if cfg != nil {
 			sr, ch = cfg.sampleRate, cfg.channels
+			cfg.written += cnt
 		}
 		pcm := make([]int16, cnt)
 		for i := 0; i < cnt; i++ {
@@ -1456,4 +2103,158 @@ func (e *Env) registerInputAndAudio() {
 		e.Audio.WritePCM16(sr, ch, pcm)
 		return vm.IntVal(int32(cnt)), nil
 	})
+	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([FIII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		arr := a[0].Ref
+		off, cnt := int(a[1].Int()), int(a[2].Int())
+		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.ArrInt) {
+			return vm.IntVal(0), nil
+		}
+		cfg, _ := s.Data.(*audioTrackCfg)
+		sr, ch := 22050, 1
+		if cfg != nil {
+			sr, ch = cfg.sampleRate, cfg.channels
+			cfg.written += cnt
+		}
+		pcm := make([]int16, cnt)
+		var peak float32
+		for i := 0; i < cnt; i++ {
+			f := math.Float32frombits(uint32(arr.ArrInt[off+i]))
+			if f > 1 {
+				f = 1
+			} else if f < -1 {
+				f = -1
+			}
+			if af := float32(math.Abs(float64(f))); af > peak {
+				peak = af
+			}
+			pcm[i] = int16(f * 32767.0)
+		}
+		e.Audio.WritePCM16(sr, ch, pcm)
+		v.Log("[audio] AudioTrack.write(float[%d] @ %dHz ch=%d peak=%.4f)", cnt, sr, ch, peak)
+		return vm.IntVal(int32(cnt)), nil
+	})
+
+	// javax.microedition.khronos.egl.* (EGL10 — used by libGDX, GLSurfaceView, etc.)
+	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLContext;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLDisplay;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLSurface;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLConfig;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "Ljava/lang/Object;", "Ljavax/microedition/khronos/egl/EGL10;", "Ljavax/microedition/khronos/egl/EGL11;", "Ljavax/microedition/khronos/egl/EGL;")
+	egl10Obj := v.NewObject("Ljavax/microedition/khronos/egl/WasmAnyEGL10;")
+	eglDispObj := v.NewObject("Ljavax/microedition/khronos/egl/EGLDisplay;")
+	eglCtxObj := v.NewObject("Ljavax/microedition/khronos/egl/EGLContext;")
+	eglSurfObj := v.NewObject("Ljavax/microedition/khronos/egl/EGLSurface;")
+	eglCfgObj := v.NewObject("Ljavax/microedition/khronos/egl/EGLConfig;")
+	v.RegisterStaticField("Ljavax/microedition/khronos/egl/EGL10;", "EGL_DEFAULT_DISPLAY", "Ljava/lang/Object;", vm.RefVal(eglDispObj))
+	v.RegisterStaticField("Ljavax/microedition/khronos/egl/EGL10;", "EGL_NO_DISPLAY", "Ljavax/microedition/khronos/egl/EGLDisplay;", vm.RefVal(v.NewObject("Ljavax/microedition/khronos/egl/EGLDisplay;")))
+	v.RegisterStaticField("Ljavax/microedition/khronos/egl/EGL10;", "EGL_NO_CONTEXT", "Ljavax/microedition/khronos/egl/EGLContext;", vm.RefVal(v.NewObject("Ljavax/microedition/khronos/egl/EGLContext;")))
+	v.RegisterStaticField("Ljavax/microedition/khronos/egl/EGL10;", "EGL_NO_SURFACE", "Ljavax/microedition/khronos/egl/EGLSurface;", vm.RefVal(v.NewObject("Ljavax/microedition/khronos/egl/EGLSurface;")))
+	v.RegisterNative("Ljavax/microedition/khronos/egl/EGLContext;", "getEGL", "()Ljavax/microedition/khronos/egl/EGL;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(egl10Obj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/EGLContext;", "getGL", "()Ljavax/microedition/khronos/opengles/GL;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Ljavax/microedition/khronos/opengles/GL10;")), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetDisplay", "(Ljava/lang/Object;)Ljavax/microedition/khronos/egl/EGLDisplay;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglDispObj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglInitialize", "(Ljavax/microedition/khronos/egl/EGLDisplay;[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if len(a) >= 2 && a[1].Ref != nil && len(a[1].Ref.ArrInt) >= 2 {
+			a[1].Ref.ArrInt[0] = 1
+			a[1].Ref.ArrInt[1] = 4
+		}
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglChooseConfig", "(Ljavax/microedition/khronos/egl/EGLDisplay;[I[Ljavax/microedition/khronos/egl/EGLConfig;I[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if len(a) >= 3 && a[2].Ref != nil && len(a[2].Ref.ArrRef) > 0 {
+			a[2].Ref.ArrRef[0] = eglCfgObj
+		}
+		if len(a) >= 5 && a[4].Ref != nil && len(a[4].Ref.ArrInt) > 0 {
+			a[4].Ref.ArrInt[0] = 1
+		}
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetConfigAttrib", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLConfig;I[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if len(a) >= 4 && a[3].Ref != nil && len(a[3].Ref.ArrInt) > 0 {
+			switch a[2].Int() {
+			case 0x3024, 0x3023, 0x3022, 0x3021: // R, G, B, A size
+				a[3].Ref.ArrInt[0] = 8
+			case 0x3025: // DEPTH_SIZE
+				a[3].Ref.ArrInt[0] = 24
+			case 0x3026: // STENCIL_SIZE
+				a[3].Ref.ArrInt[0] = 8
+			case 0x3040: // RENDERABLE_TYPE
+				a[3].Ref.ArrInt[0] = 4 // EGL_OPENGL_ES2_BIT
+			default:
+				a[3].Ref.ArrInt[0] = 0
+			}
+		}
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglCreateContext", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLConfig;Ljavax/microedition/khronos/egl/EGLContext;[I)Ljavax/microedition/khronos/egl/EGLContext;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglCtxObj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglCreateWindowSurface", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLConfig;Ljava/lang/Object;[I)Ljavax/microedition/khronos/egl/EGLSurface;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglSurfObj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglMakeCurrent", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLSurface;Ljavax/microedition/khronos/egl/EGLSurface;Ljavax/microedition/khronos/egl/EGLContext;)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglSwapBuffers", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLSurface;)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		e.GLES.Flush()
+		return vm.BoolVal(true), nil
+	})
+	for _, em := range []string{"eglDestroyContext", "eglDestroySurface", "eglTerminate"} {
+		v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", em, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(true), nil
+		})
+	}
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetError", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0x3000), nil // EGL_SUCCESS
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetCurrentContext", "()Ljavax/microedition/khronos/egl/EGLContext;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglCtxObj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetCurrentDisplay", "()Ljavax/microedition/khronos/egl/EGLDisplay;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglDispObj), nil
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetCurrentSurface", "(I)Ljavax/microedition/khronos/egl/EGLSurface;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(eglSurfObj), nil
+	})
+	// javax.microedition.khronos.opengles.GL10 basic queries/viewport delegating to GLES20
+	v.RegisterHostClass("Ljavax/microedition/khronos/opengles/GL10;", "Ljava/lang/Object;", "Ljavax/microedition/khronos/opengles/GL;")
+	v.RegisterNative("Ljavax/microedition/khronos/opengles/GL10;", "glGetString", "(I)Ljava/lang/String;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallStatic("Landroid/opengl/GLES20;", "glGetString", "(I)Ljava/lang/String;", a[0])
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/opengles/GL10;", "glViewport", "(IIII)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallStatic("Landroid/opengl/GLES20;", "glViewport", "(IIII)V", a[0], a[1], a[2], a[3])
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/opengles/GL10;", "glClearColor", "(FFFF)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallStatic("Landroid/opengl/GLES20;", "glClearColor", "(FFFF)V", a[0], a[1], a[2], a[3])
+	})
+	v.RegisterNative("Ljavax/microedition/khronos/opengles/GL10;", "glClear", "(I)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallStatic("Landroid/opengl/GLES20;", "glClear", "(I)V", a[0])
+	})
+	for _, m := range []string{"setEGLContextFactory", "setEGLConfigChooser", "setPreserveEGLContextOnPause"} {
+		v.RegisterNative("Landroid/opengl/GLSurfaceView;", m, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	// SoundPool & SoundPool$Builder
+	v.RegisterHostClass("Landroid/media/SoundPool;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/media/SoundPool$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/media/SoundPool;", "<init>", "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/media/SoundPool$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	for _, sm := range []string{"setAudioAttributes", "setMaxStreams"} {
+		v.RegisterNative("Landroid/media/SoundPool$Builder;", sm, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.RefVal(s), nil })
+	}
+	v.RegisterNative("Landroid/media/SoundPool$Builder;", "build", "()Landroid/media/SoundPool;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/media/SoundPool;")), nil
+	})
+	for _, sm := range []string{"load", "play"} {
+		v.RegisterNative("Landroid/media/SoundPool;", sm, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(1), nil })
+	}
+	for _, sm := range []string{"pause", "resume", "stop", "autoPause", "autoResume", "release", "unload", "setVolume", "setLoop", "setRate", "setPriority", "setOnLoadCompleteListener"} {
+		v.RegisterNative("Landroid/media/SoundPool;", sm, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	}
 }

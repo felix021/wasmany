@@ -289,6 +289,24 @@ func (e *Env) registerNetworkAndXML() {
 	})
 	rt.AddMethod("NSURLSession", "finishTasksAndInvalidate", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("NSURLSession", "invalidateAndCancel", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("NSURLSession", "getTasksWithCompletionHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		if cb := rt.CopyBlock(rt.CPU.X[2]); cb != 0 {
+			empty := e.MakeNSArray(nil)
+			rt.InvokeBlock(cb, empty, empty, empty)
+		}
+	})
+	rt.AddMethod("NSURLSession", "getAllTasksWithCompletionHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		if cb := rt.CopyBlock(rt.CPU.X[2]); cb != 0 {
+			rt.InvokeBlock(cb, e.MakeNSArray(nil))
+		}
+	})
+	rt.AddMethod("NSURLSessionTask", "setTaskDescription:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Props["taskDescription"] = rt.CPU.X[2]
+	})
+	rt.AddMethod("NSURLSessionTask", "taskDescription", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.EnsureHostObj(self).Props["taskDescription"]
+	})
+	rt.AddMethod("NSMutableURLRequest", "setHTTPShouldUsePipelining:", func(rt *objc.Runtime, self uint64, sel string) {})
 
 	// NSURLSessionTask
 	getTask := func(self uint64) *urlTaskData {

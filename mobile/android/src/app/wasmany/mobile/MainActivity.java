@@ -5,12 +5,17 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -47,6 +52,12 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private File inboxDir;
     private final List<String[]> pendingOpenFiles = new ArrayList<>();
+    private SensorManager sensorManager;
+    private final float[] lastAccel = new float[]{0f, 9.81f, 0f};
+    private final float[] lastGyro = new float[]{0f, 0f, 0f};
+    private final float[] lastMag = new float[]{18f, 25f, -32f};
+    private long lastSensorPushMs = 0L;
+    private SensorEventListener hostSensorListener;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,6 +109,15 @@ public class MainActivity extends Activity {
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                runOnUiThread(() -> {
+                    try {
+                        request.grant(request.getResources());
+                    } catch (Throwable ignored) {}
+                });
+            }
+
+            @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
                 if (filePathCallback != null) {
                     filePathCallback.onReceiveValue(null);
@@ -131,6 +151,49 @@ public class MainActivity extends Activity {
 
         handleIncomingIntent(getIntent());
         startEmbeddedServer();
+        startHostSensorPassthrough();
+    }
+
+    private void startHostSensorPassthrough() {
+        try {
+            sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+            if (sensorManager == null) return;
+            hostSensorListener = new SensorEventListener() {
+                @Override
+                public void onSensorChanged(SensorEvent ev) {
+                    if (ev == null || ev.values == null || ev.values.length < 3) return;
+                    int t = ev.sensor.getType();
+                    if (t == Sensor.TYPE_ACCELEROMETER) {
+                        System.arraycopy(ev.values, 0, lastAccel, 0, 3);
+                    } else if (t == Sensor.TYPE_GYROSCOPE) {
+                        System.arraycopy(ev.values, 0, lastGyro, 0, 3);
+                    } else if (t == Sensor.TYPE_MAGNETIC_FIELD) {
+                        System.arraycopy(ev.values, 0, lastMag, 0, 3);
+                    }
+                    long now = System.currentTimeMillis();
+                    if (pageLoaded && webView != null && now - lastSensorPushMs >= 50) {
+                        lastSensorPushMs = now;
+                        final String js = String.format(java.util.Locale.US,
+                                "window.__wasmanyNativeSensor && window.__wasmanyNativeSensor({accel:[%.4f,%.4f,%.4f],gravity:[%.4f,%.4f,%.4f],linearAccel:[0,0,0],gyro:[%.4f,%.4f,%.4f],magnet:[%.2f,%.2f,%.2f],rotationVec:[0,0,0,1],orientation:[0,0,0],lightLux:320,proximityCm:5,pressureHpa:1013.25});",
+                                lastAccel[0], lastAccel[1], lastAccel[2],
+                                lastAccel[0], lastAccel[1], lastAccel[2],
+                                lastGyro[0], lastGyro[1], lastGyro[2],
+                                lastMag[0], lastMag[1], lastMag[2]);
+                        webView.post(() -> {
+                            if (webView != null) webView.evaluateJavascript(js, null);
+                        });
+                    }
+                }
+                @Override
+                public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+            };
+            Sensor acc = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            Sensor gyr = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            Sensor mag = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
+            if (acc != null) sensorManager.registerListener(hostSensorListener, acc, SensorManager.SENSOR_DELAY_GAME);
+            if (gyr != null) sensorManager.registerListener(hostSensorListener, gyr, SensorManager.SENSOR_DELAY_GAME);
+            if (mag != null) sensorManager.registerListener(hostSensorListener, mag, SensorManager.SENSOR_DELAY_NORMAL);
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -294,6 +357,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (sensorManager != null && hostSensorListener != null) {
+            sensorManager.unregisterListener(hostSensorListener);
+        }
         if (serverProcess != null) {
             serverProcess.destroy();
             serverProcess = null;

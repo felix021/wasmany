@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/felix021/wasmany/pkg/android/rt"
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -62,6 +63,7 @@ type Runtime struct {
 
 	mu           sync.Mutex
 	mainCPUMu    sync.Mutex
+	mainCPUBusy  atomic.Bool
 	booted       bool
 	jniPoolMu    sync.Mutex
 	jniPool      []*arm64.CPU
@@ -70,6 +72,7 @@ type Runtime struct {
 	ExportSyms   map[string]uint64 // exported symbol name -> guest VA
 
 	// Host symbol trampolines starting at mem.ImportBase (stride 4)
+	trapMu       sync.RWMutex
 	nextTrapAddr uint64
 	traps        map[uint64]TrapFunc
 	trapNames    map[uint64]string
@@ -88,9 +91,10 @@ type Runtime struct {
 	nextTid    uint64
 	threads    map[uint64]*threadState
 	nextPthKey uint32
-	pthOnceMu  sync.Mutex
-	pthOnce    map[uint64]bool
-	atexitFns  []uint64
+	pthOnceMu     sync.Mutex
+	pthOnce       map[uint64]chan struct{}
+	bootMonoStart time.Time
+	atexitFns     []uint64
 
 	// Futex wait queues (addr -> []chan struct{})
 	futexMu      sync.Mutex
@@ -139,8 +143,11 @@ type Runtime struct {
 	pendingExc    map[uint64]*vm.Object
 	jniFuncs      map[uint64]TrapFunc
 	jniFuncNames  map[uint64]string
-	totalSteps    uint64
-	gfx           *ndkGfxState
+	totalSteps     uint64
+	gfx            *ndkGfxState
+	sigMu          sync.RWMutex
+	sigActions     map[int]sigActionEntry
+	seccompFilters [][]bpfInsn
 }
 
 type looperWatch struct {
@@ -175,10 +182,12 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 		unimplLogged:  make(map[string]bool),
 		nextFD:        10,
 		fds:           make(map[int32]*VFSFile),
+		sigActions:    make(map[int]sigActionEntry),
 		nextTid:       2000,
 		threads:       make(map[uint64]*threadState),
 		nextPthKey:    1,
-		pthOnce:       make(map[uint64]bool),
+		pthOnce:       make(map[uint64]chan struct{}),
+		bootMonoStart: time.Now(),
 		futexWaiters:  make(map[uint64][]chan struct{}),
 		ioNotify:      make(chan struct{}),
 		looperFds:     make(map[int32]looperWatch),
@@ -202,6 +211,7 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 		jniFuncNames:  make(map[uint64]string),
 	}
 	r.CPU = arm64.New(m, r.onTrap)
+	r.CPU.OnSVC = r.handleLinuxSVC
 	r.CPU.MaxSteps = 0 // long-lived interactive native runtime
 	r.CPU.ThreadID = 1000
 	r.threads[1000] = &threadState{
@@ -219,7 +229,40 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 	r.initBionic()
 	r.initJNI()
 	r.initGraphicsAndGameNDK()
+	if env != nil {
+		env.OpenNativeFD = r.OpenVFSFile
+		env.CloseNativeFD = r.CloseFD
+	}
 	return r
+}
+
+func (r *Runtime) OpenVFSFile(p string, flags int) int32 {
+	if r.Env == nil || r.Env.VFS == nil {
+		return -1
+	}
+	p = r.Env.VFS.Norm(p)
+	data, ok := r.Env.VFS.ReadFile(p)
+	if !ok {
+		if (flags & 0x40) != 0 { // O_CREAT
+			_ = r.Env.VFS.WriteFile(p, []byte{})
+			data = []byte{}
+		} else {
+			return -1
+		}
+	}
+	return r.allocFD(&VFSFile{Path: p, Data: data, Flags: flags})
+}
+
+func (r *Runtime) CloseFD(fd int32) {
+	r.fdMu.Lock()
+	f := r.fds[fd]
+	delete(r.fds, fd)
+	r.fdMu.Unlock()
+	if f != nil {
+		f.mu.Lock()
+		f.Closed = true
+		f.mu.Unlock()
+	}
 }
 
 func (r *Runtime) Close() {
@@ -283,8 +326,8 @@ func (r *Runtime) log(format string, args ...any) {
 }
 
 func (r *Runtime) allocTrap(name string, fn TrapFunc) uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.trapMu.Lock()
+	defer r.trapMu.Unlock()
 	addr := r.nextTrapAddr
 	r.nextTrapAddr += 4
 	r.traps[addr] = fn
@@ -293,23 +336,32 @@ func (r *Runtime) allocTrap(name string, fn TrapFunc) uint64 {
 }
 
 func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) error {
-	if fn, ok := r.traps[pc]; ok {
-		return fn(cpu)
-	}
-	if fn, ok := r.jniFuncs[pc]; ok {
-		return fn(cpu)
-	}
-	r.mu.Lock()
+	r.trapMu.RLock()
+	fn, ok := r.traps[pc]
 	name := r.trapNames[pc]
+	if !ok {
+		fn, ok = r.jniFuncs[pc]
+		name = r.jniFuncNames[pc]
+	}
+	r.trapMu.RUnlock()
+	if ok {
+		return fn(cpu)
+	}
+	r.trapMu.Lock()
+	name = r.trapNames[pc]
 	if name == "" {
 		name = r.jniFuncNames[pc]
 	}
+	wildPC := name == "" && pc >= r.nextTrapAddr
 	if name == "" {
 		name = fmt.Sprintf("0x%x", pc)
 	}
 	seen := r.unimplLogged[name]
 	r.unimplLogged[name] = true
-	r.mu.Unlock()
+	r.trapMu.Unlock()
+	if wildPC {
+		return fmt.Errorf("invalid wild branch target PC=0x%x (tid=%d LR=0x%x)", pc, cpu.ThreadID, cpu.X[30])
+	}
 	if !seen {
 		r.log("[arm64-unimpl] %s (tid=%d LR=0x%x X0=0x%x X1=0x%x)", name, cpu.ThreadID, cpu.X[30], cpu.X[0], cpu.X[1])
 	}
@@ -373,9 +425,10 @@ func (r *Runtime) acquireJNICPU() *arm64.CPU {
 		doneCh:    make(chan struct{}),
 	}
 	const stackSize = 512 * 1024
-	stackBase := r.Mem.Malloc(stackSize)
+	stackBase := r.Mem.AllocThreadStack(stackSize)
 	tlsBase := r.Mem.Calloc(1, 4096)
 	c := arm64.New(r.Mem, r.onTrap)
+	c.OnSVC = r.handleLinuxSVC
 	c.SP = (stackBase + stackSize - 64) &^ 15
 	c.TLSAddr = tlsBase + 0x100
 	c.ThreadID = tid
@@ -390,6 +443,106 @@ func (r *Runtime) releaseJNICPU(c *arm64.CPU) {
 	r.jniPoolMu.Lock()
 	r.jniPool = append(r.jniPool, c)
 	r.jniPoolMu.Unlock()
+}
+
+// monoNow returns a realistic monotonic clock duration (12h uptime + elapsed runtime).
+func (r *Runtime) monoNow() time.Duration {
+	if r.bootMonoStart.IsZero() {
+		return 12 * time.Hour
+	}
+	return 12*time.Hour + time.Since(r.bootMonoStart)
+}
+
+// doFutex implements Linux futex(uaddr, op, val, timeout) shared between libc syscall() and raw SVC #0.
+func (r *Runtime) doFutex(uaddr uint64, rawOp int32, val uint32, timeoutPtr uint64) (int, int32) {
+	op := rawOp & 0x7f
+	switch op {
+	case 0, 9: // FUTEX_WAIT / FUTEX_WAIT_BITSET
+		r.futexMu.Lock()
+		cur := r.Mem.Read32(uaddr)
+		if cur != val {
+			r.futexMu.Unlock()
+			return 0, errEAGAIN
+		}
+		ch := make(chan struct{}, 1)
+		r.futexWaiters[uaddr] = append(r.futexWaiters[uaddr], ch)
+		r.futexMu.Unlock()
+
+		var timerCh <-chan time.Time
+		if timeoutPtr != 0 {
+			sec := int64(r.Mem.Read64(timeoutPtr))
+			nsec := int64(r.Mem.Read64(timeoutPtr + 8))
+			var d time.Duration
+			if op == 9 { // FUTEX_WAIT_BITSET uses absolute time (realtime if CLOCK_REALTIME bit 0x100 set, else monotonic)
+				if (rawOp&0x100) != 0 || sec >= 1_000_000_000 {
+					d = time.Until(time.Unix(sec, nsec))
+				} else {
+					d = time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond - r.monoNow()
+				}
+			} else {
+				d = time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond
+			}
+			if d < 0 {
+				d = 0
+			}
+			if d > 5*time.Second {
+				d = 5 * time.Second
+			}
+			timerCh = time.After(d)
+		}
+		removeWaiter := func() {
+			r.futexMu.Lock()
+			list := r.futexWaiters[uaddr]
+			for i, w := range list {
+				if w == ch {
+					list = append(list[:i], list[i+1:]...)
+					if len(list) == 0 {
+						delete(r.futexWaiters, uaddr)
+					} else {
+						r.futexWaiters[uaddr] = list
+					}
+					break
+				}
+			}
+			r.futexMu.Unlock()
+		}
+		select {
+		case <-ch:
+			return 0, 0
+		case <-timerCh:
+			removeWaiter()
+			return 0, errETIMEDOUT
+		case <-r.closedCh:
+			removeWaiter()
+			return 0, errEINTR
+		}
+	case 1, 10: // FUTEX_WAKE / FUTEX_WAKE_BITSET
+		nWake := int(int32(val))
+		if nWake < 0 {
+			nWake = 1
+		}
+		r.futexMu.Lock()
+		list := r.futexWaiters[uaddr]
+		woken := 0
+		for woken < nWake && len(list) > 0 {
+			ch := list[0]
+			list = list[1:]
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+			woken++
+		}
+		if len(list) == 0 {
+			delete(r.futexWaiters, uaddr)
+		} else {
+			r.futexWaiters[uaddr] = list
+		}
+		r.futexMu.Unlock()
+		return woken, 0
+	default:
+		return 0, 0
+	}
 }
 
 // DrainNativeThreads is kept as a helper to yield briefly and pump ALooper callbacks.

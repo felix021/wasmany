@@ -61,6 +61,8 @@ type MemMap struct {
 	ExtraCount uint32
 	MapGen     uint32
 	Extra      [MaxExtraRegions]MemRegion
+	ImgROEnd   uint64
+	ExtraROEnd [MaxExtraRegions]uint64
 }
 
 // ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
@@ -120,6 +122,7 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 	mm := &ctx.Mem
 	imgBase, imgData := m.CodeRegion()
 	mm.Img = MemRegion{Base: imgBase, Ptr: slicePtr(imgData), Len: uint64(len(imgData))}
+	mm.ImgROEnd = m.CodeROEnd()
 
 	heapData := m.HeapData()
 	mm.Heap = MemRegion{Base: mem.HeapBase, Ptr: slicePtr(heapData), Len: uint64(len(heapData))}
@@ -143,6 +146,7 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 				Ptr:  slicePtr(r.Data),
 				Len:  uint64(len(r.Data)),
 			}
+			mm.ExtraROEnd[extraCnt] = r.ROEnd
 			extraCnt++
 		}
 	}

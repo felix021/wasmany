@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/felix021/wasmany/pkg/gpu"
+	"github.com/felix021/wasmany/pkg/hwsim"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -70,6 +71,11 @@ type Env struct {
 	GLKViews      map[uint64]*glkViewData
 	LastVSyncSec  float64
 
+	// Hardware & Sensor Simulator
+	HW         *hwsim.State
+	motionMgrs []*iosMotionState
+	locMgrs    []uint64
+
 	// Open files (stdio FILE*)
 	mu        sync.Mutex
 	openFiles map[uint64]*openFile
@@ -125,7 +131,7 @@ func DefaultHTTPFetch(method, url string, headers map[string]string, body []byte
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HTTPResponse{Err: err}
@@ -175,6 +181,7 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 	e := &Env{
 		RT:             rt,
 		VFS:            vfs,
+		HW:             hwsim.New(),
 		HTTPFetch:      DefaultHTTPFetch,
 		BundleID:       bundleID,
 		AppName:        appName,
@@ -202,6 +209,7 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 	e.RegisterMediaAndMisc()
 	e.RegisterGLESAndDisplay()
 	e.RegisterMetal()
+	e.RegisterHardwareAndSensors()
 	return e
 }
 

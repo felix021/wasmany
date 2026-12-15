@@ -31,9 +31,10 @@ type Proto struct {
 }
 
 type FieldID struct {
-	Class string
-	Type  string
-	Name  string
+	Class       string
+	Type        string
+	Name        string
+	ResolvedKey string
 }
 
 type MethodID struct {
@@ -64,40 +65,51 @@ type CodeItem struct {
 	Tries         []TryItem
 }
 
+type Annotation struct {
+	Visibility uint8
+	Type       string
+	Elements   map[string]any
+}
+
 type EncodedField struct {
-	ID          FieldID
-	AccessFlags uint32
-	StaticVal   any // nil, int64, float64, string, TypeRef
+	ID                FieldID
+	AccessFlags       uint32
+	StaticVal         any // nil, int64, float64, string, TypeRef
+	ParsedAnnotations []Annotation
 }
 
 type TypeRef string
 
 type EncodedMethod struct {
-	ID          MethodID
-	AccessFlags uint32
-	Code        *CodeItem
-	Dex         *File
-	Annotations []string
+	ID                MethodID
+	AccessFlags       uint32
+	Code              *CodeItem
+	Dex               *File
+	Annotations       []string
+	ParsedAnnotations []Annotation
+	ParamAnnotations  [][]Annotation
 }
 
 type ClassDef struct {
-	Descriptor     string // e.g. "Lcom/example/app/MainActivity;"
-	AccessFlags    uint32
-	SuperClass     string
-	Interfaces     []string
-	SourceFile     string
-	Annotations    []string
-	StaticFields   []EncodedField
-	InstanceFields []EncodedField
-	DirectMethods  []EncodedMethod
-	VirtualMethods []EncodedMethod
-	Dex            *File
+	Descriptor        string // e.g. "Lcom/example/app/MainActivity;"
+	AccessFlags       uint32
+	SuperClass        string
+	Interfaces        []string
+	SourceFile        string
+	Annotations       []string
+	ParsedAnnotations []Annotation
+	StaticFields      []EncodedField
+	InstanceFields    []EncodedField
+	DirectMethods     []EncodedMethod
+	VirtualMethods    []EncodedMethod
+	Dex               *File
 }
 
 type File struct {
 	Name    string
 	Data    []byte
-	Strings []string
+	Strings      []string
+	StringsUTF16 map[uint32][]uint16
 	Types   []string
 	Protos  []Proto
 	Fields  []FieldID
@@ -147,7 +159,7 @@ func readSLEB128(b []byte, pos uint32) (int32, uint32) {
 	return res, pos
 }
 
-func decodeMUTF8(b []byte) string {
+func decodeMUTF8WithUTF16(b []byte) (string, []uint16) {
 	// Fast path for pure ASCII
 	ascii := true
 	for _, c := range b {
@@ -157,9 +169,11 @@ func decodeMUTF8(b []byte) string {
 		}
 	}
 	if ascii {
-		return string(b)
+		return string(b), nil
 	}
 	var out []rune
+	var u16 []uint16
+	hasSurrogate := false
 	i := 0
 	for i < len(b) {
 		a := b[i]
@@ -169,6 +183,7 @@ func decodeMUTF8(b []byte) string {
 		}
 		if a < 0x80 {
 			out = append(out, rune(a))
+			u16 = append(u16, uint16(a))
 		} else if (a & 0xe0) == 0xc0 {
 			if i >= len(b) {
 				break
@@ -177,6 +192,7 @@ func decodeMUTF8(b []byte) string {
 			i++
 			r := rune(a&0x1f)<<6 | rune(c&0x3f)
 			out = append(out, r)
+			u16 = append(u16, uint16(r))
 		} else if (a & 0xf0) == 0xe0 {
 			if i+1 >= len(b) {
 				break
@@ -185,22 +201,32 @@ func decodeMUTF8(b []byte) string {
 			d := b[i+1]
 			i += 2
 			r := rune(a&0x0f)<<12 | rune(c&0x3f)<<6 | rune(d&0x3f)
-			// Combine UTF-16 surrogate pairs if present
+			u16 = append(u16, uint16(r))
+			// Combine valid UTF-16 surrogate pairs for Go UTF-8 display string,
+			// while keeping raw UTF-16 code units exact (critical for unpaired surrogates).
 			if r >= 0xD800 && r <= 0xDBFF && i+2 < len(b) && (b[i]&0xf0) == 0xe0 {
 				r2 := rune(b[i]&0x0f)<<12 | rune(b[i+1]&0x3f)<<6 | rune(b[i+2]&0x3f)
 				if r2 >= 0xDC00 && r2 <= 0xDFFF {
 					i += 3
+					u16 = append(u16, uint16(r2))
 					cp := 0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00)
 					out = append(out, cp)
 					continue
 				}
 			}
+			if r >= 0xD800 && r <= 0xDFFF {
+				hasSurrogate = true
+			}
 			out = append(out, r)
 		} else {
 			out = append(out, rune(a))
+			u16 = append(u16, uint16(a))
 		}
 	}
-	return string(out)
+	if hasSurrogate {
+		return string(out), u16
+	}
+	return string(out), nil
 }
 
 func Parse(name string, data []byte) (*File, error) {
@@ -231,7 +257,14 @@ func Parse(name string, data []byte) (*File, error) {
 		for int(end) < len(data) && data[end] != 0 {
 			end++
 		}
-		f.Strings[i] = decodeMUTF8(data[pos:end])
+		s, u16 := decodeMUTF8WithUTF16(data[pos:end])
+		f.Strings[i] = s
+		if u16 != nil {
+			if f.StringsUTF16 == nil {
+				f.StringsUTF16 = make(map[uint32][]uint16)
+			}
+			f.StringsUTF16[i] = u16
+		}
 	}
 
 	// 2. Types
@@ -319,23 +352,55 @@ func Parse(name string, data []byte) (*File, error) {
 			AccessFlags: acc,
 			Dex:         f,
 		}
+		var fieldAnns map[uint32][]Annotation
 		var methAnns map[uint32][]string
+		var methParsedAnns map[uint32][]Annotation
+		var paramAnns map[uint32][][]Annotation
 		if annotationsOff != 0 && int(annotationsOff+16) <= len(data) {
 			classAnnOff := u32(data, annotationsOff)
 			fieldsSz := u32(data, annotationsOff+4)
 			methsSz := u32(data, annotationsOff+8)
+			paramsSz := u32(data, annotationsOff+12)
 			if classAnnOff != 0 {
-				cd.Annotations = f.parseAnnotationSet(classAnnOff)
+				cd.ParsedAnnotations = f.parseAnnotationSetFull(classAnnOff)
+				cd.Annotations = annTypes(cd.ParsedAnnotations)
+			}
+			if fieldsSz > 0 {
+				fieldAnns = make(map[uint32][]Annotation, fieldsSz)
+				fp := annotationsOff + 16
+				for j := uint32(0); j < fieldsSz && int(fp+8) <= len(data); j++ {
+					fidx := u32(data, fp)
+					foff := u32(data, fp+4)
+					fp += 8
+					if foff != 0 {
+						fieldAnns[fidx] = f.parseAnnotationSetFull(foff)
+					}
+				}
 			}
 			if methsSz > 0 {
 				methAnns = make(map[uint32][]string, methsSz)
+				methParsedAnns = make(map[uint32][]Annotation, methsSz)
 				mp := annotationsOff + 16 + fieldsSz*8
 				for j := uint32(0); j < methsSz && int(mp+8) <= len(data); j++ {
 					midx := u32(data, mp)
 					moff := u32(data, mp+4)
 					mp += 8
 					if moff != 0 {
-						methAnns[midx] = f.parseAnnotationSet(moff)
+						pa := f.parseAnnotationSetFull(moff)
+						methParsedAnns[midx] = pa
+						methAnns[midx] = annTypes(pa)
+					}
+				}
+			}
+			if paramsSz > 0 {
+				paramAnns = make(map[uint32][][]Annotation, paramsSz)
+				pp := annotationsOff + 16 + fieldsSz*8 + methsSz*8
+				for j := uint32(0); j < paramsSz && int(pp+8) <= len(data); j++ {
+					midx := u32(data, pp)
+					poff := u32(data, pp+4)
+					pp += 8
+					if poff != 0 {
+						paramAnns[midx] = f.parseParamAnnotationList(poff)
 					}
 				}
 			}
@@ -373,7 +438,7 @@ func Parse(name string, data []byte) (*File, error) {
 				diff, pos = readULEB128(data, pos)
 				flags, pos = readULEB128(data, pos)
 				idx += diff
-				ef := EncodedField{ID: f.Fields[idx], AccessFlags: flags}
+				ef := EncodedField{ID: f.Fields[idx], AccessFlags: flags, ParsedAnnotations: fieldAnns[idx]}
 				if int(j) < len(staticVals) {
 					ef.StaticVal = staticVals[j]
 				}
@@ -387,7 +452,7 @@ func Parse(name string, data []byte) (*File, error) {
 				diff, pos = readULEB128(data, pos)
 				flags, pos = readULEB128(data, pos)
 				idx += diff
-				cd.InstanceFields[j] = EncodedField{ID: f.Fields[idx], AccessFlags: flags}
+				cd.InstanceFields[j] = EncodedField{ID: f.Fields[idx], AccessFlags: flags, ParsedAnnotations: fieldAnns[idx]}
 			}
 
 			cd.DirectMethods = make([]EncodedMethod, dmCount)
@@ -398,7 +463,7 @@ func Parse(name string, data []byte) (*File, error) {
 				flags, pos = readULEB128(data, pos)
 				codeOff, pos = readULEB128(data, pos)
 				idx += diff
-				em := EncodedMethod{ID: f.Methods[idx], AccessFlags: flags, Dex: f, Annotations: methAnns[idx]}
+				em := EncodedMethod{ID: f.Methods[idx], AccessFlags: flags, Dex: f, Annotations: methAnns[idx], ParsedAnnotations: methParsedAnns[idx], ParamAnnotations: paramAnns[idx]}
 				if codeOff != 0 {
 					em.Code = f.parseCodeItem(codeOff)
 				}
@@ -413,7 +478,7 @@ func Parse(name string, data []byte) (*File, error) {
 				flags, pos = readULEB128(data, pos)
 				codeOff, pos = readULEB128(data, pos)
 				idx += diff
-				em := EncodedMethod{ID: f.Methods[idx], AccessFlags: flags, Dex: f, Annotations: methAnns[idx]}
+				em := EncodedMethod{ID: f.Methods[idx], AccessFlags: flags, Dex: f, Annotations: methAnns[idx], ParsedAnnotations: methParsedAnns[idx], ParamAnnotations: paramAnns[idx]}
 				if codeOff != 0 {
 					em.Code = f.parseCodeItem(codeOff)
 				}
@@ -427,22 +492,66 @@ func Parse(name string, data []byte) (*File, error) {
 	return f, nil
 }
 
-func (f *File) parseAnnotationSet(off uint32) []string {
+func annTypes(anns []Annotation) []string {
+	if len(anns) == 0 {
+		return nil
+	}
+	out := make([]string, len(anns))
+	for i, a := range anns {
+		out[i] = a.Type
+	}
+	return out
+}
+
+func (f *File) parseAnnotationSetFull(off uint32) []Annotation {
 	d := f.Data
 	if off == 0 || int(off+4) > len(d) {
 		return nil
 	}
 	cnt := u32(d, off)
-	out := make([]string, 0, cnt)
+	out := make([]Annotation, 0, cnt)
 	for i := uint32(0); i < cnt && int(off+4+i*4+4) <= len(d); i++ {
 		itemOff := u32(d, off+4+i*4)
 		if itemOff == 0 || int(itemOff+2) >= len(d) {
 			continue
 		}
-		// annotation_item: visibility (1 byte) + encoded_annotation { type_idx (uleb128), size (uleb128), ... }
-		tIdx, _ := readULEB128(d, itemOff+1)
-		if int(tIdx) < len(f.Types) {
-			out = append(out, f.Types[tIdx])
+		vis := d[itemOff]
+		tIdx, pos := readULEB128(d, itemOff+1)
+		if int(tIdx) >= len(f.Types) {
+			continue
+		}
+		elemCnt, pos := readULEB128(d, pos)
+		var elems map[string]any
+		if elemCnt > 0 && elemCnt < 256 {
+			elems = make(map[string]any, elemCnt)
+			for e := uint32(0); e < elemCnt && int(pos) < len(d); e++ {
+				nameIdx, p2 := readULEB128(d, pos)
+				val, p3 := f.parseEncodedValue(p2)
+				pos = p3
+				if int(nameIdx) < len(f.Strings) {
+					elems[f.Strings[nameIdx]] = val
+				}
+			}
+		}
+		out = append(out, Annotation{Visibility: vis, Type: f.Types[tIdx], Elements: elems})
+	}
+	return out
+}
+
+func (f *File) parseParamAnnotationList(off uint32) [][]Annotation {
+	d := f.Data
+	if off == 0 || int(off+4) > len(d) {
+		return nil
+	}
+	cnt := u32(d, off)
+	if cnt > 256 {
+		return nil
+	}
+	out := make([][]Annotation, cnt)
+	for i := uint32(0); i < cnt && int(off+4+i*4+4) <= len(d); i++ {
+		setOff := u32(d, off+4+i*4)
+		if setOff != 0 {
+			out[i] = f.parseAnnotationSetFull(setOff)
 		}
 	}
 	return out

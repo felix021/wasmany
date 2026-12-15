@@ -89,7 +89,13 @@ func (r *Runtime) clearJNIExc(cpu *arm64.CPU) {
 func (r *Runtime) regJNIFn(idx int, name string, fn TrapFunc) {
 	addr := r.nextTrapAddr
 	r.nextTrapAddr += 4
-	r.jniFuncs[addr] = fn
+	r.jniFuncs[addr] = func(cpu *arm64.CPU) error {
+		if r.VM != nil {
+			r.VM.LockGIL()
+			defer r.VM.UnlockGIL()
+		}
+		return fn(cpu)
+	}
 	r.jniFuncNames[addr] = "JNI:" + name
 	r.Mem.Write64(r.jniTableAddr+uint64(idx)*8, addr)
 }
@@ -360,14 +366,22 @@ func (r *Runtime) initJNI() {
 				cpu.X[0] = 0
 				return nil
 			}
-			r.writeJNIRet(cpu, kind, obj.GetField(fr.Name))
+			key := fr.Name
+			if fr.Class != nil {
+				key = r.VM.ResolveInstanceFieldKey(fr.Class.Descriptor, fr.Name)
+			}
+			r.writeJNIRet(cpu, kind, obj.GetField(key))
 			return nil
 		})
 		r.regJNIFn(104+ki, "Set"+kind+"Field", func(cpu *arm64.CPU) error {
 			obj := r.getObj(cpu.X[1])
 			fr := r.fieldIDs[cpu.X[2]]
 			if obj != nil && fr != nil {
-				obj.SetField(fr.Name, r.readJNIArgReg(cpu, kind, 3, 0))
+				key := fr.Name
+				if fr.Class != nil {
+					key = r.VM.ResolveInstanceFieldKey(fr.Class.Descriptor, fr.Name)
+				}
+				obj.SetField(key, r.readJNIArgReg(cpu, kind, 3, 0))
 			}
 			return nil
 		})
@@ -1134,13 +1148,27 @@ func (r *Runtime) InvokeJNI(m *vm.Method, self *vm.Object, args []vm.Val) (vm.Va
 		}
 	}
 
-	cpu := r.CPU
-	if r.booted {
+	var cpu *arm64.CPU
+	if !r.booted && r.mainCPUBusy.CompareAndSwap(false, true) {
+		cpu = r.CPU
+		defer r.mainCPUBusy.Store(false)
+	} else {
 		cpu = r.acquireJNICPU()
 		defer r.releaseJNICPU(cpu)
 	}
 	r.clearJNIExc(cpu)
-	retInt, retFP, err := r.callARM64On(cpu, va, intArgs, fpArgs)
+	var (
+		retInt uint64
+		retFP  uint64
+		err    error
+	)
+	if r.VM != nil {
+		r.VM.YieldGIL(func() {
+			retInt, retFP, err = r.callARM64On(cpu, va, intArgs, fpArgs)
+		})
+	} else {
+		retInt, retFP, err = r.callARM64On(cpu, va, intArgs, fpArgs)
+	}
 	if err != nil {
 		r.log("[jni-err] %s (0x%x): %v (PC=0x%x LR=0x%x)", symName, va, err, cpu.PC, cpu.X[30])
 		return vm.NullVal(), r.VM.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("native %s: %v", symName, err))

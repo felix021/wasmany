@@ -17,6 +17,7 @@ import (
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
 	"github.com/felix021/wasmany/pkg/gpu"
+	"github.com/felix021/wasmany/pkg/hwsim"
 )
 
 type HTTPResponse struct {
@@ -32,6 +33,44 @@ type VFS struct {
 	DataDir string
 	Files   map[string][]byte
 	Dirs    map[string]bool
+	syncers map[string]func()
+	HW      *hwsim.State
+}
+
+func (v *VFS) RegisterSyncer(p string, fn func()) {
+	if p == "" || fn == nil {
+		return
+	}
+	np := v.Norm(p)
+	v.mu.Lock()
+	if v.syncers == nil {
+		v.syncers = make(map[string]func())
+	}
+	v.syncers[np] = fn
+	v.mu.Unlock()
+}
+
+func (v *VFS) UnregisterSyncer(p string) {
+	if p == "" {
+		return
+	}
+	np := v.Norm(p)
+	v.mu.Lock()
+	delete(v.syncers, np)
+	v.mu.Unlock()
+}
+
+func (v *VFS) SyncPath(p string) {
+	if p == "" {
+		return
+	}
+	np := v.Norm(p)
+	v.mu.RLock()
+	fn := v.syncers[np]
+	v.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func NewVFS(hostRoot string) *VFS {
@@ -52,10 +91,13 @@ func (v *VFS) EnsurePackageDirs(pkg string) {
 	}
 	v.DataDir = "/data/user/0/" + pkg
 	for _, d := range []string{
-		"/", "/data", "/data/user", "/data/user/0",
+		"/", "/proc", "/proc/self", "/sys", "/dev", "/etc", "/system", "/system/bin", "/system/etc", "/system/lib64",
+		"/vendor", "/vendor/etc", "/apex", "/data", "/data/user", "/data/user/0", "/data/local/tmp",
 		v.DataDir, v.DataDir + "/files", v.DataDir + "/cache",
 		v.DataDir + "/databases", v.DataDir + "/shared_prefs",
-		"/sdcard", "/storage/emulated/0",
+		"/sdcard", "/storage/emulated/0", "/storage/self/primary",
+		"/storage/emulated/0/DCIM", "/storage/emulated/0/Download", "/storage/emulated/0/Pictures",
+		"/storage/emulated/0/Music", "/storage/emulated/0/Documents",
 		"/storage/emulated/0/Android/data/" + pkg + "/files",
 		"/storage/emulated/0/Android/data/" + pkg + "/cache",
 	} {
@@ -101,6 +143,16 @@ func (v *VFS) MkdirAll(p string) {
 	}
 }
 
+// MountReadOnly exposes an existing byte slice (such as base.apk or an extracted .so)
+// at guest path p without copying it to host disk.
+func (v *VFS) MountReadOnly(p string, data []byte) {
+	np := v.Norm(p)
+	v.MkdirAll(path.Dir(np))
+	v.mu.Lock()
+	v.Files[np] = data
+	v.mu.Unlock()
+}
+
 func (v *VFS) WriteFile(p string, data []byte) error {
 	np := v.Norm(p)
 	v.MkdirAll(path.Dir(np))
@@ -118,19 +170,27 @@ func (v *VFS) WriteFile(p string, data []byte) error {
 }
 
 func (v *VFS) AppendFile(p string, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
 	np := v.Norm(p)
 	v.MkdirAll(path.Dir(np))
 	v.mu.Lock()
-	old := v.Files[np]
-	cp := make([]byte, len(old)+len(data))
-	copy(cp, old)
-	copy(cp[len(old):], data)
-	v.Files[np] = cp
+	v.Files[np] = append(v.Files[np], data...)
 	v.mu.Unlock()
 	if v.RootDir != "" {
 		hp := v.HostPath(np)
 		_ = os.MkdirAll(filepath.Dir(hp), 0755)
-		return os.WriteFile(hp, cp, 0644)
+		f, err := os.OpenFile(hp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(data)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
 	}
 	return nil
 }
@@ -138,12 +198,28 @@ func (v *VFS) AppendFile(p string, data []byte) error {
 // ReadFileView returns a read-only view of the file bytes without copying.
 // Safe because WriteFile and AppendFile always install freshly allocated slices.
 func (v *VFS) ReadFileView(p string) ([]byte, bool) {
+	v.SyncPath(p)
 	np := v.Norm(p)
+	if v.HW != nil && v.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(np) {
+		return nil, false
+	}
 	v.mu.RLock()
 	b, ok := v.Files[np]
 	v.mu.RUnlock()
 	if ok {
 		return b, true
+	}
+	if np == "/proc/self/cmdline" || np == "/proc/4821/cmdline" {
+		pkg := strings.TrimPrefix(v.DataDir, "/data/user/0/")
+		if pkg == "" {
+			pkg = "app.wasmany.sandbox"
+		}
+		return []byte(pkg + "\x00"), true
+	}
+	if v.HW != nil {
+		if syn, ok := v.HW.SyntheticProcFile(np); ok {
+			return syn, true
+		}
 	}
 	if v.RootDir != "" {
 		if fb, err := os.ReadFile(v.HostPath(np)); err == nil {
@@ -170,7 +246,11 @@ func (v *VFS) ReadFile(p string) ([]byte, bool) {
 }
 
 func (v *VFS) Exists(p string) (bool, bool) {
+	v.SyncPath(p)
 	np := v.Norm(p)
+	if v.HW != nil && v.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(np) {
+		return false, false
+	}
 	v.mu.RLock()
 	_, isFile := v.Files[np]
 	isDir := v.Dirs[np]
@@ -180,6 +260,11 @@ func (v *VFS) Exists(p string) (bool, bool) {
 	}
 	if isDir {
 		return true, true
+	}
+	if v.HW != nil {
+		if _, ok := v.HW.SyntheticProcFile(np); ok {
+			return true, false
+		}
 	}
 	if v.RootDir != "" {
 		if st, err := os.Stat(v.HostPath(np)); err == nil {
@@ -243,6 +328,13 @@ func (v *VFS) ListDir(p string) []string {
 		}
 	}
 	v.mu.RUnlock()
+	if v.RootDir != "" {
+		if entries, err := os.ReadDir(v.HostPath(np)); err == nil {
+			for _, ent := range entries {
+				seen[ent.Name()] = true
+			}
+		}
+	}
 	var out []string
 	for k := range seen {
 		out = append(out, k)
@@ -263,16 +355,23 @@ type Env struct {
 	StartTime time.Time
 
 	APKFiles          map[string][]byte
+	SigningCerts      [][]byte
 	ResTable          *dex.ResourceTable
 	PkgName           string
 	AppClassName      string
 	MainActivityClass string
 	NativeActivityLib string
+	VersionName       string
+	VersionCode       int32
+	AppMetaData       map[string]any
 	Providers         []ManifestProvider
+	Services          []ManifestProvider
 	AppObj            *vm.Object
 	MainAct           *vm.Object
 	TopAct            *vm.Object
 	MainThread        *vm.Object
+	ActiveThread      *vm.Object
+	DialTCP           func(host string, port int) (io.ReadWriteCloser, error)
 
 	Prefs     map[string]map[string]any
 	Clipboard string
@@ -293,6 +392,8 @@ type Env struct {
 	OnNeedVSync          func()
 	LoadNativeLibrary    func(libName string) error
 	OnBootNativeActivity func(libName string) error
+	OpenNativeFD         func(path string, flags int) int32
+	CloseNativeFD        func(fd int32)
 
 	// Hardware Graphics & Audio Backends
 	GLES     *gpu.GLESContext
@@ -313,6 +414,12 @@ type Env struct {
 	SurfaceWidth       int32
 	SurfaceHeight      int32
 
+	// Hardware & Sensor Simulator (shared device profile, GPS, motion sensors, camera, mic)
+	HW             *hwsim.State
+	sensorRegs     []sensorReg
+	locationRegs   []locationReg
+	lastLocDeliver time.Time
+
 	// Internal SQLite tracking
 	sqlMu sync.Mutex
 }
@@ -330,11 +437,17 @@ type ActivityPresentation struct {
 }
 
 func NewEnv(v *vm.VM, vfs *VFS) *Env {
+	hw := hwsim.New()
+	if vfs != nil {
+		vfs.HW = hw
+	}
 	e := &Env{
 		VM:              v,
 		VFS:             vfs,
+		HW:              hw,
 		StartTime:       time.Now(),
 		APKFiles:        make(map[string][]byte),
+		AppMetaData:     make(map[string]any),
 		PkgName:         "app.wasmany.sandbox",
 		Prefs:           make(map[string]map[string]any),
 		WebJSInterfaces: make(map[string]*vm.Object),
@@ -345,6 +458,22 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 		Audio:           gpu.NewAudioBridge(nil),
 	}
 	e.HTTPFetch = defaultHTTPFetch
+	v.OnMainTask = func(fn func()) {
+		prev := e.ActiveThread
+		e.ActiveThread = e.MainThread
+		defer func() { e.ActiveThread = prev }()
+		fn()
+	}
+	v.OnYieldSave = func() any {
+		return e.ActiveThread
+	}
+	v.OnYieldRestore = func(saved any) {
+		if th, ok := saved.(*vm.Object); ok {
+			e.ActiveThread = th
+		} else {
+			e.ActiveThread = nil
+		}
+	}
 	e.RegisterJDKLang()
 	e.RegisterJDKUtilIO()
 	e.RegisterJDKNetJSONXML()
@@ -352,6 +481,8 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.RegisterAndroidCore()
 	e.RegisterAndroidUIMedia()
 	e.RegisterAndroidGraphics()
+	e.registerHardwareAndDevicePrimitives()
+	e.registerRSACryptoAndBigInteger()
 	return e
 }
 
@@ -392,6 +523,25 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 			if pkgAttr, ok := root.Attrs["package"]; ok && pkgAttr.RawValue != "" {
 				e.PkgName = pkgAttr.RawValue
 				e.VFS.EnsurePackageDirs(e.PkgName)
+				if e.HW != nil {
+					e.HW.SetAppPackage(e.PkgName)
+				}
+			}
+			// Mount APK bytes at standard /data/app/<pkg>/base.apk and native .so libs under /data/app/<pkg>/lib/arm64/
+			apkPath := "/data/app/" + e.PkgName + "/base.apk"
+			e.VFS.MountReadOnly(apkPath, apkBytes)
+			for fn, fb := range e.APKFiles {
+				if strings.HasPrefix(fn, "lib/arm64-v8a/") && strings.HasSuffix(fn, ".so") {
+					base := strings.TrimPrefix(fn, "lib/arm64-v8a/")
+					e.VFS.MountReadOnly("/data/app/"+e.PkgName+"/lib/arm64/"+base, fb)
+				}
+			}
+			e.SigningCerts = extractAPKSigningCerts(apkBytes, e.APKFiles)
+			if vn, ok := root.Attrs["versionName"]; ok && vn.RawValue != "" {
+				e.VersionName = vn.RawValue
+			}
+			if vc, ok := root.Attrs["versionCode"]; ok && vc.Data > 0 {
+				e.VersionCode = int32(vc.Data)
 			}
 			resolveCls := func(raw string) string {
 				if raw == "" {
@@ -412,7 +562,32 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 						e.AppClassName = resolveCls(a.RawValue)
 					}
 					for _, ac := range ch.Children {
-						if ac.Tag == "provider" {
+						if ac.Tag == "meta-data" {
+							k := ac.Attrs["name"].RawValue
+							va := ac.Attrs["value"]
+							if k != "" {
+								switch va.DataType {
+								case 0x10, 0x11: // INT_DEC, INT_HEX
+									e.AppMetaData[k] = int32(va.Data)
+								case 0x12: // INT_BOOLEAN
+									e.AppMetaData[k] = va.Data != 0
+								case 0x01: // REFERENCE
+									if e.ResTable != nil {
+										if ent, ok := e.ResTable.ByID[va.Data]; ok {
+											if ent.StrVal != "" {
+												e.AppMetaData[k] = ent.StrVal
+											} else {
+												e.AppMetaData[k] = int32(ent.Data)
+											}
+										}
+									}
+								default:
+									e.AppMetaData[k] = va.RawValue
+								}
+							}
+							continue
+						}
+						if ac.Tag == "provider" || ac.Tag == "service" {
 							if pa, ok := ac.Attrs["name"]; ok && pa.RawValue != "" {
 								mp := ManifestProvider{
 									Name:     resolveCls(pa.RawValue),
@@ -433,7 +608,11 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 										}
 									}
 								}
-								e.Providers = append(e.Providers, mp)
+								if ac.Tag == "service" {
+									e.Services = append(e.Services, mp)
+								} else {
+									e.Providers = append(e.Providers, mp)
+								}
 							}
 							continue
 						}
@@ -490,6 +669,8 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 
 // Boot launches the APK's Application (defaulting to android.app.Application) and Launcher Activity automatically.
 func (e *Env) Boot() error {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	appDesc := "Landroid/app/Application;"
 	if e.AppClassName != "" {
 		appDesc = vm.ClassNameToDescriptor(e.AppClassName)
@@ -497,7 +678,14 @@ func (e *Env) Boot() error {
 	appObj := e.VM.NewObject(appDesc)
 	e.AppObj = appObj
 	if initM := e.VM.LookupDirectOrStatic(appDesc, "<init>", "()V"); initM != nil {
-		_, _ = e.VM.ExecMethod(initM, appObj, nil)
+		if _, exc := e.VM.ExecMethod(initM, appObj, nil); exc != nil {
+			e.VM.Log("[boot] Application.<init> exc: %s", e.VM.FormatException(exc))
+		}
+	}
+	if abm := e.VM.LookupVirtual(appObj.Class, "attachBaseContext", "(Landroid/content/Context;)V"); abm != nil && abm.Code != nil {
+		if _, exc := e.VM.ExecMethod(abm, appObj, []vm.Val{vm.RefVal(appObj)}); exc != nil {
+			e.VM.Log("[boot] Application.attachBaseContext exc: %s", e.VM.FormatException(exc))
+		}
 	}
 	// Run manifest ContentProviders (e.g. androidx.startup.InitializationProvider) before Application.onCreate()
 	for _, prov := range e.Providers {
@@ -513,7 +701,10 @@ func (e *Env) Boot() error {
 			e.VM.Log("[provider] %s.onCreate exc: %s", prov.Name, e.VM.FormatException(exc))
 		}
 	}
-	_, _ = e.VM.CallVirtual(appObj, "onCreate", "()V")
+	if _, exc := e.VM.CallVirtual(appObj, "onCreate", "()V"); exc != nil {
+		e.VM.Log("[boot] Application.onCreate exc: %s", e.VM.FormatException(exc))
+	}
+	e.VM.DrainQueues(100)
 	if e.MainActivityClass == "" {
 		return fmt.Errorf("no launcher activity found in AndroidManifest.xml")
 	}
@@ -611,7 +802,7 @@ func defaultHTTPFetch(method, targetURL string, headers map[string]string, body 
 	for k, val := range headers {
 		req.Header.Set(k, val)
 	}
-	client := &http.Client{Timeout: 25 * time.Second}
+	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HTTPResponse{Err: err}

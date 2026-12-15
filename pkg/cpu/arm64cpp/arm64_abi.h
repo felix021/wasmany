@@ -71,6 +71,8 @@ typedef struct WasmAnyMemMap {
     uint32_t extra_count;    // offset 0x050: Number of active extra regions
     uint32_t map_gen;        // offset 0x054: Incremented when regions change
     WasmAnyMemRegion extra[WASMANY_MAX_EXTRA_REGIONS]; // offset 0x058: __DATA, TLS, ObjCCls, extra ELFs
+    uint64_t img_ro_end;                               // Read-only prefix length in img (0 = writable)
+    uint64_t extra_ro_end[WASMANY_MAX_EXTRA_REGIONS];  // Read-only prefix length in extra[i] (0 = writable)
 } WasmAnyMemMap;
 
 // Open-addressed hotness profile table slot (16 bytes * 2048 = 32 KB).

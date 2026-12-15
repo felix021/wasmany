@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,6 +40,15 @@ func detectPlatform(b []byte) (string, error) {
 func main() {
 	appPath := flag.String("app", "", "Path to .ipa or .apk file")
 	dumpUI := flag.Bool("ui", false, "Print full UI JSON snapshot after boot")
+	dumpVFS := flag.Bool("vfs", false, "List VFS files and sizes after boot")
+	traceExc := flag.Bool("trace-exc", false, "Log caught Dalvik exceptions")
+	traceFilter := flag.String("trace-filter", "", "Log Dalvik method calls matching class substring")
+	profile := flag.Bool("profile", false, "Print top Dalvik methods by step count")
+	vfsDir := flag.String("vfs-dir", "", "Optional host directory to use as Android VFS root")
+	jsCall := flag.String("js-call", "", "Optional post-boot WebView JS bridge call: iface.method:arg")
+	prefArg := flag.String("pref", "", "Optional SharedPreferences seed: prefName:key=value")
+	tapText := flag.String("tap-text", "", "Optional post-boot UI tap on clickable view containing text")
+	waitMs := flag.Int("wait", 500, "Post-boot event loop wait duration in milliseconds")
 	flag.Parse()
 
 	if *appPath == "" {
@@ -93,16 +104,33 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("[wasmany-cli] Booted iOS app %s (%d classes, %d ARM64 steps)\n", execName, len(rt.Classes), rt.CPU.Steps)
+		if *dumpVFS {
+			for p, data := range vfs.Files {
+				fmt.Printf("[vfs] %s (%d bytes)\n", p, len(data))
+			}
+		}
 		if *dumpUI {
 			b, _ := json.MarshalIndent(env.ExportUI(), "", "  ")
 			fmt.Println(string(b))
 		}
 	} else {
 		v := androidvm.New()
-		vfs := androidrt.NewVFS(tmpDir)
+		v.TraceExceptions = *traceExc
+		v.TraceFilter = *traceFilter
+		if *profile {
+			v.Profile = make(map[string]uint64)
+		}
+		vfsRoot := tmpDir
+		if *vfsDir != "" {
+			vfsRoot = *vfsDir
+		}
+		vfs := androidrt.NewVFS(vfsRoot)
 		env := androidrt.NewEnv(v, vfs)
 		natRT := elfjni.New(v, env)
 		natRT.NetDialer = elfjni.DirectNetDialer{}
+		env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
+			return elfjni.DirectNetDialer{}.DialTCP(host, port)
+		}
 		defer natRT.Close()
 		env.LoadNativeLibrary = natRT.LoadFromAPK
 		v.NativeFallback = natRT.InvokeJNI
@@ -110,18 +138,106 @@ func main() {
 			fmt.Fprintf(os.Stderr, "mount apk: %v\n", err)
 			os.Exit(1)
 		}
+		if *prefArg != "" {
+			if c := strings.IndexByte(*prefArg, ':'); c > 0 {
+				pName := (*prefArg)[:c]
+				rest := (*prefArg)[c+1:]
+				if eq := strings.IndexByte(rest, '='); eq > 0 {
+					if env.Prefs[pName] == nil {
+						env.Prefs[pName] = make(map[string]any)
+					}
+					env.Prefs[pName][rest[:eq]] = rest[eq+1:]
+				}
+			}
+		}
 		if err := env.Boot(); err != nil {
 			fmt.Fprintf(os.Stderr, "boot apk: %v\n", err)
 			os.Exit(1)
 		}
-		// Give background native threads (e.g. Tauri/Tokio) a moment to initialize and post UI tasks
-		for i := 0; i < 10; i++ {
+		// Give background native threads and splash timers time to progress
+		iters := *waitMs / 50
+		if iters < 1 {
+			iters = 1
+		}
+		jsCalled := false
+		var findByText func(n *androidrt.ViewNode, sub string) uint64
+		findByText = func(n *androidrt.ViewNode, sub string) uint64 {
+			if n == nil {
+				return 0
+			}
+			if n.OnClick != nil && strings.Contains(n.Text, sub) {
+				return n.ID
+			}
+			for _, ch := range n.Children {
+				if id := findByText(ch, sub); id != 0 {
+					return id
+				}
+			}
+			return 0
+		}
+		var tapSteps []string
+		if *tapText != "" {
+			for _, part := range strings.Split(*tapText, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					tapSteps = append(tapSteps, p)
+				}
+			}
+		}
+		tapIdx := 0
+		nextTapIter := 6
+		for i := 0; i < iters; i++ {
 			time.Sleep(50 * time.Millisecond)
 			natRT.PumpALooper()
 			v.DrainQueues(200)
+			if tapIdx < len(tapSteps) && i >= nextTapIter {
+				if id := findByText(env.RootView, tapSteps[tapIdx]); id != 0 {
+					fmt.Printf("[wasmany-cli] Tapping view id=%d matching %q\n", id, tapSteps[tapIdx])
+					env.TapView(id)
+					tapIdx++
+					nextTapIter = i + 80
+				}
+			}
+			if !jsCalled && *jsCall != "" && i >= 15 {
+				jsCalled = true
+				if colon := strings.IndexByte(*jsCall, ':'); colon > 0 {
+					target := (*jsCall)[:colon]
+					argStr := (*jsCall)[colon+1:]
+					if dot := strings.IndexByte(target, '.'); dot > 0 {
+						iface, method := target[:dot], target[dot+1:]
+						if obj := env.WebJSInterfaces[iface]; obj != nil {
+							fmt.Printf("[wasmany-cli] Calling JS bridge %s.%s(%s)\n", iface, method, argStr)
+							if _, exc := v.CallVirtual(obj, method, "(Ljava/lang/String;)V", androidvm.RefVal(v.NewString(argStr))); exc != nil {
+								fmt.Printf("[wasmany-cli] JS bridge exc: %s\n", v.FormatException(exc))
+							}
+						} else {
+							fmt.Printf("[wasmany-cli] JS bridge %q not registered\n", iface)
+						}
+					}
+				}
+			}
 		}
 		fmt.Printf("[wasmany-cli] Booted Android app %s / %s (%d DEX, %d classes, %d Dalvik steps, %d ARM64 steps)\n",
 			env.PkgName, env.MainActivityClass, len(v.DexFiles), len(v.Classes), v.Steps, natRT.TotalARM64Steps())
+		v.Close()
+		if *profile {
+			type kv struct {
+				k string
+				n uint64
+			}
+			var arr []kv
+			for k, n := range v.Profile {
+				arr = append(arr, kv{k, n})
+			}
+			sort.Slice(arr, func(i, j int) bool { return arr[i].n > arr[j].n })
+			for i := 0; i < len(arr) && i < 25; i++ {
+				fmt.Printf("[prof] %10d %s\n", arr[i].n, arr[i].k)
+			}
+		}
+		if *dumpVFS {
+			for p, data := range vfs.Files {
+				fmt.Printf("[vfs] %s (%d bytes)\n", p, len(data))
+			}
+		}
 		if *dumpUI {
 			b, _ := json.MarshalIndent(env.ExportUI(), "", "  ")
 			fmt.Println(string(b))

@@ -36,6 +36,9 @@ func (e *Env) registerNetAndOkHttp() {
 		return vm.RefVal(v.NewString(s)), nil
 	})
 
+	// Hook generic Java sockets / TLS / IDN / InetAddress / ProxySelector before URLConnection
+	e.registerJavaSocketsAndTLS()
+
 	// java.net.URI & URL & HttpURLConnection & HttpsURLConnection
 	v.RegisterHostClass("Ljava/net/URI;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/net/URI;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -65,22 +68,19 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 
 	type connState struct {
-		url     string
-		method  string
-		headers map[string]string
-		reqBody bytes.Buffer
-		fetched bool
-		resp    HTTPResponse
+		url      string
+		method   string
+		headers  map[string]string
+		reqBody  bytes.Buffer
+		doOutput bool
+		fetched  bool
+		resp     HTTPResponse
 	}
 	v.RegisterHostClass("Ljava/net/URLConnection;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/net/HttpURLConnection;", "Ljava/net/URLConnection;")
 	v.RegisterHostClass("Ljavax/net/ssl/HttpsURLConnection;", "Ljava/net/HttpURLConnection;")
 
-	// javax.net.ssl & java.net.ProxySelector / SocketFactory (used by bundled OkHttpClient)
-	v.RegisterHostClass("Ljava/net/ProxySelector;", "Ljava/lang/Object;")
-	v.RegisterNative("Ljava/net/ProxySelector;", "getDefault", "()Ljava/net/ProxySelector;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/net/ProxySelector;")), nil
-	})
+	// javax.net.ssl & java.net.ProxySelector / SocketFactory (additional SSLContext / TrustManagerFactory / Security wiring)
 	v.RegisterHostClass("Ljavax/net/SocketFactory;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljavax/net/SocketFactory;", "getDefault", "()Ljavax/net/SocketFactory;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljavax/net/SocketFactory;")), nil
@@ -95,6 +95,11 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Ljava/util/logging/Logger;", "getLogger", "(Ljava/lang/String;)Ljava/util/logging/Logger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljava/util/logging/Logger;")), nil
 	})
+	for _, lm := range []string{"log", "fine", "finer", "finest", "info", "warning", "severe", "setLevel", "addHandler", "setUseParentHandlers", "isLoggable"} {
+		v.RegisterNative("Ljava/util/logging/Logger;", lm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(false), nil
+		})
+	}
 	v.RegisterHostClass("Ljavax/net/ssl/TrustManagerFactory;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljavax/net/ssl/TrustManagerFactory;", "getDefaultAlgorithm", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString("X509")), nil
@@ -125,10 +130,46 @@ func (e *Env) registerNetAndOkHttp() {
 		return vm.RefVal(v.NewString("AndroidOpenSSL")), nil
 	})
 	v.RegisterHostClass("Ljava/security/Security;", "Ljava/lang/Object;")
+	secProviders := []*vm.Object{
+		v.NewObjectWithData("Ljava/security/Provider;", "AndroidOpenSSL"),
+		v.NewObjectWithData("Ljava/security/Provider;", "BC"),
+		v.NewObjectWithData("Ljava/security/Provider;", "AndroidKeyStore"),
+		v.NewObjectWithData("Ljava/security/Provider;", "SunJCE"),
+		v.NewObjectWithData("Ljava/security/Provider;", "SUN"),
+	}
+	v.RegisterNative("Ljava/security/Provider;", "getName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if s, ok := self.Data.(string); ok && s != "" {
+			return vm.RefVal(v.NewString(s)), nil
+		}
+		return vm.RefVal(v.NewString("AndroidOpenSSL")), nil
+	})
 	v.RegisterNative("Ljava/security/Security;", "getProviders", "()[Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		arr := v.NewArray("[Ljava/security/Provider;", 1)
-		arr.ArrRef[0] = v.NewObject("Ljava/security/Provider;")
+		arr := v.NewArray("[Ljava/security/Provider;", len(secProviders))
+		copy(arr.ArrRef, secProviders)
 		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Ljava/security/Security;", "getProvider", "(Ljava/lang/String;)Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		name := v.GoString(args[0].Ref)
+		for _, p := range secProviders {
+			if pn, _ := p.Data.(string); pn == name {
+				return vm.RefVal(p), nil
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/security/Security;", "addProvider", "(Ljava/security/Provider;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			secProviders = append(secProviders, args[0].Ref)
+			return vm.IntVal(int32(len(secProviders))), nil
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterNative("Ljava/security/Security;", "insertProviderAt", "(Ljava/security/Provider;I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			secProviders = append([]*vm.Object{args[0].Ref}, secProviders...)
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(-1), nil
 	})
 	v.RegisterNative("Ljava/security/Security;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
@@ -179,6 +220,16 @@ func (e *Env) registerNetAndOkHttp() {
 		s, _ := self.Data.(string)
 		return vm.RefVal(v.NewString(s)), nil
 	})
+	v.RegisterNative("Ljava/net/URL;", "toExternalForm", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		return vm.RefVal(v.NewString(s)), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getURL", "()Ljava/net/URL;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok && cs != nil {
+			return vm.RefVal(v.NewObjectWithData("Ljava/net/URL;", cs.url)), nil
+		}
+		return vm.NullVal(), nil
+	})
 
 	ensureFetched := func(cs *connState) *vm.Object {
 		if cs.fetched {
@@ -189,7 +240,9 @@ func (e *Env) registerNetAndOkHttp() {
 		}
 		cs.fetched = true
 		v.Log("[net] %s %s", cs.method, cs.url)
-		cs.resp = e.HTTPFetch(cs.method, cs.url, cs.headers, cs.reqBody.Bytes())
+		v.YieldGIL(func() {
+			cs.resp = e.HTTPFetch(cs.method, cs.url, cs.headers, cs.reqBody.Bytes())
+		})
 		if cs.resp.Err != nil {
 			v.Log("[net] ERR %s: %v", cs.url, cs.resp.Err)
 			return v.NewThrowable("Ljava/io/IOException;", cs.resp.Err.Error())
@@ -215,6 +268,12 @@ func (e *Env) registerNetAndOkHttp() {
 			cs.method = v.GoString(args[0].Ref)
 		}
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "getRequestMethod", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok && cs.method != "" {
+			return vm.RefVal(v.NewString(cs.method)), nil
+		}
+		return vm.RefVal(v.NewString("GET")), nil
 	})
 	v.RegisterNative("Ljava/net/URLConnection;", "connect", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if cs, ok := self.Data.(*connState); ok {
@@ -245,6 +304,165 @@ func (e *Env) registerNetAndOkHttp() {
 			return vm.RefVal(is), nil
 		}
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getOutputStream", "()Ljava/io/OutputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			return vm.RefVal(v.NewObjectWithData("Ljava/io/OutputStream;", &cs.reqBody)), nil
+		}
+		return vm.RefVal(v.NewObject("Ljava/io/ByteArrayOutputStream;")), nil
+	})
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "getErrorStream", "()Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok && cs.fetched && cs.resp.StatusCode >= 400 {
+			arr := v.NewByteArray(cs.resp.Body)
+			is := v.NewObject("Ljava/io/ByteArrayInputStream;")
+			_, _ = v.CallVirtual(is, "<init>", "([B)V", vm.RefVal(arr))
+			return vm.RefVal(is), nil
+		}
+		return vm.NullVal(), nil
+	})
+	for _, m := range []string{"setReadTimeout", "setConnectTimeout", "setDoInput", "setUseCaches", "setAllowUserInteraction"} {
+		v.RegisterNative("Ljava/net/URLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Ljava/net/URLConnection;", "setDoOutput", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok && len(args) > 0 {
+			cs.doOutput = args[0].Bool()
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getDoOutput", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			return vm.BoolVal(cs.doOutput), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getContentType", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			for k, val := range cs.resp.Headers {
+				if strings.EqualFold(k, "content-type") {
+					return vm.RefVal(v.NewString(val)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getContentLength", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			return vm.IntVal(int32(len(cs.resp.Body))), nil
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getContentLengthLong", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			return vm.LongVal(int64(len(cs.resp.Body))), nil
+		}
+		return vm.LongVal(-1), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getHeaderField", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			want := strings.ToLower(v.GoString(args[0].Ref))
+			for k, val := range cs.resp.Headers {
+				if strings.ToLower(k) == want {
+					return vm.RefVal(v.NewString(val)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "disconnect", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "setInstanceFollowRedirects", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljavax/net/ssl/HttpsURLConnection;", "setHostnameVerifier", "(Ljavax/net/ssl/HostnameVerifier;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljavax/net/ssl/HttpsURLConnection;", "setSSLSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URL;", "getPort", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil && u.Port() != "" {
+			if p, err2 := strconv.Atoi(u.Port()); err2 == nil {
+				return vm.IntVal(int32(p)), nil
+			}
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterNative("Ljava/net/URL;", "getDefaultPort", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if strings.HasPrefix(strings.ToLower(s), "https:") {
+			return vm.IntVal(443), nil
+		}
+		return vm.IntVal(80), nil
+	})
+	v.RegisterNative("Ljava/net/URL;", "getQuery", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil && u.RawQuery != "" {
+			return vm.RefVal(v.NewString(u.RawQuery)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URL;", "toURI", "()Ljava/net/URI;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		return vm.RefVal(v.NewObjectWithData("Ljava/net/URI;", s)), nil
+	})
+	v.RegisterNative("Ljava/net/URL;", "openConnection", "(Ljava/net/Proxy;)Ljava/net/URLConnection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self, "openConnection", "()Ljava/net/URLConnection;")
+	})
+	v.RegisterNative("Ljava/net/URL;", "openStream", "()Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		c, exc := v.CallVirtual(self, "openConnection", "()Ljava/net/URLConnection;")
+		if exc != nil || c.Ref == nil {
+			return vm.NullVal(), exc
+		}
+		return v.CallVirtual(c.Ref, "getInputStream", "()Ljava/io/InputStream;")
+	})
+	v.RegisterNative("Ljava/net/URI;", "getScheme", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil {
+			return vm.RefVal(v.NewString(u.Scheme)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URI;", "getPort", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil && u.Port() != "" {
+			if p, err2 := strconv.Atoi(u.Port()); err2 == nil {
+				return vm.IntVal(int32(p)), nil
+			}
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterNative("Ljava/net/URI;", "getRawPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil {
+			return vm.RefVal(v.NewString(u.EscapedPath())), nil
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Ljava/net/URI;", "getQuery", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil && u.RawQuery != "" {
+			return vm.RefVal(v.NewString(u.RawQuery)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URI;", "getUserInfo", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		if u, err := url.Parse(s); err == nil && u.User != nil {
+			return vm.RefVal(v.NewString(u.User.String())), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URI;", "toURL", "()Ljava/net/URL;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s, _ := self.Data.(string)
+		return vm.RefVal(v.NewObjectWithData("Ljava/net/URL;", s)), nil
 	})
 	v.RegisterNative("Ljava/net/URLConnection;", "getContentLength", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if cs, ok := self.Data.(*connState); ok {
@@ -292,7 +510,7 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
-	for _, bm := range []string{"connectTimeout", "readTimeout", "writeTimeout", "callTimeout", "pingInterval", "retryOnConnectionFailure", "followRedirects", "addInterceptor", "protocols", "dispatcher", "connectionPool", "eventListener", "dns"} {
+	for _, bm := range []string{"connectTimeout", "readTimeout", "writeTimeout", "callTimeout", "pingInterval", "retryOnConnectionFailure", "followRedirects", "followSslRedirects", "addInterceptor", "addNetworkInterceptor", "protocols", "dispatcher", "connectionPool", "eventListener", "eventListenerFactory", "dns", "sslSocketFactory", "hostnameVerifier", "certificatePinner", "connectionSpecs", "cookieJar", "authenticator", "proxy", "proxySelector", "proxyAuthenticator", "cache", "socketFactory", "minWebSocketMessageToCompress"} {
 		v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", bm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			return vm.RefVal(self), nil
 		})
@@ -300,11 +518,21 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", "build", "()Lokhttp3/OkHttpClient;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Lokhttp3/OkHttpClient;")), nil
 	})
+	v.RegisterHostClass("Lokhttp3/OkHttpClient;", "Ljava/lang/Object;", "Lokhttp3/Call$Factory;", "Lokhttp3/WebSocket$Factory;")
 	v.RegisterNative("Lokhttp3/OkHttpClient;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lokhttp3/OkHttpClient;", "newBuilder", "()Lokhttp3/OkHttpClient$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Lokhttp3/OkHttpClient$Builder;")), nil
+	})
+	v.RegisterNative("Lokhttp3/OkHttpClient;", "cache", "()Lokhttp3/Cache;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lokhttp3/OkHttpClient;", "interceptors", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(e.NewJavaList(nil)), nil
+	})
+	v.RegisterNative("Lokhttp3/OkHttpClient;", "networkInterceptors", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(e.NewJavaList(nil)), nil
 	})
 	v.RegisterNative("Lokhttp3/Request$Builder;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.Data = &okReq{method: "GET", headers: map[string]string{}}
@@ -319,6 +547,37 @@ func (e *Env) registerNetAndOkHttp() {
 		r.url = v.GoString(args[0].Ref)
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Lokhttp3/Request$Builder;", "url", "(Lokhttp3/HttpUrl;)Lokhttp3/Request$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r, _ := self.Data.(*okReq)
+		if r == nil {
+			r = &okReq{method: "GET", headers: map[string]string{}}
+			self.Data = r
+		}
+		if args[0].Ref != nil {
+			if ts, exc := v.CallVirtual(args[0].Ref, "toString", "()Ljava/lang/String;"); exc == nil && ts.Ref != nil {
+				r.url = v.GoString(ts.Ref)
+			} else {
+				r.url = v.GoString(args[0].Ref)
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Lokhttp3/Request$Builder;", "method", "(Ljava/lang/String;Lokhttp3/RequestBody;)Lokhttp3/Request$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r, _ := self.Data.(*okReq)
+		if r == nil {
+			r = &okReq{method: "GET", headers: map[string]string{}}
+			self.Data = r
+		}
+		if ms := v.GoString(args[0].Ref); ms != "" {
+			r.method = ms
+		}
+		return vm.RefVal(self), nil
+	})
+	for _, rbm := range []string{"headers", "tag", "removeHeader", "cacheControl", "post", "put", "delete", "patch", "head"} {
+		v.RegisterNative("Lokhttp3/Request$Builder;", rbm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(self), nil
+		})
+	}
 	v.RegisterNative("Lokhttp3/Request$Builder;", "header", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Request$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if r, ok := self.Data.(*okReq); ok {
 			r.headers[v.GoString(args[0].Ref)] = v.GoString(args[1].Ref)
@@ -389,6 +648,9 @@ func (e *Env) registerNetAndOkHttp() {
 		return vm.BoolVal(false), nil
 	})
 	v.RegisterNative("Lokhttp3/WasmAnyResponse;", "body", "()Lokhttp3/ResponseBody;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cb := self.GetField("_customBody").Ref; cb != nil {
+			return vm.RefVal(cb), nil
+		}
 		if or, ok := self.Data.(*okResp); ok {
 			return vm.RefVal(v.NewObjectWithData("Lokhttp3/WasmAnyResponseBody;", or.resp.Body)), nil
 		}
@@ -408,9 +670,61 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Lokhttp3/WasmAnyResponse;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponse;", "message", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString("OK")), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponse;", "headers", "()Lokhttp3/Headers;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		hb := v.NewObject("Lokhttp3/Headers$Builder;")
+		_, _ = v.CallVirtual(hb, "<init>", "()V")
+		if or, ok := self.Data.(*okResp); ok {
+			for k, val := range or.resp.Headers {
+				_, _ = v.CallVirtual(hb, "add", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Headers$Builder;", vm.RefVal(v.NewString(k)), vm.RefVal(v.NewString(val)))
+			}
+		}
+		res, exc := v.CallVirtual(hb, "build", "()Lokhttp3/Headers;")
+		if exc == nil && res.Ref != nil {
+			return res, nil
+		}
+		return vm.RefVal(v.NewObject("Lokhttp3/Headers;")), nil
+	})
+	v.RegisterHostClass("Lokhttp3/WasmAnyResponseBuilder;", "Lokhttp3/Response$Builder;")
+	v.RegisterNative("Lokhttp3/WasmAnyResponse;", "newBuilder", "()Lokhttp3/Response$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		b := v.NewObjectWithData("Lokhttp3/WasmAnyResponseBuilder;", self.Data)
+		b.SetField("_orig", vm.RefVal(self))
+		return vm.RefVal(b), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponseBuilder;", "body", "(Lokhttp3/ResponseBody;)Lokhttp3/Response$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_body", args[0])
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponseBuilder;", "build", "()Lokhttp3/Response;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ro := v.NewObjectWithData("Lokhttp3/WasmAnyResponse;", self.Data)
+		if b := self.GetField("_body").Ref; b != nil {
+			ro.SetField("_customBody", vm.RefVal(b))
+		}
+		return vm.RefVal(ro), nil
+	})
 	v.RegisterNative("Lokhttp3/WasmAnyResponseBody;", "string", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		b, _ := self.Data.([]byte)
 		return vm.RefVal(v.NewString(string(b))), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponseBody;", "charStream", "()Ljava/io/Reader;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		b, _ := self.Data.([]byte)
+		sr := v.NewObject("Ljava/io/StringReader;")
+		_, _ = v.CallVirtual(sr, "<init>", "(Ljava/lang/String;)V", vm.RefVal(v.NewString(string(b))))
+		return vm.RefVal(sr), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponseBody;", "contentType", "()Lokhttp3/MediaType;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyResponseBody;", "source", "()Lokio/BufferedSource;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		b, _ := self.Data.([]byte)
+		buf := v.NewObject("Lokio/Buffer;")
+		_, _ = v.CallVirtual(buf, "<init>", "()V")
+		if len(b) > 0 {
+			_, _ = v.CallVirtual(buf, "write", "([B)Lokio/Buffer;", vm.RefVal(v.NewByteArray(b)))
+		}
+		return vm.RefVal(buf), nil
 	})
 	v.RegisterNative("Lokhttp3/WasmAnyResponseBody;", "bytes", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		b, _ := self.Data.([]byte)
@@ -432,7 +746,10 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Lokhttp3/WasmAnyCall;", "execute", "()Lokhttp3/Response;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r := extractOkReq(self.GetField("req").Ref)
 		v.Log("[okhttp] %s %s", r.method, r.url)
-		hr := e.HTTPFetch(r.method, r.url, r.headers, r.body)
+		var hr HTTPResponse
+		v.YieldGIL(func() {
+			hr = e.HTTPFetch(r.method, r.url, r.headers, r.body)
+		})
 		if hr.Err != nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/IOException;", hr.Err.Error())
 		}
@@ -445,7 +762,10 @@ func (e *Env) registerNetAndOkHttp() {
 		v.PostBg(0, func() {
 			r := extractOkReq(callObj.GetField("req").Ref)
 			v.Log("[okhttp] %s %s", r.method, r.url)
-			hr := e.HTTPFetch(r.method, r.url, r.headers, r.body)
+			var hr HTTPResponse
+			v.YieldGIL(func() {
+				hr = e.HTTPFetch(r.method, r.url, r.headers, r.body)
+			})
 			if cb == nil {
 				return
 			}
@@ -455,8 +775,10 @@ func (e *Env) registerNetAndOkHttp() {
 				return
 			}
 			v.Log("[okhttp] %d %s (%d bytes)", hr.StatusCode, r.url, len(hr.Body))
-			_, _ = v.CallVirtual(cb, "onResponse", "(Lokhttp3/Call;Lokhttp3/Response;)V",
-				vm.RefVal(callObj), vm.RefVal(makeOkResp(r, hr)))
+			if _, exc := v.CallVirtual(cb, "onResponse", "(Lokhttp3/Call;Lokhttp3/Response;)V",
+				vm.RefVal(callObj), vm.RefVal(makeOkResp(r, hr))); exc != nil {
+				v.Log("[okhttp-cb-exc] %s", v.FormatException(exc))
+			}
 		})
 		return vm.NullVal(), nil
 	})
@@ -772,6 +1094,13 @@ func (e *Env) registerOrgJSON() {
 		}
 		return args[1], nil
 	})
+	v.RegisterNative("Lorg/json/JSONObject;", "getBoolean", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		k := v.GoString(args[0].Ref)
+		if b, ok := asMap(self)[k].(bool); ok {
+			return vm.BoolVal(b), nil
+		}
+		return vm.BoolVal(false), v.NewThrowable("Lorg/json/JSONException;", "No boolean for "+k)
+	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optJSONObject", "(Ljava/lang/String;)Lorg/json/JSONObject;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if sub, ok := asMap(self)[v.GoString(args[0].Ref)].(map[string]any); ok {
 			return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONObject;", sub)), nil
@@ -1049,6 +1378,239 @@ func (e *Env) registerXMLPull() {
 		if val, ok := st.events[st.pos].attrs[v.GoString(args[1].Ref)]; ok {
 			return vm.RefVal(v.NewString(val)), nil
 		}
+		return vm.NullVal(), nil
+	})
+
+	// android.util.JsonReader + android.util.JsonToken
+	v.RegisterHostClass("Landroid/util/JsonToken;", "Ljava/lang/Enum;")
+	jTokNames := []string{"BEGIN_ARRAY", "END_ARRAY", "BEGIN_OBJECT", "END_OBJECT", "NAME", "STRING", "NUMBER", "BOOLEAN", "NULL", "END_DOCUMENT"}
+	jTokMap := make(map[string]*vm.Object)
+	for i, nm := range jTokNames {
+		o := v.NewObject("Landroid/util/JsonToken;")
+		o.SetField("name", vm.RefVal(v.NewString(nm)))
+		o.SetField("ordinal", vm.IntVal(int32(i)))
+		v.RegisterStaticField("Landroid/util/JsonToken;", nm, "Landroid/util/JsonToken;", vm.RefVal(o))
+		jTokMap[nm] = o
+	}
+	type jrFrame struct {
+		isObj bool
+		keys  []string
+		obj   map[string]any
+		arr   []any
+		idx   int
+		atKey bool
+	}
+	type jrState struct {
+		stack []*jrFrame
+		root  any
+		ready bool
+	}
+	v.RegisterHostClass("Landroid/util/JsonReader;", "Ljava/lang/Object;", "Ljava/io/Closeable;")
+	v.RegisterNative("Landroid/util/JsonReader;", "<init>", "(Ljava/io/Reader;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var raw string
+		if rdr := args[0].Ref; rdr != nil {
+			// Read entire Reader via read([C)I loop or underlying buffer
+			buf := v.NewArray("[C", 4096)
+			var sb strings.Builder
+			for iter := 0; iter < 1024; iter++ {
+				n, exc := v.CallVirtual(rdr, "read", "([C)I", vm.RefVal(buf))
+				if exc != nil || n.Int() <= 0 {
+					break
+				}
+				for i := 0; i < int(n.Int()); i++ {
+					sb.WriteRune(rune(buf.ArrInt[i]))
+				}
+			}
+			raw = sb.String()
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			self.Data = &jrState{root: parsed, ready: true}
+		} else {
+			self.Data = &jrState{}
+		}
+		return vm.NullVal(), nil
+	})
+	jrPeekVal := func(st *jrState) (any, bool, bool) {
+		if st == nil || !st.ready {
+			return nil, false, false
+		}
+		if len(st.stack) == 0 {
+			return st.root, false, true
+		}
+		top := st.stack[len(st.stack)-1]
+		if top.isObj {
+			if top.idx >= len(top.keys) {
+				return nil, false, false
+			}
+			if top.atKey {
+				return top.keys[top.idx], true, true
+			}
+			return top.obj[top.keys[top.idx]], false, true
+		}
+		if top.idx >= len(top.arr) {
+			return nil, false, false
+		}
+		return top.arr[top.idx], false, true
+	}
+	jrConsumeVal := func(st *jrState) any {
+		val, _, ok := jrPeekVal(st)
+		if !ok {
+			return nil
+		}
+		if len(st.stack) == 0 {
+			st.ready = false
+			return val
+		}
+		top := st.stack[len(st.stack)-1]
+		if top.isObj {
+			if top.atKey {
+				top.atKey = false
+			} else {
+				top.idx++
+				top.atKey = true
+			}
+		} else {
+			top.idx++
+		}
+		return val
+	}
+	v.RegisterNative("Landroid/util/JsonReader;", "beginObject", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		m, _ := val.(map[string]any)
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		if st != nil {
+			st.stack = append(st.stack, &jrFrame{isObj: true, keys: keys, obj: m, atKey: true})
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "endObject", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, _ := self.Data.(*jrState); st != nil && len(st.stack) > 0 {
+			st.stack = st.stack[:len(st.stack)-1]
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "beginArray", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		arr, _ := val.([]any)
+		if st != nil {
+			st.stack = append(st.stack, &jrFrame{isObj: false, arr: arr})
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "endArray", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, _ := self.Data.(*jrState); st != nil && len(st.stack) > 0 {
+			st.stack = st.stack[:len(st.stack)-1]
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "hasNext", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		_, _, ok := jrPeekVal(st)
+		return vm.BoolVal(ok), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "peek", "()Landroid/util/JsonToken;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val, isKey, ok := jrPeekVal(st)
+		if !ok {
+			if st != nil && len(st.stack) > 0 {
+				if st.stack[len(st.stack)-1].isObj {
+					return vm.RefVal(jTokMap["END_OBJECT"]), nil
+				}
+				return vm.RefVal(jTokMap["END_ARRAY"]), nil
+			}
+			return vm.RefVal(jTokMap["END_DOCUMENT"]), nil
+		}
+		if isKey {
+			return vm.RefVal(jTokMap["NAME"]), nil
+		}
+		switch val.(type) {
+		case nil:
+			return vm.RefVal(jTokMap["NULL"]), nil
+		case bool:
+			return vm.RefVal(jTokMap["BOOLEAN"]), nil
+		case float64:
+			return vm.RefVal(jTokMap["NUMBER"]), nil
+		case string:
+			return vm.RefVal(jTokMap["STRING"]), nil
+		case map[string]any:
+			return vm.RefVal(jTokMap["BEGIN_OBJECT"]), nil
+		case []any:
+			return vm.RefVal(jTokMap["BEGIN_ARRAY"]), nil
+		default:
+			return vm.RefVal(jTokMap["NULL"]), nil
+		}
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		s, _ := jrConsumeVal(st).(string)
+		return vm.RefVal(v.NewString(s)), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		if s, ok := val.(string); ok {
+			return vm.RefVal(v.NewString(s)), nil
+		}
+		return vm.RefVal(v.NewString(fmt.Sprintf("%v", val))), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextLong", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		switch x := val.(type) {
+		case float64:
+			return vm.LongVal(int64(x)), nil
+		case string:
+			n, _ := strconv.ParseInt(x, 10, 64)
+			return vm.LongVal(n), nil
+		}
+		return vm.LongVal(0), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextInt", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		switch x := val.(type) {
+		case float64:
+			return vm.IntVal(int32(x)), nil
+		case string:
+			n, _ := strconv.ParseInt(x, 10, 32)
+			return vm.IntVal(int32(n)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextDouble", "()D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		val := jrConsumeVal(st)
+		switch x := val.(type) {
+		case float64:
+			return vm.DoubleVal(x), nil
+		case string:
+			f, _ := strconv.ParseFloat(x, 64)
+			return vm.DoubleVal(f), nil
+		}
+		return vm.DoubleVal(0), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextBoolean", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		b, _ := jrConsumeVal(st).(bool)
+		return vm.BoolVal(b), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "nextNull", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		jrConsumeVal(st)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "skipValue", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*jrState)
+		jrConsumeVal(st)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/JsonReader;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
 }

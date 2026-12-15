@@ -322,6 +322,47 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: 'resp', reqId, ok: true, data: { worker: st, runtime: goSt } });
         break;
       }
+      case 'getHWConfig': {
+        const cfg = WasmAny.getHWConfig ? JSON.parse(WasmAny.getHWConfig() || '{}') : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: cfg });
+        break;
+      }
+      case 'setHWConfig': {
+        const ok = WasmAny.setHWConfig ? !!WasmAny.setHWConfig(JSON.stringify(msg.config || {})) : false;
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: ok });
+        break;
+      }
+      case 'triggerShake': {
+        if (WasmAny.triggerShake) WasmAny.triggerShake();
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: true });
+        break;
+      }
+      case 'pushHardwareSensor': {
+        if (WasmAny.pushHardwareSensor) WasmAny.pushHardwareSensor(JSON.stringify(msg.sample || {}));
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: true });
+        break;
+      }
+      case 'pushCameraFrame': {
+        if (WasmAny.pushCameraFrame && msg.bytes) {
+          const u8 = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+          WasmAny.pushCameraFrame(u8, msg.width | 0, msg.height | 0);
+        }
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: true });
+        break;
+      }
+      case 'pushMicPCM16': {
+        if (WasmAny.pushMicPCM16 && msg.bytes) {
+          const u8 = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+          WasmAny.pushMicPCM16(u8);
+        }
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: true });
+        break;
+      }
+      case 'sampleSensors': {
+        const snap = WasmAny.sampleSensors ? JSON.parse(WasmAny.sampleSensors() || '{}') : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
       default:
         throw new Error('Unknown worker command: ' + cmd);
     }

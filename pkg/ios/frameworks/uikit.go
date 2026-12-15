@@ -162,6 +162,11 @@ func (e *Env) RegisterUIKit() {
 	// Register UIKit & QuartzCore classes
 	rt.RegisterHostClass("UIResponder", "NSObject")
 	rt.RegisterHostClass("UIApplication", "UIResponder")
+	rt.RegisterHostClass("UIScene", "UIResponder")
+	rt.RegisterHostClass("UIWindowScene", "UIScene")
+	rt.RegisterHostClass("UISceneSession", "NSObject")
+	rt.RegisterHostClass("UISceneConnectionOptions", "NSObject")
+	rt.RegisterHostClass("UISceneConfiguration", "NSObject")
 	rt.RegisterHostClass("UIView", "UIResponder")
 	rt.RegisterHostClass("UIWindow", "UIView")
 	rt.RegisterHostClass("UIControl", "UIView")
@@ -521,8 +526,7 @@ func (e *Env) registerUIKitClasses() {
 	rt := e.RT
 
 	// UIApplicationMain(argc, argv, principalClassName, delegateClassName)
-	rt.RegisterSymbol("_UIApplicationMain", func(rt *objc.Runtime) {
-		delName := rt.GoString(rt.CPU.X[3])
+	runUIApplicationMain := func(rt *objc.Runtime, delName string) {
 		rt.Log("[uikit] UIApplicationMain(delegate=%q)", delName)
 		app := rt.AllocHostObj("UIApplication", nil)
 		e.App = app
@@ -534,11 +538,39 @@ func (e *Env) registerUIKitClasses() {
 				del = rt.CallObjC(del, "init")
 			}
 		}
+		if del == 0 {
+			// Fallback: locate AppDelegate class if Swift mangled module prefix differed
+			for name, cls := range rt.Classes {
+				if name == "AppDelegate" || strings.HasSuffix(name, ".AppDelegate") {
+					del = rt.AllocInstance(cls)
+					del = rt.CallObjC(del, "init")
+					break
+				}
+			}
+		}
 		e.AppDelegate = del
 
 		// Invoke -[AppDelegate application:didFinishLaunchingWithOptions:]
 		if del != 0 {
 			rt.CallObjC(del, "application:didFinishLaunchingWithOptions:", app, 0)
+		}
+		// iOS 13+ UIScene lifecycle: if no KeyWindow was attached by AppDelegate,
+		// connect the default UIWindowScene to any registered SceneDelegate class.
+		if e.KeyWindow == 0 {
+			for name, cls := range rt.Classes {
+				if name == "SceneDelegate" || strings.HasSuffix(name, ".SceneDelegate") || strings.HasSuffix(name, "13SceneDelegate") {
+					if rt.LookupMethod(cls, "scene:willConnectToSession:options:") != nil {
+						sceneDel := rt.AllocInstance(cls)
+						sceneDel = rt.CallObjC(sceneDel, "init")
+						winScene := rt.AllocHostObj("UIWindowScene", nil)
+						session := rt.AllocHostObj("UISceneSession", nil)
+						opts := rt.AllocHostObj("UISceneConnectionOptions", nil)
+						rt.CallObjC(sceneDel, "scene:willConnectToSession:options:", winScene, session, opts)
+						rt.CallObjC(sceneDel, "sceneDidBecomeActive:", winScene)
+						break
+					}
+				}
+			}
 		}
 		e.PostNotification("UIApplicationDidFinishLaunchingNotification", app, 0)
 		e.PostNotification("UIApplicationDidBecomeActiveNotification", app, 0)
@@ -548,6 +580,17 @@ func (e *Env) registerUIKitClasses() {
 			e.OnUIUpdate()
 		}
 		rt.CPU.X[0] = 0
+	}
+	rt.RegisterSymbol("_UIApplicationMain", func(rt *objc.Runtime) {
+		runUIApplicationMain(rt, rt.GoString(rt.CPU.X[3]))
+	})
+	rt.RegisterSymbol("_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF", func(rt *objc.Runtime) {
+		// Swift UIApplicationMain(argc=X0, argv=X1, principal=(X2,X3), delegate=(X4,X5))
+		delName := ""
+		if ptr := rt.CPU.X[5] &^ (uint64(1) << 63); ptr != 0 {
+			delName = rt.GoString(ptr)
+		}
+		runUIApplicationMain(rt, delName)
 	})
 
 	// UIApplication
@@ -621,6 +664,9 @@ func (e *Env) registerUIKitClasses() {
 	})
 	rt.AddMethod("UIScreen", "nativeScale", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.SetD(0, 3.0)
+	})
+	rt.AddMethod("UIScreen", "brightness", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, 0.8)
 	})
 
 	// UIDevice
@@ -1085,7 +1131,15 @@ func (e *Env) registerUIKitClasses() {
 		}
 	})
 
-	// UIWindow
+	// UIWindow & UIScene
+	rt.AddMethod("UISceneConnectionOptions", "URLContexts", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("NSSet", &nsArrayData{})
+	})
+	rt.AddMethod("UIWindow", "initWithWindowScene:", func(rt *objc.Runtime, self uint64, sel string) {
+		vn := e.getView(self)
+		vn.Frame = [4]float64{0, 0, 390, 844}
+		rt.CPU.X[0] = self
+	})
 	rt.AddMethod("UIWindow", "setRootViewController:", func(rt *objc.Runtime, self uint64, sel string) {
 		vc := rt.CPU.X[2]
 		e.KeyWindow = self
@@ -1278,6 +1332,8 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UINavigationController", "navigationBar", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("UINavigationBar", nil)
 	})
+	rt.AddMethod("UINavigationController", "setNavigationBarHidden:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UINavigationController", "setNavigationBarHidden:animated:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UINavigationBar", "setTranslucent:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UINavigationItem", "setRightBarButtonItem:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UINavigationItem", "setLeftBarButtonItem:", func(rt *objc.Runtime, self uint64, sel string) {})
@@ -1376,6 +1432,8 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIButton", "setImage:forState:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIButton", "setBackgroundImage:forState:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIButton", "setContentEdgeInsets:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIButton", "setContentHorizontalAlignment:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIButton", "setContentVerticalAlignment:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIButton", "titleLabel", func(rt *objc.Runtime, self uint64, sel string) {
 		// Return self as label proxy so titleLabel.font = ... updates button font!
 		rt.CPU.X[0] = self

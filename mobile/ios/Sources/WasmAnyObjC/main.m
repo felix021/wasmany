@@ -1,13 +1,17 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <CoreMotion/CoreMotion.h>
+#import <CoreLocation/CoreLocation.h>
 #include <stdlib.h>
 #include "wasmany_core.h"
 
-@interface WasmAnyViewController : UIViewController <WKNavigationDelegate, WKUIDelegate>
+@interface WasmAnyViewController : UIViewController <WKNavigationDelegate, WKUIDelegate, CLLocationManagerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSURL *baseURL;
 @property (nonatomic, assign) BOOL pageLoaded;
 @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *pendingFiles;
+@property (nonatomic, strong) CMMotionManager *motionManager;
+@property (nonatomic, strong) CLLocationManager *locationManager;
 - (void)openExternalPackageURL:(NSURL *)url;
 @end
 
@@ -123,6 +127,47 @@
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     self.pageLoaded = YES;
     [self flushPendingFiles];
+    [self startNativeHardwarePassthrough];
+}
+
+- (void)startNativeHardwarePassthrough {
+    if (!self.motionManager) {
+        self.motionManager = [[CMMotionManager alloc] init];
+        if (self.motionManager.isDeviceMotionAvailable) {
+            self.motionManager.deviceMotionUpdateInterval = 0.05;
+            __weak typeof(self) weakSelf = self;
+            [self.motionManager startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue]
+                                                    withHandler:^(CMDeviceMotion *m, NSError *err) {
+                if (!m || err || !weakSelf.pageLoaded) return;
+                double ax = (m.gravity.x + m.userAcceleration.x) * 9.80665;
+                double ay = (m.gravity.y + m.userAcceleration.y) * 9.80665;
+                double az = (m.gravity.z + m.userAcceleration.z) * 9.80665;
+                NSString *js = [NSString stringWithFormat:
+                    @"window.__wasmanyNativeSensor && window.__wasmanyNativeSensor({accel:[%.4f,%.4f,%.4f],gravity:[%.4f,%.4f,%.4f],linearAccel:[%.4f,%.4f,%.4f],gyro:[%.4f,%.4f,%.4f],magnet:[0,0,0],rotationVec:[0,0,0,1],orientation:[%.2f,%.2f,%.2f],lightLux:300,proximityCm:5,pressureHpa:1013.25});",
+                    ax, ay, az,
+                    m.gravity.x*9.80665, m.gravity.y*9.80665, m.gravity.z*9.80665,
+                    m.userAcceleration.x*9.80665, m.userAcceleration.y*9.80665, m.userAcceleration.z*9.80665,
+                    m.rotationRate.x, m.rotationRate.y, m.rotationRate.z,
+                    m.attitude.yaw*57.2958, m.attitude.pitch*57.2958, m.attitude.roll*57.2958];
+                [weakSelf.webView evaluateJavaScript:js completionHandler:nil];
+            }];
+        }
+    }
+    if (!self.locationManager) {
+        self.locationManager = [[CLLocationManager alloc] init];
+        self.locationManager.delegate = self;
+        [self.locationManager startUpdatingLocation];
+    }
+}
+
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    CLLocation *loc = locations.lastObject;
+    if (!loc || !self.pageLoaded) return;
+    NSString *js = [NSString stringWithFormat:
+        @"window.__wasmanyNativeLocation && window.__wasmanyNativeLocation({latitude:%.6f,longitude:%.6f,altitude:%.2f,accuracy:%.2f,speed:%.2f,bearing:%.2f});",
+        loc.coordinate.latitude, loc.coordinate.longitude, loc.altitude, loc.horizontalAccuracy,
+        loc.speed >= 0 ? loc.speed : 0.0, loc.course >= 0 ? loc.course : 0.0];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
 - (WKWebView *)webView:(WKWebView *)webView

@@ -1170,21 +1170,13 @@ struct DBTCompiler {
                 w.local_get(val_local);
                 w.mem_op(store_op, 0, 0);
             w.u8(wasm::OP_ELSE);
-                // Fast check 3: image
-                w.local_get(loc_addr); w.local_get(loc_img_base); w.u8(wasm::OP_I64_SUB);
-                w.local_tee(loc_off); w.local_get(loc_img_lim); w.u8(wasm::OP_I64_LT_U);
-                w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
-                    w.local_get(loc_off); w.u8(wasm::OP_I32_WRAP_I64);
-                    w.local_get(loc_img_ptr); w.u8(wasm::OP_I32_ADD);
-                    w.local_get(val_local);
-                    w.mem_op(store_op, 0, 0);
-                w.u8(wasm::OP_ELSE);
-                    w.local_get(L_MEM);
-                    w.local_get(loc_addr);
-                    w.local_get(val_local);
-                    if (slow_is_i32) w.u8(wasm::OP_I32_WRAP_I64);
-                    w.call(slow_fn);
-                w.u8(wasm::OP_END);
+                // Image & extra regions go through slow_fn so read-only .text/.rodata
+                // protection (img_ro_end / extra_ro_end) is enforced identically to Tier-1.
+                w.local_get(L_MEM);
+                w.local_get(loc_addr);
+                w.local_get(val_local);
+                if (slow_is_i32) w.u8(wasm::OP_I32_WRAP_I64);
+                w.call(slow_fn);
             w.u8(wasm::OP_END);
         w.u8(wasm::OP_END);
     }

@@ -306,6 +306,31 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("AVAudioSession", "setCategory:error:", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
 	rt.AddMethod("AVAudioSession", "setCategory:withOptions:error:", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
 	rt.AddMethod("AVAudioSession", "setActive:error:", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.RegisterHostClass("AVAudioSessionRouteDescription", "NSObject")
+	rt.RegisterHostClass("AVAudioSessionPortDescription", "NSObject")
+	portDesc := rt.AllocHostObj("AVAudioSessionPortDescription", nil)
+	rt.AddMethod("AVAudioSessionPortDescription", "portType", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString("Speaker")
+	})
+	routeDesc := rt.AllocHostObj("AVAudioSessionRouteDescription", nil)
+	rt.AddMethod("AVAudioSessionRouteDescription", "outputs", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray([]uint64{portDesc})
+	})
+	rt.AddMethod("AVAudioSessionRouteDescription", "inputs", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.MakeNSArray(nil)
+	})
+	rt.AddMethod("AVAudioSession", "currentRoute", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = routeDesc
+	})
+	rt.RegisterHostClass("CTCarrier", "NSObject")
+	carrierObj := rt.AllocHostObj("CTCarrier", nil)
+	rt.AddMethod("CTCarrier", "carrierName", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("WasmAny") })
+	rt.AddMethod("CTCarrier", "mobileCountryCode", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("310") })
+	rt.AddMethod("CTCarrier", "mobileNetworkCode", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("260") })
+	rt.AddMethod("CTCarrier", "isoCountryCode", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("us") })
+	rt.AddMethod("CTTelephonyNetworkInfo", "subscriberCellularProvider", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = carrierObj
+	})
 
 	// WKWebView
 	rt.AddMethod("WKWebViewConfiguration", "userContentController", func(rt *objc.Runtime, self uint64, sel string) {
@@ -333,8 +358,20 @@ func (e *Env) RegisterMediaAndMisc() {
 		x, y, w, h := rt.ReadRectRegs()
 		vn.Frame = [4]float64{x, y, w, h}
 		vn.Bounds = [4]float64{0, 0, w, h}
+		if rt.CPU.X[2] != 0 {
+			rt.EnsureHostObj(self).Props["configuration"] = rt.CPU.X[2]
+		}
 		e.ActiveWebView = self
 		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("WKWebView", "configuration", func(rt *objc.Runtime, self uint64, sel string) {
+		ho := rt.EnsureHostObj(self)
+		cfg := ho.Props["configuration"]
+		if cfg == 0 {
+			cfg = rt.AllocHostObj("WKWebViewConfiguration", nil)
+			ho.Props["configuration"] = cfg
+		}
+		rt.CPU.X[0] = cfg
 	})
 	rt.AddMethod("WKWebView", "setNavigationDelegate:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.EnsureHostObj(self).Props["navigationDelegate"] = rt.CPU.X[2]

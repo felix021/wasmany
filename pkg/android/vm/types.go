@@ -33,24 +33,27 @@ func (v Val) Double() float64   { return math.Float64frombits(uint64(v.I)) }
 type NativeFunc func(v *VM, self *Object, args []Val) (Val, *Object)
 
 type Field struct {
-	Class       *Class
-	Name        string
-	Type        string
-	AccessFlags uint32
-	StaticVal   any
+	Class             *Class
+	Name              string
+	Type              string
+	AccessFlags       uint32
+	StaticVal         any
+	ParsedAnnotations []dex.Annotation
 }
 
 type Method struct {
-	Class       *Class
-	Name        string
-	Descriptor  string
-	Params      []string
-	ReturnType  string
-	AccessFlags uint32
-	Code        *dex.CodeItem
-	Dex         *dex.File
-	Native      NativeFunc
-	Annotations []string
+	Class             *Class
+	Name              string
+	Descriptor        string
+	Params            []string
+	ReturnType        string
+	AccessFlags       uint32
+	Code              *dex.CodeItem
+	Dex               *dex.File
+	Native            NativeFunc
+	Annotations       []string
+	ParsedAnnotations []dex.Annotation
+	ParamAnnotations  [][]dex.Annotation
 }
 
 func (m *Method) IsStatic() bool {
@@ -58,14 +61,16 @@ func (m *Method) IsStatic() bool {
 }
 
 type Class struct {
-	Descriptor     string // e.g. "Lcom/example/app/MainActivity;", "[B", "I"
-	AccessFlags    uint32
-	SuperName      string
-	Super          *Class
-	Interfaces     []string
-	Annotations    []string
-	IsHost         bool
-	IsArray        bool
+	Descriptor        string // e.g. "Lcom/example/app/MainActivity;", "[B", "I"
+	AccessFlags       uint32
+	SuperName         string
+	Super             *Class
+	Interfaces        []string
+	Annotations       []string
+	ParsedAnnotations []dex.Annotation
+	IsHost            bool
+	IsAnnotationProxy bool
+	IsArray           bool
 	IsPrimitive    bool
 	ElemType       string // for arrays
 	InitState      int    // 0=uninit, 1=initializing, 2=initialized
@@ -88,6 +93,7 @@ type Object struct {
 	ArrInt  []int64   // primitive array storage
 	ArrRef  []*Object // object array storage
 	ArrByte []byte    // fast path for byte[]
+	UTF16   []uint16  // exact UTF-16 code units for java.lang.String containing unpaired surrogates
 }
 
 func (o *Object) GetField(name string) Val {

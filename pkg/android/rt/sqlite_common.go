@@ -610,6 +610,37 @@ func (e *Env) RegisterSQLite() {
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "isOpen", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(getDB(self) != nil), nil
 	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "isReadOnly", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "isWriteAheadLoggingEnabled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "enableWriteAheadLogging", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "disableWriteAheadLogging", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "setForeignKeyConstraintsEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "yieldIfContendedSafely", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "getVersion", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if ver := self.GetField("_ver").Int(); ver > 0 {
+			return vm.IntVal(ver), nil
+		}
+		return vm.IntVal(1), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "setVersion", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_ver", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "getPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(e.VFS.DataDir + "/databases/app.db")), nil
+	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "inTransaction", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_inTx"), nil
 	})
@@ -627,6 +658,103 @@ func (e *Env) RegisterSQLite() {
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "openOrCreateDatabase", "(Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;)Landroid/database/sqlite/SQLiteDatabase;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := v.GoString(args[0].Ref)
+		if p == "" {
+			p = e.VFS.DataDir + "/databases/app.db"
+		}
+		h, _, err := e.openSQLiteBackend(p)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
+		}
+		dbObj := v.NewObjectWithData("Landroid/database/sqlite/SQLiteDatabase;", h)
+		return vm.RefVal(dbObj), nil
+	})
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteProgram;", "Landroid/database/sqlite/SQLiteClosable;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteStatement;", "Landroid/database/sqlite/SQLiteProgram;")
+	type sqlStmtState struct {
+		db   sqlDBHandle
+		sql  string
+		args map[int]any
+	}
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "compileStatement", "(Ljava/lang/String;)Landroid/database/sqlite/SQLiteStatement;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := &sqlStmtState{db: getDB(self), sql: v.GoString(args[0].Ref), args: make(map[int]any)}
+		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteStatement;", st)), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindString", "(ILjava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok {
+			st.args[int(args[0].Int())] = v.GoString(args[1].Ref)
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindLong", "(IJ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok {
+			st.args[int(args[0].Int())] = args[1].Long()
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindDouble", "(ID)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok {
+			st.args[int(args[0].Int())] = args[1].Double()
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindBlob", "(I[B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok && args[1].Ref != nil {
+			st.args[int(args[0].Int())] = append([]byte(nil), args[1].Ref.ArrByte...)
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindNull", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok {
+			st.args[int(args[0].Int())] = nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "clearBindings", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*sqlStmtState); ok {
+			st.args = make(map[int]any)
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteClosable;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	execStmt := func(self *vm.Object) (int64, int64) {
+		if st, ok := self.Data.(*sqlStmtState); ok && st.db != nil && st.sql != "" {
+			maxIdx := 0
+			for k := range st.args {
+				if k > maxIdx {
+					maxIdx = k
+				}
+			}
+			var ordered []any
+			for i := 1; i <= maxIdx; i++ {
+				ordered = append(ordered, st.args[i])
+			}
+			lastID, rows, _ := st.db.Exec(st.sql, ordered)
+			return lastID, rows
+		}
+		return 1, 1
+	}
+	v.RegisterNative("Landroid/database/sqlite/SQLiteStatement;", "execute", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		execStmt(self)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteStatement;", "executeInsert", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		lastID, _ := execStmt(self)
+		return vm.LongVal(lastID), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteStatement;", "executeUpdateDelete", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		_, rows := execStmt(self)
+		return vm.IntVal(int32(rows)), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteStatement;", "simpleQueryForLong", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(0), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteStatement;", "simpleQueryForString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString("")), nil
+	})
 
 	// android.database.sqlite.SQLiteOpenHelper
 	type helperState struct {
@@ -635,7 +763,7 @@ func (e *Env) RegisterSQLite() {
 		dbObj   *vm.Object
 	}
 	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		name := "mbridge.db"
+		name := "app.db"
 		ver := int32(1)
 		if len(args) >= 2 && args[1].Ref != nil {
 			name = v.GoString(args[1].Ref)
@@ -649,14 +777,19 @@ func (e *Env) RegisterSQLite() {
 	openHelperDB := func(self *vm.Object) (vm.Val, *vm.Object) {
 		hs, _ := self.Data.(*helperState)
 		if hs == nil {
-			hs = &helperState{name: "mbridge.db", version: 1}
+			hs = &helperState{name: "app.db", version: 1}
 			self.Data = hs
 		}
 		if hs.dbObj != nil {
 			return vm.RefVal(hs.dbObj), nil
 		}
-		dbPath := e.VFS.DataDir + "/databases/" + hs.name
-		e.VFS.MkdirAll(e.VFS.DataDir + "/databases")
+		dbPath := hs.name
+		if !strings.HasPrefix(dbPath, "/") {
+			dbPath = e.VFS.DataDir + "/databases/" + hs.name
+		}
+		if idx := strings.LastIndexByte(dbPath, '/'); idx > 0 {
+			e.VFS.MkdirAll(dbPath[:idx])
+		}
 		h, isNew, err := e.openSQLiteBackend(dbPath)
 		if err != nil {
 			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())

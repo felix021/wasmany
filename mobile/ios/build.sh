@@ -69,7 +69,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     "$IOS_DIR/Sources/WasmAnyObjC/main.m" \
     "$IOS_DIR/Vendor/libwasmany_ios.a" \
     -framework UIKit -framework WebKit -framework Foundation -framework CoreGraphics \
-    -framework Security -framework CoreFoundation -lresolv \
+    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lresolv \
     -o "$APP_DIR/WasmAny"
 else
   "$CLANG_BIN" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
@@ -88,7 +88,7 @@ else
     "$WORK/main.o" \
     "$IOS_DIR/Vendor/libwasmany_ios.a" \
     -framework UIKit -framework WebKit -framework Foundation -framework CoreGraphics \
-    -framework Security -framework CoreFoundation -lobjc -lSystem -lresolv \
+    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lobjc -lSystem -lresolv \
     -o "$APP_DIR/WasmAny"
 fi
 chmod 0755 "$APP_DIR/WasmAny"
@@ -101,7 +101,7 @@ cp "$ROOT/web/index.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
 cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/sqlite-bridge.js" "$ROOT/web/runtime/arm64-engine.js" \
    "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \
-   "$ROOT/web/runtime/audio-bridge.js" \
+   "$ROOT/web/runtime/audio-bridge.js" "$ROOT/web/runtime/hw-panel.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
    "$ROOT/web/runtime/wasmany.wasm.gz" "$APP_DIR/web/runtime/"
 
