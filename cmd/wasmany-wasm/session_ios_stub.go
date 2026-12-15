@@ -1,0 +1,29 @@
+//go:build js && wasm && wasmany_android
+
+package main
+
+import (
+	"fmt"
+
+	"github.com/felix021/wasmany/pkg/hwsim"
+)
+
+type iosSessionState struct{}
+
+func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim.State, gpuSink *jsGPUSink) error {
+	return fmt.Errorf("iOS runtime is not included in wasmany-android.wasm")
+}
+
+func (s *appSession) exportIOSUI() any                                  { return nil }
+func (s *appSession) tapViewIOS(id uint64)                              {}
+func (s *appSession) selectSegmentIOS(id uint64, idx int64)             {}
+func (s *appSession) tapDialogIOS(idx int, txt string)                  {}
+func (s *appSession) setClipboardIOS(v string)                          {}
+func (s *appSession) videoEndedIOS()                                    {}
+func (s *appSession) dismissOverlayIOS()                                {}
+func (s *appSession) tickTimersIOS()                                    {}
+func (s *appSession) readVfsFileIOS(p string) ([]byte, bool)            { return nil, false }
+func (s *appSession) onVSyncIOS(ts float64)                             {}
+func (s *appSession) sendTouchIOS(action, ptrID int32, x, y float32)    {}
+func (s *appSession) resizeSurfaceIOS(w, h int32)                       {}
+func (s *appSession) gpuStatsIOS(out map[string]any)                    {}

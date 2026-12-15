@@ -6,7 +6,12 @@ mobile/ios/.bsp/
 mobile/ios/xtool/
 web/runtime/wasmany.wasm
 web/runtime/wasmany.wasm.gz
+web/runtime/wasmany-android.wasm
+web/runtime/wasmany-android.wasm.gz
+web/runtime/wasmany-ios.wasm
+web/runtime/wasmany-ios.wasm.gz
 web/runtime/arm64_core.wasm
+web/runtime/dalvik_core.wasm
 web/runtime/sql-wasm.wasm
 *.log
 .DS_Store

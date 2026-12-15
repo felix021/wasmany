@@ -1,0 +1,176 @@
+//go:build js && wasm && !wasmany_android
+
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/felix021/wasmany/pkg/hwsim"
+	iosfw "github.com/felix021/wasmany/pkg/ios/frameworks"
+	"github.com/felix021/wasmany/pkg/ios/macho"
+	"github.com/felix021/wasmany/pkg/ios/mem"
+	"github.com/felix021/wasmany/pkg/ios/objc"
+)
+
+type iosSessionState struct {
+	mem *mem.Memory
+	rt  *objc.Runtime
+	vfs *iosfw.VFS
+	env *iosfw.Env
+}
+
+func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim.State, gpuSink *jsGPUSink) error {
+	m := mem.New()
+	rt := objc.New(m)
+	vfs := iosfw.NewVFS("")
+	machoBytes, execName, err := vfs.MountIPA(pkgBytes)
+	if err != nil {
+		return fmt.Errorf("mount ipa: %w", err)
+	}
+	s.ios.mem = m
+	s.ios.rt = rt
+	s.ios.vfs = vfs
+	s.appName = execName
+	rt.LogFunc = s.logLine
+
+	env := iosfw.NewEnv(rt, vfs)
+	env.HW = sharedHW
+	s.ios.env = env
+	s.bundleID = env.BundleID
+	if len(bopts.processArgs) > 0 {
+		env.ProcessArgs = append(env.ProcessArgs, bopts.processArgs...)
+	}
+	env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) iosfw.HTTPResponse {
+		fr := browserFetch(u, method, headers, body, bopts.origin, bopts.proxyPrefix, s.getAuthToken(), bopts.rewrites)
+		if fr.err == nil && fr.statusCode >= 200 && fr.statusCode < 300 && strings.Contains(strings.ToLower(u), ".mp4") {
+			s.lastVideoSource = u
+		}
+		return iosfw.HTTPResponse{
+			StatusCode: fr.statusCode,
+			Headers:    fr.headers,
+			Body:       fr.body,
+			Err:        fr.err,
+		}
+	}
+	env.OnUIUpdate = s.emitUI
+	env.OnOpenURL = s.emitOpenURL
+	env.OnNeedVSync = s.emitNeedVSync
+	env.SurfaceWidth = bopts.surfW
+	env.SurfaceHeight = bopts.surfH
+	env.GLES.SetSink(gpuSink)
+	env.GLES.Resize(bopts.surfW, bopts.surfH)
+	env.Canvas2D.SetSink(gpuSink)
+	env.Canvas2D.Resize(bopts.surfW, bopts.surfH)
+	env.Audio.SetSink(jsWriteAudioPCM16)
+
+	img, err := macho.Load(machoBytes, m, rt.ResolveMachODataSymbol)
+	if err != nil {
+		return fmt.Errorf("macho load: %w", err)
+	}
+	if err := rt.AttachImage(img); err != nil {
+		return fmt.Errorf("attach objc: %w", err)
+	}
+	rt.CPU.MaxSteps = 80_000_000
+	rt.Log("[wasmany/ios] Mounted %s (macho=%dB, classes=%d)", execName, len(machoBytes), len(rt.Classes))
+	if err := rt.RunInitAndLoad(); err != nil {
+		return fmt.Errorf("init/load: %w", err)
+	}
+	argv0 := m.AllocCString(vfs.BundleDir + "/" + execName)
+	argv := m.Calloc(2, 8)
+	m.Write64(argv, argv0)
+	if _, err := rt.CPU.Call(img.EntryPoint, 1, argv); err != nil {
+		return fmt.Errorf("guest main: %w", err)
+	}
+	rt.Log("[wasmany/ios] Ready (%d ARM64 steps)", rt.CPU.Steps)
+	return nil
+}
+
+func (s *appSession) exportIOSUI() any {
+	if s.ios.env == nil {
+		return nil
+	}
+	snap := s.ios.env.ExportUI()
+	return &snap
+}
+
+func (s *appSession) tapViewIOS(id uint64) {
+	if s.ios.env != nil {
+		s.ios.env.TapView(id)
+	}
+}
+
+func (s *appSession) selectSegmentIOS(id uint64, idx int64) {
+	if s.ios.env != nil {
+		s.ios.env.SelectSegment(id, idx)
+	}
+}
+
+func (s *appSession) tapDialogIOS(idx int, txt string) {
+	if s.ios.env != nil {
+		s.ios.env.TapAlertAction(idx, txt)
+	}
+}
+
+func (s *appSession) setClipboardIOS(v string) {
+	if s.ios.env != nil {
+		s.ios.env.Clipboard = v
+	}
+}
+
+func (s *appSession) videoEndedIOS() {
+	if s.ios.env != nil {
+		s.ios.env.NotifyVideoEnded()
+	}
+}
+
+func (s *appSession) dismissOverlayIOS() {
+	if s.ios.env != nil {
+		s.ios.env.DismissPresentedVC()
+	}
+}
+
+func (s *appSession) tickTimersIOS() {
+	if s.ios.env != nil {
+		s.ios.env.PumpSensors()
+		s.ios.env.TickTimers()
+	}
+}
+
+func (s *appSession) readVfsFileIOS(p string) ([]byte, bool) {
+	if s.ios.vfs == nil {
+		return nil, false
+	}
+	return s.ios.vfs.ReadFile(p)
+}
+
+func (s *appSession) onVSyncIOS(ts float64) {
+	if s.ios.env != nil {
+		s.ios.env.TickVSync(ts)
+	}
+}
+
+func (s *appSession) sendTouchIOS(action, ptrID int32, x, y float32) {
+	if s.ios.env != nil {
+		s.ios.env.DispatchTouch(action, ptrID, x, y)
+	}
+}
+
+func (s *appSession) resizeSurfaceIOS(w, h int32) {
+	if s.ios.env != nil {
+		s.ios.env.SurfaceWidth = w
+		s.ios.env.SurfaceHeight = h
+		s.ios.env.GLES.Resize(w, h)
+		s.ios.env.Canvas2D.Resize(w, h)
+	}
+}
+
+func (s *appSession) gpuStatsIOS(out map[string]any) {
+	if s.ios.env != nil {
+		out["glFrames"] = s.ios.env.GLES.FrameCount
+		out["glDraws"] = s.ios.env.GLES.TotalDrawCalls
+		out["glTris"] = s.ios.env.GLES.TotalTriangles
+		out["c2dFrames"] = s.ios.env.Canvas2D.FrameCount
+		out["audioPackets"] = s.ios.env.Audio.Packets
+	}
+}

@@ -13,12 +13,11 @@ if [ -f "$HOME/.local/share/swiftly/env.sh" ]; then
   . "$HOME/.local/share/swiftly/env.sh"
 fi
 
-# 1. Ensure unified Wasm runtime (wasmany.wasm.gz) is up to date
+# 1. Ensure platform-split Wasm runtimes are up to date
 cd "$ROOT"
-if [ ! -f web/runtime/wasmany.wasm.gz ]; then
-  echo "==> Building unified wasmany.wasm.gz..."
-  GOOS=js GOARCH=wasm "$GO_BIN" build -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm
-  gzip -9 -k -f web/runtime/wasmany.wasm
+if [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
+  echo "==> Building platform-split Wasm runtimes..."
+  make GO="$GO_BIN" build-wasm
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wasmany-ipa.XXXXXX")"
@@ -103,7 +102,10 @@ cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \
    "$ROOT/web/runtime/audio-bridge.js" "$ROOT/web/runtime/hw-panel.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
-   "$ROOT/web/runtime/wasmany.wasm.gz" "$APP_DIR/web/runtime/"
+   "$ROOT/web/runtime/wasmany-android.wasm.gz" "$ROOT/web/runtime/wasmany-ios.wasm.gz" \
+   "$APP_DIR/web/runtime/"
+if [ -f "$ROOT/web/runtime/dalvik-engine.js" ]; then cp "$ROOT/web/runtime/dalvik-engine.js" "$APP_DIR/web/runtime/"; fi
+if [ -f "$ROOT/web/runtime/dalvik_core.wasm.gz" ]; then cp "$ROOT/web/runtime/dalvik_core.wasm.gz" "$APP_DIR/web/runtime/"; fi
 
 # 5. Output Simulator .app or unsigned/resignable IPA
 mkdir -p "$ROOT/dist"

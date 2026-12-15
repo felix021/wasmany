@@ -26,12 +26,16 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Install clang & lld for wasm32 ARM64 core
+      - name: Install clang, lld & Binaryen wasm-opt
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz -o /tmp/binaryen.tar.gz
+          tar -xzf /tmp/binaryen.tar.gz -C /tmp
+          sudo cp /tmp/binaryen-*/bin/wasm-opt /usr/local/bin/wasm-opt
+          wasm-opt --version
 
-      - name: Build unified Wasm runtime & C++ ARM64 DBT core
+      - name: Build platform-split Wasm runtimes & C++ DBT cores
         run: |
           make build-wasm
           gzip -d -k -f web/runtime/sql-wasm.wasm.gz

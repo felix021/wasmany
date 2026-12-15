@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
+	"github.com/felix021/wasmany/pkg/cpu/dalvikcpp"
 )
 
 func isWideType(t string) bool {
@@ -153,6 +154,29 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 	}
 
 	for int(pc) < len(insns) {
+		if !v.DisableCpp && !v.dalvikCtxBusy && dalvikcpp.Available() && shouldEnterDalvikCpp(insns, pc, len(regs), v.ForceCpp) {
+			nextPC, retVal, returned, hitBudget := v.runDalvikCpp(m, insns, regs, pc)
+			pc = nextPC
+			if returned {
+				return retVal, nil
+			}
+			if hitBudget {
+				if atomic.LoadInt32(&v.gilWaiters) > 0 {
+					v.YieldGIL(func() { runtime.Gosched() })
+				}
+				if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
+					frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, pc)
+					exc := v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d) at %s", v.MaxSteps, frame))
+					exc.SetField("_vmFatal", BoolVal(true))
+					exc.Data = []string{frame}
+					return NullVal(), exc
+				}
+				continue
+			}
+			if int(pc) >= len(insns) {
+				break
+			}
+		}
 		v.Steps++
 		if (v.Steps&0x3fff) == 0 && atomic.LoadInt32(&v.gilWaiters) > 0 {
 			v.YieldGIL(func() { runtime.Gosched() })

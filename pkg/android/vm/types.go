@@ -42,6 +42,7 @@ type Field struct {
 }
 
 type Method struct {
+	ID                uint32
 	Class             *Class
 	Name              string
 	Descriptor        string

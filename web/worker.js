@@ -2,9 +2,10 @@
 // Each running .ipa or .apk gets its own Worker, its own sql.js SQLite store,
 // and its own Go->WebAssembly runtime instance — keeping the main UI thread at 60fps.
 
-/* global importScripts, Go, initSqlJs, createWasmAnySQLiteBridge, WasmAny, WasmAnyWebGL2, WasmAnyCanvas2D */
+/* global importScripts, Go, initSqlJs, createWasmAnySQLiteBridge, WasmAny, WasmAnyWebGL2, WasmAnyCanvas2D, initWasmAnyArm64Engine, initWasmAnyDalvikEngine */
 
 let readyPromise = null;
+let loadedPlatform = '';
 let gpuGL = null;
 let gpu2D = null;
 let gpuMode = 'none'; // 'offscreen' | 'fallback'
@@ -104,23 +105,72 @@ function initWorkerGPU(offscreenGL, offscreen2D, width, height) {
   };
 }
 
-async function ensureRuntimeReady(runtimeBase, arm64Mode) {
+function detectZipPlatform(bytes) {
+  if (!bytes || bytes.length < 22) return '';
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minPos = Math.max(0, bytes.length - 65557);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return '';
+  const cdSize = view.getUint32(eocd + 12, true);
+  const cdOff = view.getUint32(eocd + 16, true);
+  const cdEnd = Math.min(bytes.length, cdOff + cdSize);
+  const dec = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+  let pos = cdOff;
+  let hasIOS = false;
+  let hasAndroid = false;
+  while (pos + 46 <= cdEnd && view.getUint32(pos, true) === 0x02014b50) {
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commLen = view.getUint16(pos + 32, true);
+    const nameStart = pos + 46;
+    if (nameStart + nameLen <= bytes.length) {
+      let name = '';
+      if (dec) {
+        name = dec.decode(bytes.subarray(nameStart, nameStart + nameLen));
+      } else {
+        for (let k = 0; k < nameLen; k++) name += String.fromCharCode(bytes[nameStart + k]);
+      }
+      if (name.startsWith('Payload/') && name.includes('.app/')) {
+        hasIOS = true;
+        break;
+      }
+      if (name === 'classes.dex' || name === 'AndroidManifest.xml') {
+        hasAndroid = true;
+      }
+    }
+    pos = nameStart + nameLen + extraLen + commLen;
+  }
+  if (hasIOS) return 'ios';
+  if (hasAndroid) return 'android';
+  return '';
+}
+
+async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) {
   if (readyPromise) return readyPromise;
+  const plat = (platform === 'ios' || platform === 'android') ? platform : '';
+  loadedPlatform = plat;
   readyPromise = (async () => {
     const base = (runtimeBase || './runtime/').replace(/\/?$/, '/');
-    importScripts(
+    const scripts = [
       base + 'wasm_exec.js',
       base + 'sql-wasm.js',
       base + 'sqlite-bridge.js',
       base + 'arm64-engine.js',
       base + 'gpu-webgl2.js',
-      base + 'gpu-canvas2d.js'
-    );
-
-    const SQL = await initSqlJs({
-      locateFile: (f) => base + f,
-    });
-    globalThis.__wasmanySQLite = createWasmAnySQLiteBridge(SQL);
+      base + 'gpu-canvas2d.js',
+    ];
+    importScripts(...scripts);
+    if (plat !== 'ios') {
+      try {
+        importScripts(base + 'dalvik-engine.js');
+      } catch (_) {}
+    }
 
     const postBootStatus = (msg) => self.postMessage({ type: 'bootStatus', text: msg });
 
@@ -148,27 +198,80 @@ async function ensureRuntimeReady(runtimeBase, arm64Mode) {
       return importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
     };
 
-    postBootStatus('Loading WasmAny runtime…');
-    const go = new Go();
-    const result = await loadWasmResource('wasmany.wasm', go.importObject);
+    const targetWasm = plat ? ('wasmany-' + plat + '.wasm') : 'wasmany.wasm';
+    const loadMainWasm = async (go) => {
+      try {
+        const res = await loadWasmResource(targetWasm, go.importObject);
+        return { res, file: targetWasm };
+      } catch (primaryErr) {
+        if (targetWasm === 'wasmany.wasm') throw primaryErr;
+        const res = await loadWasmResource('wasmany.wasm', go.importObject);
+        return { res, file: 'wasmany.wasm' };
+      }
+    };
 
-    // Initialize zero-copy C++ Tier-1 + Tier-2 ARM64->Wasm DBT engine sharing Go's WebAssembly.Memory
+    const aMode = arm64Mode || 'dbt';
+    const dMode = dalvikMode || 'dbt';
+    postBootStatus('Loading WasmAny ' + (plat || 'unified') + ' runtime…');
+    const go = new Go();
+
+    // Fetch sql.js, platform-split Go Wasm, and C++ DBT cores concurrently to minimize cold-boot time.
+    const sqlPromise = initSqlJs({ locateFile: (f) => base + f });
+    const mainPromise = loadMainWasm(go);
+    const arm64BytesPromise = (aMode !== 'go' && typeof initWasmAnyArm64Engine === 'function')
+      ? loadWasmResource('arm64_core.wasm', null).catch((err) => ({ __err: err }))
+      : Promise.resolve(null);
+    const dalvikBytesPromise = (plat !== 'ios' && dMode !== 'go' && typeof initWasmAnyDalvikEngine === 'function')
+      ? loadWasmResource('dalvik_core.wasm', null).catch((err) => ({ __err: err }))
+      : Promise.resolve(null);
+
+    const [SQL, mainLoaded, arm64CoreBytes, dalvikCoreBytes] = await Promise.all([
+      sqlPromise,
+      mainPromise,
+      arm64BytesPromise,
+      dalvikBytesPromise,
+    ]);
+    globalThis.__wasmanySQLite = createWasmAnySQLiteBridge(SQL);
+    const result = mainLoaded.res;
+    self.postMessage({ type: 'log', line: '[runtime] loaded ' + mainLoaded.file });
+
+    // Initialize zero-copy C++ Tier-1 + Tier-2 DBT engines sharing Go's WebAssembly.Memory
     const goMem = result.instance.exports.mem;
     globalThis.__wasmanyGoMem = goMem;
-    const mode = arm64Mode || 'dbt';
-    if (mode !== 'go' && goMem && typeof initWasmAnyArm64Engine === 'function') {
-      try {
-        postBootStatus('Initializing ARM64 DBT engine…');
-        const coreBytes = await loadWasmResource('arm64_core.wasm', null);
-        await initWasmAnyArm64Engine(goMem, coreBytes, {
-          mode,
-          onCompileError: (pc, err) => {
-            self.postMessage({ type: 'log', line: '[arm64-dbt] compile skip 0x' + pc.toString(16) + ': ' + String(err) });
-          },
-        });
-        self.postMessage({ type: 'log', line: '[arm64-cpp] engine ready (mode=' + mode + ')' });
-      } catch (err) {
-        self.postMessage({ type: 'log', line: '[arm64-cpp] fallback to Go interpreter: ' + String(err) });
+    if (aMode !== 'go' && goMem && arm64CoreBytes) {
+      if (arm64CoreBytes.__err) {
+        self.postMessage({ type: 'log', line: '[arm64-cpp] fallback to Go interpreter: ' + String(arm64CoreBytes.__err) });
+      } else {
+        try {
+          postBootStatus('Initializing ARM64 DBT engine…');
+          await initWasmAnyArm64Engine(goMem, arm64CoreBytes, {
+            mode: aMode,
+            onCompileError: (pc, err) => {
+              self.postMessage({ type: 'log', line: '[arm64-dbt] compile skip 0x' + pc.toString(16) + ': ' + String(err) });
+            },
+          });
+          self.postMessage({ type: 'log', line: '[arm64-cpp] engine ready (mode=' + aMode + ')' });
+        } catch (err) {
+          self.postMessage({ type: 'log', line: '[arm64-cpp] fallback to Go interpreter: ' + String(err) });
+        }
+      }
+    }
+    if (plat !== 'ios' && dMode !== 'go' && goMem && dalvikCoreBytes) {
+      if (dalvikCoreBytes.__err) {
+        self.postMessage({ type: 'log', line: '[dalvik-cpp] fallback to Go interpreter: ' + String(dalvikCoreBytes.__err) });
+      } else {
+        try {
+          postBootStatus('Initializing Dalvik DBT engine…');
+          await initWasmAnyDalvikEngine(goMem, dalvikCoreBytes, {
+            mode: dMode,
+            onCompileError: (key, err) => {
+              self.postMessage({ type: 'log', line: '[dalvik-dbt] compile skip ' + String(key) + ': ' + String(err) });
+            },
+          });
+          self.postMessage({ type: 'log', line: '[dalvik-cpp] engine ready (mode=' + dMode + ')' });
+        } catch (err) {
+          self.postMessage({ type: 'log', line: '[dalvik-cpp] fallback to Go interpreter: ' + String(err) });
+        }
       }
     }
     postBootStatus('Mounting app package…');
@@ -194,9 +297,17 @@ self.onmessage = async (ev) => {
   const { reqId, cmd } = msg;
   try {
     if (cmd === 'boot') {
-      await ensureRuntimeReady(msg.runtimeBase, msg.options && msg.options.arm64Mode);
-      initWorkerGPU(msg.offscreenGL || null, msg.offscreen2D || null, msg.surfaceWidth || 760, msg.surfaceHeight || 1448);
       const bytes = new Uint8Array(msg.bytes);
+      const plat = (msg.platform === 'ios' || msg.platform === 'android')
+        ? msg.platform
+        : detectZipPlatform(bytes);
+      await ensureRuntimeReady(
+        msg.runtimeBase,
+        plat,
+        msg.options && msg.options.arm64Mode,
+        msg.options && msg.options.dalvikMode
+      );
+      initWorkerGPU(msg.offscreenGL || null, msg.offscreen2D || null, msg.surfaceWidth || 760, msg.surfaceHeight || 1448);
       const opts = Object.assign({}, msg.options || {}, {
         surfaceWidth: msg.surfaceWidth || 760,
         surfaceHeight: msg.surfaceHeight || 1448,
@@ -207,6 +318,13 @@ self.onmessage = async (ev) => {
         onNeedVSync: () => self.postMessage({ type: 'needVSync' }),
       });
       const snapJSON = await WasmAny.boot(bytes, opts);
+      if (globalThis.__wasmanyDalvik && typeof globalThis.__wasmanyDalvik.stats === 'function') {
+        const ds = globalThis.__wasmanyDalvik.stats();
+        self.postMessage({
+          type: 'log',
+          line: '[dalvik-cpp] boot stats: tier1=' + ds.tier1Steps + ' tier2=' + ds.tier2Steps + ' compiled=' + ds.compiledBlocks + ' errors=' + ds.compileErrors,
+        });
+      }
       self.postMessage({ type: 'resp', reqId, ok: true, data: snapJSON });
       return;
     }
@@ -284,6 +402,13 @@ self.onmessage = async (ev) => {
       case 'arm64Stats': {
         const stats = globalThis.__wasmanyArm64 && typeof globalThis.__wasmanyArm64.stats === 'function'
           ? globalThis.__wasmanyArm64.stats()
+          : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: stats });
+        break;
+      }
+      case 'dalvikStats': {
+        const stats = globalThis.__wasmanyDalvik && typeof globalThis.__wasmanyDalvik.stats === 'function'
+          ? globalThis.__wasmanyDalvik.stats()
           : null;
         self.postMessage({ type: 'resp', reqId, ok: true, data: stats });
         break;

@@ -679,7 +679,7 @@
       this.elConsole.textContent = this.logs.join('\n');
       this.elConsole.scrollTop = this.elConsole.scrollHeight;
       this.inspectLogLine(line, ts);
-      if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-') || line.startsWith('[gpu') || line.startsWith('[egl') || line.startsWith('[gles') || line.startsWith('[metal')) {
+      if (line.startsWith('[diag]') || line.startsWith('[video]') || line.startsWith('[av]') || line.startsWith('[media]') || line.startsWith('[worker') || line.startsWith('[webview') || line.startsWith('[web-ipc') || line.startsWith('[net/') || line.startsWith('[rust/') || line.startsWith('[arm64-') || line.startsWith('[dalvik-') || line.startsWith('[runtime]') || line.startsWith('[gpu') || line.startsWith('[egl') || line.startsWith('[gles') || line.startsWith('[metal')) {
         console.log(`[WasmAny#${this.id}:${this.platform || '?'}] ${entry}`);
       }
     }
@@ -690,6 +690,10 @@
       let m;
       if ((m = line.match(/^\[arm64-cpp\] engine ready \(mode=([^)]+)\)/))) {
         this.runtimeStats.engineMode = m[1];
+        return;
+      }
+      if ((m = line.match(/^\[dalvik-cpp\] engine ready \(mode=([^)]+)\)/))) {
+        this.runtimeStats.dalvikMode = m[1];
         return;
       }
       if ((m = line.match(/^\[wasmany\/android\] Mounted [^\s]+ \(dex=(\d+), classes=(\d+), launcher=([^)]+)\)/))) {
@@ -1284,6 +1288,7 @@
           'boot',
           {
             runtimeBase: new URL('./runtime/', location.href).href,
+            platform: this.spec.platform || '',
             bytes: copy.buffer,
             offscreenGL: offGL,
             offscreen2D: off2D,

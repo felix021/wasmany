@@ -1125,7 +1125,7 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	mapClasses := []string{
 		"Ljava/util/AbstractMap;", "Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;",
-		"Ljava/util/Hashtable;", "Ljava/util/TreeMap;", "Ljava/util/concurrent/ConcurrentHashMap;",
+		"Ljava/util/Hashtable;", "Ljava/util/Properties;", "Ljava/util/TreeMap;", "Ljava/util/concurrent/ConcurrentHashMap;",
 		"Ljava/util/WeakHashMap;", "Ljava/util/IdentityHashMap;", "Ljava/util/EnumMap;",
 	}
 	for _, cls := range mapClasses {
@@ -1134,6 +1134,8 @@ func (e *Env) RegisterJDKUtilIO() {
 			super = "Ljava/lang/Object;"
 		} else if cls == "Ljava/util/Hashtable;" {
 			super = "Ljava/util/Dictionary;"
+		} else if cls == "Ljava/util/Properties;" {
+			super = "Ljava/util/Hashtable;"
 		} else if cls == "Ljava/util/LinkedHashMap;" {
 			super = "Ljava/util/HashMap;"
 		}

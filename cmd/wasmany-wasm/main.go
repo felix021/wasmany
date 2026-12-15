@@ -9,21 +9,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
 	"strings"
 	"sync"
 	"syscall/js"
 	"time"
 
-	"github.com/felix021/wasmany/pkg/android/elfjni"
-	androidrt "github.com/felix021/wasmany/pkg/android/rt"
-	androidvm "github.com/felix021/wasmany/pkg/android/vm"
 	"github.com/felix021/wasmany/pkg/hwsim"
-	iosfw "github.com/felix021/wasmany/pkg/ios/frameworks"
-	"github.com/felix021/wasmany/pkg/ios/macho"
-	"github.com/felix021/wasmany/pkg/ios/mem"
-	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
 type urlRewrite struct {
@@ -31,13 +23,24 @@ type urlRewrite struct {
 	To   string
 }
 
+type bootOptions struct {
+	surfW       int32
+	surfH       int32
+	proxyPrefix string
+	origin      string
+	authToken   string
+	rewrites    []urlRewrite
+	processArgs []string
+	initPrefs   map[string]map[string]any
+}
+
 type unifiedSnapshot struct {
-	Platform        string                `json:"platform"` // "ios" | "android"
-	AppName         string                `json:"appName"`
-	BundleID        string                `json:"bundleId"`
-	LastVideoSource string                `json:"lastVideoSource,omitempty"`
-	IOS             *iosfw.UISnapshot     `json:"ios,omitempty"`
-	Android         *androidrt.UISnapshot `json:"android,omitempty"`
+	Platform        string `json:"platform"` // "ios" | "android"
+	AppName         string `json:"appName"`
+	BundleID        string `json:"bundleId"`
+	LastVideoSource string `json:"lastVideoSource,omitempty"`
+	IOS             any    `json:"ios,omitempty"`
+	Android         any    `json:"android,omitempty"`
 }
 
 type appSession struct {
@@ -49,7 +52,6 @@ type appSession struct {
 	origin          string
 	authMu          sync.RWMutex
 	authToken       string
-	wsDialer        *elfjni.WSNetDialer
 	rewrites        []urlRewrite
 	lastVideoSource string
 	onLog           js.Value
@@ -59,17 +61,8 @@ type appSession struct {
 	onNeedVSync     js.Value
 	stopCh          chan struct{}
 
-	// iOS state
-	iosMem *mem.Memory
-	iosRT  *objc.Runtime
-	iosVFS *iosfw.VFS
-	iosEnv *iosfw.Env
-
-	// Android state
-	andVM  *androidvm.VM
-	andVFS *androidrt.VFS
-	andEnv *androidrt.Env
-	andNat *elfjni.Runtime
+	ios     iosSessionState
+	android androidSessionState
 }
 
 var sess *appSession
@@ -134,11 +127,8 @@ func (s *appSession) setAuthToken(tok string) {
 	tok = strings.TrimSpace(tok)
 	s.authMu.Lock()
 	s.authToken = tok
-	dialer := s.wsDialer
 	s.authMu.Unlock()
-	if dialer != nil {
-		dialer.SetAuthToken(tok)
-	}
+	s.setAndroidAuthToken(tok)
 }
 
 func browserFetch(targetURL, method string, headers map[string]string, body []byte, origin, proxyPrefix, authToken string, rewrites []urlRewrite) fetchResult {
@@ -236,11 +226,10 @@ func (s *appSession) snapshotJSON() string {
 		BundleID:        s.bundleID,
 		LastVideoSource: s.lastVideoSource,
 	}
-	if s.platform == "ios" && s.iosEnv != nil {
-		snap := s.iosEnv.ExportUI()
-		us.IOS = &snap
-	} else if s.platform == "android" && s.andEnv != nil {
-		us.Android = s.andEnv.ExportUI()
+	if s.platform == "ios" {
+		us.IOS = s.exportIOSUI()
+	} else if s.platform == "android" {
+		us.Android = s.exportAndroidUI()
 	}
 	b, _ := json.Marshal(us)
 	return string(b)
@@ -290,36 +279,34 @@ func main() {
 		pkgBytes := make([]byte, n)
 		js.CopyBytesToGo(pkgBytes, u8)
 
-		proxyPrefix := "/api/fetch?url="
-		origin := ""
+		bopts := bootOptions{
+			surfW:       760,
+			surfH:       1448,
+			proxyPrefix: "/api/fetch?url=",
+		}
 		if loc := js.Global().Get("location"); loc.Type() == js.TypeObject {
 			if orig := loc.Get("origin"); orig.Type() == js.TypeString {
-				origin = orig.String()
+				bopts.origin = orig.String()
 			}
 		}
-		var rewrites []urlRewrite
-		var processArgs []string
-		var initPrefs map[string]map[string]any
 		var onLog, onUI, onOpenURL, onEvalJS, onNeedVSync js.Value
-		authToken := ""
-		surfW, surfH := int32(760), int32(1448)
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
 			if v := opts.Get("surfaceWidth"); v.Type() == js.TypeNumber && v.Int() > 0 {
-				surfW = int32(v.Int())
+				bopts.surfW = int32(v.Int())
 			}
 			if v := opts.Get("surfaceHeight"); v.Type() == js.TypeNumber && v.Int() > 0 {
-				surfH = int32(v.Int())
+				bopts.surfH = int32(v.Int())
 			}
 			if v := opts.Get("proxyPrefix"); v.Type() == js.TypeString {
-				proxyPrefix = v.String()
+				bopts.proxyPrefix = v.String()
 			}
 			if v := opts.Get("origin"); v.Type() == js.TypeString && v.String() != "" {
-				origin = v.String()
+				bopts.origin = v.String()
 			}
 			if v := opts.Get("authToken"); v.Type() == js.TypeString {
-				authToken = strings.TrimSpace(v.String())
+				bopts.authToken = strings.TrimSpace(v.String())
 			}
 			if v := opts.Get("onLog"); v.Type() == js.TypeFunction {
 				onLog = v
@@ -343,18 +330,18 @@ func main() {
 					from := item.Get("from").String()
 					to := item.Get("to").String()
 					if from != "" {
-						rewrites = append(rewrites, urlRewrite{From: from, To: to})
+						bopts.rewrites = append(bopts.rewrites, urlRewrite{From: from, To: to})
 					}
 				}
 			}
 			if paArr := opts.Get("processArgs"); paArr.Type() == js.TypeObject {
 				paLen := paArr.Get("length").Int()
 				for i := 0; i < paLen; i++ {
-					processArgs = append(processArgs, paArr.Index(i).String())
+					bopts.processArgs = append(bopts.processArgs, paArr.Index(i).String())
 				}
 			}
 			if pfStr := opts.Get("prefsJSON"); pfStr.Type() == js.TypeString && pfStr.String() != "" {
-				_ = json.Unmarshal([]byte(pfStr.String()), &initPrefs)
+				_ = json.Unmarshal([]byte(pfStr.String()), &bopts.initPrefs)
 			}
 		}
 
@@ -374,17 +361,15 @@ func main() {
 				if sess.stopCh != nil {
 					close(sess.stopCh)
 				}
-				if sess.andNat != nil {
-					sess.andNat.Close()
-				}
+				sess.closeAndroid()
 			}
 
 			s := &appSession{
 				platform:    platform,
-				proxyPrefix: proxyPrefix,
-				origin:      origin,
-				authToken:   authToken,
-				rewrites:    rewrites,
+				proxyPrefix: bopts.proxyPrefix,
+				origin:      bopts.origin,
+				authToken:   bopts.authToken,
+				rewrites:    bopts.rewrites,
 				onLog:       onLog,
 				onUIUpdate:  onUI,
 				onOpenURL:   onOpenURL,
@@ -395,159 +380,13 @@ func main() {
 			gpuSink := newJSGPUSink()
 
 			if platform == "ios" {
-				m := mem.New()
-				rt := objc.New(m)
-				vfs := iosfw.NewVFS("")
-				machoBytes, execName, err := vfs.MountIPA(pkgBytes)
-				if err != nil {
-					return nil, fmt.Errorf("mount ipa: %w", err)
+				if err := s.bootIOS(pkgBytes, bopts, sharedHW, gpuSink); err != nil {
+					return nil, err
 				}
-				s.iosMem = m
-				s.iosRT = rt
-				s.iosVFS = vfs
-				s.appName = execName
-				rt.LogFunc = s.logLine
-
-				env := iosfw.NewEnv(rt, vfs)
-				env.HW = sharedHW
-				s.iosEnv = env
-				s.bundleID = env.BundleID
-				if len(processArgs) > 0 {
-					env.ProcessArgs = append(env.ProcessArgs, processArgs...)
-				}
-				env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) iosfw.HTTPResponse {
-					fr := browserFetch(u, method, headers, body, origin, proxyPrefix, s.getAuthToken(), rewrites)
-					if fr.err == nil && fr.statusCode >= 200 && fr.statusCode < 300 && strings.Contains(strings.ToLower(u), ".mp4") {
-						s.lastVideoSource = u
-					}
-					return iosfw.HTTPResponse{
-						StatusCode: fr.statusCode,
-						Headers:    fr.headers,
-						Body:       fr.body,
-						Err:        fr.err,
-					}
-				}
-				env.OnUIUpdate = s.emitUI
-				env.OnOpenURL = s.emitOpenURL
-				env.OnNeedVSync = s.emitNeedVSync
-				env.SurfaceWidth = surfW
-				env.SurfaceHeight = surfH
-				env.GLES.SetSink(gpuSink)
-				env.GLES.Resize(surfW, surfH)
-				env.Canvas2D.SetSink(gpuSink)
-				env.Canvas2D.Resize(surfW, surfH)
-				env.Audio.SetSink(jsWriteAudioPCM16)
-
-				img, err := macho.Load(machoBytes, m, rt.ResolveMachODataSymbol)
-				if err != nil {
-					return nil, fmt.Errorf("macho load: %w", err)
-				}
-				if err := rt.AttachImage(img); err != nil {
-					return nil, fmt.Errorf("attach objc: %w", err)
-				}
-				rt.CPU.MaxSteps = 80_000_000
-				rt.Log("[wasmany/ios] Mounted %s (macho=%dB, classes=%d)", execName, len(machoBytes), len(rt.Classes))
-				if err := rt.RunInitAndLoad(); err != nil {
-					return nil, fmt.Errorf("init/load: %w", err)
-				}
-				argv0 := m.AllocCString(vfs.BundleDir + "/" + execName)
-				argv := m.Calloc(2, 8)
-				m.Write64(argv, argv0)
-				if _, err := rt.CPU.Call(img.EntryPoint, 1, argv); err != nil {
-					return nil, fmt.Errorf("guest main: %w", err)
-				}
-				rt.Log("[wasmany/ios] Ready (%d ARM64 steps)", rt.CPU.Steps)
 			} else {
-				v := androidvm.New()
-				v.LogFunc = s.logLine
-				vfs := androidrt.NewVFS("")
-				env := androidrt.NewEnv(v, vfs)
-				env.HW = sharedHW
-				vfs.HW = sharedHW
-				env.RefreshBuildProfile()
-				natRT := elfjni.New(v, env)
-				natRT.EnableVSyncPacing(true)
-				env.SurfaceWidth = surfW
-				env.SurfaceHeight = surfH
-				env.GLES.SetSink(gpuSink)
-				env.GLES.Resize(surfW, surfH)
-				env.Canvas2D.SetSink(gpuSink)
-				env.Canvas2D.Resize(surfW, surfH)
-				env.Audio.SetSink(jsWriteAudioPCM16)
-				env.OnNeedVSync = s.emitNeedVSync
-				if origin != "" {
-					dialer := elfjni.NewWSNetDialer(origin)
-					dialer.SetAuthToken(authToken)
-					natRT.NetDialer = dialer
-					s.wsDialer = dialer
-					env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
-						return dialer.DialTCP(host, port)
-					}
+				if err := s.bootAndroid(pkgBytes, bopts, sharedHW, gpuSink); err != nil {
+					return nil, err
 				}
-				env.LoadNativeLibrary = natRT.LoadFromAPK
-				v.NativeFallback = natRT.InvokeJNI
-				s.andVM = v
-				s.andVFS = vfs
-				s.andEnv = env
-				s.andNat = natRT
-				for k, kv := range initPrefs {
-					env.Prefs[k] = kv
-				}
-				env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) androidrt.HTTPResponse {
-					fr := browserFetch(u, method, headers, body, origin, proxyPrefix, s.getAuthToken(), rewrites)
-					if fr.err == nil && fr.statusCode >= 200 && fr.statusCode < 300 && strings.Contains(strings.ToLower(u), ".mp4") {
-						s.lastVideoSource = u
-					}
-					return androidrt.HTTPResponse{
-						StatusCode: fr.statusCode,
-						Headers:    fr.headers,
-						Body:       fr.body,
-						Err:        fr.err,
-					}
-				}
-				env.OnUIUpdate = s.emitUI
-				env.OnOpenURL = s.emitOpenURL
-				env.OnEvalJS = s.emitEvalJS
-				if err := env.MountAPK(pkgBytes); err != nil {
-					return nil, fmt.Errorf("mount apk: %w", err)
-				}
-				s.bundleID = env.PkgName
-				s.appName = env.MainActivityClass
-				if idx := strings.LastIndexByte(s.appName, '.'); idx >= 0 {
-					s.appName = s.appName[idx+1:]
-				}
-				v.Log("[wasmany/android] Mounted %s (dex=%d, classes=%d, launcher=%s)",
-					env.PkgName, len(v.DexFiles), len(v.Classes), env.MainActivityClass)
-				if err := env.Boot(); err != nil {
-					return nil, fmt.Errorf("boot apk: %w", err)
-				}
-				// Wait briefly for native ARM64 threads (e.g. Tauri/Wry) to create WebView & load initial HTML
-				if len(natRT.LoadedLibs) > 0 {
-					for i := 0; i < 20; i++ {
-						time.Sleep(40 * time.Millisecond)
-						natRT.PumpALooper()
-						v.DrainQueues(200)
-						if env.ActiveWebHTML != "" || env.GLES.FrameCount > 0 || env.Canvas2D.FrameCount > 0 {
-							break
-						}
-					}
-					natRT.MarkBooted()
-					// Start continuous ALooper + UI queue pump for async native IPC/SSH callbacks
-					go func() {
-						tk := time.NewTicker(25 * time.Millisecond)
-						defer tk.Stop()
-						for {
-							select {
-							case <-tk.C:
-								natRT.PumpALooper()
-								v.DrainQueues(200)
-							case <-s.stopCh:
-								return
-							}
-						}
-					}()
-				}
-				v.Log("[wasmany/android] Ready (%d Dalvik steps, %d ARM64 steps)", v.Steps, natRT.TotalARM64Steps())
 			}
 
 			sess = s
@@ -566,9 +405,9 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.TapView(id)
+				sess.tapViewIOS(id)
 			} else {
-				sess.andEnv.TapView(id)
+				sess.tapViewAndroid(id)
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -584,7 +423,7 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.SelectSegment(id, idx)
+				sess.selectSegmentIOS(id, idx)
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -603,9 +442,9 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.TapAlertAction(idx, txt)
+				sess.tapDialogIOS(idx, txt)
 			} else {
-				sess.andEnv.TapDialogAction(idx, txt)
+				sess.tapDialogAndroid(idx, txt)
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -615,9 +454,9 @@ func main() {
 		if sess != nil && len(args) >= 1 {
 			sess.mu.Lock()
 			if sess.platform == "ios" {
-				sess.iosEnv.Clipboard = args[0].String()
+				sess.setClipboardIOS(args[0].String())
 			} else {
-				sess.andEnv.Clipboard = args[0].String()
+				sess.setClipboardAndroid(args[0].String())
 			}
 			sess.mu.Unlock()
 		}
@@ -632,9 +471,9 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.NotifyVideoEnded()
+				sess.videoEndedIOS()
 			} else {
-				sess.andEnv.NotifyVideoEnded()
+				sess.videoEndedAndroid()
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -648,9 +487,9 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.DismissPresentedVC()
+				sess.dismissOverlayIOS()
 			} else {
-				sess.andEnv.DismissPresentedActivity()
+				sess.dismissOverlayAndroid()
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -664,11 +503,9 @@ func main() {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
-				sess.iosEnv.PumpSensors()
-				sess.iosEnv.TickTimers()
+				sess.tickTimersIOS()
 			} else {
-				sess.andEnv.PumpSensors()
-				sess.andVM.DrainQueues(500)
+				sess.tickTimersAndroid()
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -682,9 +519,9 @@ func main() {
 		var data []byte
 		var ok bool
 		if sess.platform == "ios" {
-			data, ok = sess.iosVFS.ReadFile(p)
+			data, ok = sess.readVfsFileIOS(p)
 		} else {
-			data, ok = sess.andVFS.ReadFile(p)
+			data, ok = sess.readVfsFileAndroid(p)
 		}
 		if !ok {
 			return js.Null()
@@ -708,14 +545,14 @@ func main() {
 			headersJSON = args[2].String()
 		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" || sess.andEnv == nil {
+			if sess == nil || sess.platform != "android" {
 				return `{"handled":false}`, nil
 			}
 			var hdrs map[string]string
 			if headersJSON != "" {
 				_ = json.Unmarshal([]byte(headersJSON), &hdrs)
 			}
-			st, mime, respHdrs, data, handled := sess.andEnv.InterceptWebRequest(reqURL, method, hdrs, nil, false)
+			st, mime, respHdrs, data, handled := sess.webInterceptAndroid(reqURL, method, hdrs)
 			out, _ := json.Marshal(map[string]any{
 				"handled":    handled,
 				"status":     st,
@@ -739,20 +576,12 @@ func main() {
 			argsJSON = args[2].String()
 		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" || sess.andEnv == nil {
+			if sess == nil || sess.platform != "android" {
 				return "", fmt.Errorf("not booted")
 			}
 			var callArgs []string
 			_ = json.Unmarshal([]byte(argsJSON), &callArgs)
-			res, err := sess.andEnv.CallWebJSInterface(iface, meth, callArgs)
-			if sess.andNat != nil {
-				sess.andNat.PumpALooper()
-			}
-			sess.andVM.DrainQueues(200)
-			if err != nil {
-				return "", err
-			}
-			return res, nil
+			return sess.webCallJSInterfaceAndroid(iface, meth, callArgs)
 		})
 	}))
 
@@ -781,10 +610,10 @@ func main() {
 			}
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
-			if sess.platform == "ios" && sess.iosEnv != nil {
-				sess.iosEnv.TickVSync(ts)
-			} else if sess.platform == "android" && sess.andEnv != nil {
-				sess.andEnv.TickVSync(ts)
+			if sess.platform == "ios" {
+				sess.onVSyncIOS(ts)
+			} else if sess.platform == "android" {
+				sess.onVSyncAndroid(ts)
 			}
 			return nil, nil
 		})
@@ -799,12 +628,12 @@ func main() {
 		x := float32(args[2].Float())
 		y := float32(args[3].Float())
 		go func() {
-			if sess.platform == "ios" && sess.iosEnv != nil {
+			if sess.platform == "ios" {
 				sess.mu.Lock()
-				sess.iosEnv.DispatchTouch(action, ptrID, x, y)
+				sess.sendTouchIOS(action, ptrID, x, y)
 				sess.mu.Unlock()
-			} else if sess.platform == "android" && sess.andEnv != nil {
-				sess.andEnv.DispatchTouch(action, ptrID, x, y)
+			} else if sess.platform == "android" {
+				sess.sendTouchAndroid(action, ptrID, x, y)
 			}
 		}()
 		return nil
@@ -817,8 +646,8 @@ func main() {
 		action := int32(args[0].Int())
 		keyCode := int32(args[1].Int())
 		go func() {
-			if sess.platform == "android" && sess.andEnv != nil {
-				sess.andEnv.DispatchKey(action, keyCode)
+			if sess.platform == "android" {
+				sess.sendKeyAndroid(action, keyCode)
 			}
 		}()
 		return nil
@@ -829,16 +658,10 @@ func main() {
 			return nil
 		}
 		w, h := int32(args[0].Int()), int32(args[1].Int())
-		if sess.platform == "ios" && sess.iosEnv != nil {
-			sess.iosEnv.SurfaceWidth = w
-			sess.iosEnv.SurfaceHeight = h
-			sess.iosEnv.GLES.Resize(w, h)
-			sess.iosEnv.Canvas2D.Resize(w, h)
-		} else if sess.platform == "android" && sess.andEnv != nil {
-			sess.andEnv.SurfaceWidth = w
-			sess.andEnv.SurfaceHeight = h
-			sess.andEnv.GLES.Resize(w, h)
-			sess.andEnv.Canvas2D.Resize(w, h)
+		if sess.platform == "ios" {
+			sess.resizeSurfaceIOS(w, h)
+		} else if sess.platform == "android" {
+			sess.resizeSurfaceAndroid(w, h)
 		}
 		return nil
 	}))
@@ -848,18 +671,10 @@ func main() {
 			return "{}"
 		}
 		out := map[string]any{}
-		if sess.platform == "ios" && sess.iosEnv != nil {
-			out["glFrames"] = sess.iosEnv.GLES.FrameCount
-			out["glDraws"] = sess.iosEnv.GLES.TotalDrawCalls
-			out["glTris"] = sess.iosEnv.GLES.TotalTriangles
-			out["c2dFrames"] = sess.iosEnv.Canvas2D.FrameCount
-			out["audioPackets"] = sess.iosEnv.Audio.Packets
-		} else if sess.platform == "android" && sess.andEnv != nil {
-			out["glFrames"] = sess.andEnv.GLES.FrameCount
-			out["glDraws"] = sess.andEnv.GLES.TotalDrawCalls
-			out["glTris"] = sess.andEnv.GLES.TotalTriangles
-			out["c2dFrames"] = sess.andEnv.Canvas2D.FrameCount
-			out["audioPackets"] = sess.andEnv.Audio.Packets
+		if sess.platform == "ios" {
+			sess.gpuStatsIOS(out)
+		} else if sess.platform == "android" {
+			sess.gpuStatsAndroid(out)
 		}
 		b, _ := json.Marshal(out)
 		return string(b)
@@ -879,8 +694,8 @@ func main() {
 			return false
 		}
 		sharedHW.SetConfig(cfg)
-		if sess != nil && sess.platform == "android" && sess.andEnv != nil {
-			sess.andEnv.RefreshBuildProfile()
+		if sess != nil && sess.platform == "android" {
+			sess.refreshBuildProfileAndroid()
 		}
 		return true
 	}))

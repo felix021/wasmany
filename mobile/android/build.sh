@@ -29,12 +29,11 @@ ANDROID_JAR="$SDK/platforms/$PLAT_VER/android.jar"
 
 echo "==> Using Android SDK: $SDK (build-tools=$BT_VER, platform=$PLAT_VER)"
 
-# 1. Ensure unified Wasm runtime (wasmany.wasm.gz) is up to date
+# 1. Ensure platform-split Wasm runtimes are up to date
 cd "$ROOT"
-if [ ! -f web/runtime/wasmany.wasm.gz ]; then
-  echo "==> Building unified wasmany.wasm.gz..."
-  GOOS=js GOARCH=wasm "$GO_BIN" build -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm
-  gzip -9 -k -f web/runtime/wasmany.wasm
+if [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
+  echo "==> Building platform-split Wasm runtimes..."
+  make GO="$GO_BIN" build-wasm
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wasmany-apk.XXXXXX")"
@@ -49,13 +48,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO_BIN" build -ldflags="-s -w" \
   -o "$WORK/apk-extra/lib/x86_64/libwasmany_server.so" ./cmd/wasmany-mobile-android
 
 # 3. Stage web assets (ship pre-gzipped .wasm.gz only to keep APK compact!)
-echo "==> Staging web/ + wasmany.wasm.gz + arm64_core.wasm.gz assets..."
+echo "==> Staging web/ + split Wasm + C++ DBT core assets..."
 mkdir -p "$WORK/assets/web/runtime"
 cp web/index.html web/styles.css web/app.js web/worker.js web/webview-frame.html "$WORK/assets/web/"
 cp web/runtime/wasm_exec.js web/runtime/sql-wasm.js web/runtime/sqlite-bridge.js \
    web/runtime/arm64-engine.js web/runtime/gpu-webgl2.js web/runtime/gpu-canvas2d.js \
-   web/runtime/audio-bridge.js web/runtime/sql-wasm.wasm.gz \
-   web/runtime/arm64_core.wasm.gz web/runtime/wasmany.wasm.gz "$WORK/assets/web/runtime/"
+   web/runtime/audio-bridge.js web/runtime/hw-panel.js web/runtime/sql-wasm.wasm.gz \
+   web/runtime/arm64_core.wasm.gz web/runtime/wasmany-android.wasm.gz \
+   web/runtime/wasmany-ios.wasm.gz "$WORK/assets/web/runtime/"
+if [ -f web/runtime/dalvik-engine.js ]; then cp web/runtime/dalvik-engine.js "$WORK/assets/web/runtime/"; fi
+if [ -f web/runtime/dalvik_core.wasm.gz ]; then cp web/runtime/dalvik_core.wasm.gz "$WORK/assets/web/runtime/"; fi
 
 # 4. Compile Android resources & link base APK via aapt2
 echo "==> Compiling Android resources (aapt2)..."

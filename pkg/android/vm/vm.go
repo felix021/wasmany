@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
+	"github.com/felix021/wasmany/pkg/cpu/dalvikcpp"
 )
 
 type PendingTask struct {
@@ -22,12 +23,19 @@ type VM struct {
 	Classes      map[string]*Class
 	DexFiles     []*dex.File
 	nextObjID    uint64
-	Steps        uint64
+	Steps           uint64
+	CppSteps        uint64
 	MaxSteps        uint64
+	DisableCpp      bool
+	ForceCpp        bool
 	TraceMethods    bool
 	TraceFilter     string
 	TraceExceptions bool
 	Profile         map[string]uint64
+
+	nextMethodID  uint32
+	dalvikCtx     *dalvikcpp.ExecContext
+	dalvikCtxBusy bool
 
 	// Native method overrides (classDesc -> methodKey -> NativeFunc)
 	// Applied to both host and DEX classes (allows hooking okhttp3, etc.)
@@ -309,7 +317,11 @@ func (v *VM) ResolveClass(desc string) *Class {
 	} else {
 		// Auto-stub unknown framework class; infer standard Throwable superclasses for *Exception / *Error
 		superName := "Ljava/lang/Object;"
-		if strings.HasSuffix(desc, "Exception;") {
+		if desc == "Ljava/lang/Exception;" || desc == "Ljava/lang/Error;" {
+			superName = "Ljava/lang/Throwable;"
+		} else if desc == "Ljava/lang/RuntimeException;" {
+			superName = "Ljava/lang/Exception;"
+		} else if strings.HasSuffix(desc, "Exception;") {
 			superName = "Ljava/lang/RuntimeException;"
 		} else if strings.HasSuffix(desc, "Error;") {
 			superName = "Ljava/lang/Error;"
@@ -331,7 +343,7 @@ func (v *VM) ResolveClass(desc string) *Class {
 }
 
 func (v *VM) linkSuper(c *Class) {
-	if c == nil || c.Super != nil || c.SuperName == "" || c.Descriptor == "Ljava/lang/Object;" {
+	if c == nil || c.Super != nil || c.SuperName == "" || c.SuperName == c.Descriptor || c.Descriptor == "Ljava/lang/Object;" {
 		return
 	}
 	c.Super = v.ResolveClass(c.SuperName)
