@@ -1,6 +1,15 @@
-# WasmAny
+<p align="center">
+  <img src="web/logo.png" alt="WasmAny Logo" width="128" height="128" />
+</p>
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Live Demo (`wasmany.felix021.com`)](https://wasmany.felix021.com) | [Self-Host Backend Guide](docs/self-host-backend.md)
+<h1 align="center">WasmAny</h1>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.zh-CN.md">简体中文</a> |
+  <a href="https://wasmany.felix021.com">Live Demo (<code>wasmany.felix021.com</code>)</a> |
+  <a href="docs/self-host-backend.md">Self-Host Backend Guide</a>
+</p>
 
 **WasmAny** is a lightweight, clean-room WebAssembly runtime that runs **both iOS (`.ipa`) and Android (`.apk`) apps natively inside a web browser** — side by side on the same page, with zero VM images, zero server-side emulators, and zero cloud streaming.
 

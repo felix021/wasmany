@@ -1,6 +1,15 @@
-# WasmAny
+<p align="center">
+  <img src="web/logo.png" alt="WasmAny Logo" width="128" height="128" />
+</p>
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [在线无后端 Demo (`wasmany.felix021.com`)](https://wasmany.felix021.com) | [自建后端文档](docs/self-host-backend.md)
+<h1 align="center">WasmAny</h1>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.zh-CN.md">简体中文</a> |
+  <a href="https://wasmany.felix021.com">在线无后端 Demo (<code>wasmany.felix021.com</code>)</a> |
+  <a href="docs/self-host-backend.md">自建后端文档</a>
+</p>
 
 **WasmAny** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）和 Android（`.apk`）应用**，支持在同一页面同时打开多个应用实例，不需要下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
 

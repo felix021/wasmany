@@ -1,8 +1,6 @@
-name: Deploy WasmAny Site & Demo to GitHub Pages
+name: Deploy WasmAny Site & Demo (Manual)
 
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:

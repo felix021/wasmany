@@ -5,7 +5,7 @@ LLVM_OBJDUMP ?= llvm-objdump
 WASM_OPT ?= $(shell command -v wasm-opt 2>/dev/null || { [ -x "$$HOME/.local/bin/wasm-opt" ] && echo "$$HOME/.local/bin/wasm-opt"; })
 WASM_OPT_FLAGS ?= -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
 
-.PHONY: all build-version build-arm64-core build-dalvik-core build-wasm build-wasm-unified build-server build-cli build-android build-ios test dev clean
+.PHONY: all build-version build-arm64-core build-dalvik-core build-wasm build-wasm-unified build-site deploy-cf build-server build-cli build-android build-ios test dev clean
 
 all: build-wasm build-server build-cli
 
@@ -75,6 +75,44 @@ build-wasm-unified: build-version build-arm64-core build-dalvik-core
 	fi
 	gzip -9 -k -f web/runtime/wasmany.wasm
 
+CF_PAGES_PROJECT ?= wasmany
+CF_PAGES_BRANCH ?= main
+CF_TOKEN_FILE ?= $(HOME)/.config/cloudflare/wasmany.txt
+CF_ACCOUNT_FILE ?= $(HOME)/.config/cloudflare/wasmany-account.txt
+
+build-site: build-wasm
+	gzip -d -k -f web/runtime/sql-wasm.wasm.gz
+	rm -rf _site
+	mkdir -p _site/studio
+	cp -R web/* _site/
+	@printf '%s\n' \
+		'<!DOCTYPE html>' \
+		'<html lang="en">' \
+		'<head>' \
+		'  <meta charset="UTF-8" />' \
+		'  <meta http-equiv="refresh" content="0; url=../" />' \
+		'  <title>Redirecting to WasmAny OS…</title>' \
+		'  <script>location.replace("../" + location.search + location.hash);</script>' \
+		'</head>' \
+		'<body><a href="../">Open WasmAny OS</a></body>' \
+		'</html>' > _site/studio/index.html
+	touch _site/.nojekyll
+	@cat _site/version.js
+	@ls -lh _site _site/runtime
+
+deploy-cf: build-site
+	@TOKEN="$${CLOUDFLARE_API_TOKEN:-$$(cat "$(CF_TOKEN_FILE)" 2>/dev/null | tr -d ' \r\n')}"; \
+	ACCT="$${CLOUDFLARE_ACCOUNT_ID:-$$(cat "$(CF_ACCOUNT_FILE)" 2>/dev/null | tr -d ' \r\n')}"; \
+	if [ -z "$$TOKEN" ] || [ -z "$$ACCT" ]; then \
+		echo "ERROR: set CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID or populate $(CF_TOKEN_FILE) and $(CF_ACCOUNT_FILE)" >&2; \
+		exit 1; \
+	fi; \
+	CLOUDFLARE_API_TOKEN="$$TOKEN" CLOUDFLARE_ACCOUNT_ID="$$ACCT" \
+		npx --yes wrangler@4 pages deploy _site \
+		--project-name="$(CF_PAGES_PROJECT)" \
+		--branch="$(CF_PAGES_BRANCH)" \
+		--commit-dirty=true
+
 build-server:
 	$(GO) build -ldflags="-s -w" -o bin/wasmany-server ./cmd/wasmany-server
 
@@ -94,7 +132,7 @@ dev: build-wasm build-server
 	./bin/wasmany-server -addr :8080 -web ./web
 
 clean:
-	rm -rf bin/ dist/ mobile/ios/Vendor/ \
+	rm -rf bin/ dist/ _site/ mobile/ios/Vendor/ \
 		web/runtime/wasmany.wasm web/runtime/wasmany.wasm.gz \
 		web/runtime/wasmany-android.wasm web/runtime/wasmany-android.wasm.gz \
 		web/runtime/wasmany-ios.wasm web/runtime/wasmany-ios.wasm.gz \
