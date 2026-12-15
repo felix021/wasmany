@@ -434,6 +434,7 @@ func (e *Env) RegisterJDKUtilIO() {
 		"Ljava/util/ArrayList;", "Ljava/util/LinkedList;", "Ljava/util/Vector;",
 		"Ljava/util/Stack;", "Ljava/util/concurrent/CopyOnWriteArrayList;",
 		"Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;", "Ljava/util/TreeSet;",
+		"Ljava/util/EnumSet;",
 		"Ljava/util/concurrent/CopyOnWriteArraySet;",
 		"Ljava/util/PriorityQueue;",
 		"Ljava/util/concurrent/LinkedBlockingQueue;", "Ljava/util/concurrent/ArrayBlockingQueue;",
@@ -1344,6 +1345,60 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/TreeMap;", &javaMap{entries: sub})), nil
 	})
+	loadProperties := func(v *vm.VM, self *vm.Object, data string) {
+		m := getMap(self)
+		for _, rawLine := range strings.Split(data, "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+				continue
+			}
+			sep := strings.IndexAny(line, "=:")
+			if sep < 0 {
+				m.put(v, v.NewString(line), v.NewString(""))
+			} else {
+				k := strings.TrimSpace(line[:sep])
+				val := strings.TrimSpace(line[sep+1:])
+				m.put(v, v.NewString(k), v.NewString(val))
+			}
+		}
+	}
+	v.RegisterNative("Ljava/util/Properties;", "load", "(Ljava/io/InputStream;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			if st, ok := args[0].Ref.Data.(*ioInStream); ok && st != nil && st.r != nil {
+				b, _ := io.ReadAll(st.r)
+				loadProperties(v, self, string(b))
+			} else if data, ok := args[0].Ref.Data.([]byte); ok {
+				loadProperties(v, self, string(data))
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Properties;", "load", "(Ljava/io/Reader;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			if st, ok := args[0].Ref.Data.(*ioInStream); ok && st != nil && st.r != nil {
+				b, _ := io.ReadAll(st.r)
+				loadProperties(v, self, string(b))
+			} else if s, ok := args[0].Ref.Data.(string); ok {
+				loadProperties(v, self, s)
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Properties;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := getMap(self).get(v, args[0].Ref); ok && val != nil {
+			return vm.RefVal(val), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Properties;", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := getMap(self).get(v, args[0].Ref); ok && val != nil {
+			return vm.RefVal(val), nil
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Ljava/util/Properties;", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getMap(self).put(v, args[0].Ref, args[1].Ref)), nil
+	})
 	for _, cls := range mapClasses {
 		v.RegisterNative(cls, "keySet", "()Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			m := getMap(self)
@@ -1956,6 +2011,12 @@ func (e *Env) RegisterJDKUtilIO() {
 		return args[0], nil
 	})
 	v.RegisterNative("Ljava/util/Collections;", "synchronizedMap", "(Ljava/util/Map;)Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return args[0], nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedSet", "(Ljava/util/Set;)Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return args[0], nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedCollection", "(Ljava/util/Collection;)Ljava/util/Collection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return args[0], nil
 	})
 	v.RegisterNative("Ljava/util/Collections;", "binarySearch", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

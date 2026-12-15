@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -180,6 +181,16 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		const oCreat = 0x40
 		const oTrunc = 0x200
 		const oDirectory = 0x4000
+		const oAccMode = 0x3 // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
+		wantsWrite := (flags&oCreat) != 0 || (flags&oTrunc) != 0 || (flags&oAccMode) != 0
+		pkg := ""
+		if r.Env != nil {
+			pkg = r.Env.PkgName
+		}
+		if wantsWrite && !isAppWritableAndroidPath(pkg, p) {
+			cpu.X[0] = negErr(eACCES)
+			return nil
+		}
 		if r.Env != nil && r.Env.VFS != nil {
 			if data, ok := r.Env.VFS.ReadFileView(p); ok {
 				if (flags & oTrunc) != 0 {
@@ -549,11 +560,28 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = 0
 		return nil
 	case 222: // mmap(addr, length, prot, flags, fd, offset)
+		reqAddr := cpu.X[0]
 		length := cpu.X[1]
+		flags := uint32(cpu.X[3])
 		if length == 0 {
 			length = 4096
 		}
-		ptr := r.Mem.Calloc(1, (length+4095)&^4095)
+		alignedLen := (length + 4095) &^ 4095
+		var ptr uint64
+		if (flags&0x10) != 0 && reqAddr != 0 { // MAP_FIXED
+			if dst, ok := r.Mem.Slice(reqAddr, length); ok {
+				for i := range dst {
+					dst[i] = 0
+				}
+				ptr = reqAddr
+			} else {
+				r.Mem.Map(reqAddr&^4095, make([]byte, alignedLen+4096), "mmap-fixed")
+				ptr = reqAddr
+			}
+		} else {
+			raw := r.Mem.Calloc(1, alignedLen+4096)
+			ptr = (raw + 4095) &^ 4095
+		}
 		fd := int32(cpu.X[4])
 		off := int64(cpu.X[5])
 		if fd >= 0 {
@@ -571,7 +599,13 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		}
 		cpu.X[0] = ptr
 		return nil
-	case 226, 233: // mprotect, madvise
+	case 226: // mprotect(addr, len, prot)
+		if (cpu.X[2] & 2) != 0 { // PROT_WRITE
+			r.Mem.SetWritable(cpu.X[0], cpu.X[1])
+		}
+		cpu.X[0] = 0
+		return nil
+	case 233: // madvise
 		cpu.X[0] = 0
 		return nil
 
@@ -604,6 +638,103 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 			}
 		}
 		cpu.X[0] = negErr(eNOENT)
+		return nil
+
+	case 123: // sched_getaffinity(pid, cpusetsize, mask)
+		sz := cpu.X[1]
+		maskPtr := cpu.X[2]
+		if maskPtr != 0 && sz >= 8 {
+			if sl, ok := r.Mem.Slice(maskPtr, sz); ok {
+				for i := range sl {
+					sl[i] = 0
+				}
+				sl[0] = 0x01 // 1 online CPU (keeps embedded Go/Rust thread pools lean)
+				cpu.X[0] = 8
+				return nil
+			}
+		}
+		cpu.X[0] = 8
+		return nil
+
+	case 124: // sched_yield()
+		runtime.Gosched()
+		cpu.X[0] = 0
+		return nil
+
+	case 132: // sigaltstack(ss, old_ss)
+		if old := cpu.X[1]; old != 0 {
+			if sl, ok := r.Mem.Slice(old, 24); ok {
+				for i := range sl {
+					sl[i] = 0
+				}
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 232: // mincore(addr, length, vec)
+		length := cpu.X[1]
+		vecPtr := cpu.X[2]
+		pages := (length + 4095) / 4096
+		if vecPtr != 0 && pages > 0 && pages <= 65536 {
+			if sl, ok := r.Mem.Slice(vecPtr, pages); ok {
+				for i := range sl {
+					sl[i] = 1
+				}
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+
+	case 270, 271: // process_vm_readv / process_vm_writev(pid, local_iov, liovcnt, remote_iov, riovcnt, flags)
+		isWrite := nr == 271
+		localIov, liovcnt := cpu.X[1], cpu.X[2]
+		remoteIov, riovcnt := cpu.X[3], cpu.X[4]
+		if liovcnt > 1024 || riovcnt > 1024 {
+			cpu.X[0] = negErr(eINVAL)
+			return nil
+		}
+		var li, ri uint64
+		var loff, roff uint64
+		var total uint64
+		for li < liovcnt && ri < riovcnt {
+			lBase := r.Mem.Read64(localIov + li*16)
+			lLen := r.Mem.Read64(localIov + li*16 + 8)
+			rBase := r.Mem.Read64(remoteIov + ri*16)
+			rLen := r.Mem.Read64(remoteIov + ri*16 + 8)
+			if loff >= lLen {
+				li++
+				loff = 0
+				continue
+			}
+			if roff >= rLen {
+				ri++
+				roff = 0
+				continue
+			}
+			chunk := lLen - loff
+			if remR := rLen - roff; remR < chunk {
+				chunk = remR
+			}
+			lSl, lok := r.Mem.Slice(lBase+loff, chunk)
+			rSl, rok := r.Mem.Slice(rBase+roff, chunk)
+			if !lok || !rok {
+				if total == 0 {
+					cpu.X[0] = negErr(14) // EFAULT
+					return nil
+				}
+				break
+			}
+			if isWrite {
+				copy(rSl, lSl)
+			} else {
+				copy(lSl, rSl)
+			}
+			total += chunk
+			loff += chunk
+			roff += chunk
+		}
+		cpu.X[0] = total
 		return nil
 
 	case 277: // seccomp(operation, flags, args)
@@ -646,7 +777,7 @@ func (r *Runtime) statMetaForPath(p string) (devMaj, devMin, uid, gid uint32, in
 		devMaj, devMin, uid, gid = 253, 1, 0, 0
 	case cp == "/storage" || strings.HasPrefix(cp, "/storage/") || cp == "/sdcard" || strings.HasPrefix(cp, "/sdcard/"):
 		devMaj, devMin, uid, gid = 0, 65, 0, 1028
-	case cp == "/data" || cp == "/data/data" || cp == "/data/user" || cp == "/data/user/0" || cp == "/data/app" || cp == "/data/local" || cp == "/data/local/tmp":
+	case cp == "/data" || cp == "/data/data" || cp == "/data/user" || cp == "/data/user/0" || cp == "/data/app" || strings.HasPrefix(cp, "/data/app/") || cp == "/data/local" || cp == "/data/local/tmp":
 		devMaj, devMin, uid, gid = 253, 2, 1000, 1000
 	default:
 		devMaj, devMin, uid, gid = 253, 2, 10214, 10214
@@ -722,8 +853,41 @@ func (r *Runtime) writeAArch64Statfs(buf uint64, p string) {
 
 // resolveReadlink resolves Linux /proc symlinks (/proc/self/exe, /proc/<pid>/exe,
 // /proc/self/fd/<fd>, /proc/<pid>/fd/<fd>) to their canonical paths.
+// isAppWritableAndroidPath enforces real non-rooted Android per-app sandbox write boundaries.
+// Banking / anti-tamper / packer SDKs probe openat(..., O_CREAT|O_RDWR) against /system,
+// /data/local/tmp, or OTHER apps' /data/data/<other_pkg> directories to detect root/virtualization.
+func isAppWritableAndroidPath(pkg, p string) bool {
+	cp := path.Clean(p)
+	if pkg != "" {
+		if strings.HasPrefix(cp, "/data/user/0/"+pkg+"/") || cp == "/data/user/0/"+pkg ||
+			strings.HasPrefix(cp, "/data/data/"+pkg+"/") || cp == "/data/data/"+pkg {
+			return true
+		}
+	}
+	for _, prefix := range []string{
+		"/storage/",
+		"/sdcard/",
+		"/mnt/sdcard/",
+		"/tmp/",
+		"/dev/",
+	} {
+		if strings.HasPrefix(cp, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runtime) resolveReadlink(p string) (string, bool) {
 	p = path.Clean(p)
+	switch p {
+	case "/system/lib64/libc.so":
+		return "/apex/com.android.runtime/lib64/bionic/libc.so", true
+	case "/system/lib64/libdl.so":
+		return "/apex/com.android.runtime/lib64/bionic/libdl.so", true
+	case "/system/lib64/libm.so":
+		return "/apex/com.android.runtime/lib64/bionic/libm.so", true
+	}
 	if !strings.HasPrefix(p, "/proc/") {
 		return "", false
 	}

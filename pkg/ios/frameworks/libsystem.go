@@ -286,6 +286,22 @@ func (e *Env) RegisterLibSystem() {
 		e.tlsMap[rt.CPU.X[0]] = rt.CPU.X[1]
 		rt.CPU.X[0] = 0
 	})
+	for _, sym := range []string{"_pthread_attr_init", "_pthread_attr_destroy", "_pthread_attr_setdetachstate", "_pthread_attr_setstacksize"} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	}
+	rt.RegisterSymbol("_pthread_create", func(rt *objc.Runtime) {
+		tidPtr, startFn, arg := rt.CPU.X[0], rt.CPU.X[2], rt.CPU.X[3]
+		if tidPtr != 0 {
+			rt.Mem.Write64(tidPtr, 0x2001)
+		}
+		if startFn != 0 {
+			fn, fnArg := startFn, arg
+			rt.AsyncQueue = append(rt.AsyncQueue, objc.DispatchTask{Fn: func() {
+				_, _ = rt.CPU.Call(fn, fnArg)
+			}})
+		}
+		rt.CPU.X[0] = 0
+	})
 
 	// GCD (Grand Central Dispatch)
 	rt.RegisterSymbol("_dispatch_once", func(rt *objc.Runtime) {
@@ -1122,6 +1138,11 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_swift_getObjCClassMetadata", func(rt *objc.Runtime) {
 		// Identity for ObjC Class -> Swift metadata pointer.
 	})
+	rt.RegisterSymbol("_swift_getObjectType", func(rt *objc.Runtime) {
+		if obj := rt.CPU.X[0]; obj != 0 {
+			rt.CPU.X[0] = rt.Mem.Read64(obj) & 0x0000ffffffffffff
+		}
+	})
 	rt.RegisterSymbol("_swift_dynamicCastClass", func(rt *objc.Runtime) {
 		obj, clsAddr := rt.CPU.X[0], rt.CPU.X[1]
 		target := rt.ClassByAddr[clsAddr]
@@ -1133,6 +1154,16 @@ func (e *Env) RegisterLibSystem() {
 	})
 	rt.RegisterSymbol("_swift_getWitnessTable", func(rt *objc.Runtime) {
 		rt.CPU.X[0] = rt.Mem.Calloc(1, 64)
+	})
+	rt.RegisterSymbol("_swift_getSingletonMetadata", func(rt *objc.Runtime) {
+		vwt := rt.Mem.Calloc(1, 128)
+		rt.Mem.Write64(vwt+64, 64)
+		rt.Mem.Write64(vwt+72, 64)
+		rt.Mem.Write32(vwt+80, 7)
+		meta := rt.Mem.Calloc(1, 128)
+		rt.Mem.Write64(meta, vwt)
+		rt.CPU.X[0] = meta + 8
+		rt.CPU.X[1] = 0
 	})
 	rt.RegisterSymbol("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", func(rt *objc.Runtime) {
 		// Swift String (X0=countAndFlagsOrSmallLo, X1=objectOrSmallHi) -> NSString*

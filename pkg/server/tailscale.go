@@ -816,6 +816,31 @@ func probeSTUN(ctx context.Context, addr string) (string, time.Duration, error) 
 	return "ok", time.Since(t0), nil
 }
 
+// defaultTailscaleStateDir returns a stable, persistent state directory keyed by
+// control plane URL so disconnect/reconnect (and server restarts) reuse the same
+// Tailscale/Headscale node key without triggering re-authorization.
+func defaultTailscaleStateDir(controlURL string) (string, error) {
+	key := strings.ToLower(strings.TrimRight(strings.TrimSpace(controlURL), "/"))
+	if key == "" {
+		key = "official"
+	}
+	sum := sha256.Sum256([]byte(key))
+	sub := hex.EncodeToString(sum[:8])
+	base, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "wasmany", "tailscale", sub)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		// Fallback to temp dir if user config dir is read-only
+		dir = filepath.Join(os.TempDir(), "wasmany-tailscale", sub)
+		if err2 := os.MkdirAll(dir, 0700); err2 != nil {
+			return "", err2
+		}
+	}
+	return dir, nil
+}
+
 // Connect starts the configured Tailscale engine (managed userspace tailscaled or external SOCKS5).
 func (m *TailscaleManager) Connect(ctx context.Context) error {
 	m.Disconnect()
@@ -878,13 +903,15 @@ func (m *TailscaleManager) Connect(ctx context.Context) error {
 	stateDir := strings.TrimSpace(cfg.StateDir)
 	if stateDir == "" {
 		var err error
-		stateDir, err = os.MkdirTemp("", "wasmany-ts-*")
+		stateDir, err = defaultTailscaleStateDir(cfg.ControlURL)
 		if err != nil {
 			return err
 		}
 	} else {
 		_ = os.MkdirAll(stateDir, 0700)
 	}
+	// Remove any stale Unix socket from an earlier run before launching tailscaled
+	_ = os.Remove(filepath.Join(stateDir, "tailscaled.sock"))
 	// Persist custom DERP map JSON & Headscale YAML into state dir for reference/tooling
 	_ = os.WriteFile(filepath.Join(stateDir, "derp-map.json"), []byte(RenderDERPMapJSON(cfg.DERPMap)), 0600)
 	_ = os.WriteFile(filepath.Join(stateDir, "derp.yaml"), []byte(RenderHeadscaleDERPYAML(cfg.DERPMap)), 0600)
@@ -1103,22 +1130,37 @@ func (m *TailscaleManager) Disconnect() {
 	m.mu.Lock()
 	cancel := m.daemonCancel
 	cmd := m.daemonCmd
+	sock := m.socketPath
+	tsBin := m.tailscaleBin
 	m.daemonCancel = nil
 	m.daemonCmd = nil
 	m.activeSocks5 = ""
 	m.socketPath = ""
 	m.state = "disconnected"
 	m.authURL = ""
+	m.selfIPs = nil
+	m.selfHost = ""
+	m.dnsSuffix = ""
+	m.peers = nil
 	m.cfg.Enabled = false
 	m.appendLogLocked("disconnected")
 	m.mu.Unlock()
 
+	// Ask tailscaled to bring interface down gracefully so tailscaled.state is flushed cleanly.
+	if sock != "" && tsBin != "" {
+		downCtx, downCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(downCtx, tsBin, "--socket="+sock, "down").Run()
+		downCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+	}
+	if sock != "" {
+		_ = os.Remove(sock)
 	}
 }
 

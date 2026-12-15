@@ -738,6 +738,60 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		return vm.NullVal(), nil
 	})
 
+	// java.util.jar.JarFile / JarEntry (subclass of ZipFile / ZipEntry)
+	v.RegisterHostClass("Ljava/util/jar/JarEntry;", "Ljava/util/zip/ZipEntry;")
+	v.RegisterNative("Ljava/util/jar/JarEntry;", "getCertificates", "()[Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Ljava/util/jar/JarFile;", "Ljava/util/zip/ZipFile;")
+	initJarFile := func(v *vm.VM, self *vm.Object, path string) (vm.Val, *vm.Object) {
+		zr, err := openZip(path)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/io/IOException;", err.Error())
+		}
+		self.Data = zr
+		return vm.NullVal(), nil
+	}
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return initJarFile(v, self, v.GoString(args[0].Ref))
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/lang/String;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return initJarFile(v, self, v.GoString(args[0].Ref))
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;ZI)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "getJarEntry", "(Ljava/lang/String;)Ljava/util/jar/JarEntry;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		zr, _ := self.Data.(*zip.Reader)
+		want := v.GoString(args[0].Ref)
+		if zr != nil {
+			for _, f := range zr.File {
+				if f.Name == want {
+					return vm.RefVal(v.NewObjectWithData("Ljava/util/jar/JarEntry;", f)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+
 	type zisState struct {
 		zr  *zip.Reader
 		idx int

@@ -1,7 +1,6 @@
 package elfjni
 
 import (
-	"bytes"
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
@@ -24,22 +23,360 @@ const (
 	rAArch64GlobDat  = 1025
 	rAArch64JumpSlot = 1026
 	rAArch64Relative = 1027
+
+	// Android / modern dynamic tags not always defined in older Go debug/elf
+	dtAndroidRela   = 0x60000011
+	dtAndroidRelaSz = 0x60000012
+	dtRelr          = 36
+	dtRelrSz        = 35
+	dtAndroidRelr   = 0x6fffe000
+	dtAndroidRelrSz = 0x6fffe001
 )
 
+type elf64Phdr struct {
+	Type   elf.ProgType
+	Flags  elf.ProgFlag
+	Off    uint64
+	Vaddr  uint64
+	Paddr  uint64
+	Filesz uint64
+	Memsz  uint64
+	Align  uint64
+}
+
+type elf64DynSym struct {
+	Name  string
+	Info  uint8
+	Other uint8
+	Shndx uint16
+	Value uint64
+	Size  uint64
+}
+
+// parseELF64Phdrs parses only the ELF64 header and Program Headers, matching Android
+// Bionic linker64 behavior. Section headers (e_shoff / .shstrtab) are intentionally
+// ignored because commercial Android packers routinely strip or corrupt them (e.g.
+// setting .shstrtab to SHT_NOBITS) to break static analyzers.
+func parseELF64Phdrs(data []byte) ([]elf64Phdr, error) {
+	if len(data) < 64 {
+		return nil, fmt.Errorf("file too short (%d bytes)", len(data))
+	}
+	if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
+		return nil, fmt.Errorf("invalid ELF magic")
+	}
+	if elf.Class(data[4]) != elf.ELFCLASS64 {
+		return nil, fmt.Errorf("not ELFCLASS64 (class=%d)", data[4])
+	}
+	if elf.Data(data[5]) != elf.ELFDATA2LSB {
+		return nil, fmt.Errorf("not little-endian ELF (data=%d)", data[5])
+	}
+	machine := elf.Machine(binary.LittleEndian.Uint16(data[18:20]))
+	if machine != elf.EM_AARCH64 {
+		return nil, fmt.Errorf("not AArch64 (machine=%v)", machine)
+	}
+	phoff := binary.LittleEndian.Uint64(data[32:40])
+	phentsize := uint64(binary.LittleEndian.Uint16(data[54:56]))
+	phnum := uint64(binary.LittleEndian.Uint16(data[56:58]))
+	if phentsize < 56 || phnum == 0 || phoff+phnum*phentsize > uint64(len(data)) {
+		return nil, fmt.Errorf("invalid ELF program header table (phoff=0x%x phentsize=%d phnum=%d)", phoff, phentsize, phnum)
+	}
+	progs := make([]elf64Phdr, 0, phnum)
+	for i := uint64(0); i < phnum; i++ {
+		off := phoff + i*phentsize
+		progs = append(progs, elf64Phdr{
+			Type:   elf.ProgType(binary.LittleEndian.Uint32(data[off : off+4])),
+			Flags:  elf.ProgFlag(binary.LittleEndian.Uint32(data[off+4 : off+8])),
+			Off:    binary.LittleEndian.Uint64(data[off+8 : off+16]),
+			Vaddr:  binary.LittleEndian.Uint64(data[off+16 : off+24]),
+			Paddr:  binary.LittleEndian.Uint64(data[off+24 : off+32]),
+			Filesz: binary.LittleEndian.Uint64(data[off+32 : off+40]),
+			Memsz:  binary.LittleEndian.Uint64(data[off+40 : off+48]),
+			Align:  binary.LittleEndian.Uint64(data[off+48 : off+56]),
+		})
+	}
+	return progs, nil
+}
+
+func readCStringFromSlice(buf []byte, off uint64) string {
+	if off >= uint64(len(buf)) {
+		return ""
+	}
+	end := off
+	for end < uint64(len(buf)) && buf[end] != 0 {
+		end++
+	}
+	return string(buf[off:end])
+}
+
+func readSLEB128(buf []byte, pos *int) (int64, bool) {
+	var res int64
+	var shift uint
+	for *pos < len(buf) {
+		b := buf[*pos]
+		*pos++
+		res |= int64(b&0x7f) << shift
+		shift += 7
+		if (b & 0x80) == 0 {
+			if shift < 64 && (b&0x40) != 0 {
+				res |= -(1 << shift)
+			}
+			return res, true
+		}
+		if shift >= 64 {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// decodeAndroidPackedRela decodes Android APS2 SLEB128 packed RELA relocations
+// (DT_ANDROID_RELA) into standard 24-byte (r_offset, r_info, r_addend) entries.
+func decodeAndroidPackedRela(raw []byte) []byte {
+	if len(raw) < 4 || string(raw[:4]) != "APS2" {
+		return nil
+	}
+	pos := 4
+	numRelocs, ok := readSLEB128(raw, &pos)
+	if !ok || numRelocs <= 0 || numRelocs > 2_000_000 {
+		return nil
+	}
+	relocOffset, ok := readSLEB128(raw, &pos)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, 0, int(numRelocs)*24)
+	var relocAddend int64
+	var remaining = numRelocs
+	for remaining > 0 {
+		groupSize, ok := readSLEB128(raw, &pos)
+		if !ok || groupSize <= 0 {
+			break
+		}
+		groupFlags, ok := readSLEB128(raw, &pos)
+		if !ok {
+			break
+		}
+		groupedByInfo := (groupFlags & 1) != 0
+		groupedByOffsetDelta := (groupFlags & 2) != 0
+		groupedByAddend := (groupFlags & 4) != 0
+		hasAddend := (groupFlags & 8) != 0
+
+		var groupOffsetDelta, groupInfo, groupAddend int64
+		if groupedByOffsetDelta {
+			groupOffsetDelta, ok = readSLEB128(raw, &pos)
+			if !ok {
+				break
+			}
+		}
+		if groupedByInfo {
+			groupInfo, ok = readSLEB128(raw, &pos)
+			if !ok {
+				break
+			}
+		}
+		if groupedByAddend && hasAddend {
+			d, ok := readSLEB128(raw, &pos)
+			if !ok {
+				break
+			}
+			relocAddend += d
+			groupAddend = relocAddend
+		}
+		if !hasAddend {
+			relocAddend = 0
+		}
+
+		for i := int64(0); i < groupSize && remaining > 0; i++ {
+			if groupedByOffsetDelta {
+				relocOffset += groupOffsetDelta
+			} else {
+				d, ok := readSLEB128(raw, &pos)
+				if !ok {
+					remaining = 0
+					break
+				}
+				relocOffset += d
+			}
+			info := groupInfo
+			if !groupedByInfo {
+				v, ok := readSLEB128(raw, &pos)
+				if !ok {
+					remaining = 0
+					break
+				}
+				info = v
+			}
+			var addend int64
+			if hasAddend {
+				if groupedByAddend {
+					addend = groupAddend
+				} else {
+					d, ok := readSLEB128(raw, &pos)
+					if !ok {
+						remaining = 0
+						break
+					}
+					relocAddend += d
+					addend = relocAddend
+				}
+			}
+			var rec [24]byte
+			binary.LittleEndian.PutUint64(rec[0:8], uint64(relocOffset))
+			binary.LittleEndian.PutUint64(rec[8:16], uint64(info))
+			binary.LittleEndian.PutUint64(rec[16:24], uint64(addend))
+			out = append(out, rec[:]...)
+			remaining--
+		}
+	}
+	return out
+}
+
 func (r *Runtime) LoadLibrary(name string, data []byte) error {
-	ef, err := elf.NewFile(bytes.NewReader(data))
+	progs, err := parseELF64Phdrs(data)
 	if err != nil {
 		return fmt.Errorf("parse ELF %s: %w", name, err)
 	}
-	defer ef.Close()
-	if ef.Class != elf.ELFCLASS64 || ef.Machine != elf.EM_AARCH64 {
-		return fmt.Errorf("ELF %s is not AArch64 64-bit (class=%v machine=%v)", name, ef.Class, ef.Machine)
+
+	// Compute total virtual span of PT_LOAD segments
+	var minVaddr, maxVaddr uint64 = ^uint64(0), 0
+	var dynProg *elf64Phdr
+	for i := range progs {
+		p := &progs[i]
+		if p.Type == elf.PT_DYNAMIC && dynProg == nil {
+			dynProg = p
+		}
+		if p.Type != elf.PT_LOAD {
+			continue
+		}
+		if p.Vaddr < minVaddr {
+			minVaddr = p.Vaddr
+		}
+		if end := p.Vaddr + p.Memsz; end > maxVaddr {
+			maxVaddr = end
+		}
 	}
+	if minVaddr == ^uint64(0) {
+		return fmt.Errorf("ELF %s has no PT_LOAD segments", name)
+	}
+	minAligned := minVaddr &^ 0xfff
+	span := ((maxVaddr - minAligned) + 0xffff) &^ 0xffff
+
+	base := r.nextLoadBase
+	r.nextLoadBase = (base + span + 0x100000) &^ 0xfffff
+
+	image := make([]byte, span)
+	for _, p := range progs {
+		if p.Type != elf.PT_LOAD {
+			continue
+		}
+		dstOff := p.Vaddr - minAligned
+		if p.Filesz > 0 {
+			if p.Off+p.Filesz > uint64(len(data)) {
+				return fmt.Errorf("ELF %s PT_LOAD out of bounds", name)
+			}
+			copy(image[dstOff:dstOff+p.Filesz], data[p.Off:p.Off+p.Filesz])
+		}
+		// Remainder up to Memsz (.bss) is already zero-initialized by make([]byte, span)
+	}
+
+	// Helper to slice virtual address ranges inside the mapped ELF image.
+	vaddrSlice := func(va, sz uint64) []byte {
+		if va < minAligned {
+			return nil
+		}
+		off := va - minAligned
+		if off >= uint64(len(image)) {
+			return nil
+		}
+		if sz == 0 || off+sz > uint64(len(image)) {
+			return image[off:]
+		}
+		return image[off : off+sz]
+	}
+
+	// Parse PT_DYNAMIC from mapped virtual memory (exact Android linker64 behavior).
+	// Packers frequently desync PT_DYNAMIC.p_offset from p_vaddr; reading via p_vaddr always gets the true table.
+	var (
+		neededOffs    []uint64
+		strtabVA      uint64
+		strsz         uint64
+		symtabVA      uint64
+		syment        uint64 = 24
+		hashVA        uint64
+		gnuHashVA     uint64
+		relaVA        uint64
+		relasz        uint64
+		jmprelVA      uint64
+		pltrelsz      uint64
+		androidRelaVA uint64
+		androidRelaSz uint64
+		relrVA        uint64
+		relrSz        uint64
+		initVA        uint64
+		initArrayVA   uint64
+		initArraySz   uint64
+	)
+	if dynProg != nil {
+		dynBytes := vaddrSlice(dynProg.Vaddr, dynProg.Memsz)
+		if len(dynBytes) < 16 && dynProg.Off+dynProg.Filesz <= uint64(len(data)) {
+			dynBytes = data[dynProg.Off : dynProg.Off+dynProg.Filesz]
+		}
+		for off := 0; off+16 <= len(dynBytes); off += 16 {
+			tag := binary.LittleEndian.Uint64(dynBytes[off : off+8])
+			val := binary.LittleEndian.Uint64(dynBytes[off+8 : off+16])
+			if tag == uint64(elf.DT_NULL) {
+				break
+			}
+			switch tag {
+			case uint64(elf.DT_NEEDED):
+				neededOffs = append(neededOffs, val)
+			case uint64(elf.DT_STRTAB):
+				strtabVA = val
+			case uint64(elf.DT_STRSZ):
+				strsz = val
+			case uint64(elf.DT_SYMTAB):
+				symtabVA = val
+			case uint64(elf.DT_SYMENT):
+				if val >= 24 {
+					syment = val
+				}
+			case uint64(elf.DT_HASH):
+				hashVA = val
+			case uint64(elf.DT_GNU_HASH):
+				gnuHashVA = val
+			case uint64(elf.DT_RELA):
+				relaVA = val
+			case uint64(elf.DT_RELASZ):
+				relasz = val
+			case uint64(elf.DT_JMPREL):
+				jmprelVA = val
+			case uint64(elf.DT_PLTRELSZ):
+				pltrelsz = val
+			case dtAndroidRela:
+				androidRelaVA = val
+			case dtAndroidRelaSz:
+				androidRelaSz = val
+			case dtRelr, dtAndroidRelr:
+				relrVA = val
+			case dtRelrSz, dtAndroidRelrSz:
+				relrSz = val
+			case uint64(elf.DT_INIT):
+				initVA = val
+			case uint64(elf.DT_INIT_ARRAY):
+				initArrayVA = val
+			case uint64(elf.DT_INIT_ARRAYSZ):
+				initArraySz = val
+			}
+		}
+	}
+
+	strtab := vaddrSlice(strtabVA, strsz)
 
 	// Recursively load bundled DT_NEEDED shared library dependencies from the APK
 	// before resolving relocations (e.g., libsherpa-onnx-jni.so -> libonnxruntime.so, libc++_shared.so).
-	if needed, err := ef.ImportedLibraries(); err == nil && r.Env != nil {
-		for _, dep := range needed {
+	if len(neededOffs) > 0 && len(strtab) > 0 && r.Env != nil {
+		for _, noff := range neededOffs {
+			dep := readCStringFromSlice(strtab, noff)
 			if !strings.HasSuffix(dep, ".so") {
 				continue
 			}
@@ -61,42 +398,6 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		}
 	}
 
-	// Compute total virtual span of PT_LOAD segments
-	var minVaddr, maxVaddr uint64 = ^uint64(0), 0
-	for _, p := range ef.Progs {
-		if p.Type != elf.PT_LOAD {
-			continue
-		}
-		if p.Vaddr < minVaddr {
-			minVaddr = p.Vaddr
-		}
-		if end := p.Vaddr + p.Memsz; end > maxVaddr {
-			maxVaddr = end
-		}
-	}
-	if minVaddr == ^uint64(0) {
-		return fmt.Errorf("ELF %s has no PT_LOAD segments", name)
-	}
-	minAligned := minVaddr &^ 0xfff
-	span := ((maxVaddr - minAligned) + 0xffff) &^ 0xffff
-
-	base := r.nextLoadBase
-	r.nextLoadBase = (base + span + 0x100000) &^ 0xfffff
-
-	image := make([]byte, span)
-	for _, p := range ef.Progs {
-		if p.Type != elf.PT_LOAD {
-			continue
-		}
-		dstOff := p.Vaddr - minAligned
-		if p.Filesz > 0 {
-			if p.Off+p.Filesz > uint64(len(data)) {
-				return fmt.Errorf("ELF %s PT_LOAD out of bounds", name)
-			}
-			copy(image[dstOff:dstOff+p.Filesz], data[p.Off:p.Off+p.Filesz])
-		}
-		// Remainder up to Memsz (.bss) is already zero-initialized by make([]byte, span)
-	}
 	reg := r.Mem.Map(base, image, "elf:"+name)
 	bias := base - minAligned
 
@@ -107,30 +408,117 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		Symbols: make(map[string]uint64),
 	}
 
-	// Parse dynamic symbols
-	dynsyms, _ := ef.DynamicSymbols()
-	// Note: debug/elf DynamicSymbols() omits index 0 (STN_UNDEF), so symIndex i (i>=1) is dynsyms[i-1]!
-	for _, s := range dynsyms {
-		if s.Section != elf.SHN_UNDEF && s.Name != "" {
-			va := bias + s.Value
-			mod.Symbols[s.Name] = va
-			// Export global/weak definitions
-			bind := elf.ST_BIND(s.Info)
-			if bind == elf.STB_GLOBAL || bind == elf.STB_WEAK {
-				if _, exists := r.ExportSyms[s.Name]; !exists || bind == elf.STB_GLOBAL {
-					r.ExportSyms[s.Name] = va
+	// Determine dynamic symbol count from DT_HASH (exact nchain), DT_GNU_HASH, or symtab..strtab span.
+	var numSyms uint64
+	if hashVA != 0 {
+		if hb := vaddrSlice(hashVA, 8); len(hb) >= 8 {
+			numSyms = uint64(binary.LittleEndian.Uint32(hb[4:8]))
+		}
+	}
+	if numSyms == 0 && gnuHashVA != 0 {
+		if gb := vaddrSlice(gnuHashVA, 0); len(gb) >= 16 {
+			nbuckets := uint64(binary.LittleEndian.Uint32(gb[0:4]))
+			symoffset := uint64(binary.LittleEndian.Uint32(gb[4:8]))
+			bloomSize := uint64(binary.LittleEndian.Uint32(gb[8:12]))
+			bucketsOff := 16 + bloomSize*8
+			chainsOff := bucketsOff + nbuckets*4
+			var maxIdx uint64
+			for i := uint64(0); i < nbuckets && bucketsOff+i*4+4 <= uint64(len(gb)); i++ {
+				b := uint64(binary.LittleEndian.Uint32(gb[bucketsOff+i*4 : bucketsOff+i*4+4]))
+				if b > maxIdx {
+					maxIdx = b
+				}
+			}
+			if maxIdx >= symoffset {
+				idx := maxIdx
+				for {
+					co := chainsOff + (idx-symoffset)*4
+					if co+4 > uint64(len(gb)) {
+						break
+					}
+					v := binary.LittleEndian.Uint32(gb[co : co+4])
+					idx++
+					if (v & 1) != 0 {
+						break
+					}
+				}
+				numSyms = idx
+			} else if symoffset > 0 {
+				numSyms = symoffset
+			}
+		}
+	}
+	if numSyms == 0 && symtabVA != 0 && strtabVA > symtabVA {
+		numSyms = (strtabVA - symtabVA) / syment
+	}
+	if numSyms > 500_000 {
+		numSyms = 500_000
+	}
+
+	// Parse dynamic symbols directly from DT_SYMTAB (index 0 = STN_UNDEF, 1..numSyms-1 = symbols).
+	var dynsyms []elf64DynSym
+	if symtabVA != 0 && numSyms > 0 {
+		sb := vaddrSlice(symtabVA, numSyms*syment)
+		actual := uint64(len(sb)) / syment
+		dynsyms = make([]elf64DynSym, actual)
+		for i := uint64(0); i < actual; i++ {
+			off := i * syment
+			stName := uint64(binary.LittleEndian.Uint32(sb[off : off+4]))
+			stInfo := sb[off+4]
+			stOther := sb[off+5]
+			stShndx := binary.LittleEndian.Uint16(sb[off+6 : off+8])
+			stValue := binary.LittleEndian.Uint64(sb[off+8 : off+16])
+			stSize := binary.LittleEndian.Uint64(sb[off+16 : off+24])
+			s := elf64DynSym{
+				Name:  readCStringFromSlice(strtab, stName),
+				Info:  stInfo,
+				Other: stOther,
+				Shndx: stShndx,
+				Value: stValue,
+				Size:  stSize,
+			}
+			dynsyms[i] = s
+			if i > 0 && s.Shndx != uint16(elf.SHN_UNDEF) && s.Name != "" {
+				va := bias + s.Value
+				mod.Symbols[s.Name] = va
+				bind := elf.ST_BIND(s.Info)
+				if bind == elf.STB_GLOBAL || bind == elf.STB_WEAK {
+					if _, exists := r.ExportSyms[s.Name]; !exists || bind == elf.STB_GLOBAL {
+						r.ExportSyms[s.Name] = va
+					}
 				}
 			}
 		}
 	}
 
-	// Resolve symbol by dynsym index (1-based into dynsyms)
+	// Resolve symbol by dynsym index (direct 0-based index into DT_SYMTAB; index 0 is STN_UNDEF).
+	// Falls back to reading DT_SYMTAB directly when symIdx >= len(dynsyms) (some packed ELFs
+	// have DT_HASH.nchain smaller than the highest relocation symbol index).
 	resolveSym := func(symIdx uint32) (uint64, string) {
-		if symIdx == 0 || int(symIdx-1) >= len(dynsyms) {
+		if symIdx == 0 {
 			return 0, ""
 		}
-		s := dynsyms[symIdx-1]
-		if s.Section != elf.SHN_UNDEF {
+		var s elf64DynSym
+		if int(symIdx) < len(dynsyms) {
+			s = dynsyms[symIdx]
+		} else if symtabVA != 0 {
+			raw := vaddrSlice(symtabVA+uint64(symIdx)*syment, syment)
+			if uint64(len(raw)) < syment {
+				return 0, ""
+			}
+			stName := uint64(binary.LittleEndian.Uint32(raw[0:4]))
+			s = elf64DynSym{
+				Name:  readCStringFromSlice(strtab, stName),
+				Info:  raw[4],
+				Other: raw[5],
+				Shndx: binary.LittleEndian.Uint16(raw[6:8]),
+				Value: binary.LittleEndian.Uint64(raw[8:16]),
+				Size:  binary.LittleEndian.Uint64(raw[16:24]),
+			}
+		} else {
+			return 0, ""
+		}
+		if s.Shndx != uint16(elf.SHN_UNDEF) {
 			return bias + s.Value, s.Name
 		}
 		if va, ok := r.ExportSyms[s.Name]; ok {
@@ -139,16 +527,8 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		return r.resolveImport(s.Name), s.Name
 	}
 
-	// Apply all SHT_RELA sections (.rela.dyn, .rela.plt)
 	var relCount, globCount, jmpCount int
-	for _, sec := range ef.Sections {
-		if sec.Type != elf.SHT_RELA {
-			continue
-		}
-		raw, err := sec.Data()
-		if err != nil {
-			continue
-		}
+	applyRelaTable := func(raw []byte) {
 		for off := 0; off+24 <= len(raw); off += 24 {
 			rOffset := binary.LittleEndian.Uint64(raw[off:])
 			rInfo := binary.LittleEndian.Uint64(raw[off+8:])
@@ -178,49 +558,45 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		}
 	}
 
-	// Parse .init_array
-	if initSec := ef.Section(".init_array"); initSec != nil {
-		if raw, err := initSec.Data(); err == nil {
-			for off := 0; off+8 <= len(raw); off += 8 {
-				// After relocations, read the relocated pointer directly from guest memory!
-				va := bias + initSec.Addr + uint64(off)
-				fn := r.Mem.Read64(va)
-				if fn != 0 && fn != ^uint64(0) {
-					mod.InitFuncs = append(mod.InitFuncs, fn)
-				}
-			}
+	// Apply DT_RELA, DT_JMPREL, DT_ANDROID_RELA, and DT_RELR
+	if relaVA != 0 && relasz > 0 {
+		applyRelaTable(vaddrSlice(relaVA, relasz))
+	}
+	if jmprelVA != 0 && pltrelsz > 0 {
+		applyRelaTable(vaddrSlice(jmprelVA, pltrelsz))
+	}
+	if androidRelaVA != 0 && androidRelaSz > 0 {
+		if unpacked := decodeAndroidPackedRela(vaddrSlice(androidRelaVA, androidRelaSz)); len(unpacked) > 0 {
+			applyRelaTable(unpacked)
 		}
 	}
-
-	// Mark leading read-only (non-writable) ELF PT_LOAD segments as read-only after relocations.
-	var roEnd uint64
-	for _, p := range ef.Progs {
-		if p.Type == elf.PT_LOAD && (p.Flags&elf.PF_W) == 0 {
-			end := (p.Vaddr - minAligned) + p.Memsz
-			if end > roEnd {
-				roEnd = end
-			}
-		}
-	}
-	if roEnd > 0 {
-		// Ensure ROEnd does not overlap any writable PT_LOAD segment
-		for _, p := range ef.Progs {
-			if p.Type == elf.PT_LOAD && (p.Flags&elf.PF_W) != 0 {
-				wStart := p.Vaddr - minAligned
-				if wStart < roEnd {
-					roEnd = wStart
+	if relrVA != 0 && relrSz > 0 {
+		rb := vaddrSlice(relrVA, relrSz)
+		var where uint64
+		for off := 0; off+8 <= len(rb); off += 8 {
+			entry := binary.LittleEndian.Uint64(rb[off : off+8])
+			if (entry & 1) == 0 {
+				where = bias + entry
+				r.Mem.Write64(where, r.Mem.Read64(where)+bias)
+				where += 8
+				relCount++
+			} else {
+				bm := entry >> 1
+				for bit := uint64(0); bit < 63; bit++ {
+					if (bm & (1 << bit)) != 0 {
+						addr := where + bit*8
+						r.Mem.Write64(addr, r.Mem.Read64(addr)+bias)
+						relCount++
+					}
 				}
+				where += 63 * 8
 			}
 		}
-		reg.ROEnd = roEnd
 	}
 
 	r.mu.Lock()
 	r.LoadedLibs[name] = mod
 	r.mu.Unlock()
-
-	r.log("[elf] Mapped %s at 0x%x..0x%x (syms=%d rel=%d glob=%d plt=%d init=%d)",
-		name, mod.Base, mod.End, len(mod.Symbols), relCount, globCount, jmpCount, len(mod.InitFuncs))
 
 	if r.Env != nil && r.Env.HW != nil {
 		pkg := r.Env.PkgName
@@ -236,7 +612,7 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		}
 		libPath := "/data/app/" + pkg + "/lib/arm64/" + libFile
 		addedSegs := 0
-		for _, p := range ef.Progs {
+		for _, p := range progs {
 			if p.Type != elf.PT_LOAD || p.Memsz == 0 {
 				continue
 			}
@@ -264,17 +640,171 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 		}
 	}
 
-	// Run .init_array constructors
-	for i, fn := range mod.InitFuncs {
-		if _, err := r.CPU.Call(fn); err != nil {
-			r.log("[elf] init_array[%d] (0x%x) err: %v", i, fn, err)
+	// Collect DT_INIT and DT_INIT_ARRAY count for logging before execution.
+	initCount := int(initArraySz / 8)
+	if initVA != 0 {
+		initCount++
+	}
+	r.log("[elf] Mapped %s at 0x%x..0x%x (syms=%d rel=%d glob=%d plt=%d init=%d)",
+		name, mod.Base, mod.End, len(mod.Symbols), relCount, globCount, jmpCount, initCount)
+
+	// Run DT_INIT first (exact Android linker64 order — packed .so self-decryptors live here!)
+	if initVA != 0 {
+		initFn := bias + initVA
+		mod.InitFuncs = append(mod.InitFuncs, initFn)
+		if _, err := r.CPU.Call(initFn); err != nil {
+			r.log("[elf] DT_INIT (0x%x) err: %v", initFn, err)
 		}
+	}
+
+	// Read DT_INIT_ARRAY pointers from guest memory AFTER DT_INIT (in case DT_INIT decrypted them!)
+	if initArrayVA != 0 && initArraySz >= 8 {
+		for off := uint64(0); off+8 <= initArraySz; off += 8 {
+			fn := r.Mem.Read64(bias + initArrayVA + off)
+			if fn != 0 && fn != ^uint64(0) {
+				mod.InitFuncs = append(mod.InitFuncs, fn)
+				if _, err := r.CPU.Call(fn); err != nil {
+					r.log("[elf] init_array[%d] (0x%x) err: %v", off/8, fn, err)
+				}
+			}
+		}
+	}
+
+	// Re-scan PT_DYNAMIC / DT_SYMTAB from live guest memory AFTER DT_INIT & DT_INIT_ARRAY:
+	// self-unpacking ELF libraries (e.g. commercial packers) often decrypt .dynsym/.dynstr in DT_INIT,
+	// revealing JNI_OnLoad and other exported symbols only after init completes.
+	if len(mod.InitFuncs) > 0 && dynProg != nil {
+		if liveDyn, ok := r.Mem.Slice(bias+dynProg.Vaddr, dynProg.Memsz); ok {
+			var lStrVA, lStrSz, lSymVA, lHashVA, lGnuHashVA uint64
+			lSymEnt := uint64(24)
+			for off := 0; off+16 <= len(liveDyn); off += 16 {
+				tag := binary.LittleEndian.Uint64(liveDyn[off : off+8])
+				val := binary.LittleEndian.Uint64(liveDyn[off+8 : off+16])
+				if tag == uint64(elf.DT_NULL) {
+					break
+				}
+				switch tag {
+				case uint64(elf.DT_STRTAB):
+					lStrVA = val
+				case uint64(elf.DT_STRSZ):
+					lStrSz = val
+				case uint64(elf.DT_SYMTAB):
+					lSymVA = val
+				case uint64(elf.DT_SYMENT):
+					if val >= 24 {
+						lSymEnt = val
+					}
+				case uint64(elf.DT_HASH):
+					lHashVA = val
+				case uint64(elf.DT_GNU_HASH):
+					lGnuHashVA = val
+				}
+			}
+			var lNum uint64
+			if lHashVA != 0 {
+				if hb, ok := r.Mem.Slice(bias+lHashVA, 8); ok {
+					lNum = uint64(binary.LittleEndian.Uint32(hb[4:8]))
+				}
+			}
+			if lNum == 0 && lGnuHashVA != 0 {
+				if gb, ok := r.Mem.Slice(bias+lGnuHashVA, 16); ok {
+					nb := uint64(binary.LittleEndian.Uint32(gb[0:4]))
+					so := uint64(binary.LittleEndian.Uint32(gb[4:8]))
+					bs := uint64(binary.LittleEndian.Uint32(gb[8:12]))
+					if full, ok := r.Mem.Slice(bias+lGnuHashVA, 16+bs*8+nb*4+4096); ok {
+						bo := 16 + bs*8
+						co := bo + nb*4
+						var mx uint64
+						for i := uint64(0); i < nb && bo+i*4+4 <= uint64(len(full)); i++ {
+							if b := uint64(binary.LittleEndian.Uint32(full[bo+i*4 : bo+i*4+4])); b > mx {
+								mx = b
+							}
+						}
+						if mx >= so {
+							idx := mx
+							for co+(idx-so)*4+4 <= uint64(len(full)) {
+								v := binary.LittleEndian.Uint32(full[co+(idx-so)*4 : co+(idx-so)*4+4])
+								idx++
+								if (v & 1) != 0 {
+									break
+								}
+							}
+							lNum = idx
+						}
+					}
+				}
+			}
+			if lNum == 0 && lSymVA != 0 && lStrVA > lSymVA {
+				lNum = (lStrVA - lSymVA) / lSymEnt
+			}
+			if lNum > 500_000 {
+				lNum = 500_000
+			}
+			if lSymVA != 0 && lNum > 0 && lStrVA != 0 {
+				if lStr, ok := r.Mem.Slice(bias+lStrVA, lStrSz); ok {
+					if lSym, ok2 := r.Mem.Slice(bias+lSymVA, lNum*lSymEnt); ok2 {
+						added := 0
+						for i := uint64(1); i < lNum && (i+1)*lSymEnt <= uint64(len(lSym)); i++ {
+							o := i * lSymEnt
+							stName := uint64(binary.LittleEndian.Uint32(lSym[o : o+4]))
+							stInfo := lSym[o+4]
+							stShndx := binary.LittleEndian.Uint16(lSym[o+6 : o+8])
+							stVal := binary.LittleEndian.Uint64(lSym[o+8 : o+16])
+							if stShndx == uint16(elf.SHN_UNDEF) {
+								continue
+							}
+							sname := readCStringFromSlice(lStr, stName)
+							if sname == "" {
+								continue
+							}
+							va := bias + stVal
+							if _, exists := mod.Symbols[sname]; !exists {
+								added++
+							}
+							mod.Symbols[sname] = va
+							bind := elf.ST_BIND(stInfo)
+							if bind == elf.STB_GLOBAL || bind == elf.STB_WEAK {
+								if _, exists := r.ExportSyms[sname]; !exists || bind == elf.STB_GLOBAL {
+									r.ExportSyms[sname] = va
+								}
+							}
+						}
+						if added > 0 {
+							r.log("[elf] Post-DT_INIT rescan of %s discovered %d new symbols (total=%d)", name, added, len(mod.Symbols))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Mark leading read-only (non-writable) ELF PT_LOAD segments as read-only after init completes.
+	var roEnd uint64
+	for _, p := range progs {
+		if p.Type == elf.PT_LOAD && (p.Flags&elf.PF_W) == 0 {
+			end := (p.Vaddr - minAligned) + p.Memsz
+			if end > roEnd {
+				roEnd = end
+			}
+		}
+	}
+	if roEnd > 0 {
+		for _, p := range progs {
+			if p.Type == elf.PT_LOAD && (p.Flags&elf.PF_W) != 0 {
+				wStart := p.Vaddr - minAligned
+				if wStart < roEnd {
+					roEnd = wStart
+				}
+			}
+		}
+		reg.ROEnd = roEnd
 	}
 
 	// Call JNI_OnLoad(JavaVM*, NULL) if exported
 	if onLoad, ok := mod.Symbols["JNI_OnLoad"]; ok {
 		r.log("[elf] Calling JNI_OnLoad at 0x%x", onLoad)
 		ver, err := r.CPU.Call(onLoad, r.javaVMPtr, 0)
+		r.syncArtDexFiles()
 		if err != nil {
 			r.log("[elf] JNI_OnLoad err: %v", err)
 		} else {

@@ -111,6 +111,13 @@ func Load(data []byte, m *mem.Memory, resolveData func(sym *ImportSym) (uint64, 
 				}
 				spos += 80
 			}
+		case 0x21, 0x2c: // LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64
+			if int(pos)+20 <= len(data) {
+				cryptid := binary.LittleEndian.Uint32(data[pos+16 : pos+20])
+				if cryptid != 0 {
+					return nil, fmt.Errorf("FairPlay DRM encrypted IPA (cryptid=%d): App Store binary __TEXT is hardware-encrypted and cannot run outside iOS. Please provide a decrypted IPA (cryptid=0)", cryptid)
+				}
+			}
 		case 0x80000028: // LC_MAIN
 			entryOff = binary.LittleEndian.Uint64(data[pos+8 : pos+16])
 		case 0x80000034: // LC_DYLD_CHAINED_FIXUPS

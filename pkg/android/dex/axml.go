@@ -206,6 +206,30 @@ type ResourceTable struct {
 	GlobalStr []string
 }
 
+// MergeFrom merges resource entries from a split APK's resources.arsc into this table.
+// Non-empty string/file values from config splits (locale/DPI) enrich or override missing base values.
+func (rt *ResourceTable) MergeFrom(other *ResourceTable) {
+	if rt == nil || other == nil {
+		return
+	}
+	if rt.ByID == nil {
+		rt.ByID = make(map[uint32]ResEntry)
+	}
+	if rt.ByName == nil {
+		rt.ByName = make(map[string]uint32)
+	}
+	for id, ent := range other.ByID {
+		if prev, exists := rt.ByID[id]; !exists || (prev.StrVal == "" && ent.StrVal != "") {
+			rt.ByID[id] = ent
+		}
+	}
+	for k, id := range other.ByName {
+		if _, exists := rt.ByName[k]; !exists {
+			rt.ByName[k] = id
+		}
+	}
+}
+
 type ResEntry struct {
 	ID       uint32
 	TypeName string

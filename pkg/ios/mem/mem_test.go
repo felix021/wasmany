@@ -1,0 +1,34 @@
+package mem
+
+import "testing"
+
+func TestMemoryBoundaryNoWraparoundAndLargeUnmap(t *testing.T) {
+	m := New()
+
+	// Unsigned wraparound regression: addresses just below HeapBase/StackBase must NOT panic.
+	for _, addr := range []uint64{HeapBase - 8, HeapBase - 4, HeapBase - 2, StackBase - 8, StackBase - 4, StackBase - 2} {
+		if got := m.Read64(addr); got != 0 {
+			t.Fatalf("Read64(0x%x) = 0x%x, want 0", addr, got)
+		}
+		if got := m.Read32(addr); got != 0 {
+			t.Fatalf("Read32(0x%x) = 0x%x, want 0", addr, got)
+		}
+		m.Write64(addr, 0xdeadbeef)
+		m.Write32(addr, 0x1234)
+	}
+
+	// LargeBase reclaimable mapping: allocate 8 MiB via Malloc, write/read, unmap, confirm reclaimed.
+	const sz = 8 << 20
+	p := m.Malloc(sz)
+	if p < LargeBase {
+		t.Fatalf("Malloc(8MiB) returned 0x%x < LargeBase 0x%x", p, LargeBase)
+	}
+	m.Write64(p+128, 0x1122334455667788)
+	if got := m.Read64(p + 128); got != 0x1122334455667788 {
+		t.Fatalf("Read64 large = 0x%x", got)
+	}
+	m.Unmap(p)
+	if _, ok := m.Slice(p, 16); ok {
+		t.Fatalf("expected unmapped large region to be inaccessible")
+	}
+}

@@ -461,6 +461,7 @@ type Env struct {
 	StartTime time.Time
 
 	APKFiles          map[string][]byte
+	SplitAPKPaths     []string
 	SigningCerts      [][]byte
 	ResTable          *dex.ResourceTable
 	PkgName           string
@@ -473,6 +474,9 @@ type Env struct {
 	Providers         []ManifestProvider
 	Services          []ManifestProvider
 	AppObj            *vm.Object
+	BaseCtx           *vm.Object
+	ActThread         *vm.Object
+	LoadedApk         *vm.Object
 	MainAct           *vm.Object
 	TopAct            *vm.Object
 	MainThread        *vm.Object
@@ -501,6 +505,7 @@ type Env struct {
 	OnBootNativeActivity func(libName string) error
 	OpenNativeFD         func(path string, flags int) int32
 	CloseNativeFD        func(fd int32)
+	AllocArtDexFile      func(dexAddr, dexSize uint64) uint64
 
 	// Hardware Graphics & Audio Backends
 	GLES     *gpu.GLESContext
@@ -593,7 +598,100 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	return e
 }
 
+// SplitAPK represents an additional Android App Bundle split APK (ABI, density, locale, or feature module).
+type SplitAPK struct {
+	Name  string
+	Bytes []byte
+}
+
+// unwrapSplitArchive checks whether archiveBytes is an .apks / .xapk / .apkm container
+// (a ZIP containing inner *.apk files instead of a top-level AndroidManifest.xml).
+// If so, it extracts the base APK and all split APKs cleanly.
+func unwrapSplitArchive(archiveBytes []byte) (baseBytes []byte, splits []SplitAPK, isBundle bool, err error) {
+	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var innerAPKs []*zip.File
+	for _, f := range zr.File {
+		if f.Name == "AndroidManifest.xml" {
+			return archiveBytes, nil, false, nil
+		}
+		if strings.HasSuffix(strings.ToLower(f.Name), ".apk") && !f.FileInfo().IsDir() {
+			innerAPKs = append(innerAPKs, f)
+		}
+	}
+	if len(innerAPKs) == 0 {
+		return archiveBytes, nil, false, nil
+	}
+	baseIdx := -1
+	type loadedInner struct {
+		name  string
+		bytes []byte
+		isBase bool
+	}
+	items := make([]loadedInner, 0, len(innerAPKs))
+	for i, f := range innerAPKs {
+		rc, oerr := f.Open()
+		if oerr != nil {
+			continue
+		}
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		bn := path.Base(f.Name)
+		isB := strings.EqualFold(bn, "base.apk")
+		if !isB && !strings.HasPrefix(strings.ToLower(bn), "split_") && !strings.HasPrefix(strings.ToLower(bn), "config.") {
+			if iz, zerr := zip.NewReader(bytes.NewReader(b), int64(len(b))); zerr == nil {
+				for _, e := range iz.File {
+					if e.Name == "AndroidManifest.xml" {
+						if mrc, merr := e.Open(); merr == nil {
+							mb, _ := io.ReadAll(mrc)
+							mrc.Close()
+							if root, perr := dex.ParseAXML(mb); perr == nil && root != nil {
+								if _, hasSplit := root.Attrs["split"]; !hasSplit {
+									isB = true
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		if isB && baseIdx < 0 {
+			baseIdx = len(items)
+		}
+		items = append(items, loadedInner{name: bn, bytes: b, isBase: isB})
+		_ = i
+	}
+	if len(items) == 0 {
+		return nil, nil, true, fmt.Errorf("bundle archive contains no readable .apk files")
+	}
+	if baseIdx < 0 {
+		baseIdx = 0
+	}
+	baseBytes = items[baseIdx].bytes
+	for i, it := range items {
+		if i == baseIdx {
+			continue
+		}
+		splits = append(splits, SplitAPK{Name: it.name, Bytes: it.bytes})
+	}
+	return baseBytes, splits, true, nil
+}
+
 func (e *Env) MountAPK(apkBytes []byte) error {
+	base, splits, isBundle, err := unwrapSplitArchive(apkBytes)
+	if err != nil {
+		return fmt.Errorf("open apk zip: %w", err)
+	}
+	if isBundle {
+		return e.MountAPKWithSplits(base, splits)
+	}
+	return e.MountAPKWithSplits(apkBytes, nil)
+}
+
+func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	zr, err := zip.NewReader(bytes.NewReader(apkBytes), int64(len(apkBytes)))
 	if err != nil {
 		return fmt.Errorf("open apk zip: %w", err)
@@ -624,6 +722,63 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 			e.ResTable = rt
 		}
 	}
+	// Overlay split APKs (ABI native libs, DPI/locale resources, dynamic feature DEXes)
+	var splitMounted []SplitAPK
+	for idx, sp := range splits {
+		if len(sp.Bytes) == 0 {
+			continue
+		}
+		szr, serr := zip.NewReader(bytes.NewReader(sp.Bytes), int64(len(sp.Bytes)))
+		if serr != nil {
+			continue
+		}
+		spName := sp.Name
+		if spName == "" {
+			spName = fmt.Sprintf("split_%d.apk", idx+1)
+		}
+		var splitDexNames []string
+		splitDexData := map[string][]byte{}
+		for _, f := range szr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			// Never overwrite base AndroidManifest.xml or base META-INF signing metadata
+			if f.Name == "AndroidManifest.xml" || strings.HasPrefix(f.Name, "META-INF/") {
+				continue
+			}
+			rc, oerr := f.Open()
+			if oerr != nil {
+				continue
+			}
+			b, _ := io.ReadAll(rc)
+			rc.Close()
+			if f.Name == "resources.arsc" {
+				if srt, rerr := dex.ParseARSC(b); rerr == nil {
+					if e.ResTable == nil {
+						e.ResTable = srt
+					} else {
+						e.ResTable.MergeFrom(srt)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex") {
+				key := fmt.Sprintf("%s:%s", spName, f.Name)
+				splitDexNames = append(splitDexNames, key)
+				splitDexData[key] = b
+				continue
+			}
+			// Overlay lib/*, assets/*, res/* (config splits enrich base entries)
+			e.APKFiles[f.Name] = b
+		}
+		sort.Strings(splitDexNames)
+		for _, dn := range splitDexNames {
+			if df, derr := dex.Parse(dn, splitDexData[dn]); derr == nil {
+				e.VM.LoadDex(df)
+			}
+		}
+		splitMounted = append(splitMounted, SplitAPK{Name: spName, Bytes: sp.Bytes})
+	}
 	// Parse AndroidManifest.xml to auto-discover package name, Application class, and launcher Activity
 	if mb, ok := e.APKFiles["AndroidManifest.xml"]; ok {
 		if root, err := dex.ParseAXML(mb); err == nil && root != nil {
@@ -634,9 +789,15 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 					e.HW.SetAppPackage(e.PkgName)
 				}
 			}
-			// Mount APK bytes at standard /data/app/<pkg>/base.apk and native .so libs under /data/app/<pkg>/lib/arm64/
+			// Mount APK bytes at standard /data/app/<pkg>/base.apk and any split APKs + merged arm64-v8a .so libs
 			apkPath := "/data/app/" + e.PkgName + "/base.apk"
 			e.VFS.MountReadOnly(apkPath, apkBytes)
+			e.SplitAPKPaths = nil
+			for _, sp := range splitMounted {
+				spPath := "/data/app/" + e.PkgName + "/" + sp.Name
+				e.VFS.MountReadOnly(spPath, sp.Bytes)
+				e.SplitAPKPaths = append(e.SplitAPKPaths, spPath)
+			}
 			for fn, fb := range e.APKFiles {
 				if strings.HasPrefix(fn, "lib/arm64-v8a/") && strings.HasSuffix(fn, ".so") {
 					base := strings.TrimPrefix(fn, "lib/arm64-v8a/")
@@ -731,6 +892,11 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 							continue
 						}
 						cls := resolveCls(na.RawValue)
+						if ac.Tag == "activity-alias" {
+							if ta, ok := ac.Attrs["targetActivity"]; ok && ta.RawValue != "" {
+								cls = resolveCls(ta.RawValue)
+							}
+						}
 						if firstAct == "" {
 							firstAct = cls
 						}
@@ -784,13 +950,29 @@ func (e *Env) Boot() error {
 	}
 	appObj := e.VM.NewObject(appDesc)
 	e.AppObj = appObj
+	baseCtx := e.BaseCtx
+	if baseCtx == nil {
+		baseCtx = appObj
+	}
+	if e.LoadedApk != nil {
+		e.LoadedApk.SetField("mApplication", vm.RefVal(appObj))
+	}
+	if e.ActThread != nil {
+		e.ActThread.SetField("mInitialApplication", vm.RefVal(appObj))
+		if listObj := e.ActThread.GetField("mAllApplications").Ref; listObj != nil {
+			if sl, ok := listObj.Data.(*[]vm.Val); ok && sl != nil {
+				*sl = append(*sl, vm.RefVal(appObj))
+			}
+		}
+	}
+	appObj.SetField("mBase", vm.RefVal(baseCtx))
 	if initM := e.VM.LookupDirectOrStatic(appDesc, "<init>", "()V"); initM != nil {
 		if _, exc := e.VM.ExecMethod(initM, appObj, nil); exc != nil {
 			e.VM.Log("[boot] Application.<init> exc: %s", e.VM.FormatException(exc))
 		}
 	}
 	if abm := e.VM.LookupVirtual(appObj.Class, "attachBaseContext", "(Landroid/content/Context;)V"); abm != nil && abm.Code != nil {
-		if _, exc := e.VM.ExecMethod(abm, appObj, []vm.Val{vm.RefVal(appObj)}); exc != nil {
+		if _, exc := e.VM.ExecMethod(abm, appObj, []vm.Val{vm.RefVal(baseCtx)}); exc != nil {
 			e.VM.Log("[boot] Application.attachBaseContext exc: %s", e.VM.FormatException(exc))
 		}
 	}
@@ -810,6 +992,12 @@ func (e *Env) Boot() error {
 	}
 	if _, exc := e.VM.CallVirtual(appObj, "onCreate", "()V"); exc != nil {
 		e.VM.Log("[boot] Application.onCreate exc: %s", e.VM.FormatException(exc))
+	}
+	// If a wrapper Application replaced ActivityThread.mInitialApplication with the real Application, adopt it.
+	if e.ActThread != nil {
+		if realApp := e.ActThread.GetField("mInitialApplication").Ref; realApp != nil {
+			e.AppObj = realApp
+		}
 	}
 	e.VM.DrainQueues(100)
 	if e.MainActivityClass == "" {

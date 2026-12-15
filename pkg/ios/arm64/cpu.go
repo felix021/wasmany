@@ -257,7 +257,8 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 				yieldNow()
 			}
 		case arm64cpp.ExitFault:
-			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x)", c.PC, c.X[30])
+			savedLR := c.Mem.Read64(c.X[29] + 8)
+			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x FP=0x%x savedLR=0x%x X0=0x%x X1=0x%x)", c.PC, c.X[30], c.X[29], savedLR, c.X[0], c.X[1])
 		default:
 			return fmt.Errorf("C++ engine exited with reason=%d at PC=0x%x ins=0x%08x", reason, c.PC, ctx.State.LastIns)
 		}
@@ -317,7 +318,8 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			ins = c.Mem.Read32(c.PC)
 		}
 		if ins == 0 {
-			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x)", c.PC, c.X[30])
+			savedLR := c.Mem.Read64(c.X[29] + 8)
+			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x FP=0x%x savedLR=0x%x X0=0x%x X1=0x%x)", c.PC, c.X[30], c.X[29], savedLR, c.X[0], c.X[1])
 		}
 
 		// Inline fast paths for the hottest ARM64 scalar instructions (avoids nested Go/Wasm call frames)

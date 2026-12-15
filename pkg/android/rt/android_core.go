@@ -317,6 +317,96 @@ func (e *Env) RegisterAndroidCore() {
 		raw, _ := self.Data.(string)
 		return vm.RefVal(v.NewString(raw)), nil
 	})
+	type uriBuilderState struct {
+		scheme, authority, path, fragment string
+		query                             url.Values
+	}
+	v.RegisterHostClass("Landroid/net/Uri$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/net/Uri$Builder;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = &uriBuilderState{query: url.Values{}}
+		return vm.NullVal(), nil
+	})
+	getUB := func(o *vm.Object) *uriBuilderState {
+		if st, ok := o.Data.(*uriBuilderState); ok && st != nil {
+			return st
+		}
+		st := &uriBuilderState{query: url.Values{}}
+		o.Data = st
+		return st
+	}
+	v.RegisterNative("Landroid/net/Uri;", "buildUpon", "()Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _ := self.Data.(string)
+		st := &uriBuilderState{query: url.Values{}}
+		if u, err := url.Parse(raw); err == nil {
+			st.scheme = u.Scheme
+			st.authority = u.Host
+			st.path = u.Path
+			st.fragment = u.Fragment
+			st.query = u.Query()
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/net/Uri$Builder;", st)), nil
+	})
+	v.RegisterNative("Landroid/net/Uri$Builder;", "scheme", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getUB(self).scheme = v.GoString(args[0].Ref)
+		return vm.RefVal(self), nil
+	})
+	for _, am := range []string{"authority", "encodedAuthority"} {
+		v.RegisterNative("Landroid/net/Uri$Builder;", am, "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			getUB(self).authority = v.GoString(args[0].Ref)
+			return vm.RefVal(self), nil
+		})
+	}
+	for _, pm := range []string{"path", "encodedPath"} {
+		v.RegisterNative("Landroid/net/Uri$Builder;", pm, "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			getUB(self).path = v.GoString(args[0].Ref)
+			return vm.RefVal(self), nil
+		})
+	}
+	for _, apm := range []string{"appendPath", "appendEncodedPath"} {
+		v.RegisterNative("Landroid/net/Uri$Builder;", apm, "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := getUB(self)
+			seg := strings.TrimPrefix(v.GoString(args[0].Ref), "/")
+			st.path = strings.TrimRight(st.path, "/") + "/" + seg
+			return vm.RefVal(self), nil
+		})
+	}
+	v.RegisterNative("Landroid/net/Uri$Builder;", "appendQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getUB(self).query.Add(v.GoString(args[0].Ref), v.GoString(args[1].Ref))
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Landroid/net/Uri$Builder;", "clearQuery", "()Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getUB(self).query = url.Values{}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Landroid/net/Uri$Builder;", "fragment", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		getUB(self).fragment = v.GoString(args[0].Ref)
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Landroid/net/Uri$Builder;", "build", "()Landroid/net/Uri;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getUB(self)
+		u := &url.URL{Scheme: st.scheme, Host: st.authority, Path: st.path, RawQuery: st.query.Encode(), Fragment: st.fragment}
+		return vm.RefVal(v.NewObjectWithData("Landroid/net/Uri;", u.String())), nil
+	})
+
+	// android.accounts.AccountManager
+	v.RegisterHostClass("Landroid/accounts/Account;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/accounts/AccountManager;", "Ljava/lang/Object;")
+	acctMgrObj := v.NewObject("Landroid/accounts/AccountManager;")
+	v.RegisterNative("Landroid/accounts/AccountManager;", "get", "(Landroid/content/Context;)Landroid/accounts/AccountManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(acctMgrObj), nil
+	})
+	v.RegisterNative("Landroid/accounts/AccountManager;", "getAccounts", "()[Landroid/accounts/Account;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewArray("[Landroid/accounts/Account;", 0)), nil
+	})
+	v.RegisterNative("Landroid/accounts/AccountManager;", "getAccountsByType", "(Ljava/lang/String;)[Landroid/accounts/Account;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewArray("[Landroid/accounts/Account;", 0)), nil
+	})
+	v.RegisterNative("Landroid/accounts/AccountManager;", "peekAuthToken", "(Landroid/accounts/Account;Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/accounts/AccountManager;", "getUserData", "(Landroid/accounts/Account;Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
 
 	// android.net.ConnectivityManager & NetworkInfo
 	v.RegisterHostClass("Landroid/net/ConnectivityManager;", "Ljava/lang/Object;")
@@ -642,6 +732,32 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/os/Looper;", "loop", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/os/Looper;", "quit", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/os/Looper;", "quitSafely", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterHostClass("Landroid/os/MessageQueue;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/os/MessageQueue$IdleHandler;", "Ljava/lang/Object;")
+	mainQueue := v.NewObject("Landroid/os/MessageQueue;")
+	v.RegisterNative("Landroid/os/Looper;", "getQueue", "()Landroid/os/MessageQueue;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(mainQueue), nil
+	})
+	v.RegisterNative("Landroid/os/Looper;", "myQueue", "()Landroid/os/MessageQueue;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(mainQueue), nil
+	})
+	v.RegisterNative("Landroid/os/MessageQueue;", "addIdleHandler", "(Landroid/os/MessageQueue$IdleHandler;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			h := args[0].Ref
+			v.PostMain(0, func() {
+				_, _ = v.CallVirtual(h, "queueIdle", "()Z")
+			})
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/MessageQueue;", "removeIdleHandler", "(Landroid/os/MessageQueue$IdleHandler;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/MessageQueue;", "isIdle", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
 	v.RegisterHostClass("Landroid/os/HandlerThread;", "Ljava/lang/Thread;")
 	v.RegisterNative("Landroid/os/HandlerThread;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/os/HandlerThread;", "getLooper", "()Landroid/os/Looper;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1507,6 +1623,31 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/content/res/Resources;", "getValue", "(ILandroid/util/TypedValue;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/content/res/Resources;", "updateConfiguration", "(Landroid/content/res/Configuration;Landroid/util/DisplayMetrics;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/content/res/Resources;", "openRawResource", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && e.ResTable != nil {
+			id := uint32(args[0].Int())
+			if ent, ok := e.ResTable.ByID[id]; ok {
+				if ent.StrVal != "" {
+					if data, ok2 := e.APKFiles[ent.StrVal]; ok2 {
+						return vm.RefVal(v.NewObjectWithData("Ljava/io/ByteArrayInputStream;", &ioInStream{r: bytes.NewReader(data)})), nil
+					}
+				}
+				if ent.Name != "" {
+					for _, prefix := range []string{"res/raw/", "res/"} {
+						for k, data := range e.APKFiles {
+							if strings.HasPrefix(k, prefix) && (k == prefix+ent.Name || strings.HasPrefix(k, prefix+ent.Name+".")) {
+								return vm.RefVal(v.NewObjectWithData("Ljava/io/ByteArrayInputStream;", &ioInStream{r: bytes.NewReader(data)})), nil
+							}
+						}
+					}
+				}
+			}
+		}
+		return vm.NullVal(), v.NewThrowable("Landroid/content/res/Resources$NotFoundException;", "raw resource not found")
+	})
 	v.RegisterNative("Landroid/content/Context;", "isRestricted", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(false), nil
 	})
@@ -1815,8 +1956,30 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/content/pm/PackageManager;", "getApplicationLabel", "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(e.PkgName)), nil
 	})
+	v.RegisterNative("Landroid/content/pm/PackageItemInfo;", "loadLabel", "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			if name := v.GoString(self.GetField("packageName").Ref); name != "" {
+				return vm.RefVal(v.NewString(name)), nil
+			}
+		}
+		return vm.RefVal(v.NewString(e.PkgName)), nil
+	})
+	v.RegisterNative("Landroid/content/pm/ApplicationInfo;", "loadLabel", "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			if name := v.GoString(self.GetField("packageName").Ref); name != "" {
+				return vm.RefVal(v.NewString(name)), nil
+			}
+		}
+		return vm.RefVal(v.NewString(e.PkgName)), nil
+	})
 	v.RegisterNative("Landroid/content/pm/PackageManager;", "checkPermission", "(Ljava/lang/String;Ljava/lang/String;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(0), nil // PERMISSION_GRANTED
+	})
+	v.RegisterNative("Landroid/content/pm/PackageManager;", "getComponentEnabledSetting", "(Landroid/content/ComponentName;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil // COMPONENT_ENABLED_STATE_DEFAULT
+	})
+	v.RegisterNative("Landroid/content/pm/PackageManager;", "setComponentEnabledSetting", "(Landroid/content/ComponentName;II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/content/pm/PackageManager;", "queryIntentActivities", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(e.NewJavaList(nil)), nil
@@ -2383,6 +2546,279 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/telephony/TelephonyManager;", "getNetworkType", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(13), nil // LTE
 	})
+
+	// Application.attachBaseContext & ContextWrapper.attachBaseContext
+	v.RegisterNative("Landroid/content/ContextWrapper;", "attachBaseContext", "(Landroid/content/Context;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil && len(args) > 0 && args[0].Ref != nil {
+			self.SetField("mBase", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Application;", "attachBaseContext", "(Landroid/content/Context;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil && len(args) > 0 && args[0].Ref != nil {
+			self.SetField("mBase", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+
+	// android.os.Parcel, android.os.IBinder, android.os.ServiceManager (standard Binder IPC primitives)
+	type parcelBuf struct {
+		items []any
+		pos   int
+	}
+	v.RegisterHostClass("Landroid/os/Parcel;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/os/Parcel;", "obtain", "()Landroid/os/Parcel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Landroid/os/Parcel;", &parcelBuf{})), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "recycle", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "writeInterfaceToken", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && len(args) > 0 {
+			pb.items = append(pb.items, v.GoString(args[0].Ref))
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "writeString", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && len(args) > 0 {
+			pb.items = append(pb.items, v.GoString(args[0].Ref))
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "writeInt", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && len(args) > 0 {
+			pb.items = append(pb.items, args[0].Int())
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "writeLong", "(J)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && len(args) > 0 {
+			pb.items = append(pb.items, args[0].Long())
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "readException", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "readInt", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && pb.pos < len(pb.items) {
+			it := pb.items[pb.pos]
+			pb.pos++
+			if iv, ok2 := it.(int32); ok2 {
+				return vm.IntVal(iv), nil
+			}
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "readLong", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && pb.pos < len(pb.items) {
+			it := pb.items[pb.pos]
+			pb.pos++
+			if lv, ok2 := it.(int64); ok2 {
+				return vm.LongVal(lv), nil
+			}
+		}
+		return vm.LongVal(0), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "readString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && pb.pos < len(pb.items) {
+			it := pb.items[pb.pos]
+			pb.pos++
+			if sv, ok2 := it.(string); ok2 {
+				return vm.RefVal(v.NewString(sv)), nil
+			}
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Landroid/os/Parcel;", "setDataPosition", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if pb, ok := self.Data.(*parcelBuf); ok && len(args) > 0 {
+			p := int(args[0].Int())
+			if p < 0 {
+				p = 0
+			}
+			pb.pos = p
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Landroid/os/IBinder;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/os/BinderProxy;", "Landroid/os/IBinder;")
+	v.RegisterNative("Landroid/os/IBinder;", "transact", "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterHostClass("Landroid/os/ServiceManager;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/os/ServiceManager;", "getService", "(Ljava/lang/String;)Landroid/os/IBinder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		svc := ""
+		if len(args) > 0 {
+			svc = v.GoString(args[0].Ref)
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/os/BinderProxy;", svc)), nil
+	})
+
+	// android.os.AsyncTask
+	v.RegisterHostClass("Landroid/os/AsyncTask$Status;", "Ljava/lang/Enum;")
+	asyncPending := v.NewObject("Landroid/os/AsyncTask$Status;")
+	asyncPending.SetField("name", vm.RefVal(v.NewString("PENDING")))
+	asyncPending.SetField("ordinal", vm.IntVal(0))
+	asyncRunning := v.NewObject("Landroid/os/AsyncTask$Status;")
+	asyncRunning.SetField("name", vm.RefVal(v.NewString("RUNNING")))
+	asyncRunning.SetField("ordinal", vm.IntVal(1))
+	asyncFinished := v.NewObject("Landroid/os/AsyncTask$Status;")
+	asyncFinished.SetField("name", vm.RefVal(v.NewString("FINISHED")))
+	asyncFinished.SetField("ordinal", vm.IntVal(2))
+	v.RegisterStaticField("Landroid/os/AsyncTask$Status;", "PENDING", "Landroid/os/AsyncTask$Status;", vm.RefVal(asyncPending))
+	v.RegisterStaticField("Landroid/os/AsyncTask$Status;", "RUNNING", "Landroid/os/AsyncTask$Status;", vm.RefVal(asyncRunning))
+	v.RegisterStaticField("Landroid/os/AsyncTask$Status;", "FINISHED", "Landroid/os/AsyncTask$Status;", vm.RefVal(asyncFinished))
+
+	v.RegisterHostClass("Landroid/os/AsyncTask;", "Ljava/lang/Object;")
+	asyncPoolExec := v.NewObject("Ljava/util/concurrent/ThreadPoolExecutor;")
+	asyncSerialExec := v.NewObject("Ljava/util/concurrent/ThreadPoolExecutor;")
+	v.RegisterStaticField("Landroid/os/AsyncTask;", "THREAD_POOL_EXECUTOR", "Ljava/util/concurrent/Executor;", vm.RefVal(asyncPoolExec))
+	v.RegisterStaticField("Landroid/os/AsyncTask;", "SERIAL_EXECUTOR", "Ljava/util/concurrent/Executor;", vm.RefVal(asyncSerialExec))
+	v.RegisterNative("Landroid/os/AsyncTask;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_status", vm.RefVal(asyncPending))
+		self.SetField("_cancelled", vm.BoolVal(false))
+		return vm.NullVal(), nil
+	})
+	for _, noop := range []string{"onPreExecute", "onPostExecute", "onProgressUpdate", "onCancelled"} {
+		v.RegisterNative("Landroid/os/AsyncTask;", noop, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Landroid/os/AsyncTask;", "doInBackground", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	runAsyncTask := func(v *vm.VM, task *vm.Object, params vm.Val) {
+		if task == nil {
+			return
+		}
+		task.SetField("_status", vm.RefVal(asyncRunning))
+		_, _ = v.CallVirtual(task, "onPreExecute", "()V")
+		if params.Ref == nil {
+			params = vm.RefVal(v.NewArray("[Ljava/lang/Object;", 0))
+		}
+		bgThread := v.NewObject("Ljava/lang/Thread;")
+		bgThread.SetField("name", vm.RefVal(v.NewString("AsyncTask")))
+		work := func() {
+			prev := e.ActiveThread
+			e.ActiveThread = bgThread
+			res, exc := v.CallVirtual(task, "doInBackground", "([Ljava/lang/Object;)Ljava/lang/Object;", params)
+			e.ActiveThread = prev
+			if exc != nil && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
+				v.Log("[asynctask-exc] %s.doInBackground: %s", task.Class.Descriptor, v.FormatException(exc))
+			}
+			task.SetField("_result", res)
+			task.SetField("_done", vm.BoolVal(true))
+			task.SetField("_status", vm.RefVal(asyncFinished))
+			v.PostMain(0, func() {
+				prevMain := e.ActiveThread
+				e.ActiveThread = e.MainThread
+				defer func() { e.ActiveThread = prevMain }()
+				if task.GetField("_cancelled").Bool() {
+					_, _ = v.CallVirtual(task, "onCancelled", "(Ljava/lang/Object;)V", res)
+					_, _ = v.CallVirtual(task, "onCancelled", "()V")
+				} else {
+					_, exc2 := v.CallVirtual(task, "onPostExecute", "(Ljava/lang/Object;)V", res)
+					if exc2 != nil {
+						v.Log("[asynctask-exc] %s.onPostExecute: %s", task.Class.Descriptor, v.FormatException(exc2))
+					}
+				}
+			})
+		}
+		if !v.SpawnThread(work) {
+			v.PostBg(0, work)
+		}
+	}
+	v.RegisterNative("Landroid/os/AsyncTask;", "execute", "([Ljava/lang/Object;)Landroid/os/AsyncTask;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var p vm.Val
+		if len(args) > 0 {
+			p = args[0]
+		}
+		runAsyncTask(v, self, p)
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "execute", "(Ljava/lang/Runnable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			r := args[0].Ref
+			work := func() { _, _ = v.CallVirtual(r, "run", "()V") }
+			if !v.SpawnThread(work) {
+				v.PostBg(0, work)
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "executeOnExecutor", "(Ljava/util/concurrent/Executor;[Ljava/lang/Object;)Landroid/os/AsyncTask;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var p vm.Val
+		if len(args) > 1 {
+			p = args[1]
+		}
+		runAsyncTask(v, self, p)
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "publishProgress", "([Ljava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var p vm.Val
+		if len(args) > 0 {
+			p = args[0]
+		}
+		v.PostMain(0, func() {
+			_, _ = v.CallVirtual(self, "onProgressUpdate", "([Ljava/lang/Object;)V", p)
+		})
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "cancel", "(Z)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_cancelled", vm.BoolVal(true))
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "isCancelled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_cancelled"), nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "getStatus", "()Landroid/os/AsyncTask$Status;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := self.GetField("_status")
+		if st.Ref == nil {
+			return vm.RefVal(asyncPending), nil
+		}
+		return st, nil
+	})
+	v.RegisterNative("Landroid/os/AsyncTask;", "get", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_result"), nil
+	})
+
+	// android.text.format.DateFormat
+	v.RegisterHostClass("Landroid/text/format/DateFormat;", "Ljava/lang/Object;")
+	formatAndroidDate := func(pattern string, t time.Time) string {
+		r := strings.NewReplacer(
+			"yyyy", "2006", "yy", "06",
+			"MM", "01", "dd", "02",
+			"HH", "15", "kk", "15", "hh", "03",
+			"mm", "04", "ss", "05", "SSS", "000",
+		)
+		return t.Format(r.Replace(pattern))
+	}
+	v.RegisterNative("Landroid/text/format/DateFormat;", "format", "(Ljava/lang/CharSequence;Ljava/util/Date;)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := v.GoString(args[0].Ref)
+		t := time.Now()
+		if len(args) > 1 && args[1].Ref != nil {
+			ms := args[1].Ref.GetField("time").Long()
+			if ms != 0 {
+				t = time.UnixMilli(ms)
+			}
+		}
+		return vm.RefVal(v.NewString(formatAndroidDate(pat, t))), nil
+	})
+	v.RegisterNative("Landroid/text/format/DateFormat;", "format", "(Ljava/lang/CharSequence;J)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := v.GoString(args[0].Ref)
+		return vm.RefVal(v.NewString(formatAndroidDate(pat, time.UnixMilli(args[1].Long())))), nil
+	})
+	v.RegisterNative("Landroid/text/format/DateFormat;", "is24HourFormat", "(Landroid/content/Context;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+
+	// android.animation.ValueAnimator
+	v.RegisterHostClass("Landroid/animation/ValueAnimator;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/animation/ValueAnimator;", "areAnimatorsEnabled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+
+	e.registerActivityThreadAndDexLoaders()
 
 	// Suppress fmt unused warning
 	_ = fmt.Sprint

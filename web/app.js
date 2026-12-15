@@ -2135,6 +2135,15 @@
 
         const copy = new Uint8Array(pkgBytes);
         const transfers = [copy.buffer];
+        const splitTransfers = [];
+        if (Array.isArray(this.spec.splits) && this.spec.splits.length > 0) {
+          for (const sp of this.spec.splits) {
+            if (!sp || !sp.bytes) continue;
+            const sc = new Uint8Array(sp.bytes);
+            splitTransfers.push({ name: sp.name || 'split.apk', buf: sc.buffer });
+            transfers.push(sc.buffer);
+          }
+        }
         if (offGL) transfers.push(offGL);
         if (off2D) transfers.push(off2D);
         const snapJSON = await this.callWorker(
@@ -2143,6 +2152,7 @@
             runtimeBase: new URL('./runtime/', location.href).href,
             platform: this.spec.platform || '',
             bytes: copy.buffer,
+            splits: splitTransfers,
             offscreenGL: offGL,
             offscreen2D: off2D,
             surfaceWidth: this.surfaceWidth,
@@ -3468,14 +3478,17 @@
         <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;">${escapeHtml(t('installDesc'))}</div>
         <div class="os-install-badges">
           <span class="os-install-badge ios">${IOS_ICON_SVG}<span>iOS (.ipa)</span></span>
-          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk)</span></span>
+          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk / Split APKs / .apks / .xapk)</span></span>
           <span class="os-install-badge local">🔒 100% Local WebAssembly</span>
         </div>
         <div class="os-install-dropzone" id="osInstallDropzone">
           <div style="font-size:32px;line-height:1;">📦</div>
           <div style="font-size:13.5px;font-weight:700;">${escapeHtml(t('installDropTitle'))}</div>
           <div style="font-size:11.5px;color:#94a3b8;">${escapeHtml(t('installDropSub'))}</div>
-          <button class="btn btn-primary btn-sm" id="btnInstallChooseFile" style="margin-top:4px;">${escapeHtml(t('installPickBtn'))}</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
+            <button class="btn btn-primary btn-sm" id="btnInstallChooseFile">${escapeHtml(t('installPickBtn'))}</button>
+            <button class="btn btn-sm" id="btnInstallChooseDir">📂 Split APK Folder</button>
+          </div>
         </div>
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#94a3b8;margin-top:2px;">${escapeHtml(t('installRecentTitle'))} (${apps.length})</div>
         <div class="os-install-list">
@@ -3485,7 +3498,7 @@
               <button class="os-install-app-row" data-inst-launch="${idx}">
                 <span class="os-install-app-ico ${a.platform === 'ios' ? 'ios' : 'and'}">${a.platform === 'ios' ? IOS_ICON_SVG : ANDROID_ICON_SVG}</span>
                 <span style="flex:1;min-width:0;text-align:left;">
-                  <div style="font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</div>
+                  <div style="font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}${a.splits && a.splits.length ? ` <span style="font-size:10px;font-weight:600;opacity:0.75;padding:1px 5px;border-radius:4px;border:1px solid rgba(56,189,248,0.4);">+${a.splits.length} splits</span>` : ''}</div>
                   <div style="font-size:10.5px;color:#94a3b8;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.bundleId || a.originalName || '')}</div>
                 </span>
                 <span class="btn btn-sm">▶</span>
@@ -3495,6 +3508,8 @@
       `;
       const pickBtn = body.querySelector('#btnInstallChooseFile');
       if (pickBtn) pickBtn.onclick = () => document.getElementById('fileInput')?.click();
+      const pickDirBtn = body.querySelector('#btnInstallChooseDir');
+      if (pickDirBtn) pickDirBtn.onclick = () => document.getElementById('dirInput')?.click();
       const dz = body.querySelector('#osInstallDropzone');
       if (dz) {
         dz.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add('over'); });
@@ -3503,8 +3518,8 @@
           e.preventDefault();
           e.stopPropagation();
           dz.classList.remove('over');
-          const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
-          for (const f of files) await handleIncomingPackageFile(f);
+          const files = await extractDroppedFiles(e.dataTransfer);
+          await handleIncomingPackageFiles(files);
           renderInstallWindowBody();
         });
       }
@@ -3632,20 +3647,173 @@
         isClone: !!loaded.meta.isClone,
         userRenamed: !!loaded.meta.userRenamed,
         bytes: loaded.bytes,
+        splits: loaded.splits || [],
       });
     }
 
-    async function handleIncomingPackageFile(file, opts = {}) {
-      const lower = (file.name || '').toLowerCase();
-      const platform = lower.endsWith('.ipa') ? 'ios' : 'android';
-      if (!window.__wasmanyFS) {
-        return addInstance({ name: file.name, platform, file });
+    async function extractDroppedFiles(dt) {
+      if (!dt) return [];
+      const out = [];
+      const readEntry = (entry, parentFolder = '') => new Promise((resolve) => {
+        if (!entry) return resolve();
+        if (entry.isFile) {
+          entry.file((f) => {
+            if (parentFolder && !f.__parentFolder) f.__parentFolder = parentFolder;
+            out.push(f);
+            resolve();
+          }, () => resolve());
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const all = [];
+          const step = () => {
+            reader.readEntries(async (batch) => {
+              if (!batch || !batch.length) {
+                for (const ch of all) await readEntry(ch, entry.name);
+                return resolve();
+              }
+              all.push(...batch);
+              step();
+            }, () => resolve());
+          };
+          step();
+        } else {
+          resolve();
+        }
+      });
+      if (dt.items && dt.items.length && typeof dt.items[0].webkitGetAsEntry === 'function') {
+        const entries = [];
+        for (const it of Array.from(dt.items)) {
+          const ent = it.webkitGetAsEntry();
+          if (ent) entries.push(ent);
+        }
+        if (entries.length) {
+          for (const ent of entries) await readEntry(ent, '');
+          return out;
+        }
       }
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const hash = await window.__wasmanyFS.sha256Hex(bytes);
+      return Array.from(dt.files || []);
+    }
+
+    function deriveFriendlyBundleName(file, pkg) {
+      const folder = file.__parentFolder || (file.webkitRelativePath ? file.webkitRelativePath.split('/')[0] : '');
+      const base = window.__wasmanyFS ? window.__wasmanyFS.deriveDisplayName(file.name) : file.name;
+      const isGenericBase = /^base(\.apk)?$/i.test(base);
+      if (isGenericBase && folder && !/^base$/i.test(folder)) return folder;
+      if (isGenericBase && pkg) {
+        const parts = pkg.split('.').filter((p) => p && p !== 'com' && p !== 'org' && p !== 'net' && p !== 'android' && p !== 'app' && p !== 'mobile');
+        if (parts.length) return parts[0];
+      }
+      return base;
+    }
+
+    async function handleIncomingPackageFiles(rawFiles, opts = {}) {
+      const files = Array.from(rawFiles || []).filter((f) => {
+        const l = (f && f.name ? f.name : '').toLowerCase();
+        return l.endsWith('.ipa') || l.endsWith('.apk') || l.endsWith('.apks') || l.endsWith('.xapk') || l.endsWith('.apkm');
+      });
+      if (!files.length) return [];
+
+      // Fast path when FS isn't ready
+      if (!window.__wasmanyFS || typeof window.__wasmanyFS.inspectAPKMetadata !== 'function') {
+        const res = [];
+        for (const f of files) res.push(await handleIncomingPackageFile(f, opts));
+        return res;
+      }
+
+      // Inspect every incoming package so Android Split APKs sharing the same package name
+      // (e.g. base.apk + split_config.arm64_v8a.apk + split_config.zh.apk) install as ONE app!
+      const items = [];
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const meta = await window.__wasmanyFS.inspectAPKMetadata(bytes);
+        const isIOS = lower.endsWith('.ipa') || meta.isIOS;
+        const isSplit = !isIOS && !meta.isBundle && (Boolean(meta.split) || (!meta.hasDex && /^(split_|config\.)/i.test(lower)));
+        items.push({ file, bytes, meta, isIOS, isSplit });
+      }
+
+      const results = [];
+      // Separate iOS & single-archive bundles (.apks/.xapk) from raw .apk files
+      const apkItems = [];
+      for (const it of items) {
+        if (it.isIOS || it.meta.isBundle) {
+          results.push(await installSingleOrSplitGroup({
+            baseFile: it.file,
+            baseBytes: it.bytes,
+            platform: it.isIOS ? 'ios' : 'android',
+            bundleId: it.meta.pkg || '',
+            splits: [],
+          }, opts));
+        } else {
+          apkItems.push(it);
+        }
+      }
+
+      // Group raw .apk files by Android package name (falling back to folder/batch group if manifest unreadable)
+      const groups = new Map();
+      for (const it of apkItems) {
+        const folder = it.file.__parentFolder || (it.file.webkitRelativePath ? it.file.webkitRelativePath.split('/')[0] : '');
+        const key = it.meta.pkg ? ('pkg:' + it.meta.pkg) : (folder ? ('dir:' + folder) : 'batch:default');
+        if (!groups.has(key)) groups.set(key, { bases: [], splits: [], pkg: it.meta.pkg || '' });
+        const g = groups.get(key);
+        if (!g.pkg && it.meta.pkg) g.pkg = it.meta.pkg;
+        if (it.isSplit) g.splits.push(it);
+        else g.bases.push(it);
+      }
+
+      for (const g of groups.values()) {
+        if (g.bases.length > 0) {
+          // Install primary base APK with all sibling split_config.*.apk attached as ONE single app!
+          const primary = g.bases.find((b) => /^base\.apk$/i.test(b.file.name)) || g.bases[0];
+          const extraSplits = [
+            ...g.bases.filter((b) => b !== primary),
+            ...g.splits,
+          ].map((s) => ({ name: s.file.name, bytes: s.bytes }));
+          results.push(await installSingleOrSplitGroup({
+            baseFile: primary.file,
+            baseBytes: primary.bytes,
+            platform: 'android',
+            bundleId: g.pkg || primary.meta.pkg || '',
+            splits: extraSplits,
+          }, opts));
+        } else if (g.splits.length > 0) {
+          // Split APK(s) dropped without base.apk: merge into existing installed app if package matches!
+          const existing = g.pkg ? await window.__wasmanyFS.findAppsByBundleId(g.pkg) : [];
+          if (existing.length > 0) {
+            const target = existing[0];
+            const splitPayload = g.splits.map((s) => ({ name: s.file.name, bytes: s.bytes }));
+            const updated = await window.__wasmanyFS.mergeSplitsIntoApp(target.appDir, splitPayload);
+            if (updated) {
+              // If already running, restart it so newly merged native .so / resources take effect!
+              for (const inst of instances.values()) {
+                if (inst.spec && inst.spec.appDir === updated.appDir) {
+                  inst.destroy();
+                }
+              }
+              results.push(await launchInstalledApp(updated));
+            }
+          } else {
+            const names = g.splits.map((s) => s.file.name).join(', ');
+            alert(
+              lang === 'zh'
+                ? `检测到 Android Split 分包（${names}${g.pkg ? ' · ' + g.pkg : ''}），缺少主包 base.apk。\n\n请同时多选 base.apk 与所有 split_config.*.apk，或直接拖入包含它们的整个文件夹。`
+                : `Detected Android Split APK(s) (${names}${g.pkg ? ' · ' + g.pkg : ''}) without base.apk.\n\nPlease select base.apk together with all split_config.*.apk files, or drag the entire folder.`
+            );
+          }
+        }
+      }
+      return results;
+    }
+
+    async function installSingleOrSplitGroup({ baseFile, baseBytes, platform, bundleId, splits }, opts = {}) {
+      const hash = await window.__wasmanyFS.sha256Hex(baseBytes);
       const matches = await window.__wasmanyFS.findAppsByHash(hash);
       if (matches.length > 0) {
         const orig = matches[0];
+        if (splits && splits.length > 0) {
+          const updated = await window.__wasmanyFS.mergeSplitsIntoApp(orig.appDir, splits);
+          return launchInstalledApp(updated || orig);
+        }
         const nextClone = await window.__wasmanyFS.nextCloneName(orig.name);
         const choice = opts.autoAction
           ? { action: opts.autoAction, app: orig, name: opts.cloneName || nextClone.name }
@@ -3656,24 +3824,32 @@
         }
         const cloneMeta = await window.__wasmanyFS.installApp({
           name: choice.name || nextClone.name,
-          originalName: file.name,
+          originalName: baseFile.name,
           platform,
-          bundleId: orig.bundleId || '',
+          bundleId: orig.bundleId || bundleId || '',
           hash,
-          bytes,
+          bytes: baseBytes,
+          splits,
           isClone: true,
           cloneIndex: nextClone.cloneIndex,
         });
         return launchInstalledApp(cloneMeta);
       }
       const meta = await window.__wasmanyFS.installApp({
-        name: window.__wasmanyFS.deriveDisplayName(file.name),
-        originalName: file.name,
+        name: deriveFriendlyBundleName(baseFile, bundleId),
+        originalName: baseFile.name,
         platform,
+        bundleId: bundleId || '',
         hash,
-        bytes,
+        bytes: baseBytes,
+        splits,
       });
       return launchInstalledApp(meta);
+    }
+
+    async function handleIncomingPackageFile(file, opts = {}) {
+      const res = await handleIncomingPackageFiles([file], opts);
+      return res[0] || null;
     }
 
     // ---- Render Installed /Applications on Desktop & macOS Launchpad ----
@@ -3868,9 +4044,11 @@
     }
 
     window.__wasmanyStudio.handleIncomingPackageFile = handleIncomingPackageFile;
+    window.__wasmanyStudio.handleIncomingPackageFiles = handleIncomingPackageFiles;
     window.__wasmanyStudio.launchInstalledApp = launchInstalledApp;
     window.__wasmanyStudio.setLaunchpadOpen = setLaunchpadOpen;
     window.__wasmanyStudio.apiURL = apiURL;
+    window.__wasmanyStudio.hasBackend = () => Boolean(activeBackendOrigin());
     window.__wasmanyStudio.authHeaders = authHeaders;
     window.__wasmanyStudio.openBackendModal = openBackendModal;
     window.__wasmanyStudio.openInstallWindow = openInstallWindow;
@@ -3878,7 +4056,7 @@
     const beDocLink = document.getElementById('backendDocLink');
     if (beDocLink) {
       beDocLink.onclick = (e) => {
-        if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) {
+        if (window.__wasmanyBrowser && window.__wasmanyBrowser.hasBackend && window.__wasmanyBrowser.hasBackend()) {
           e.preventDefault();
           window.__wasmanyBrowser.open(beDocLink.href);
         }
@@ -3898,11 +4076,16 @@
 
     const fileInput = document.getElementById('fileInput');
     fileInput.onchange = async () => {
-      for (const file of Array.from(fileInput.files || [])) {
-        await handleIncomingPackageFile(file);
-      }
+      await handleIncomingPackageFiles(Array.from(fileInput.files || []));
       fileInput.value = '';
     };
+    const dirInput = document.getElementById('dirInput');
+    if (dirInput) {
+      dirInput.onchange = async () => {
+        await handleIncomingPackageFiles(Array.from(dirInput.files || []));
+        dirInput.value = '';
+      };
+    }
 
     let dragDepth = 0;
     window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('drag-active'); });
@@ -3912,12 +4095,8 @@
       e.preventDefault();
       dragDepth = 0;
       document.body.classList.remove('drag-active');
-      for (const file of Array.from(e.dataTransfer.files || [])) {
-        const lower = file.name.toLowerCase();
-        if (lower.endsWith('.ipa') || lower.endsWith('.apk')) {
-          await handleIncomingPackageFile(file);
-        }
-      }
+      const dropped = await extractDroppedFiles(e.dataTransfer);
+      await handleIncomingPackageFiles(dropped);
     });
 
     const btnCloseAuth = document.getElementById('btnCloseAuth');

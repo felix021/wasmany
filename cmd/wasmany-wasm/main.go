@@ -23,6 +23,11 @@ type urlRewrite struct {
 	To   string
 }
 
+type splitPackage struct {
+	Name  string
+	Bytes []byte
+}
+
 type bootOptions struct {
 	surfW       int32
 	surfH       int32
@@ -35,6 +40,7 @@ type bootOptions struct {
 	rewrites    []urlRewrite
 	processArgs []string
 	initPrefs   map[string]map[string]any
+	splits      []splitPackage
 }
 
 type unifiedSnapshot struct {
@@ -100,7 +106,7 @@ func detectPackagePlatform(pkgBytes []byte) (string, error) {
 		if strings.HasPrefix(f.Name, "Payload/") && strings.Contains(f.Name, ".app/") {
 			hasPayloadApp = true
 		}
-		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" {
+		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" || strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
 			hasDexOrManifest = true
 		}
 	}
@@ -371,6 +377,30 @@ func main() {
 			}
 			if pfStr := opts.Get("prefsJSON"); pfStr.Type() == js.TypeString && pfStr.String() != "" {
 				_ = json.Unmarshal([]byte(pfStr.String()), &bopts.initPrefs)
+			}
+			if spArr := opts.Get("splits"); spArr.Type() == js.TypeObject {
+				spLen := spArr.Get("length").Int()
+				for i := 0; i < spLen; i++ {
+					item := spArr.Index(i)
+					var spName string
+					var spU8 js.Value
+					if item.InstanceOf(js.Global().Get("Uint8Array")) {
+						spU8 = item
+					} else if item.Type() == js.TypeObject {
+						if nv := item.Get("name"); nv.Type() == js.TypeString {
+							spName = nv.String()
+						}
+						spU8 = item.Get("bytes")
+					}
+					if spU8.Type() == js.TypeObject {
+						sn := spU8.Get("byteLength").Int()
+						if sn > 0 {
+							sb := make([]byte, sn)
+							js.CopyBytesToGo(sb, spU8)
+							bopts.splits = append(bopts.splits, splitPackage{Name: spName, Bytes: sb})
+						}
+					}
+				}
 			}
 		}
 

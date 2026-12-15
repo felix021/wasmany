@@ -55,12 +55,19 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		}
 		return defaultRetVal(m.Descriptor), nil
 	}
+	if m.Dex != nil && len(m.Dex.LiveBacking) > 0 {
+		m.Dex.RefreshCodeItem(code)
+	}
 	if v.Profile != nil {
 		startSteps := v.Steps
 		key := m.Class.Descriptor + "." + m.Name
 		defer func() { v.Profile[key] += v.Steps - startSteps }()
 	}
 	if v.TraceMethods || (v.TraceFilter != "" && strings.Contains(m.Class.Descriptor, v.TraceFilter)) {
+		if v.TraceFilter != "" && !v.TraceMethods && strings.Contains(m.Class.Descriptor, v.TraceFilter) {
+			v.TraceMethods = true
+			defer func() { v.TraceMethods = false }()
+		}
 		if v.TraceFilter != "" && len(args) > 0 {
 			var sa []string
 			for _, a := range args {
@@ -667,27 +674,51 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			}
 			switch op {
 			case 0x46: // aget-object
-				regs[dst] = RefVal(arr.ArrRef[idx])
-			case 0x48: // aget-byte
-				if arr.ArrByte != nil {
-					regs[dst] = IntVal(int32(int8(arr.ArrByte[idx])))
+				if idx < len(arr.ArrRef) {
+					regs[dst] = RefVal(arr.ArrRef[idx])
 				} else {
+					regs[dst] = NullVal()
+				}
+			case 0x48: // aget-byte
+				if idx < len(arr.ArrByte) {
+					regs[dst] = IntVal(int32(int8(arr.ArrByte[idx])))
+				} else if idx < len(arr.ArrInt) {
 					regs[dst] = IntVal(int32(int8(arr.ArrInt[idx])))
+				} else {
+					regs[dst] = IntVal(0)
 				}
 			case 0x47: // aget-boolean
-				if arr.ArrByte != nil {
+				if idx < len(arr.ArrByte) {
 					regs[dst] = BoolVal(arr.ArrByte[idx] != 0)
-				} else {
+				} else if idx < len(arr.ArrInt) {
 					regs[dst] = BoolVal(arr.ArrInt[idx] != 0)
+				} else {
+					regs[dst] = BoolVal(false)
 				}
 			case 0x49: // aget-char
-				regs[dst] = IntVal(int32(uint16(arr.ArrInt[idx])))
+				if idx < len(arr.ArrInt) {
+					regs[dst] = IntVal(int32(uint16(arr.ArrInt[idx])))
+				} else {
+					regs[dst] = IntVal(0)
+				}
 			case 0x4a: // aget-short
-				regs[dst] = IntVal(int32(int16(arr.ArrInt[idx])))
+				if idx < len(arr.ArrInt) {
+					regs[dst] = IntVal(int32(int16(arr.ArrInt[idx])))
+				} else {
+					regs[dst] = IntVal(0)
+				}
 			case 0x45: // aget-wide
-				regs[dst] = LongVal(arr.ArrInt[idx])
+				if idx < len(arr.ArrInt) {
+					regs[dst] = LongVal(arr.ArrInt[idx])
+				} else {
+					regs[dst] = LongVal(0)
+				}
 			default: // 0x44 aget
-				regs[dst] = IntVal(int32(arr.ArrInt[idx]))
+				if idx < len(arr.ArrInt) {
+					regs[dst] = IntVal(int32(arr.ArrInt[idx]))
+				} else {
+					regs[dst] = IntVal(0)
+				}
 			}
 			pc += 2
 
@@ -712,11 +743,14 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			val := regs[src]
 			switch op {
 			case 0x4d: // aput-object
+				if len(arr.ArrRef) < arr.ArrLen {
+					arr.ArrRef = make([]*Object, arr.ArrLen)
+				}
 				arr.ArrRef[idx] = val.Ref
 			case 0x4f: // aput-byte
 				if arr.ArrByte != nil {
 					arr.ArrByte[idx] = byte(val.I)
-				} else {
+				} else if idx < len(arr.ArrInt) {
 					arr.ArrInt[idx] = int64(int8(val.I))
 				}
 			case 0x4e: // aput-boolean
@@ -726,17 +760,25 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				}
 				if arr.ArrByte != nil {
 					arr.ArrByte[idx] = b
-				} else {
+				} else if idx < len(arr.ArrInt) {
 					arr.ArrInt[idx] = int64(b)
 				}
 			case 0x50: // aput-char
-				arr.ArrInt[idx] = int64(uint16(val.I))
+				if idx < len(arr.ArrInt) {
+					arr.ArrInt[idx] = int64(uint16(val.I))
+				}
 			case 0x51: // aput-short
-				arr.ArrInt[idx] = int64(int16(val.I))
+				if idx < len(arr.ArrInt) {
+					arr.ArrInt[idx] = int64(int16(val.I))
+				}
 			case 0x4c: // aput-wide
-				arr.ArrInt[idx] = val.Long()
+				if idx < len(arr.ArrInt) {
+					arr.ArrInt[idx] = val.Long()
+				}
 			default: // 0x4b aput
-				arr.ArrInt[idx] = int64(val.Int())
+				if idx < len(arr.ArrInt) {
+					arr.ArrInt[idx] = int64(val.Int())
+				}
 			}
 			pc += 2
 

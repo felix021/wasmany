@@ -140,7 +140,7 @@ function detectZipPlatform(bytes) {
         hasIOS = true;
         break;
       }
-      if (name === 'classes.dex' || name === 'AndroidManifest.xml') {
+      if (name === 'classes.dex' || name === 'AndroidManifest.xml' || name.toLowerCase().endsWith('.apk')) {
         hasAndroid = true;
       }
     }
@@ -174,39 +174,138 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
 
     const postBootStatus = (msg) => self.postMessage({ type: 'bootStatus', text: msg });
 
-    const loadWasmResource = async (file, importObject) => {
-      const url = base + file;
-      const r1 = await fetch(url);
-      if (r1.ok && !(r1.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
-        if (importObject && WebAssembly.instantiateStreaming) {
-          try {
-            return await WebAssembly.instantiateStreaming(r1, importObject);
-          } catch (_) {
-            const buf = await (await fetch(url)).arrayBuffer();
-            return await WebAssembly.instantiate(buf, importObject);
+    const fetchBytesWithProgress = async (url, onProgress) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        let stallTimer = null;
+        const armStallTimer = () => {
+          if (stallTimer) clearTimeout(stallTimer);
+          if (ac) stallTimer = setTimeout(() => ac.abort(), 35000);
+        };
+        armStallTimer();
+        try {
+          const resp = await fetch(url, {
+            cache: attempt === 0 ? 'default' : 'reload',
+            signal: ac ? ac.signal : undefined,
+          });
+          if (!resp.ok || (resp.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+            if (stallTimer) clearTimeout(stallTimer);
+            const err = new Error('HTTP ' + resp.status + ' fetching ' + url);
+            err.httpStatus = resp.status;
+            return { ok: false, status: resp.status, error: err };
           }
+          const total = Number(resp.headers.get('content-length') || 0);
+          if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let loaded = 0;
+            let lastEmit = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              armStallTimer();
+              if (value && value.byteLength) {
+                chunks.push(value);
+                loaded += value.byteLength;
+                const now = performance.now();
+                if (onProgress && (now - lastEmit >= 120 || (total > 0 && loaded >= total))) {
+                  lastEmit = now;
+                  onProgress(loaded, total);
+                }
+              }
+            }
+            if (stallTimer) clearTimeout(stallTimer);
+            const out = new Uint8Array(loaded);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+            return { ok: true, bytes: out };
+          }
+          const ab = await resp.arrayBuffer();
+          if (stallTimer) clearTimeout(stallTimer);
+          const u8 = new Uint8Array(ab);
+          if (onProgress) onProgress(u8.byteLength, total || u8.byteLength);
+          return { ok: true, bytes: u8 };
+        } catch (err) {
+          if (stallTimer) clearTimeout(stallTimer);
+          lastErr = err;
         }
-        const buf = await r1.arrayBuffer();
-        return importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
       }
-      // Static-host fallback: fetch pre-gzipped .wasm.gz and inflate in-browser via DecompressionStream
-      const r2 = await fetch(url + '.gz');
-      if (!r2.ok) throw new Error('Failed to load ' + file + ' (' + r1.status + ' / gz ' + r2.status + ')');
-      const buf = (typeof DecompressionStream === 'function' && r2.body)
-        ? await new Response(r2.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
-        : await r2.arrayBuffer();
-      return importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
+      throw lastErr || new Error('Failed to fetch ' + url);
+    };
+
+    const inflateIfGzip = async (u8) => {
+      if (u8.byteLength >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+        if (typeof DecompressionStream !== 'function') {
+          throw new Error('Browser lacks DecompressionStream("gzip")');
+        }
+        const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'));
+        return await new Response(stream).arrayBuffer();
+      }
+      return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    };
+
+    const loadWasmResource = async (file, importObject, onProgress) => {
+      const url = base + file;
+      const t0 = performance.now();
+      let rawBytes = null;
+      let usedFile = file;
+      let gzStatus = 0;
+
+      // Prefer pre-compressed .wasm.gz FIRST (~4x smaller on static hosts like GitHub Pages that don't gzip application/wasm).
+      if (typeof DecompressionStream === 'function') {
+        try {
+          const rGz = await fetchBytesWithProgress(url + '.gz', onProgress);
+          if (rGz.ok) {
+            rawBytes = rGz.bytes;
+            usedFile = file + '.gz';
+          } else {
+            gzStatus = rGz.status || 0;
+          }
+        } catch (_) {}
+      }
+
+      if (!rawBytes) {
+        const rRaw = await fetchBytesWithProgress(url, onProgress);
+        if (!rRaw.ok) {
+          throw new Error('Failed to load ' + file + ' (gz ' + gzStatus + ' / raw ' + (rRaw.status || 0) + ')');
+        }
+        rawBytes = rRaw.bytes;
+        usedFile = file;
+      }
+
+      const wireBytes = rawBytes.byteLength;
+      const buf = await inflateIfGzip(rawBytes);
+      const res = importObject ? await WebAssembly.instantiate(buf, importObject) : buf;
+      const elapsedMs = Math.round(performance.now() - t0);
+      if (importObject) {
+        return { res, usedFile, wireBytes, rawSize: buf.byteLength, elapsedMs };
+      }
+      return res;
     };
 
     const targetWasm = plat ? ('wasmany-' + plat + '.wasm') : 'wasmany.wasm';
     const loadMainWasm = async (go) => {
+      const label = 'Loading WasmAny ' + (plat || 'unified') + ' runtime…';
+      const onProg = (loaded, total) => {
+        const lMB = (loaded / (1024 * 1024)).toFixed(1);
+        if (total > 0) {
+          const tMB = (total / (1024 * 1024)).toFixed(1);
+          const pct = Math.min(99, Math.round((loaded / total) * 100));
+          postBootStatus(`${label} ${lMB} / ${tMB} MB (${pct}%)`);
+        } else {
+          postBootStatus(`${label} ${lMB} MB`);
+        }
+      };
       try {
-        const res = await loadWasmResource(targetWasm, go.importObject);
-        return { res, file: targetWasm };
+        const loaded = await loadWasmResource(targetWasm, go.importObject, onProg);
+        postBootStatus('Starting WasmAny ' + (plat || 'unified') + ' runtime…');
+        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs };
       } catch (primaryErr) {
         if (targetWasm === 'wasmany.wasm') throw primaryErr;
-        const res = await loadWasmResource('wasmany.wasm', go.importObject);
-        return { res, file: 'wasmany.wasm' };
+        const loaded = await loadWasmResource('wasmany.wasm', go.importObject, onProg);
+        postBootStatus('Starting WasmAny runtime…');
+        return { res: loaded.res, file: loaded.usedFile, wireBytes: loaded.wireBytes, rawSize: loaded.rawSize, elapsedMs: loaded.elapsedMs };
       }
     };
 
@@ -215,8 +314,10 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
     postBootStatus('Loading WasmAny ' + (plat || 'unified') + ' runtime…');
     const go = new Go();
 
-    // Fetch sql.js, platform-split Go Wasm, and C++ DBT cores concurrently to minimize cold-boot time.
-    const sqlPromise = initSqlJs({ locateFile: (f) => base + f });
+    // Fetch sql.js (.wasm.gz), platform-split Go Wasm (.wasm.gz), and C++ DBT cores concurrently to minimize cold-boot time.
+    const sqlPromise = loadWasmResource('sql-wasm.wasm', null)
+      .then((sqlWasmBuf) => initSqlJs({ wasmBinary: sqlWasmBuf, locateFile: (f) => base + f }))
+      .catch(() => initSqlJs({ locateFile: (f) => base + f }));
     const mainPromise = loadMainWasm(go);
     const arm64BytesPromise = (aMode !== 'go' && typeof initWasmAnyArm64Engine === 'function')
       ? loadWasmResource('arm64_core.wasm', null).catch((err) => ({ __err: err }))
@@ -233,7 +334,9 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
     ]);
     globalThis.__wasmanySQLite = createWasmAnySQLiteBridge(SQL);
     const result = mainLoaded.res;
-    self.postMessage({ type: 'log', line: '[runtime] loaded ' + mainLoaded.file });
+    const wireMB = mainLoaded.wireBytes ? (mainLoaded.wireBytes / (1024 * 1024)).toFixed(2) : '?';
+    const rawMB = mainLoaded.rawSize ? (mainLoaded.rawSize / (1024 * 1024)).toFixed(2) : '?';
+    self.postMessage({ type: 'log', line: `[runtime] loaded ${mainLoaded.file} (${wireMB} MB -> ${rawMB} MB in ${mainLoaded.elapsedMs || 0}ms)` });
 
     // Initialize zero-copy C++ Tier-1 + Tier-2 DBT engines sharing Go's WebAssembly.Memory
     const goMem = result.instance.exports.mem;
@@ -288,7 +391,10 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode) 
     if (!globalThis.WasmAny) {
       throw new Error('WasmAny global API did not initialize');
     }
-  })();
+  })().catch((err) => {
+    readyPromise = null;
+    throw err;
+  });
   return readyPromise;
 }
 
@@ -308,12 +414,16 @@ self.onmessage = async (ev) => {
         msg.options && msg.options.dalvikMode
       );
       initWorkerGPU(msg.offscreenGL || null, msg.offscreen2D || null, msg.surfaceWidth || 760, msg.surfaceHeight || 1448);
+      const splits = Array.isArray(msg.splits)
+        ? msg.splits.map((s) => ({ name: String(s.name || ''), bytes: new Uint8Array(s.buf) }))
+        : [];
       const opts = Object.assign({}, msg.options || {}, {
         surfaceWidth: msg.surfaceWidth || 760,
         surfaceHeight: msg.surfaceHeight || 1448,
         logicalWidth: msg.logicalWidth || 0,
         logicalHeight: msg.logicalHeight || 0,
         screenScale: msg.screenScale || 0,
+        splits,
         onLog: (line) => self.postMessage({ type: 'log', line: String(line) }),
         onUIUpdate: (snapJSON) => self.postMessage({ type: 'ui', snapshot: snapJSON }),
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),

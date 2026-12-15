@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ func detectPlatform(b []byte) (string, error) {
 		if strings.HasPrefix(f.Name, "Payload/") && strings.Contains(f.Name, ".app/") {
 			return "ios", nil
 		}
-		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" {
+		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" || strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
 			return "android", nil
 		}
 	}
@@ -38,7 +39,8 @@ func detectPlatform(b []byte) (string, error) {
 }
 
 func main() {
-	appPath := flag.String("app", "", "Path to .ipa or .apk file")
+	appPath := flag.String("app", "", "Path to .ipa, .apk, .apks/.xapk bundle, or directory containing Split APKs")
+	splitsArg := flag.String("splits", "", "Optional comma-separated split .apk paths")
 	dumpUI := flag.Bool("ui", false, "Print full UI JSON snapshot after boot")
 	dumpVFS := flag.Bool("vfs", false, "List VFS files and sizes after boot")
 	traceExc := flag.Bool("trace-exc", false, "Log caught Dalvik exceptions")
@@ -55,10 +57,76 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Usage: wasmany-cli -app <path/to/app.ipa|app.apk> [-ui]")
 		os.Exit(2)
 	}
-	pkgBytes, err := os.ReadFile(*appPath)
+	var pkgBytes []byte
+	var splitAPKs []androidrt.SplitAPK
+	fi, err := os.Stat(*appPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "read app: %v\n", err)
+		fmt.Fprintf(os.Stderr, "stat app: %v\n", err)
 		os.Exit(1)
+	}
+	if fi.IsDir() {
+		entries, derr := os.ReadDir(*appPath)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "read dir: %v\n", derr)
+			os.Exit(1)
+		}
+		var apkPaths []string
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(strings.ToLower(ent.Name()), ".apk") {
+				apkPaths = append(apkPaths, filepath.Join(*appPath, ent.Name()))
+			}
+		}
+		sort.Strings(apkPaths)
+		if len(apkPaths) == 0 {
+			fmt.Fprintf(os.Stderr, "no .apk files found in directory %s\n", *appPath)
+			os.Exit(1)
+		}
+		basePath := ""
+		for _, p := range apkPaths {
+			bn := strings.ToLower(filepath.Base(p))
+			if bn == "base.apk" || (!strings.HasPrefix(bn, "split_") && !strings.HasPrefix(bn, "config.") && basePath == "") {
+				basePath = p
+			}
+		}
+		if basePath == "" {
+			basePath = apkPaths[0]
+		}
+		pkgBytes, err = os.ReadFile(basePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read base apk: %v\n", err)
+			os.Exit(1)
+		}
+		for _, p := range apkPaths {
+			if p == basePath {
+				continue
+			}
+			sb, serr := os.ReadFile(p)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "read split %s: %v\n", p, serr)
+				os.Exit(1)
+			}
+			splitAPKs = append(splitAPKs, androidrt.SplitAPK{Name: filepath.Base(p), Bytes: sb})
+		}
+	} else {
+		pkgBytes, err = os.ReadFile(*appPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read app: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if *splitsArg != "" {
+		for _, sp := range strings.Split(*splitsArg, ",") {
+			sp = strings.TrimSpace(sp)
+			if sp == "" {
+				continue
+			}
+			sb, serr := os.ReadFile(sp)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "read split %s: %v\n", sp, serr)
+				os.Exit(1)
+			}
+			splitAPKs = append(splitAPKs, androidrt.SplitAPK{Name: filepath.Base(sp), Bytes: sb})
+		}
 	}
 	platform, err := detectPlatform(pkgBytes)
 	if err != nil {
@@ -134,8 +202,14 @@ func main() {
 		defer natRT.Close()
 		env.LoadNativeLibrary = natRT.LoadFromAPK
 		v.NativeFallback = natRT.InvokeJNI
-		if err := env.MountAPK(pkgBytes); err != nil {
-			fmt.Fprintf(os.Stderr, "mount apk: %v\n", err)
+		var mountErr error
+		if len(splitAPKs) > 0 {
+			mountErr = env.MountAPKWithSplits(pkgBytes, splitAPKs)
+		} else {
+			mountErr = env.MountAPK(pkgBytes)
+		}
+		if mountErr != nil {
+			fmt.Fprintf(os.Stderr, "mount apk: %v\n", mountErr)
 			os.Exit(1)
 		}
 		if *prefArg != "" {

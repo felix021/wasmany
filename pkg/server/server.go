@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,7 +39,9 @@ type Options struct {
 	MaxProxyMB  int64             // Max /api/fetch response size in MB (default 64)
 	Mounts      map[string]string // Extra /prefix -> disk directory static mounts
 	Policy      *NetPolicy        // Required compiled NetPolicy (defaults applied if nil)
+	PolicyPath  string            // Optional JSON file path backing -net-policy (for admin save-to-file)
 	Auth        *AuthManager      // Optional AuthManager (disabled if nil)
+	Admin       AdminOptions      // Optional dedicated admin HTTP(S) control panel
 }
 
 type pasteEntry struct {
@@ -88,16 +91,79 @@ type localFileEntry struct {
 
 // Instance holds a running or mountable WasmAny HTTP/WebSocket server.
 type Instance struct {
-	Handler   http.Handler
-	Policy    *NetPolicy
-	Auth      *AuthManager
-	Tailscale *TailscaleManager
-	NetFS     *NetFSManager
-	localMu   sync.RWMutex
-	localFile map[string]localFileEntry
-	httpSrv   *http.Server
-	ln        net.Listener
-	zipCloser io.Closer
+	Handler    http.Handler
+	Policy     *NetPolicy
+	Auth       *AuthManager
+	Tailscale  *TailscaleManager
+	NetFS      *NetFSManager
+	Audit      *AuditLog
+	ListenAddr string
+	PolicyPath string
+	Mounts     map[string]string
+	StartedAt  time.Time
+
+	policyMu   sync.RWMutex
+	policyPtr  atomic.Pointer[NetPolicy]
+	maxProxyMB atomic.Int64
+	localMu    sync.RWMutex
+	localFile  map[string]localFileEntry
+	httpSrv    *http.Server
+	ln         net.Listener
+	adminSrv   *http.Server
+	adminLn    net.Listener
+	adminURL   string
+	zipCloser  io.Closer
+}
+
+// CurrentPolicy returns the active compiled NetPolicy (hot-reloadable via admin panel).
+func (inst *Instance) CurrentPolicy() *NetPolicy {
+	if p := inst.policyPtr.Load(); p != nil {
+		return p
+	}
+	return inst.Policy
+}
+
+// CurrentMaxProxyMB returns the active /api/fetch response size limit in MB.
+func (inst *Instance) CurrentMaxProxyMB() int64 {
+	if v := inst.maxProxyMB.Load(); v > 0 {
+		return v
+	}
+	return 64
+}
+
+// AdminURL returns the bound admin control panel URL if started, or "".
+func (inst *Instance) AdminURL() string { return inst.adminURL }
+
+// UpdatePolicy compiles cfg, atomically swaps the live NetPolicy, updates maxProxyMB,
+// and optionally persists cfg back to PolicyPath.
+func (inst *Instance) UpdatePolicy(cfg NetPolicyConfig, maxProxyMB int64, saveToFile bool) error {
+	pol, err := compileNetPolicy(cfg)
+	if err != nil {
+		return err
+	}
+	if maxProxyMB > 0 {
+		if maxProxyMB > 1024 {
+			maxProxyMB = 1024
+		}
+		inst.maxProxyMB.Store(maxProxyMB)
+	}
+	inst.policyMu.Lock()
+	inst.Policy = pol
+	inst.policyPtr.Store(pol)
+	if inst.NetFS != nil {
+		inst.NetFS.policy = pol
+	}
+	inst.policyMu.Unlock()
+	if saveToFile && inst.PolicyPath != "" {
+		raw, err := json.MarshalIndent(pol.Config(), "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal policy: %w", err)
+		}
+		if err := os.WriteFile(inst.PolicyPath, append(raw, '\n'), 0o600); err != nil {
+			return fmt.Errorf("write policy file %s: %w", inst.PolicyPath, err)
+		}
+	}
+	return nil
 }
 
 // RegisterLocalFile registers a local .ipa/.apk file on disk (used by mobile "Open With" intents)
@@ -116,6 +182,14 @@ func (inst *Instance) RegisterLocalFile(name, diskPath string) string {
 func (inst *Instance) Close() {
 	if inst.Tailscale != nil {
 		inst.Tailscale.Close()
+	}
+	if inst.adminSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = inst.adminSrv.Shutdown(ctx)
+		cancel()
+	}
+	if inst.adminLn != nil {
+		_ = inst.adminLn.Close()
 	}
 	if inst.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -155,10 +229,56 @@ func OpenAPKWebFS(apkPath, prefix string) (fs.FS, io.Closer, error) {
 	return sub, rc, nil
 }
 
-func newHTTPClient(policy *NetPolicy, tsMgr *TailscaleManager) *http.Client {
+// isConfiguredEnvProxyAddr reports whether addr matches the host:port of an
+// operator-configured HTTP_PROXY / HTTPS_PROXY / ALL_PROXY environment variable.
+// Destination targets are still strictly checked against NetPolicy before and
+// during redirects; this only prevents NetPolicy from blocking the server's own
+// local/LAN outbound proxy (e.g. 127.0.0.1:3128 or corporate proxy).
+func isConfiguredEnvProxyAddr(addr string) bool {
+	target := strings.ToLower(strings.TrimSpace(addr))
+	if target == "" {
+		return false
+	}
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		h := u.Hostname()
+		p := u.Port()
+		if p == "" {
+			switch strings.ToLower(u.Scheme) {
+			case "https":
+				p = "443"
+			case "socks5", "socks5h":
+				p = "1080"
+			default:
+				p = "80"
+			}
+		}
+		if strings.ToLower(net.JoinHostPort(h, p)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func newHTTPClient(getPolicy func() *NetPolicy, tsMgr *TailscaleManager) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && tsMgr != nil && tsMgr.ShouldRoute(req.URL.Hostname()) {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		},
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
@@ -170,11 +290,14 @@ func newHTTPClient(policy *NetPolicy, tsMgr *TailscaleManager) *http.Client {
 			if tsMgr != nil && tsMgr.ShouldRoute(host) {
 				return tsMgr.DialContext(ctx, network, addr)
 			}
+			if isConfiguredEnvProxyAddr(addr) {
+				return dialer.DialContext(ctx, network, addr)
+			}
 			port, err := strconv.Atoi(portStr)
 			if err != nil {
 				return nil, fmt.Errorf("invalid port %q", portStr)
 			}
-			ip, err := policy.ResolveAndValidate(ctx, "http", host, port)
+			ip, err := getPolicy().ResolveAndValidate(ctx, "http", host, port)
 			if err != nil {
 				return nil, err
 			}
@@ -203,7 +326,7 @@ func newHTTPClient(policy *NetPolicy, tsMgr *TailscaleManager) *http.Client {
 					port = pv
 				}
 			}
-			if err := policy.checkHostAndPort("http", req.URL.Hostname(), port); err != nil {
+			if err := getPolicy().checkHostAndPort("http", req.URL.Hostname(), port); err != nil {
 				return fmt.Errorf("redirect blocked: %w", err)
 			}
 			return nil
@@ -331,14 +454,21 @@ func New(opts Options) (*Instance, error) {
 	tsMgr := NewTailscaleManager()
 	netFSMgr := NewNetFSManager(netPolicy, tsMgr)
 	inst := &Instance{
-		Policy:    netPolicy,
-		Auth:      authMgr,
-		Tailscale: tsMgr,
-		NetFS:     netFSMgr,
-		localFile: make(map[string]localFileEntry),
+		Policy:     netPolicy,
+		Auth:       authMgr,
+		Tailscale:  tsMgr,
+		NetFS:      netFSMgr,
+		Audit:      newAuditLog(200),
+		ListenAddr: opts.Addr,
+		PolicyPath: opts.PolicyPath,
+		Mounts:     opts.Mounts,
+		StartedAt:  time.Now(),
+		localFile:  make(map[string]localFileEntry),
 	}
+	inst.policyPtr.Store(netPolicy)
+	inst.maxProxyMB.Store(opts.MaxProxyMB)
 
-	client := newHTTPClient(netPolicy, tsMgr)
+	client := newHTTPClient(inst.CurrentPolicy, tsMgr)
 	pastes := newPasteStore()
 	mux := http.NewServeMux()
 
@@ -373,7 +503,7 @@ func New(opts Options) (*Instance, error) {
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(netPolicy.Summary())
+		_ = json.NewEncoder(w).Encode(inst.CurrentPolicy().Summary())
 	})
 	mux.HandleFunc("/api/catalog", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {
@@ -425,7 +555,9 @@ func New(opts Options) (*Instance, error) {
 			http.Error(w, msg, status)
 			return
 		}
-		if err := netPolicy.CheckHTTPMethod(r.Method); err != nil {
+		pol := inst.CurrentPolicy()
+		if err := pol.CheckHTTPMethod(r.Method); err != nil {
+			inst.Audit.Record("http", r.URL.Query().Get("url"), false, err.Error())
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
@@ -445,7 +577,8 @@ func New(opts Options) (*Instance, error) {
 			}
 		}
 		if !tsMgr.ShouldRoute(u.Hostname()) {
-			if err := netPolicy.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
+			if err := pol.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
+				inst.Audit.Record("http", target, false, err.Error())
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
@@ -478,10 +611,12 @@ func New(opts Options) (*Instance, error) {
 			if strings.Contains(err.Error(), "denied by") || strings.Contains(err.Error(), "not in allow_") || strings.Contains(err.Error(), "redirect blocked") {
 				status = http.StatusForbidden
 			}
+			inst.Audit.Record("http", target, false, err.Error())
 			http.Error(w, "upstream fetch failed: "+err.Error(), status)
 			return
 		}
 		defer resp.Body.Close()
+		inst.Audit.Record("http", target, true, fmt.Sprintf("HTTP %d", resp.StatusCode))
 
 		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 			if v := resp.Header.Get(h); v != "" {
@@ -494,7 +629,7 @@ func New(opts Options) (*Instance, error) {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.WriteHeader(resp.StatusCode)
 		if method != http.MethodHead {
-			_, _ = io.Copy(w, io.LimitReader(resp.Body, opts.MaxProxyMB<<20))
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, inst.CurrentMaxProxyMB()<<20))
 		}
 	}
 	mux.HandleFunc("/api/fetch", handleFetchRelay)
@@ -539,7 +674,7 @@ func New(opts Options) (*Instance, error) {
 		_, _ = w.Write(e.Body)
 	})
 
-	mux.HandleFunc("/api/net", handleNetRelay(netPolicy, authMgr, tsMgr))
+	mux.HandleFunc("/api/net", handleNetRelay(inst.CurrentPolicy, authMgr, tsMgr, inst.Audit))
 
 	for prefix, dir := range opts.Mounts {
 		p := prefix
@@ -594,6 +729,12 @@ func ListenAndServe(opts Options) error {
 	inst, err := New(opts)
 	if err != nil {
 		return err
+	}
+	if opts.Admin.Enabled {
+		if err := StartAdminServer(inst, opts.Admin); err != nil {
+			return err
+		}
+		defer inst.Close()
 	}
 	srv := &http.Server{
 		Addr:              opts.Addr,

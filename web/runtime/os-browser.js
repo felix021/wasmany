@@ -29,10 +29,12 @@
       searchBtn: '前往 / 搜索',
       quickLinks: '快捷入口',
       errTitle: '无法在内嵌视图中加载此页面',
-      errHint: '目标站点可能禁止被 iframe 嵌入或未连接网络后端。你可以切换到代理模式，或直接在宿主浏览器新标签页打开。',
+      errHint: '目标站点禁止被 iframe 嵌入（X-Frame-Options / CSP）。可连接网络后端使用中继模式，或在外部浏览器新标签页打开。',
+      errNoBackendFrame: '未开启网络后端，目标站点禁止 iframe 直接嵌入。建议直接从外部浏览器标签页打开，或先配置自建网络后端启用中继模式。',
+      btnConfigBackend: '⚙ 配置网络后端',
       btnSwitchRelay: '切换代理重试',
       btnSwitchDirect: '切换直连重试',
-      btnOpenHost: '↗ 在宿主浏览器打开',
+      btnOpenHost: '↗ 在外部浏览器打开',
     },
     en: {
       appTitle: 'Browser',
@@ -60,10 +62,12 @@
       searchBtn: 'Go / Search',
       quickLinks: 'Quick Links',
       errTitle: 'Could not load page in embedded view',
-      errHint: 'The target site may block iframe embedding or require a connected backend relay. Try toggling Relay/Direct mode or opening it in your host browser.',
+      errHint: 'This site blocks iframe embedding (X-Frame-Options / CSP). Connect a backend for Relay mode, or open it in an external browser tab.',
+      errNoBackendFrame: 'No network backend is active, and this site blocks direct iframe embedding. Open it in an external browser tab or configure a self-hosted backend.',
+      btnConfigBackend: '⚙ Configure Backend',
       btnSwitchRelay: 'Retry via Relay',
       btnSwitchDirect: 'Retry Direct',
-      btnOpenHost: '↗ Open in Host Browser',
+      btnOpenHost: '↗ Open in External Tab',
     },
     fr: {
       appTitle: 'Navigateur',
@@ -91,10 +95,12 @@
       searchBtn: 'Aller / Chercher',
       quickLinks: 'Liens rapides',
       errTitle: 'Impossible de charger la page',
-      errHint: 'Le site bloque peut-être l’iframe ou nécessite un serveur relais.',
+      errHint: 'Le site bloque peut-être l’iframe (X-Frame-Options) ou nécessite un serveur relais.',
+      errNoBackendFrame: 'Aucun backend réseau actif et ce site bloque les iframes directes. Ouvrez-le dans un onglet externe ou configurez un backend.',
+      btnConfigBackend: '⚙ Configurer le backend',
       btnSwitchRelay: 'Réessayer en relais',
       btnSwitchDirect: 'Réessayer en direct',
-      btnOpenHost: '↗ Ouvrir dans le navigateur hôte',
+      btnOpenHost: '↗ Ouvrir dans un onglet externe',
     },
     es: {
       appTitle: 'Navegador',
@@ -122,10 +128,12 @@
       searchBtn: 'Ir / Buscar',
       quickLinks: 'Accesos rápidos',
       errTitle: 'No se pudo cargar la página',
-      errHint: 'El sitio puede bloquear iframes o requerir un backend conectado.',
+      errHint: 'El sitio puede bloquear iframes (X-Frame-Options) o requerir un backend conectado.',
+      errNoBackendFrame: 'No hay un backend de red activo y este sitio bloquea iframes directos. Ábrelo en una pestaña externa o configura un backend.',
+      btnConfigBackend: '⚙ Configurar backend',
       btnSwitchRelay: 'Reintentar con Relay',
       btnSwitchDirect: 'Reintentar Directo',
-      btnOpenHost: '↗ Abrir en navegador principal',
+      btnOpenHost: '↗ Abrir en pestaña externa',
     },
     ru: {
       appTitle: 'Браузер',
@@ -153,10 +161,12 @@
       searchBtn: 'Перейти / Поиск',
       quickLinks: 'Быстрые ссылки',
       errTitle: 'Не удалось загрузить страницу',
-      errHint: 'Сайт запрещает встраивание в iframe или требуется бэкенд.',
+      errHint: 'Сайт запрещает встраивание в iframe (X-Frame-Options) или требуется бэкенд.',
+      errNoBackendFrame: 'Сетевой бэкенд не подключён, а сайт блокирует прямой iframe. Откройте во внешней вкладке или настройте бэкенд.',
+      btnConfigBackend: '⚙ Настроить бэкенд',
       btnSwitchRelay: 'Повторить через реле',
       btnSwitchDirect: 'Повторить напрямую',
-      btnOpenHost: '↗ Открыть в браузере ОС',
+      btnOpenHost: '↗ Открыть во внешней вкладке',
     },
   };
 
@@ -198,6 +208,24 @@
       return proto + s;
     }
     return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
+  }
+
+  const KNOWN_FRAME_BLOCKED_HOSTS = [
+    'github.com', 'gist.github.com', 'gitlab.com',
+    'google.com', 'www.google.com', 'youtube.com', 'www.youtube.com',
+    'x.com', 'twitter.com', 'reddit.com', 'www.reddit.com',
+    'notion.so', 'www.notion.so', 'figma.com', 'www.figma.com',
+    'tailscale.com', 'login.tailscale.com', 'stackoverflow.com',
+    'apple.com', 'www.apple.com', 'developer.apple.com',
+  ];
+
+  function isKnownFrameBlockedHost(url) {
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      return KNOWN_FRAME_BLOCKED_HOSTS.some((d) => h === d || h.endsWith('.' + d));
+    } catch (_) {
+      return false;
+    }
   }
 
   function hostLabel(url) {
@@ -564,18 +592,23 @@
       this.syncNavBar();
     }
 
-    renderErrorPage(tab, url, reason) {
+    renderErrorPage(tab, url, reason, opts = {}) {
       tab.loading = false;
+      const showBackendBtn = !!opts.suggestBackend || !hasBackend();
+      const showSwitchBtn = !opts.hideSwitch && (tab.mode === 'relay' || hasBackend());
       tab.pane.innerHTML = `
         <div class="br-err-card">
           <h3>${esc(bt('errTitle'))}</h3>
           <code class="br-err-url">${esc(url)}</code>
-          <p>${esc(reason || bt('errHint'))}</p>
+          <p style="white-space:pre-wrap;word-break:break-word;">${esc(reason || bt('errHint'))}</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
-            ${tab.mode === 'relay'
-              ? `<button class="btn btn-sm" data-brerr="direct">${esc(bt('btnSwitchDirect'))}</button>`
-              : `<button class="btn btn-sm" data-brerr="relay">${esc(bt('btnSwitchRelay'))}</button>`}
             <button class="btn btn-sm btn-primary" data-brerr="host">${esc(bt('btnOpenHost'))}</button>
+            ${showSwitchBtn
+              ? (tab.mode === 'relay'
+                ? `<button class="btn btn-sm" data-brerr="direct">${esc(bt('btnSwitchDirect'))}</button>`
+                : `<button class="btn btn-sm" data-brerr="relay">${esc(bt('btnSwitchRelay'))}</button>`)
+              : ''}
+            ${showBackendBtn ? `<button class="btn btn-sm" data-brerr="backend">${esc(bt('btnConfigBackend'))}</button>` : ''}
           </div>
         </div>
       `;
@@ -584,6 +617,14 @@
         sw.onclick = () => {
           tab.mode = sw.dataset.brerr;
           this.navigateTab(tab.id, url, false);
+        };
+      }
+      const beBtn = tab.pane.querySelector('[data-brerr="backend"]');
+      if (beBtn) {
+        beBtn.onclick = () => {
+          if (window.__wasmanyStudio && window.__wasmanyStudio.openBackendModal) {
+            window.__wasmanyStudio.openBackendModal();
+          }
         };
       }
       const hb = tab.pane.querySelector('[data-brerr="host"]');
@@ -628,7 +669,9 @@
           const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
           tab.url = finalUrl;
           if (!resp.ok) {
-            this.renderErrorPage(tab, finalUrl, `HTTP ${resp.status} ${resp.statusText}`);
+            let detail = '';
+            try { detail = (await resp.text()).trim().slice(0, 320); } catch (_) {}
+            this.renderErrorPage(tab, finalUrl, `HTTP ${resp.status} ${resp.statusText}${detail ? '\n' + detail : ''}`);
             return;
           }
           if (ct.includes('text/html') || ct.includes('application/xhtml') || ct === '') {
@@ -662,6 +705,10 @@
       }
 
       // Direct iframe mode (pure browser without backend, or user toggled Direct)
+      if (!hasBackend() && isKnownFrameBlockedHost(url)) {
+        this.renderErrorPage(tab, url, bt('errNoBackendFrame'), { suggestBackend: true, hideSwitch: true });
+        return;
+      }
       const ifr = document.createElement('iframe');
       ifr.className = 'br-iframe';
       ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
@@ -716,6 +763,15 @@
     return targetWin;
   }
 
+  function openSmart(url, opts = {}) {
+    if (!url) return open(url, opts);
+    if (!hasBackend()) {
+      window.open(url, '_blank', 'noopener');
+      return null;
+    }
+    return open(url, opts);
+  }
+
   if (window.__wasmanyI18n) {
     window.__wasmanyI18n.onLangChange(() => {
       for (const bw of browserWindows.values()) bw.refreshI18n();
@@ -724,7 +780,9 @@
 
   window.__wasmanyBrowser = {
     open,
+    openSmart,
     openNewWindow,
+    hasBackend,
     getWindows: () => [...browserWindows.values()],
     closeAll: () => { for (const bw of [...browserWindows.values()]) bw.close(); },
   };

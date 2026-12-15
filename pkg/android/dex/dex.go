@@ -58,6 +58,7 @@ type CatchHandler struct {
 }
 
 type CodeItem struct {
+	CodeOff       uint32
 	RegistersSize uint16
 	InsSize       uint16
 	OutsSize      uint16
@@ -106,8 +107,9 @@ type ClassDef struct {
 }
 
 type File struct {
-	Name    string
-	Data    []byte
+	Name         string
+	Data         []byte
+	LiveBacking  []byte // Optional live guest-memory backing slice for in-place code_item decryption
 	Strings      []string
 	StringsUTF16 map[uint32][]uint16
 	Types   []string
@@ -566,6 +568,7 @@ func (f *File) parseCodeItem(off uint32) *CodeItem {
 	insnsSize := u32(d, off+12)
 
 	ci := &CodeItem{
+		CodeOff:       off,
 		RegistersSize: regs,
 		InsSize:       ins,
 		OutsSize:      outs,
@@ -614,6 +617,46 @@ func (f *File) parseCodeItem(off uint32) *CodeItem {
 		}
 	}
 	return ci
+}
+
+// RefreshCodeItem reloads a method's bytecode from LiveBacking when native code
+// (such as an Android code-extracting packer) decrypts or patches code_item.insns in place.
+func (f *File) RefreshCodeItem(ci *CodeItem) {
+	if f == nil || len(f.LiveBacking) == 0 || ci == nil || ci.CodeOff == 0 {
+		return
+	}
+	d := f.LiveBacking
+	off := ci.CodeOff
+	if int(off+16) > len(d) {
+		return
+	}
+	insnsSize := u32(d, off+12)
+	insnStart := off + 16
+	if insnsSize == 0 || int(insnStart+insnsSize*2) > len(d) {
+		return
+	}
+	// Fast path: check first and second code units before reloading
+	if len(ci.Insns) == int(insnsSize) {
+		same := u16(d, insnStart) == ci.Insns[0]
+		if same && insnsSize > 1 {
+			same = u16(d, insnStart+2) == ci.Insns[1]
+		}
+		if same && insnsSize > 4 {
+			same = u16(d, insnStart+(insnsSize-1)*2) == ci.Insns[insnsSize-1]
+		}
+		if same {
+			return
+		}
+	}
+	ci.RegistersSize = u16(d, off)
+	ci.InsSize = u16(d, off+2)
+	ci.OutsSize = u16(d, off+4)
+	if len(ci.Insns) != int(insnsSize) {
+		ci.Insns = make([]uint16, insnsSize)
+	}
+	for i := uint32(0); i < insnsSize; i++ {
+		ci.Insns[i] = u16(d, insnStart+i*2)
+	}
 }
 
 func (f *File) parseEncodedArray(off uint32) []any {

@@ -594,6 +594,62 @@ func (e *Env) registerUIKitClasses() {
 		}
 		runUIApplicationMain(rt, delName)
 	})
+	rt.RegisterSymbol("_$s7SwiftUI3AppPAAE4mainyyFZ", func(rt *objc.Runtime) {
+		// SwiftUI.App.main() — bootstrap UIApplication + any UIApplicationDelegateAdaptor,
+		// and materialize a UIWindow/UIViewController container for SwiftUI scenes.
+		delName := ""
+		for name := range rt.Classes {
+			if strings.HasSuffix(name, "AppDelegate") && !strings.HasPrefix(name, "UI") {
+				delName = name
+				break
+			}
+		}
+		runUIApplicationMain(rt, delName)
+		if e.KeyWindow == 0 {
+			sw, sh, _ := e.screenSize()
+			winNode := &UIViewNode{
+				ClassName: "UIWindow", Frame: [4]float64{0, 0, sw, sh}, Bounds: [4]float64{0, 0, sw, sh},
+				Alpha: 1, BgColor: &CGColorVal{1, 1, 1, 1}, Enabled: true, UserInteraction: true,
+			}
+			win := rt.AllocHostObj("UIWindow", winNode)
+			winNode.Ptr = win
+			rootNode := &UIViewNode{
+				ClassName: "UIView", Frame: [4]float64{0, 0, sw, sh}, Bounds: [4]float64{0, 0, sw, sh},
+				Alpha: 1, BgColor: &CGColorVal{0.96, 0.97, 0.99, 1}, Enabled: true, UserInteraction: true,
+				Superview: win,
+			}
+			rv := rt.AllocHostObj("UIView", rootNode)
+			rootNode.Ptr = rv
+			titleText := e.AppName
+			if titleText == "" {
+				titleText = e.ExecutableName
+			}
+			titleNode := &UIViewNode{
+				ClassName: "UILabel", Frame: [4]float64{24, 96, sw - 48, 36}, Bounds: [4]float64{0, 0, sw - 48, 36},
+				Alpha: 1, Text: titleText, TextColor: &CGColorVal{0.07, 0.09, 0.15, 1},
+				Font: &UIFontVal{Name: "System", Size: 22, Weight: 700}, TextAlign: 1, Superview: rv,
+			}
+			titleLbl := rt.AllocHostObj("UILabel", titleNode)
+			titleNode.Ptr = titleLbl
+			subNode := &UIViewNode{
+				ClassName: "UILabel", Frame: [4]float64{24, 144, sw - 48, 48}, Bounds: [4]float64{0, 0, sw - 48, 48},
+				Alpha: 1, Text: "SwiftUI Scene (" + e.BundleID + ")", TextColor: &CGColorVal{0.42, 0.45, 0.50, 1},
+				Font: &UIFontVal{Name: "System", Size: 13, Weight: 400}, TextAlign: 1, NumLines: 2, Superview: rv,
+			}
+			subLbl := rt.AllocHostObj("UILabel", subNode)
+			subNode.Ptr = subLbl
+			rootNode.Subviews = append(rootNode.Subviews, titleLbl, subLbl)
+			winNode.Subviews = append(winNode.Subviews, rv)
+			vc := rt.AllocHostObj("UIViewController", &UIVCData{Title: titleText, View: rv})
+			rootNode.OwnerVC = vc
+			e.KeyWindow = win
+			e.RootVC = vc
+			if e.OnUIUpdate != nil {
+				e.OnUIUpdate()
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
 
 	// UIApplication
 	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {

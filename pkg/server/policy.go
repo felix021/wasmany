@@ -52,6 +52,22 @@ type NetPolicy struct {
 	zeroNet      *net.IPNet
 	ec2MetaNet   *net.IPNet
 	defaultHosts []string
+	rawConfig    NetPolicyConfig
+}
+
+// Config returns a copy of the NetPolicyConfig used to compile this policy.
+func (p *NetPolicy) Config() NetPolicyConfig {
+	eh, et, eu := p.EnableHTTP, p.EnableTCP, p.EnableUDP
+	cfg := p.rawConfig
+	cfg.EnableHTTP = &eh
+	cfg.EnableTCP = &et
+	cfg.EnableUDP = &eu
+	cfg.AllowPrivate = p.AllowPrivate
+	cfg.AllowLoopback = p.AllowLoopback
+	if len(cfg.HTTPMethods) == 0 {
+		cfg.HTTPMethods = []string{"GET", "HEAD", "POST", "OPTIONS"}
+	}
+	return cfg
 }
 
 func defaultNetPolicyConfig() NetPolicyConfig {
@@ -153,6 +169,21 @@ func compileNetPolicy(cfg NetPolicyConfig) (*NetPolicy, error) {
 	}
 	for _, m := range methods {
 		p.httpMethods[strings.ToUpper(strings.TrimSpace(m))] = true
+	}
+	eh, et, eu := p.EnableHTTP, p.EnableTCP, p.EnableUDP
+	p.rawConfig = NetPolicyConfig{
+		EnableHTTP:    &eh,
+		EnableTCP:     &et,
+		EnableUDP:     &eu,
+		AllowPrivate:  p.AllowPrivate,
+		AllowLoopback: p.AllowLoopback,
+		AllowCIDRs:    append([]string(nil), cfg.AllowCIDRs...),
+		DenyCIDRs:     append([]string(nil), cfg.DenyCIDRs...),
+		AllowHosts:    append([]string(nil), cfg.AllowHosts...),
+		DenyHosts:     append([]string(nil), cfg.DenyHosts...),
+		AllowPorts:    append([]int(nil), cfg.AllowPorts...),
+		DenyPorts:     append([]int(nil), cfg.DenyPorts...),
+		HTTPMethods:   append([]string(nil), methods...),
 	}
 	return p, nil
 }

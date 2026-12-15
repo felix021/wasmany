@@ -89,8 +89,18 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	env.OnUIUpdate = s.emitUI
 	env.OnOpenURL = s.emitOpenURL
 	env.OnEvalJS = s.emitEvalJS
-	if err := env.MountAPK(pkgBytes); err != nil {
-		return fmt.Errorf("mount apk: %w", err)
+	if len(bopts.splits) > 0 {
+		splits := make([]androidrt.SplitAPK, 0, len(bopts.splits))
+		for _, sp := range bopts.splits {
+			splits = append(splits, androidrt.SplitAPK{Name: sp.Name, Bytes: sp.Bytes})
+		}
+		if err := env.MountAPKWithSplits(pkgBytes, splits); err != nil {
+			return fmt.Errorf("mount split apk: %w", err)
+		}
+	} else {
+		if err := env.MountAPK(pkgBytes); err != nil {
+			return fmt.Errorf("mount apk: %w", err)
+		}
 	}
 	s.bundleID = env.PkgName
 	s.appName = env.MainActivityClass

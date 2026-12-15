@@ -403,15 +403,90 @@ func (e *Env) RegisterAndroidUIMedia() {
 		}
 		return vm.RefVal(d), nil
 	})
-	v.RegisterNative("Landroid/app/Dialog;", "show", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if ds, ok := self.Data.(*DialogState); ok {
-			e.ActiveDialog = ds
+	v.RegisterNative("Landroid/app/Dialog;", "onCreate", "(Landroid/os/Bundle;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "onStart", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "onStop", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "setContentView", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			if root := e.inflateLayoutByID(uint32(args[0].Int())); root != nil {
+				self.SetField("_contentView", vm.RefVal(root.Obj))
+			}
 		}
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Landroid/app/Dialog;", "dismiss", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		e.ActiveDialog = nil
+	v.RegisterNative("Landroid/app/Dialog;", "findViewById", "(I)Landroid/view/View;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 {
+			want := uint32(args[0].Int())
+			if cv := self.GetField("_contentView").Ref; cv != nil {
+				if hit := findNodeByResID(e.getViewNode(cv), want); hit != nil {
+					return vm.RefVal(hit.Obj), nil
+				}
+			}
+			if w := self.GetField("_window").Ref; w != nil {
+				if found, exc := v.CallVirtual(w, "findViewById", "(I)Landroid/view/View;", args[0]); exc == nil && found.Ref != nil {
+					return found, nil
+				}
+			}
+		}
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "show", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if !self.GetField("_created").Bool() {
+			self.SetField("_created", vm.BoolVal(true))
+			if _, exc := v.CallVirtual(self, "onCreate", "(Landroid/os/Bundle;)V", vm.NullVal()); exc != nil {
+				v.Log("[dialog-exc] %s.onCreate: %s", self.Class.Descriptor, v.FormatException(exc))
+			}
+		}
+		_, _ = v.CallVirtual(self, "onStart", "()V")
+		self.SetField("_showing", vm.BoolVal(true))
+		if ds, ok := self.Data.(*DialogState); ok {
+			e.ActiveDialog = ds
+		}
+		if cv := self.GetField("_contentView").Ref; cv != nil {
+			dvn := e.getViewNode(cv)
+			if e.RootView != nil && e.RootView != dvn && self.GetField("_prevRoot").Ref == nil {
+				self.SetField("_prevRoot", vm.RefVal(e.RootView.Obj))
+			}
+			e.RootView = dvn
+			v.Log("[ui] Dialog shown: %s", self.Class.Descriptor)
+		}
+		return vm.NullVal(), nil
+	})
+	dismissDialog := func(v *vm.VM, self *vm.Object) {
+		self.SetField("_showing", vm.BoolVal(false))
+		_, _ = v.CallVirtual(self, "onStop", "()V")
+		e.ActiveDialog = nil
+		if cv := self.GetField("_contentView").Ref; cv != nil && e.RootView == e.getViewNode(cv) {
+			if prev := self.GetField("_prevRoot").Ref; prev != nil {
+				e.RootView = e.getViewNode(prev)
+			} else if e.TopAct != nil {
+				if acv := e.TopAct.GetField("_contentView").Ref; acv != nil {
+					e.RootView = e.getViewNode(acv)
+				} else {
+					e.RootView = nil
+				}
+			} else {
+				e.RootView = nil
+			}
+		}
+		self.SetField("_prevRoot", vm.NullVal())
+	}
+	v.RegisterNative("Landroid/app/Dialog;", "dismiss", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dismissDialog(v, self)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "cancel", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dismissDialog(v, self)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "isShowing", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_showing"), nil
 	})
 
 	// Window, WindowManager, Display, LayoutInflater
@@ -499,9 +574,72 @@ func (e *Env) RegisterAndroidUIMedia() {
 		self.SetField("_callback", args[0])
 		return vm.NullVal(), nil
 	})
-	for _, wm := range []string{"setDecorFitsSystemWindows", "setStatusBarColor", "setNavigationBarColor", "setStatusBarContrastEnforced", "setNavigationBarContrastEnforced", "setFlags", "addFlags", "clearFlags"} {
+	v.RegisterNative("Landroid/view/Window;", "getContext", "()Landroid/content/Context;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if act := self.GetField("_act").Ref; act != nil {
+			return vm.RefVal(act), nil
+		}
+		if e.TopAct != nil {
+			return vm.RefVal(e.TopAct), nil
+		}
+		if e.MainAct != nil {
+			return vm.RefVal(e.MainAct), nil
+		}
+		return vm.RefVal(e.AppObj), nil
+	})
+	v.RegisterNative("Landroid/view/Window;", "requestFeature", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	for _, wm := range []string{"setDecorFitsSystemWindows", "setStatusBarColor", "setNavigationBarColor", "setNavigationBarDividerColor", "setStatusBarContrastEnforced", "setNavigationBarContrastEnforced", "setFlags", "addFlags", "clearFlags", "getEnterTransition", "setEnterTransition", "getExitTransition", "setExitTransition", "getReturnTransition", "setReturnTransition", "getReenterTransition", "setReenterTransition"} {
 		v.RegisterNative("Landroid/view/Window;", wm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	}
+	v.RegisterHostClass("Landroid/view/WindowInsets$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/view/WindowInsets$Builder;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	for _, bm := range []string{"setInsets", "setInsetsIgnoringVisibility", "setSystemWindowInsets", "setStableInsets", "setTappableElementInsets", "setSystemGestureInsets", "setMandatorySystemGestureInsets", "setDisplayCutout", "setRoundedCorner", "setVisible"} {
+		v.RegisterNative("Landroid/view/WindowInsets$Builder;", bm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(self), nil
+		})
+	}
+	v.RegisterNative("Landroid/view/WindowInsets$Builder;", "build", "()Landroid/view/WindowInsets;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/view/WindowInsets;")), nil
+	})
+	v.RegisterHostClass("Landroid/view/WindowInsets;", "Ljava/lang/Object;")
+	v.RegisterStaticField("Landroid/view/WindowInsets;", "CONSUMED", "Landroid/view/WindowInsets;", vm.RefVal(v.NewObject("Landroid/view/WindowInsets;")))
+	for _, wim := range []string{"consumeDisplayCutout", "consumeSystemWindowInsets", "consumeStableInsets", "inset", "replaceSystemWindowInsets"} {
+		v.RegisterNative("Landroid/view/WindowInsets;", wim, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(self), nil
+		})
+	}
+	v.RegisterNative("Landroid/view/Window;", "isActive", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/view/ViewGroup;", "setOnHierarchyChangeListener", "(Landroid/view/ViewGroup$OnHierarchyChangeListener;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/view/ViewGroup;", "indexOfChild", "(Landroid/view/View;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			vn := e.getViewNode(self)
+			for i, ch := range vn.Children {
+				if ch != nil && ch.Obj == args[0].Ref {
+					return vm.IntVal(int32(i)), nil
+				}
+			}
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterHostClass("Landroid/text/method/MovementMethod;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/text/method/LinkMovementMethod;", "Landroid/text/method/MovementMethod;")
+	linkMovement := v.NewObject("Landroid/text/method/LinkMovementMethod;")
+	v.RegisterNative("Landroid/text/method/LinkMovementMethod;", "getInstance", "()Landroid/text/method/MovementMethod;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(linkMovement), nil
+	})
+	v.RegisterNative("Landroid/widget/TextView;", "setMovementMethod", "(Landroid/text/method/MovementMethod;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/text/SpannableString;", "setSpan", "(Ljava/lang/Object;III)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
 	v.RegisterHostClass("Landroid/view/WindowManager;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/view/Display;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/view/WindowManager;", "getDefaultDisplay", "()Landroid/view/Display;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

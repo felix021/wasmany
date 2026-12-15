@@ -1122,13 +1122,168 @@
     return `${clean} (${idx})`;
   }
 
-  async function installApp({ name, originalName, platform, bundleId, hash, bytes, isClone = false, cloneIndex = 0 }) {
+  // Fast pure-JS ZIP Central Directory + Android Binary XML (AXML) <manifest> peeker.
+  // Extracts package name, split attribute, hasDex, and whether the archive is an .apks/.xapk bundle
+  // without copying or decompressing the entire 200MB+ APK.
+  async function inspectAPKMetadata(bytes) {
+    const out = { isZip: false, isIOS: false, isAndroid: false, isBundle: false, hasDex: false, pkg: '', split: '' };
+    if (!bytes || bytes.byteLength < 22) return out;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const minPos = Math.max(0, u8.byteLength - 65557);
+    let eocd = -1;
+    for (let i = u8.byteLength - 22; i >= minPos; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return out;
+    out.isZip = true;
+    const cdSize = dv.getUint32(eocd + 12, true);
+    const cdOff = dv.getUint32(eocd + 16, true);
+    const cdEnd = Math.min(u8.byteLength, cdOff + cdSize);
+    const dec = new TextDecoder('utf-8');
+    let pos = cdOff;
+    let manifestEntry = null;
+    let innerApkCount = 0;
+    while (pos + 46 <= cdEnd && dv.getUint32(pos, true) === 0x02014b50) {
+      const compMethod = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const uncompSize = dv.getUint32(pos + 24, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commLen = dv.getUint16(pos + 32, true);
+      const localHdrOff = dv.getUint32(pos + 42, true);
+      const nameStart = pos + 46;
+      if (nameStart + nameLen <= u8.byteLength) {
+        const name = dec.decode(u8.subarray(nameStart, nameStart + nameLen));
+        if (name.startsWith('Payload/') && name.includes('.app/')) {
+          out.isIOS = true;
+        } else if (name === 'AndroidManifest.xml') {
+          out.isAndroid = true;
+          manifestEntry = { compMethod, compSize, uncompSize, localHdrOff };
+        } else if (name === 'classes.dex') {
+          out.isAndroid = true;
+          out.hasDex = true;
+        } else if (name.toLowerCase().endsWith('.apk') && !name.endsWith('/')) {
+          innerApkCount++;
+        }
+      }
+      pos = nameStart + nameLen + extraLen + commLen;
+    }
+    if (!manifestEntry && innerApkCount > 0) {
+      out.isAndroid = true;
+      out.isBundle = true;
+      return out;
+    }
+    if (!manifestEntry) return out;
+
+    // Extract AndroidManifest.xml bytes
+    try {
+      const lo = manifestEntry.localHdrOff;
+      if (lo + 30 > u8.byteLength || dv.getUint32(lo, true) !== 0x04034b50) return out;
+      const fnLen = dv.getUint16(lo + 26, true);
+      const exLen = dv.getUint16(lo + 28, true);
+      const dataStart = lo + 30 + fnLen + exLen;
+      if (dataStart + manifestEntry.compSize > u8.byteLength) return out;
+      const compSlice = u8.subarray(dataStart, dataStart + manifestEntry.compSize);
+      let axml = null;
+      if (manifestEntry.compMethod === 0) {
+        axml = compSlice;
+      } else if (manifestEntry.compMethod === 8 && typeof DecompressionStream === 'function') {
+        const ds = new DecompressionStream('deflate-raw');
+        const ab = await new Response(new Blob([compSlice]).stream().pipeThrough(ds)).arrayBuffer();
+        axml = new Uint8Array(ab);
+      }
+      if (!axml || axml.byteLength < 16) return out;
+      const adv = new DataView(axml.buffer, axml.byteOffset, axml.byteLength);
+      if (adv.getUint16(0, true) !== 0x0003) return out; // RES_XML_TYPE
+      let off = adv.getUint16(2, true);
+      const strings = [];
+      const u16Dec = new TextDecoder('utf-16le');
+      while (off + 8 <= axml.byteLength) {
+        const ctype = adv.getUint16(off, true);
+        const chdr = adv.getUint16(off + 2, true);
+        const csize = adv.getUint32(off + 4, true);
+        if (csize < 8 || off + csize > axml.byteLength) break;
+        if (ctype === 0x0001) { // RES_STRING_POOL_TYPE
+          const strCount = adv.getUint32(off + 8, true);
+          const flags = adv.getUint32(off + 16, true);
+          const strStart = off + adv.getUint32(off + 20, true);
+          const isUtf8 = (flags & (1 << 8)) !== 0;
+          for (let i = 0; i < strCount; i++) {
+            const relOff = adv.getUint32(off + chdr + i * 4, true);
+            let p = strStart + relOff;
+            if (p >= off + csize) { strings.push(''); continue; }
+            if (isUtf8) {
+              // Skip char len (1-2 bytes) + read byte len (1-2 bytes)
+              if ((axml[p] & 0x80) !== 0) p += 2; else p += 1;
+              let blen = axml[p++];
+              if ((blen & 0x80) !== 0) blen = ((blen & 0x7f) << 8) | axml[p++];
+              strings.push(dec.decode(axml.subarray(p, Math.min(off + csize, p + blen))));
+            } else {
+              let clen = adv.getUint16(p, true); p += 2;
+              if ((clen & 0x8000) !== 0) { clen = ((clen & 0x7fff) << 16) | adv.getUint16(p, true); p += 2; }
+              strings.push(u16Dec.decode(axml.subarray(p, Math.min(off + csize, p + clen * 2))));
+            }
+          }
+        } else if (ctype === 0x0102) { // RES_XML_START_ELEMENT_TYPE
+          const nameIdx = adv.getUint32(off + 20, true);
+          const tagName = strings[nameIdx] || '';
+          if (tagName === 'manifest') {
+            const attrStart = adv.getUint16(off + 24, true);
+            const attrSize = adv.getUint16(off + 26, true);
+            const attrCount = adv.getUint16(off + 28, true);
+            const baseAttrOff = off + chdr + attrStart;
+            for (let i = 0; i < attrCount; i++) {
+              const ao = baseAttrOff + i * attrSize;
+              if (ao + 20 > off + csize) break;
+              const aName = strings[adv.getUint32(ao + 4, true)] || '';
+              const rawValIdx = adv.getUint32(ao + 8, true);
+              const valType = axml[ao + 15];
+              const valData = adv.getUint32(ao + 16, true);
+              let val = '';
+              if (rawValIdx !== 0xffffffff && rawValIdx < strings.length) val = strings[rawValIdx];
+              else if (valType === 0x03 && valData < strings.length) val = strings[valData];
+              if (aName === 'package' && val) out.pkg = val;
+              else if (aName === 'split' && val) out.split = val;
+            }
+            break;
+          }
+        }
+        off += csize;
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  async function findAppsByBundleId(bundleId) {
+    if (!bundleId) return [];
+    const apps = await listInstalledApps();
+    return apps.filter((a) => a.bundleId && a.bundleId === bundleId);
+  }
+
+  async function installApp({ name, originalName, platform, bundleId, hash, bytes, splits = [], isClone = false, cloneIndex = 0 }) {
     await ensureFSReady();
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     const finalName = await uniqueAppName(name || deriveDisplayName(originalName));
     const appDir = normPath('/Applications/' + finalName);
     const ext = platform === 'ios' ? 'ipa' : 'apk';
     const pkgPath = `${appDir}/package.${ext}`;
+    const splitsMeta = [];
+    let totalSize = u8.byteLength;
+    await osMkdir(appDir);
+    await osMkdir(`${appDir}/data`);
+    if (Array.isArray(splits) && splits.length > 0) {
+      await osMkdir(`${appDir}/splits`);
+      for (const sp of splits) {
+        if (!sp || !sp.bytes) continue;
+        const su8 = sp.bytes instanceof Uint8Array ? sp.bytes : new Uint8Array(sp.bytes);
+        const sname = sanitizeAppFolderName(sp.name || 'split.apk') || 'split.apk';
+        const spPath = `${appDir}/splits/${sname}`;
+        await dbPut({ path: spPath, isDir: false, bytes: su8, mtime: Date.now() });
+        splitsMeta.push({ name: sname, path: spPath, size: su8.byteLength });
+        totalSize += su8.byteLength;
+      }
+    }
     const meta = {
       id: 'app_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
       name: finalName,
@@ -1136,19 +1291,46 @@
       platform: platform === 'ios' ? 'ios' : 'android',
       bundleId: bundleId || '',
       hash: hash || (await sha256Hex(u8)),
-      size: u8.byteLength,
+      size: totalSize,
       appDir,
       pkgPath,
       dataDir: `${appDir}/data`,
+      splits: splitsMeta,
       installedAt: Date.now(),
       isClone: !!isClone,
       cloneIndex: cloneIndex || 0,
       userRenamed: false,
     };
-    await osMkdir(appDir);
-    await osMkdir(meta.dataDir);
     await dbPut({ path: pkgPath, isDir: false, bytes: u8, mtime: Date.now() });
     await dbPut({ path: `${appDir}/app.json`, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
+    emitInstalledAppsChanged();
+    return meta;
+  }
+
+  async function mergeSplitsIntoApp(appDir, splitItems) {
+    await ensureFSReady();
+    const nDir = normPath(appDir);
+    const metaBytes = await osReadFile(nDir + '/app.json');
+    if (!metaBytes) return null;
+    const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    if (!Array.isArray(meta.splits)) meta.splits = [];
+    await osMkdir(`${nDir}/splits`);
+    for (const sp of (splitItems || [])) {
+      if (!sp || !sp.bytes) continue;
+      const su8 = sp.bytes instanceof Uint8Array ? sp.bytes : new Uint8Array(sp.bytes);
+      const sname = sanitizeAppFolderName(sp.name || 'split.apk') || 'split.apk';
+      const spPath = `${nDir}/splits/${sname}`;
+      await dbPut({ path: spPath, isDir: false, bytes: su8, mtime: Date.now() });
+      const idx = meta.splits.findIndex((x) => x.name === sname);
+      const entry = { name: sname, path: spPath, size: su8.byteLength };
+      if (idx >= 0) meta.splits[idx] = entry;
+      else meta.splits.push(entry);
+    }
+    const baseNode = memNodes.get(meta.pkgPath);
+    let totalSize = baseNode ? (baseNode.size || (baseNode.bytes ? baseNode.bytes.byteLength : 0)) : 0;
+    for (const s of meta.splits) totalSize += s.size || 0;
+    if (totalSize > 0) meta.size = totalSize;
+    await dbPut({ path: `${nDir}/app.json`, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
     emitInstalledAppsChanged();
     return meta;
   }
@@ -1160,7 +1342,13 @@
     if (!metaBytes) return null;
     const meta = JSON.parse(new TextDecoder().decode(metaBytes));
     const pkgBytes = await osReadFile(meta.pkgPath);
-    return pkgBytes ? { meta, bytes: pkgBytes } : null;
+    if (!pkgBytes) return null;
+    const splits = [];
+    for (const sp of (meta.splits || [])) {
+      const sb = await osReadFile(sp.path);
+      if (sb) splits.push({ name: sp.name, bytes: sb });
+    }
+    return { meta, bytes: pkgBytes, splits };
   }
 
   async function updateInstalledAppMeta(appDir, patch) {
@@ -1227,6 +1415,9 @@
     meta.appDir = newDir;
     meta.pkgPath = `${newDir}/package.${ext}`;
     meta.dataDir = `${newDir}/data`;
+    if (Array.isArray(meta.splits)) {
+      meta.splits = meta.splits.map((s) => ({ ...s, path: `${newDir}/splits/${s.name}` }));
+    }
     if (markUserRenamed) meta.userRenamed = true;
     await dbPut({ path: newDir + '/app.json', isDir: false, bytes: new TextEncoder().encode(JSON.stringify(meta, null, 2)), mtime: Date.now() });
     emitInstalledAppsChanged();
@@ -2181,8 +2372,11 @@
     deriveDisplayName,
     listInstalledApps,
     findAppsByHash,
+    findAppsByBundleId,
+    inspectAPKMetadata,
     nextCloneName,
     installApp,
+    mergeSplitsIntoApp,
     loadInstalledAppBytes,
     updateInstalledAppMeta,
     renameInstalledApp,

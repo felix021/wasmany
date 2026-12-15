@@ -837,12 +837,17 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 		}
 		pkg := s.appPkg
 		s.mu.RUnlock()
+		b.WriteString("200000000-2f0000000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n")
+		b.WriteString("300000000-302000000 rw-p 00000000 00:00 0 [stack]\n")
 		if pkg != "" {
 			fmt.Fprintf(&b, "7000000000-7000100000 r--p 00000000 fc:00 %d /data/app/%s/base.apk\n", nextInode, pkg)
 		}
 		b.WriteString("7f80000000-7f80100000 r-xp 00000000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
 		b.WriteString("7f80100000-7f80120000 rw-p 00100000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
-		b.WriteString("7f80200000-7f80280000 r-xp 00000000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80200000-7f80240000 r-xp 00000000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80240000-7f80280000 rw-p 00040000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80300000-7f80303000 r-xp 00000000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
+		b.WriteString("7f80303000-7f80304000 rw-p 00003000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
 		return []byte(b.String()), true
 	case "/proc/self/cmdline":
 		return []byte(s.AppPackage() + "\x00"), true

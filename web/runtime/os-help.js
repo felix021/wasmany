@@ -235,11 +235,11 @@
         else if (a === 'theme') window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme();
         else if (a === 'docs') {
           const url = 'https://github.com/felix021/wasmany/blob/main/docs/self-host-backend.md';
-          if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) window.__wasmanyBrowser.open(url);
+          if (window.__wasmanyBrowser && window.__wasmanyBrowser.openSmart) window.__wasmanyBrowser.openSmart(url);
           else window.open(url, '_blank', 'noopener');
         } else if (a === 'github') {
           const url = 'https://github.com/felix021/wasmany';
-          if (window.__wasmanyBrowser && window.__wasmanyBrowser.open) window.__wasmanyBrowser.open(url);
+          if (window.__wasmanyBrowser && window.__wasmanyBrowser.openSmart) window.__wasmanyBrowser.openSmart(url);
           else window.open(url, '_blank', 'noopener');
         } else if (a === 'gotit') {
           setSeen(true);

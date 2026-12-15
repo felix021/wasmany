@@ -382,6 +382,9 @@ func (r *Runtime) initJNI() {
 					key = r.VM.ResolveInstanceFieldKey(fr.Class.Descriptor, fr.Name)
 				}
 				obj.SetField(key, r.readJNIArgReg(cpu, kind, 3, 0))
+				if kind == "L" && (fr.Name == "mCookie" || fr.Name == "dexElements") {
+					r.syncArtDexFiles()
+				}
 			}
 			return nil
 		})
@@ -668,6 +671,9 @@ func (r *Runtime) initJNI() {
 		bb := r.VM.NewObject("Ljava/nio/DirectByteBuffer;")
 		bb.SetField("_addr", vm.LongVal(int64(addr)))
 		bb.SetField("_cap", vm.LongVal(int64(capBytes)))
+		if sl, ok := r.Mem.Slice(addr, capBytes); ok {
+			bb.Data = sl
+		}
 		cpu.X[0] = r.allocHandle(bb)
 		return nil
 	})
