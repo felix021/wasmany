@@ -30,6 +30,16 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 	if m == nil {
 		return NullVal(), nil
 	}
+	fa := v.acquireArena()
+	res, exc := v.execMethodArena(m, self, args, fa)
+	v.releaseArena(fa)
+	return res, exc
+}
+
+func (v *VM) execMethodArena(m *Method, self *Object, args []Val, fa *frameArena) (Val, *Object) {
+	if m == nil {
+		return NullVal(), nil
+	}
 	if (m.AccessFlags & (dex.AccSynchronized | 0x20000)) != 0 {
 		var syncObj *Object
 		if m.IsStatic() {
@@ -53,11 +63,72 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		if (m.AccessFlags&dex.AccNative) != 0 && v.NativeFallback != nil {
 			return v.NativeFallback(m, self, args)
 		}
-		return defaultRetVal(m.Descriptor), nil
+		return m.DefaultRet, nil
 	}
-	if m.Dex != nil && len(m.Dex.LiveBacking) > 0 {
+	hasLiveBacking := m.Dex != nil && len(m.Dex.LiveBacking) > 0
+	if hasLiveBacking {
 		m.Dex.RefreshCodeItem(code)
 	}
+
+	nRegs := int(code.RegistersSize)
+	hasTracing := v.TraceMethods || v.TraceFilter != "" || v.Profile != nil
+	if nRegs <= fastRegCap && !hasLiveBacking && !hasTracing && !v.ForceCpp {
+		cm := m.compiled.Load()
+		if cm == nil {
+			cm = ensureCompiled(m)
+		}
+		useCpp := !v.DisableCpp && dalvikcpp.Available() && !v.dalvikCtxBusy && cm.hasPureCppLoop
+		if !useCpp {
+			return v.execDexFastTop(m, cm, self, args, fa)
+		}
+	}
+
+	argReg := nRegs - int(code.InsSize)
+	if argReg < 0 {
+		argReg = 0
+	}
+	regs, savedTop, onHeap := fa.pushRegs(nRegs, argReg)
+	curArg := argReg
+	if !m.IsStatic() {
+		if curArg < nRegs {
+			regs[curArg] = RefVal(self)
+		}
+		curArg++
+	}
+	for i, p := range m.Params {
+		var av Val
+		if i < len(args) {
+			av = args[i]
+		}
+		if curArg < nRegs {
+			regs[curArg] = av
+		}
+		if isWideType(p) {
+			if curArg+1 < nRegs {
+				regs[curArg+1] = Val{}
+			}
+			curArg += 2
+		} else {
+			curArg++
+		}
+	}
+	if curArg < nRegs {
+		clear(regs[curArg:])
+	}
+
+	res, exc := v.execDexFrame(m, regs, args, fa)
+	fa.popRegs(regs, savedTop, onHeap)
+	return res, exc
+}
+
+func (v *VM) exitMonitors(list []*Object) {
+	for i := len(list) - 1; i >= 0; i-- {
+		v.MonitorExit(list[i])
+	}
+}
+
+func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena) (Val, *Object) {
+	code := m.Code
 	if v.Profile != nil {
 		startSteps := v.Steps
 		key := m.Class.Descriptor + "." + m.Name
@@ -68,9 +139,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			v.TraceMethods = true
 			defer func() { v.TraceMethods = false }()
 		}
-		if v.TraceFilter != "" && len(args) > 0 {
+		if v.TraceFilter != "" && len(traceArgs) > 0 {
 			var sa []string
-			for _, a := range args {
+			for _, a := range traceArgs {
 				if a.Ref != nil {
 					if s, ok := a.Ref.Data.(string); ok {
 						if len(s) > 48 {
@@ -90,41 +161,13 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		}
 	}
 
-	regs := make([]Val, code.RegistersSize)
-	// Place incoming arguments at top of register frame: regs[RegistersSize - InsSize ..]
-	argReg := int(code.RegistersSize) - int(code.InsSize)
-	if !m.IsStatic() {
-		if argReg >= 0 && argReg < len(regs) {
-			regs[argReg] = RefVal(self)
-		}
-		argReg++
-	}
-	for i, p := range m.Params {
-		var av Val
-		if i < len(args) {
-			av = args[i]
-		}
-		if argReg >= 0 && argReg < len(regs) {
-			regs[argReg] = av
-		}
-		if isWideType(p) {
-			argReg += 2
-		} else {
-			argReg++
-		}
-	}
-
 	insns := code.Insns
 	dFile := m.Dex
+	dc := m.fastDexCache(v)
 	pc := uint32(0)
 	var lastRes Val
 	var lastExc *Object
 	var enteredMonitors []*Object
-	defer func() {
-		for i := len(enteredMonitors) - 1; i >= 0; i-- {
-			v.MonitorExit(enteredMonitors[i])
-		}
-	}()
 
 	handleExc := func(throwPC uint32, exc *Object) bool {
 		if exc == nil {
@@ -166,11 +209,17 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 		return false
 	}
 
+	cppAvail := !v.DisableCpp && dalvikcpp.Available()
+	hasTracing := v.TraceMethods || v.TraceFilter != "" || v.Profile != nil
+
 	for int(pc) < len(insns) {
-		if !v.DisableCpp && !v.dalvikCtxBusy && dalvikcpp.Available() && shouldEnterDalvikCpp(insns, pc, len(regs), v.ForceCpp) {
+		if cppAvail && !v.dalvikCtxBusy && shouldEnterDalvikCpp(insns, pc, len(regs), v.ForceCpp) {
 			nextPC, retVal, returned, hitBudget := v.runDalvikCpp(m, insns, regs, pc)
 			pc = nextPC
 			if returned {
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return retVal, nil
 			}
 			if hitBudget {
@@ -178,6 +227,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 					v.YieldGIL(func() { runtime.Gosched() })
 				}
 				if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
+					}
 					frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, pc)
 					exc := v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d) at %s", v.MaxSteps, frame))
 					exc.SetField("_vmFatal", BoolVal(true))
@@ -195,6 +247,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			v.YieldGIL(func() { runtime.Gosched() })
 		}
 		if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
+			if len(enteredMonitors) > 0 {
+				v.exitMonitors(enteredMonitors)
+			}
 			frame := fmt.Sprintf("%s.%s@%d", m.Class.Descriptor, m.Name, pc)
 			exc := v.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("VM step limit exceeded (%d) at %s", v.MaxSteps, frame))
 			exc.SetField("_vmFatal", BoolVal(true))
@@ -210,118 +265,88 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			pc++
 
 		// --- move ---
-		case 0x01, 0x04, 0x07: // move, move-wide, move-object (12x)
-			dst := (w0 >> 8) & 0xf
-			src := (w0 >> 12) & 0xf
-			regs[dst] = regs[src]
+		case 0x01, 0x04, 0x07:
+			regs[(w0>>8)&0xf] = regs[(w0>>12)&0xf]
 			pc++
-		case 0x02, 0x05, 0x08: // move/from16, move-wide/from16, move-object/from16 (22x)
-			dst := (w0 >> 8) & 0xff
-			src := insns[pc+1]
-			regs[dst] = regs[src]
+		case 0x02, 0x05, 0x08:
+			regs[(w0>>8)&0xff] = regs[insns[pc+1]]
 			pc += 2
-		case 0x03, 0x06, 0x09: // move/16, move-wide/16, move-object/16 (32x)
-			dst := insns[pc+1]
-			src := insns[pc+2]
-			regs[dst] = regs[src]
+		case 0x03, 0x06, 0x09:
+			regs[insns[pc+1]] = regs[insns[pc+2]]
 			pc += 3
 
-		case 0x0a, 0x0b, 0x0c: // move-result, move-result-wide, move-result-object (11x)
-			dst := (w0 >> 8) & 0xff
-			regs[dst] = lastRes
+		case 0x0a, 0x0b, 0x0c:
+			regs[(w0>>8)&0xff] = lastRes
 			pc++
-		case 0x0d: // move-exception (11x)
-			dst := (w0 >> 8) & 0xff
-			regs[dst] = RefVal(lastExc)
+		case 0x0d:
+			regs[(w0>>8)&0xff] = RefVal(lastExc)
 			lastExc = nil
 			pc++
 
 		// --- return ---
-		case 0x0e: // return-void
+		case 0x0e:
+			if len(enteredMonitors) > 0 {
+				v.exitMonitors(enteredMonitors)
+			}
 			return NullVal(), nil
-		case 0x0f, 0x10, 0x11: // return, return-wide, return-object
-			src := (w0 >> 8) & 0xff
-			return regs[src], nil
+		case 0x0f, 0x10, 0x11:
+			if len(enteredMonitors) > 0 {
+				v.exitMonitors(enteredMonitors)
+			}
+			return regs[(w0>>8)&0xff], nil
 
 		// --- const ---
-		case 0x12: // const/4 vA, #+B (11n)
-			dst := (w0 >> 8) & 0xf
-			lit := int32(int16(w0) >> 12) // sign-extend 4-bit
-			regs[dst] = IntVal(lit)
+		case 0x12:
+			regs[(w0>>8)&0xf] = IntVal(int32(int16(w0) >> 12))
 			pc++
-		case 0x13: // const/16 vAA, #+BBBB (21s)
-			dst := (w0 >> 8) & 0xff
-			lit := int32(int16(insns[pc+1]))
-			regs[dst] = IntVal(lit)
+		case 0x13:
+			regs[(w0>>8)&0xff] = IntVal(int32(int16(insns[pc+1])))
 			pc += 2
-		case 0x14: // const vAA, #+BBBBBBBB (31i)
-			dst := (w0 >> 8) & 0xff
-			lit := int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))
-			regs[dst] = IntVal(lit)
+		case 0x14:
+			regs[(w0>>8)&0xff] = IntVal(int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16)))
 			pc += 3
-		case 0x15: // const/high16 vAA, #+BBBB0000 (21h)
-			dst := (w0 >> 8) & 0xff
-			lit := int32(uint32(insns[pc+1]) << 16)
-			regs[dst] = IntVal(lit)
+		case 0x15:
+			regs[(w0>>8)&0xff] = IntVal(int32(uint32(insns[pc+1]) << 16))
 			pc += 2
-		case 0x16: // const-wide/16 vAA, #+BBBB (21s)
-			dst := (w0 >> 8) & 0xff
-			lit := int64(int16(insns[pc+1]))
-			regs[dst] = LongVal(lit)
+		case 0x16:
+			regs[(w0>>8)&0xff] = LongVal(int64(int16(insns[pc+1])))
 			pc += 2
-		case 0x17: // const-wide/32 vAA, #+BBBBBBBB (31i)
-			dst := (w0 >> 8) & 0xff
-			lit := int64(int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16)))
-			regs[dst] = LongVal(lit)
+		case 0x17:
+			regs[(w0>>8)&0xff] = LongVal(int64(int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))))
 			pc += 3
-		case 0x18: // const-wide vAA, #+BBBBBBBBBBBBBBBB (51l)
-			dst := (w0 >> 8) & 0xff
+		case 0x18:
 			lo := uint64(insns[pc+1]) | (uint64(insns[pc+2]) << 16)
 			hi := uint64(insns[pc+3]) | (uint64(insns[pc+4]) << 16)
-			regs[dst] = LongVal(int64(lo | (hi << 32)))
+			regs[(w0>>8)&0xff] = LongVal(int64(lo | (hi << 32)))
 			pc += 5
-		case 0x19: // const-wide/high16 vAA, #+BBBB000000000000 (21h)
-			dst := (w0 >> 8) & 0xff
-			lit := int64(uint64(insns[pc+1]) << 48)
-			regs[dst] = LongVal(lit)
+		case 0x19:
+			regs[(w0>>8)&0xff] = LongVal(int64(uint64(insns[pc+1]) << 48))
 			pc += 2
-		case 0x1a: // const-string vAA, string@BBBB (21c)
+		case 0x1a: // const-string
 			dst := (w0 >> 8) & 0xff
 			idx := uint32(insns[pc+1])
-			so := v.NewString(dFile.Strings[idx])
-			if dFile.StringsUTF16 != nil {
-				if u16, ok := dFile.StringsUTF16[idx]; ok {
-					so.UTF16 = u16
-				}
-			}
-			regs[dst] = RefVal(so)
+			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx, fa))
 			pc += 2
-		case 0x1b: // const-string/jumbo vAA, string@BBBBBBBB (31c)
+		case 0x1b: // const-string/jumbo
 			dst := (w0 >> 8) & 0xff
 			idx := uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16)
-			so := v.NewString(dFile.Strings[idx])
-			if dFile.StringsUTF16 != nil {
-				if u16, ok := dFile.StringsUTF16[idx]; ok {
-					so.UTF16 = u16
-				}
-			}
-			regs[dst] = RefVal(so)
+			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx, fa))
 			pc += 3
-		case 0x1c: // const-class vAA, type@BBBB (21c)
+		case 0x1c: // const-class
 			dst := (w0 >> 8) & 0xff
-			tDesc := dFile.Types[insns[pc+1]]
-			regs[dst] = RefVal(v.ClassObject(v.ResolveClass(tDesc)))
+			cls := v.resolveDexType(dFile, dc, insns[pc+1])
+			regs[dst] = RefVal(v.ClassObject(cls))
 			pc += 2
 
 		// --- monitors ---
-		case 0x1d: // monitor-enter (11x)
+		case 0x1d:
 			reg := (w0 >> 8) & 0xff
 			if obj := regs[reg].Ref; obj != nil {
 				v.MonitorEnter(obj)
 				enteredMonitors = append(enteredMonitors, obj)
 			}
 			pc++
-		case 0x1e: // monitor-exit (11x)
+		case 0x1e:
 			reg := (w0 >> 8) & 0xff
 			if obj := regs[reg].Ref; obj != nil {
 				v.MonitorExit(obj)
@@ -335,31 +360,36 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			pc++
 
 		// --- type & object ops ---
-		case 0x1f: // check-cast vAA, type@BBBB (21c)
+		case 0x1f: // check-cast
 			reg := (w0 >> 8) & 0xff
-			tDesc := dFile.Types[insns[pc+1]]
 			obj := regs[reg].Ref
 			if obj != nil {
-				target := v.ResolveClass(tDesc)
-				if !v.IsAssignableFrom(obj.Class, target) {
+				target := v.resolveDexType(dFile, dc, insns[pc+1])
+				if obj.Class != target && !v.IsAssignableFrom(obj.Class, target) {
 					exc := v.NewThrowable("Ljava/lang/ClassCastException;",
-						fmt.Sprintf("%s cannot be cast to %s", obj.Class.Descriptor, tDesc))
+						fmt.Sprintf("%s cannot be cast to %s", obj.Class.Descriptor, target.Descriptor))
 					if handleExc(curPC, exc) {
 						continue
+					}
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
 					}
 					return NullVal(), exc
 				}
 			}
 			pc += 2
-		case 0x20: // instance-of vA, vB, type@CCCC (22c)
+		case 0x20: // instance-of
 			dst := (w0 >> 8) & 0xf
 			src := (w0 >> 12) & 0xf
-			tDesc := dFile.Types[insns[pc+1]]
 			obj := regs[src].Ref
-			ok := obj != nil && v.IsAssignableFrom(obj.Class, v.ResolveClass(tDesc))
+			var ok bool
+			if obj != nil {
+				target := v.resolveDexType(dFile, dc, insns[pc+1])
+				ok = obj.Class == target || v.IsAssignableFrom(obj.Class, target)
+			}
 			regs[dst] = BoolVal(ok)
 			pc += 2
-		case 0x21: // array-length vA, vB (12x)
+		case 0x21: // array-length
 			dst := (w0 >> 8) & 0xf
 			src := (w0 >> 12) & 0xf
 			arr := regs[src].Ref
@@ -368,39 +398,49 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
-				return NullVal(), exc
-			}
-			regs[dst] = IntVal(int32(arr.ArrLen))
-			pc++
-		case 0x22: // new-instance vAA, type@BBBB (21c)
-			dst := (w0 >> 8) & 0xff
-			tDesc := dFile.Types[insns[pc+1]]
-			cls := v.ResolveClass(tDesc)
-			if exc := v.EnsureInit(cls); exc != nil {
-				if handleExc(curPC, exc) {
-					continue
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
 				}
 				return NullVal(), exc
 			}
-			regs[dst] = RefVal(&Object{ID: v.NextID(), Class: cls, Fields: make(map[string]Val)})
+			regs[dst] = IntVal(arr.arrLen)
+			pc++
+		case 0x22: // new-instance
+			dst := (w0 >> 8) & 0xff
+			cls := v.resolveDexType(dFile, dc, insns[pc+1])
+			if atomic.LoadInt32(&cls.InitState) == 0 {
+				if exc := v.EnsureInit(cls); exc != nil {
+					if handleExc(curPC, exc) {
+						continue
+					}
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
+					}
+					return NullVal(), exc
+				}
+			}
+			regs[dst] = RefVal(fa.alloc.allocObject(v, cls))
 			pc += 2
-		case 0x23: // new-array vA, vB, type@CCCC (22c)
+		case 0x23: // new-array
 			dst := (w0 >> 8) & 0xf
 			sizeReg := (w0 >> 12) & 0xf
-			tDesc := dFile.Types[insns[pc+1]]
 			length := int(regs[sizeReg].Int())
 			if length < 0 {
 				exc := v.NewThrowable("Ljava/lang/NegativeArraySizeException;", fmt.Sprintf("%d", length))
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			regs[dst] = RefVal(v.NewArray(tDesc, length))
+			cls := v.resolveDexType(dFile, dc, insns[pc+1])
+			regs[dst] = RefVal(v.newArrayWithClass(cls, length, fa))
 			pc += 2
-		case 0x24: // filled-new-array {vC..vG}, type@BBBB (35c)
+		case 0x24: // filled-new-array (35c)
 			cnt := int((w0 >> 12) & 0xf)
-			tDesc := dFile.Types[insns[pc+1]]
+			cls := v.resolveDexType(dFile, dc, insns[pc+1])
 			argW := insns[pc+2]
 			var argRegs [5]uint16
 			argRegs[0] = argW & 0xf
@@ -408,39 +448,51 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			argRegs[2] = (argW >> 8) & 0xf
 			argRegs[3] = (argW >> 12) & 0xf
 			argRegs[4] = (w0 >> 8) & 0xf
-			arr := v.NewArray(tDesc, cnt)
-			for i := 0; i < cnt; i++ {
-				val := regs[argRegs[i]]
-				switch arr.Class.ElemType {
-				case "B":
-					arr.ArrByte[i] = byte(val.I)
-				case "Z", "S", "C", "I", "J", "F", "D":
-					arr.ArrInt[i] = val.I
-				default:
-					arr.ArrRef[i] = val.Ref
+			arr := v.newArrayWithClass(cls, cnt, fa)
+			switch cls.ElemType {
+			case "B":
+				bs := arr.Bytes()
+				for i := 0; i < cnt; i++ {
+					bs[i] = byte(regs[argRegs[i]].I)
+				}
+			case "Z", "S", "C", "I", "J", "F", "D":
+				is := arr.Ints()
+				for i := 0; i < cnt; i++ {
+					is[i] = regs[argRegs[i]].I
+				}
+			default:
+				rs := arr.Refs()
+				for i := 0; i < cnt; i++ {
+					rs[i] = regs[argRegs[i]].Ref
 				}
 			}
 			lastRes = RefVal(arr)
 			pc += 3
-		case 0x25: // filled-new-array/range {vCCCC..vNNNN}, type@BBBB (3rc)
+		case 0x25: // filled-new-array/range (3rc)
 			cnt := int((w0 >> 8) & 0xff)
-			tDesc := dFile.Types[insns[pc+1]]
-			first := insns[pc+2]
-			arr := v.NewArray(tDesc, cnt)
-			for i := 0; i < cnt; i++ {
-				val := regs[int(first)+i]
-				switch arr.Class.ElemType {
-				case "B":
-					arr.ArrByte[i] = byte(val.I)
-				case "Z", "S", "C", "I", "J", "F", "D":
-					arr.ArrInt[i] = val.I
-				default:
-					arr.ArrRef[i] = val.Ref
+			cls := v.resolveDexType(dFile, dc, insns[pc+1])
+			first := int(insns[pc+2])
+			arr := v.newArrayWithClass(cls, cnt, fa)
+			switch cls.ElemType {
+			case "B":
+				bs := arr.Bytes()
+				for i := 0; i < cnt; i++ {
+					bs[i] = byte(regs[first+i].I)
+				}
+			case "Z", "S", "C", "I", "J", "F", "D":
+				is := arr.Ints()
+				for i := 0; i < cnt; i++ {
+					is[i] = regs[first+i].I
+				}
+			default:
+				rs := arr.Refs()
+				for i := 0; i < cnt; i++ {
+					rs[i] = regs[first+i].Ref
 				}
 			}
 			lastRes = RefVal(arr)
 			pc += 3
-		case 0x26: // fill-array-data vAA, +BBBBBBBB (31t)
+		case 0x26: // fill-array-data (31t)
 			reg := (w0 >> 8) & 0xff
 			rel := int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))
 			arr := regs[reg].Ref
@@ -449,62 +501,16 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
 			tabPC := uint32(int64(curPC) + int64(rel))
-			// ident = insns[tabPC] (0x0300)
-			elemWidth := int(insns[tabPC+1])
-			elemCount := int(uint32(insns[tabPC+2]) | (uint32(insns[tabPC+3]) << 16))
-			dataStart := tabPC + 4
-			// Read raw bytes from insns[dataStart..]
-			raw := make([]byte, elemWidth*elemCount)
-			for bi := 0; bi < len(raw); bi++ {
-				w := insns[dataStart+uint32(bi/2)]
-				if bi%2 == 0 {
-					raw[bi] = byte(w & 0xff)
-				} else {
-					raw[bi] = byte(w >> 8)
-				}
-			}
-			n := elemCount
-			if n > arr.ArrLen {
-				n = arr.ArrLen
-			}
-			switch elemWidth {
-			case 1:
-				if arr.ArrByte != nil {
-					copy(arr.ArrByte[:n], raw[:n])
-				} else {
-					for i := 0; i < n; i++ {
-						arr.ArrInt[i] = int64(int8(raw[i]))
-					}
-				}
-			case 2:
-				for i := 0; i < n; i++ {
-					u := uint16(raw[i*2]) | (uint16(raw[i*2+1]) << 8)
-					if arr.Class.ElemType == "C" {
-						arr.ArrInt[i] = int64(u)
-					} else {
-						arr.ArrInt[i] = int64(int16(u))
-					}
-				}
-			case 4:
-				for i := 0; i < n; i++ {
-					u := uint32(raw[i*4]) | (uint32(raw[i*4+1]) << 8) | (uint32(raw[i*4+2]) << 16) | (uint32(raw[i*4+3]) << 24)
-					arr.ArrInt[i] = int64(int32(u))
-				}
-			case 8:
-				for i := 0; i < n; i++ {
-					var u uint64
-					for j := 0; j < 8; j++ {
-						u |= uint64(raw[i*8+j]) << (j * 8)
-					}
-					arr.ArrInt[i] = int64(u)
-				}
-			}
+			fillArrayPayload(arr, insns, tabPC)
 			pc += 3
 
-		case 0x27: // throw vAA (11x)
+		case 0x27: // throw
 			reg := (w0 >> 8) & 0xff
 			exc := regs[reg].Ref
 			if exc == nil {
@@ -513,19 +519,19 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			if handleExc(curPC, exc) {
 				continue
 			}
+			if len(enteredMonitors) > 0 {
+				v.exitMonitors(enteredMonitors)
+			}
 			return NullVal(), exc
 
 		// --- branches & switches ---
-		case 0x28: // goto +AA (10t)
-			off := int32(int8(w0 >> 8))
-			pc = uint32(int64(curPC) + int64(off))
-		case 0x29: // goto/16 +AAAA (20t)
-			off := int32(int16(insns[pc+1]))
-			pc = uint32(int64(curPC) + int64(off))
-		case 0x2a: // goto/32 +AAAAAAAA (30t)
-			off := int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))
-			pc = uint32(int64(curPC) + int64(off))
-		case 0x2b: // packed-switch vAA, +BBBBBBBB (31t)
+		case 0x28:
+			pc = uint32(int64(curPC) + int64(int8(w0>>8)))
+		case 0x29:
+			pc = uint32(int64(curPC) + int64(int16(insns[pc+1])))
+		case 0x2a:
+			pc = uint32(int64(curPC) + int64(int32(uint32(insns[pc+1])|(uint32(insns[pc+2])<<16))))
+		case 0x2b:
 			reg := (w0 >> 8) & 0xff
 			rel := int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))
 			val := regs[reg].Int()
@@ -540,7 +546,7 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			} else {
 				pc += 3
 			}
-		case 0x2c: // sparse-switch vAA, +BBBBBBBB (31t)
+		case 0x2c:
 			reg := (w0 >> 8) & 0xff
 			rel := int32(uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16))
 			val := regs[reg].Int()
@@ -563,7 +569,7 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			}
 
 		// --- comparisons (23x) ---
-		case 0x2d, 0x2e: // cmpl-float, cmpg-float
+		case 0x2d, 0x2e:
 			dst := (w0 >> 8) & 0xff
 			b := insns[pc+1] & 0xff
 			c := insns[pc+1] >> 8
@@ -582,26 +588,26 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				regs[dst] = IntVal(0)
 			}
 			pc += 2
-		case 0x2f, 0x30: // cmpl-double, cmpg-double
+		case 0x2f, 0x30:
 			dst := (w0 >> 8) & 0xff
 			b := insns[pc+1] & 0xff
 			c := insns[pc+1] >> 8
-			db, dc := regs[b].Double(), regs[c].Double()
-			if math.IsNaN(db) || math.IsNaN(dc) {
+			db, dcVal := regs[b].Double(), regs[c].Double()
+			if math.IsNaN(db) || math.IsNaN(dcVal) {
 				if op == 0x2f {
 					regs[dst] = IntVal(-1)
 				} else {
 					regs[dst] = IntVal(1)
 				}
-			} else if db < dc {
+			} else if db < dcVal {
 				regs[dst] = IntVal(-1)
-			} else if db > dc {
+			} else if db > dcVal {
 				regs[dst] = IntVal(1)
 			} else {
 				regs[dst] = IntVal(0)
 			}
 			pc += 2
-		case 0x31: // cmp-long
+		case 0x31:
 			dst := (w0 >> 8) & 0xff
 			b := insns[pc+1] & 0xff
 			c := insns[pc+1] >> 8
@@ -676,63 +682,23 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			if idx < 0 || idx >= arr.ArrLen {
-				exc := v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", fmt.Sprintf("idx=%d len=%d", idx, arr.ArrLen))
+			alen := int(arr.arrLen)
+			if idx < 0 || idx >= alen {
+				exc := v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", fmt.Sprintf("idx=%d len=%d", idx, alen))
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			switch op {
-			case 0x46: // aget-object
-				if idx < len(arr.ArrRef) {
-					regs[dst] = RefVal(arr.ArrRef[idx])
-				} else {
-					regs[dst] = NullVal()
-				}
-			case 0x48: // aget-byte
-				if idx < len(arr.ArrByte) {
-					regs[dst] = IntVal(int32(int8(arr.ArrByte[idx])))
-				} else if idx < len(arr.ArrInt) {
-					regs[dst] = IntVal(int32(int8(arr.ArrInt[idx])))
-				} else {
-					regs[dst] = IntVal(0)
-				}
-			case 0x47: // aget-boolean
-				if idx < len(arr.ArrByte) {
-					regs[dst] = BoolVal(arr.ArrByte[idx] != 0)
-				} else if idx < len(arr.ArrInt) {
-					regs[dst] = BoolVal(arr.ArrInt[idx] != 0)
-				} else {
-					regs[dst] = BoolVal(false)
-				}
-			case 0x49: // aget-char
-				if idx < len(arr.ArrInt) {
-					regs[dst] = IntVal(int32(uint16(arr.ArrInt[idx])))
-				} else {
-					regs[dst] = IntVal(0)
-				}
-			case 0x4a: // aget-short
-				if idx < len(arr.ArrInt) {
-					regs[dst] = IntVal(int32(int16(arr.ArrInt[idx])))
-				} else {
-					regs[dst] = IntVal(0)
-				}
-			case 0x45: // aget-wide
-				if idx < len(arr.ArrInt) {
-					regs[dst] = LongVal(arr.ArrInt[idx])
-				} else {
-					regs[dst] = LongVal(0)
-				}
-			default: // 0x44 aget
-				if idx < len(arr.ArrInt) {
-					regs[dst] = IntVal(int32(arr.ArrInt[idx]))
-				} else {
-					regs[dst] = IntVal(0)
-				}
-			}
+			regs[dst] = arrayGetElem(arr, op, idx)
 			pc += 2
 
 		case 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51: // aput*
@@ -744,215 +710,182 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			if idx < 0 || idx >= arr.ArrLen {
-				exc := v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", fmt.Sprintf("idx=%d len=%d", idx, arr.ArrLen))
+			alen := int(arr.arrLen)
+			if idx < 0 || idx >= alen {
+				exc := v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", fmt.Sprintf("idx=%d len=%d", idx, alen))
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			val := regs[src]
-			switch op {
-			case 0x4d: // aput-object
-				if len(arr.ArrRef) < arr.ArrLen {
-					arr.ArrRef = make([]*Object, arr.ArrLen)
-				}
-				arr.ArrRef[idx] = val.Ref
-			case 0x4f: // aput-byte
-				if arr.ArrByte != nil {
-					arr.ArrByte[idx] = byte(val.I)
-				} else if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = int64(int8(val.I))
-				}
-			case 0x4e: // aput-boolean
-				b := byte(0)
-				if val.Bool() {
-					b = 1
-				}
-				if arr.ArrByte != nil {
-					arr.ArrByte[idx] = b
-				} else if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = int64(b)
-				}
-			case 0x50: // aput-char
-				if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = int64(uint16(val.I))
-				}
-			case 0x51: // aput-short
-				if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = int64(int16(val.I))
-				}
-			case 0x4c: // aput-wide
-				if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = val.Long()
-				}
-			default: // 0x4b aput
-				if idx < len(arr.ArrInt) {
-					arr.ArrInt[idx] = int64(val.Int())
-				}
-			}
+			arrayPutElem(arr, op, idx, alen, regs[src])
 			pc += 2
 
-		// --- instance field get/put (22c) ---
+		// --- instance field get/put ---
 		case 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58: // iget*
 			dst := (w0 >> 8) & 0xf
 			obj := regs[(w0>>12)&0xf].Ref
-			fid := &dFile.Fields[insns[pc+1]]
+			fIdx := insns[pc+1]
 			if obj == nil {
-				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iget "+fid.Name+" on null")
+				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iget "+dFile.Fields[fIdx].Name+" on null")
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			key := fid.ResolvedKey
-			if key == "" {
-				key = v.ResolveInstanceFieldKey(fid.Class, fid.Name)
-				fid.ResolvedKey = key
+			rf := &dc.fields[fIdx]
+			if rf.primSlot == -2 {
+				v.resolveDexInstanceField(dFile, fIdx, rf)
 			}
-			regs[dst] = obj.GetField(key)
+			if op == 0x54 {
+				if rf.refSlot >= 0 {
+					if uint16(rf.refSlot) < obj.refCap {
+						regs[dst] = Val{Ref: *obj.refPtr(rf.refSlot)}
+					} else {
+						regs[dst] = NullVal()
+					}
+				} else {
+					regs[dst] = obj.GetField(rf.name)
+				}
+			} else if rf.primSlot >= 0 {
+				if uint16(rf.primSlot) < obj.primTotalCap() {
+					regs[dst] = Val{I: *obj.primPtr(rf.primSlot)}
+				} else {
+					regs[dst] = NullVal()
+				}
+			} else {
+				regs[dst] = obj.GetField(rf.name)
+			}
 			pc += 2
+
 		case 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f: // iput*
 			src := (w0 >> 8) & 0xf
 			obj := regs[(w0>>12)&0xf].Ref
-			fid := &dFile.Fields[insns[pc+1]]
+			fIdx := insns[pc+1]
 			if obj == nil {
-				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iput "+fid.Name+" on null")
+				exc := v.NewThrowable("Ljava/lang/NullPointerException;", "iput "+dFile.Fields[fIdx].Name+" on null")
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
-			key := fid.ResolvedKey
-			if key == "" {
-				key = v.ResolveInstanceFieldKey(fid.Class, fid.Name)
-				fid.ResolvedKey = key
+			rf := &dc.fields[fIdx]
+			if rf.primSlot == -2 {
+				v.resolveDexInstanceField(dFile, fIdx, rf)
 			}
-			obj.SetField(key, regs[src])
+			if op == 0x5b {
+				if rf.refSlot >= 0 {
+					obj.growAndSetRef(rf.refSlot, regs[src].Ref)
+				} else {
+					obj.SetField(rf.name, regs[src])
+				}
+			} else if rf.primSlot >= 0 {
+				obj.growAndSetPrim(rf.primSlot, regs[src].I)
+			} else {
+				obj.SetField(rf.name, regs[src])
+			}
 			pc += 2
 
-		// --- static field get/put (21c) ---
+		// --- static field get/put ---
 		case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66: // sget*
 			dst := (w0 >> 8) & 0xff
-			fid := dFile.Fields[insns[pc+1]]
-			regs[dst] = v.GetStaticField(fid.Class, fid.Name)
-			pc += 2
-		case 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d: // sput*
-			src := (w0 >> 8) & 0xff
-			fid := dFile.Fields[insns[pc+1]]
-			v.SetStaticField(fid.Class, fid.Name, regs[src])
-			pc += 2
-
-		// --- invoke-* (35c and 3rc) ---
-		case 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78:
-			isRange := op >= 0x74
-			mid := dFile.Methods[insns[pc+1]]
-			var rawSlots []Val
-			if !isRange {
-				cnt := int((w0 >> 12) & 0xf)
-				argW := insns[pc+2]
-				var argRegs [5]uint16
-				argRegs[0] = argW & 0xf
-				argRegs[1] = (argW >> 4) & 0xf
-				argRegs[2] = (argW >> 8) & 0xf
-				argRegs[3] = (argW >> 12) & 0xf
-				argRegs[4] = (w0 >> 8) & 0xf
-				rawSlots = make([]Val, cnt)
-				for i := 0; i < cnt; i++ {
-					rawSlots[i] = regs[argRegs[i]]
-				}
-			} else {
-				cnt := int((w0 >> 8) & 0xff)
-				first := int(insns[pc+2])
-				rawSlots = make([]Val, cnt)
-				for i := 0; i < cnt; i++ {
-					rawSlots[i] = regs[first+i]
+			fIdx := insns[pc+1]
+			rf := &dc.fields[fIdx]
+			cell := rf.staticCell
+			if cell == nil {
+				var exc *Object
+				cell, exc = v.resolveDexStaticField(dFile, fIdx, rf)
+				if exc != nil {
+					if handleExc(curPC, exc) {
+						continue
+					}
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
+					}
+					return NullVal(), exc
 				}
 			}
+			regs[dst] = *cell
+			pc += 2
+
+		case 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d: // sput*
+			src := (w0 >> 8) & 0xff
+			fIdx := insns[pc+1]
+			rf := &dc.fields[fIdx]
+			cell := rf.staticCell
+			if cell == nil {
+				var exc *Object
+				cell, exc = v.resolveDexStaticField(dFile, fIdx, rf)
+				if exc != nil {
+					if handleExc(curPC, exc) {
+						continue
+					}
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
+					}
+					return NullVal(), exc
+				}
+			}
+			*cell = regs[src]
+			pc += 2
+
+		// --- invoke-* ---
+		case 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78:
+			isRange := op >= 0x74
+			mIdx := insns[pc+1]
+			mid := &dFile.Methods[mIdx]
+			rm := &dc.methods[mIdx]
+			argW := insns[pc+2]
 
 			kind := op
 			if isRange {
 				kind -= 6
 			}
-			// kind: 0x6e=virtual, 0x6f=super, 0x70=direct, 0x71=static, 0x72=interface
-			var receiver *Object
-			slotIdx := 0
-			if kind != 0x71 { // non-static has `this`
-				if len(rawSlots) > 0 {
-					receiver = rawSlots[0].Ref
-				}
-				slotIdx = 1
+			var cnt int
+			var argRegs [5]uint16
+			if !isRange {
+				cnt = int((w0 >> 12) & 0xf)
+				argRegs[0] = argW & 0xf
+				argRegs[1] = (argW >> 4) & 0xf
+				argRegs[2] = (argW >> 8) & 0xf
+				argRegs[3] = (argW >> 12) & 0xf
+				argRegs[4] = (w0 >> 8) & 0xf
+			} else {
+				cnt = int((w0 >> 8) & 0xff)
 			}
-			callArgs := make([]Val, len(mid.Proto.Params))
-			for i, pt := range mid.Proto.Params {
-				if slotIdx < len(rawSlots) {
-					callArgs[i] = rawSlots[slotIdx]
-				}
-				if isWideType(pt) {
-					slotIdx += 2
+
+			var receiver *Object
+			if kind != 0x71 && cnt > 0 {
+				if !isRange {
+					receiver = regs[argRegs[0]].Ref
 				} else {
-					slotIdx++
+					receiver = regs[argW].Ref
 				}
 			}
 
-			var target *Method
-			switch kind {
-			case 0x71: // static
-				cls := v.ResolveClass(mid.Class)
-				if exc := v.EnsureInit(cls); exc != nil {
-					if handleExc(curPC, exc) {
-						continue
-					}
-					return NullVal(), exc
+			target, initExc := v.resolveInvokeTarget(m, mid, rm, kind, receiver)
+			if initExc != nil {
+				if handleExc(curPC, initExc) {
+					continue
 				}
-				target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
-			case 0x70: // direct
-				if receiver == nil {
-					exc := v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-direct "+mid.Name+" on null")
-					if handleExc(curPC, exc) {
-						continue
-					}
-					return NullVal(), exc
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
 				}
-				target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
-			case 0x6f: // super (supports both superclass & Java 8/Kotlin interface default methods)
-				if receiver == nil {
-					exc := v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-super "+mid.Name+" on null")
-					if handleExc(curPC, exc) {
-						continue
-					}
-					return NullVal(), exc
-				}
-				midCls := v.ResolveClass(mid.Class)
-				if midCls != nil && (midCls.AccessFlags&0x0200) != 0 {
-					target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
-				}
-				if target == nil {
-					superCls := m.Class.Super
-					if superCls == nil {
-						superCls = midCls
-					}
-					target = v.LookupVirtual(superCls, mid.Name, mid.Descriptor)
-				}
-				if target == nil && midCls != nil {
-					target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
-				}
-			default: // 0x6e virtual, 0x72 interface
-				if receiver == nil {
-					exc := v.NewThrowable("Ljava/lang/NullPointerException;", "invoke "+mid.Class+"."+mid.Name+" on null")
-					if handleExc(curPC, exc) {
-						continue
-					}
-					return NullVal(), exc
-				}
-				target = v.LookupVirtual(receiver.Class, mid.Name, mid.Descriptor)
-				if target == nil && kind == 0x72 {
-					if midCls := v.ResolveClass(mid.Class); midCls != nil {
-						target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
-					}
-				}
+				return NullVal(), initExc
 			}
 
 			if target == nil {
@@ -962,10 +895,90 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				continue
 			}
 
-			res, exc := v.ExecMethod(target, receiver, callArgs)
+			if target.Native == nil && target.Code != nil &&
+				(target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 &&
+				!hasTracing && (target.Dex == nil || len(target.Dex.LiveBacking) == 0) {
+				tCode := target.Code
+				tRegs := int(tCode.RegistersSize)
+				argBase := tRegs - int(tCode.InsSize)
+				if argBase < 0 {
+					argBase = 0
+				}
+				calleeRegs, savedTop, onHeap := fa.pushRegs(tRegs, argBase)
+				copyCnt := cnt
+				if argBase+copyCnt > tRegs {
+					copyCnt = tRegs - argBase
+				}
+				if !isRange {
+					for i := 0; i < copyCnt; i++ {
+						calleeRegs[argBase+i] = regs[argRegs[i]]
+					}
+				} else {
+					first := int(argW)
+					copy(calleeRegs[argBase:argBase+copyCnt], regs[first:first+copyCnt])
+				}
+				if argBase+copyCnt < tRegs {
+					clear(calleeRegs[argBase+copyCnt:])
+				}
+				res, exc := v.execDexFrame(target, calleeRegs, nil, fa)
+				fa.popRegs(calleeRegs, savedTop, onHeap)
+				if exc != nil {
+					if handleExc(curPC, exc) {
+						continue
+					}
+					if len(enteredMonitors) > 0 {
+						v.exitMonitors(enteredMonitors)
+					}
+					return NullVal(), exc
+				}
+				lastRes = res
+				pc += 3
+				continue
+			}
+
+			nParams := len(target.Params)
+			callArgs, savedArgsTop, argsOnHeap := fa.pushRegs(nParams, 0)
+			baseWord := 0
+			if kind != 0x71 {
+				baseWord = 1
+			}
+			offs := target.ParamWordOffsets
+			if !isRange {
+				for i := 0; i < nParams; i++ {
+					wIdx := baseWord + int(offs[i])
+					if wIdx < cnt {
+						callArgs[i] = regs[argRegs[wIdx]]
+					} else {
+						callArgs[i] = NullVal()
+					}
+				}
+			} else {
+				first := int(argW)
+				for i := 0; i < nParams; i++ {
+					wIdx := baseWord + int(offs[i])
+					if wIdx < cnt {
+						callArgs[i] = regs[first+wIdx]
+					} else {
+						callArgs[i] = NullVal()
+					}
+				}
+			}
+
+			var res Val
+			var exc *Object
+			if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 && !v.TraceMethods {
+				res, exc = target.Native(v, receiver, callArgs)
+			} else {
+				res, exc = v.execMethodArena(target, receiver, callArgs, fa)
+			}
+			fa.popRegs(callArgs, savedArgsTop, argsOnHeap)
+
 			if exc != nil {
 				if handleExc(curPC, exc) {
 					continue
+				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
 				}
 				return NullVal(), exc
 			}
@@ -979,51 +992,7 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			0x8d, 0x8e, 0x8f:
 			dst := (w0 >> 8) & 0xf
 			src := (w0 >> 12) & 0xf
-			sv := regs[src]
-			switch op {
-			case 0x7b:
-				regs[dst] = IntVal(-sv.Int())
-			case 0x7c:
-				regs[dst] = IntVal(^sv.Int())
-			case 0x7d:
-				regs[dst] = LongVal(-sv.Long())
-			case 0x7e:
-				regs[dst] = LongVal(^sv.Long())
-			case 0x7f:
-				regs[dst] = FloatVal(-sv.Float())
-			case 0x80:
-				regs[dst] = DoubleVal(-sv.Double())
-			case 0x81:
-				regs[dst] = LongVal(int64(sv.Int()))
-			case 0x82:
-				regs[dst] = FloatVal(float32(sv.Int()))
-			case 0x83:
-				regs[dst] = DoubleVal(float64(sv.Int()))
-			case 0x84:
-				regs[dst] = IntVal(int32(sv.Long()))
-			case 0x85:
-				regs[dst] = FloatVal(float32(sv.Long()))
-			case 0x86:
-				regs[dst] = DoubleVal(float64(sv.Long()))
-			case 0x87: // float-to-int
-				regs[dst] = IntVal(floatToInt32(float64(sv.Float())))
-			case 0x88: // float-to-long
-				regs[dst] = LongVal(floatToInt64(float64(sv.Float())))
-			case 0x89:
-				regs[dst] = DoubleVal(float64(sv.Float()))
-			case 0x8a: // double-to-int
-				regs[dst] = IntVal(floatToInt32(sv.Double()))
-			case 0x8b: // double-to-long
-				regs[dst] = LongVal(floatToInt64(sv.Double()))
-			case 0x8c:
-				regs[dst] = FloatVal(float32(sv.Double()))
-			case 0x8d:
-				regs[dst] = IntVal(int32(int8(sv.Int())))
-			case 0x8e:
-				regs[dst] = IntVal(int32(uint16(sv.Int())))
-			case 0x8f:
-				regs[dst] = IntVal(int32(int16(sv.Int())))
-			}
+			regs[dst] = execUnaryOp(op, regs[src])
 			pc++
 
 		// --- binary ops 3-reg (23x) ---
@@ -1038,6 +1007,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			if exc != nil {
 				if handleExc(curPC, exc) {
 					continue
+				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
 				}
 				return NullVal(), exc
 			}
@@ -1056,6 +1028,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
 			regs[dst] = res
@@ -1070,6 +1045,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			if exc != nil {
 				if handleExc(curPC, exc) {
 					continue
+				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
 				}
 				return NullVal(), exc
 			}
@@ -1086,6 +1064,9 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 				if handleExc(curPC, exc) {
 					continue
 				}
+				if len(enteredMonitors) > 0 {
+					v.exitMonitors(enteredMonitors)
+				}
 				return NullVal(), exc
 			}
 			regs[dst] = IntVal(res)
@@ -1097,10 +1078,281 @@ func (v *VM) ExecMethod(m *Method, self *Object, args []Val) (Val, *Object) {
 			if handleExc(curPC, exc) {
 				continue
 			}
+			if len(enteredMonitors) > 0 {
+				v.exitMonitors(enteredMonitors)
+			}
 			return NullVal(), exc
 		}
 	}
+	if len(enteredMonitors) > 0 {
+		v.exitMonitors(enteredMonitors)
+	}
 	return NullVal(), nil
+}
+
+func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolvedMethod, kind byte, receiver *Object) (*Method, *Object) {
+	switch kind {
+	case 0x71: // static
+		if rm.declClass == nil {
+			rm.declClass = v.ResolveClass(mid.Class)
+		}
+		if atomic.LoadInt32(&rm.declClass.InitState) == 0 {
+			if exc := v.EnsureInit(rm.declClass); exc != nil {
+				return nil, exc
+			}
+		}
+		gen := atomic.LoadUint32(&v.overrideGen)
+		if rm.overrideGen == gen && rm.directTarget != nil {
+			return rm.directTarget, nil
+		}
+		target := v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+		rm.directTarget = target
+		rm.overrideGen = gen
+		return target, nil
+
+	case 0x70: // direct
+		if receiver == nil {
+			return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-direct "+mid.Name+" on null")
+		}
+		gen := atomic.LoadUint32(&v.overrideGen)
+		if rm.overrideGen == gen && rm.directTarget != nil {
+			return rm.directTarget, nil
+		}
+		target := v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+		rm.directTarget = target
+		rm.overrideGen = gen
+		return target, nil
+
+	case 0x6f: // super
+		if receiver == nil {
+			return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-super "+mid.Name+" on null")
+		}
+		gen := atomic.LoadUint32(&v.overrideGen)
+		if rm.overrideGen == gen && rm.directTarget != nil {
+			return rm.directTarget, nil
+		}
+		if rm.declClass == nil {
+			rm.declClass = v.ResolveClass(mid.Class)
+		}
+		var target *Method
+		midCls := rm.declClass
+		if midCls != nil && (midCls.AccessFlags&0x0200) != 0 {
+			target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
+		}
+		if target == nil {
+			superCls := caller.Class.Super
+			if superCls == nil {
+				superCls = midCls
+			}
+			target = v.LookupVirtual(superCls, mid.Name, mid.Descriptor)
+		}
+		if target == nil && midCls != nil {
+			target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
+		}
+		rm.directTarget = target
+		rm.overrideGen = gen
+		return target, nil
+
+	default: // 0x6e virtual, 0x72 interface
+		if receiver == nil {
+			return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "invoke "+mid.Class+"."+mid.Name+" on null")
+		}
+		return v.lookupVirtualCached(receiver.Class, mid, rm, kind == 0x72), nil
+	}
+}
+
+func fillArrayPayload(arr *Object, insns []uint16, tabPC uint32) {
+	elemWidth := int(insns[tabPC+1])
+	elemCount := int(uint32(insns[tabPC+2]) | (uint32(insns[tabPC+3]) << 16))
+	dataStart := tabPC + 4
+	raw := make([]byte, elemWidth*elemCount)
+	for bi := 0; bi < len(raw); bi++ {
+		w := insns[dataStart+uint32(bi/2)]
+		if bi%2 == 0 {
+			raw[bi] = byte(w & 0xff)
+		} else {
+			raw[bi] = byte(w >> 8)
+		}
+	}
+	n := elemCount
+	if n > arr.Len() {
+		n = arr.Len()
+	}
+	switch elemWidth {
+	case 1:
+		if bs := arr.Bytes(); bs != nil {
+			copy(bs[:n], raw[:n])
+		} else if is := arr.Ints(); is != nil {
+			for i := 0; i < n; i++ {
+				is[i] = int64(int8(raw[i]))
+			}
+		}
+	case 2:
+		if is := arr.Ints(); is != nil {
+			isChar := arr.Class != nil && arr.Class.ElemType == "C"
+			for i := 0; i < n; i++ {
+				u := uint16(raw[i*2]) | (uint16(raw[i*2+1]) << 8)
+				if isChar {
+					is[i] = int64(u)
+				} else {
+					is[i] = int64(int16(u))
+				}
+			}
+		}
+	case 4:
+		if is := arr.Ints(); is != nil {
+			for i := 0; i < n; i++ {
+				u := uint32(raw[i*4]) | (uint32(raw[i*4+1]) << 8) | (uint32(raw[i*4+2]) << 16) | (uint32(raw[i*4+3]) << 24)
+				is[i] = int64(int32(u))
+			}
+		}
+	case 8:
+		if is := arr.Ints(); is != nil {
+			for i := 0; i < n; i++ {
+				var u uint64
+				for j := 0; j < 8; j++ {
+					u |= uint64(raw[i*8+j]) << (j * 8)
+				}
+				is[i] = int64(u)
+			}
+		}
+	}
+}
+
+func arrayGetElem(arr *Object, op byte, idx int) Val {
+	switch op {
+	case 0x46:
+		if rs := arr.Refs(); idx < len(rs) {
+			return RefVal(rs[idx])
+		}
+		return NullVal()
+	case 0x48:
+		if bs := arr.Bytes(); idx < len(bs) {
+			return IntVal(int32(int8(bs[idx])))
+		} else if is := arr.Ints(); idx < len(is) {
+			return IntVal(int32(int8(is[idx])))
+		}
+		return IntVal(0)
+	case 0x47:
+		if bs := arr.Bytes(); idx < len(bs) {
+			return BoolVal(bs[idx] != 0)
+		} else if is := arr.Ints(); idx < len(is) {
+			return BoolVal(is[idx] != 0)
+		}
+		return BoolVal(false)
+	case 0x49:
+		if is := arr.Ints(); idx < len(is) {
+			return IntVal(int32(uint16(is[idx])))
+		}
+		return IntVal(0)
+	case 0x4a:
+		if is := arr.Ints(); idx < len(is) {
+			return IntVal(int32(int16(is[idx])))
+		}
+		return IntVal(0)
+	case 0x45:
+		if is := arr.Ints(); idx < len(is) {
+			return LongVal(is[idx])
+		}
+		return LongVal(0)
+	default:
+		if is := arr.Ints(); idx < len(is) {
+			return IntVal(int32(is[idx]))
+		}
+		return IntVal(0)
+	}
+}
+
+func arrayPutElem(arr *Object, op byte, idx, alen int, val Val) {
+	switch op {
+	case 0x4d:
+		rs := arr.Refs()
+		if len(rs) < alen {
+			rs = make([]*Object, alen)
+			arr.Data = rs
+		}
+		rs[idx] = val.Ref
+	case 0x4f:
+		if bs := arr.Bytes(); bs != nil {
+			bs[idx] = byte(val.I)
+		} else if is := arr.Ints(); idx < len(is) {
+			is[idx] = int64(int8(val.I))
+		}
+	case 0x4e:
+		b := byte(0)
+		if val.Bool() {
+			b = 1
+		}
+		if bs := arr.Bytes(); bs != nil {
+			bs[idx] = b
+		} else if is := arr.Ints(); idx < len(is) {
+			is[idx] = int64(b)
+		}
+	case 0x50:
+		if is := arr.Ints(); idx < len(is) {
+			is[idx] = int64(uint16(val.I))
+		}
+	case 0x51:
+		if is := arr.Ints(); idx < len(is) {
+			is[idx] = int64(int16(val.I))
+		}
+	case 0x4c:
+		if is := arr.Ints(); idx < len(is) {
+			is[idx] = val.Long()
+		}
+	default:
+		if is := arr.Ints(); idx < len(is) {
+			is[idx] = int64(val.Int())
+		}
+	}
+}
+
+func execUnaryOp(op byte, sv Val) Val {
+	switch op {
+	case 0x7b:
+		return IntVal(-sv.Int())
+	case 0x7c:
+		return IntVal(^sv.Int())
+	case 0x7d:
+		return LongVal(-sv.Long())
+	case 0x7e:
+		return LongVal(^sv.Long())
+	case 0x7f:
+		return FloatVal(-sv.Float())
+	case 0x80:
+		return DoubleVal(-sv.Double())
+	case 0x81:
+		return LongVal(int64(sv.Int()))
+	case 0x82:
+		return FloatVal(float32(sv.Int()))
+	case 0x83:
+		return DoubleVal(float64(sv.Int()))
+	case 0x84:
+		return IntVal(int32(sv.Long()))
+	case 0x85:
+		return FloatVal(float32(sv.Long()))
+	case 0x86:
+		return DoubleVal(float64(sv.Long()))
+	case 0x87:
+		return IntVal(floatToInt32(float64(sv.Float())))
+	case 0x88:
+		return LongVal(floatToInt64(float64(sv.Float())))
+	case 0x89:
+		return DoubleVal(float64(sv.Float()))
+	case 0x8a:
+		return IntVal(floatToInt32(sv.Double()))
+	case 0x8b:
+		return LongVal(floatToInt64(sv.Double()))
+	case 0x8c:
+		return FloatVal(float32(sv.Double()))
+	case 0x8d:
+		return IntVal(int32(int8(sv.Int())))
+	case 0x8e:
+		return IntVal(int32(uint16(sv.Int())))
+	case 0x8f:
+		return IntVal(int32(int16(sv.Int())))
+	}
+	return NullVal()
 }
 
 func floatToInt32(f float64) int32 {
@@ -1131,7 +1383,6 @@ func floatToInt64(f float64) int64 {
 
 func execBinOp(v *VM, sub byte, a, b Val) (Val, *Object) {
 	switch sub {
-	// int (0..10)
 	case 0:
 		return IntVal(a.Int() + b.Int()), nil
 	case 1:
@@ -1169,7 +1420,6 @@ func execBinOp(v *VM, sub byte, a, b Val) (Val, *Object) {
 	case 10:
 		return IntVal(int32(uint32(a.Int()) >> (uint32(b.Int()) & 0x1f))), nil
 
-	// long (11..21)
 	case 11:
 		return LongVal(a.Long() + b.Long()), nil
 	case 12:
@@ -1207,7 +1457,6 @@ func execBinOp(v *VM, sub byte, a, b Val) (Val, *Object) {
 	case 21:
 		return LongVal(int64(uint64(a.Long()) >> (uint64(b.Int()) & 0x3f))), nil
 
-	// float (22..26)
 	case 22:
 		return FloatVal(a.Float() + b.Float()), nil
 	case 23:
@@ -1219,7 +1468,6 @@ func execBinOp(v *VM, sub byte, a, b Val) (Val, *Object) {
 	case 26:
 		return FloatVal(float32(math.Mod(float64(a.Float()), float64(b.Float())))), nil
 
-	// double (27..31)
 	case 27:
 		return DoubleVal(a.Double() + b.Double()), nil
 	case 28:
@@ -1236,13 +1484,13 @@ func execBinOp(v *VM, sub byte, a, b Val) (Val, *Object) {
 
 func execIntLitOp(v *VM, sub byte, src, lit int32) (int32, *Object) {
 	switch sub {
-	case 0: // add
+	case 0:
 		return src + lit, nil
-	case 1: // rsub (lit - src)
+	case 1:
 		return lit - src, nil
-	case 2: // mul
+	case 2:
 		return src * lit, nil
-	case 3: // div
+	case 3:
 		if lit == 0 {
 			return 0, v.NewThrowable("Ljava/lang/ArithmeticException;", "/ by zero")
 		}
@@ -1250,7 +1498,7 @@ func execIntLitOp(v *VM, sub byte, src, lit int32) (int32, *Object) {
 			return math.MinInt32, nil
 		}
 		return src / lit, nil
-	case 4: // rem
+	case 4:
 		if lit == 0 {
 			return 0, v.NewThrowable("Ljava/lang/ArithmeticException;", "% by zero")
 		}
@@ -1258,17 +1506,17 @@ func execIntLitOp(v *VM, sub byte, src, lit int32) (int32, *Object) {
 			return 0, nil
 		}
 		return src % lit, nil
-	case 5: // and
+	case 5:
 		return src & lit, nil
-	case 6: // or
+	case 6:
 		return src | lit, nil
-	case 7: // xor
+	case 7:
 		return src ^ lit, nil
-	case 8: // shl
+	case 8:
 		return src << (uint32(lit) & 0x1f), nil
-	case 9: // shr
+	case 9:
 		return src >> (uint32(lit) & 0x1f), nil
-	case 10: // ushr
+	case 10:
 		return int32(uint32(src) >> (uint32(lit) & 0x1f)), nil
 	}
 	return 0, nil

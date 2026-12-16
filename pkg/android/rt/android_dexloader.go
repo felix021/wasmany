@@ -32,8 +32,8 @@ func extractByteBufferRaw(obj *vm.Object) []byte {
 		}
 		return tb.raw[start:end]
 	}
-	if arr := obj.GetField("hb").Ref; arr != nil && len(arr.ArrByte) > 0 {
-		return arr.ArrByte
+	if arr := obj.GetField("hb").Ref; arr != nil && len(arr.Bytes()) > 0 {
+		return arr.Bytes()
 	}
 	return nil
 }
@@ -244,7 +244,7 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 	makePathList := func(elems []*vm.Object) *vm.Object {
 		pl := v.NewObject("Ldalvik/system/DexPathList;")
 		arr := v.NewArray("[Ldalvik/system/DexPathList$Element;", len(elems))
-		copy(arr.ArrRef, elems)
+		copy(arr.Refs(), elems)
 		pl.SetField("dexElements", vm.RefVal(arr))
 		return pl
 	}
@@ -267,11 +267,11 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 			dexSize = uint64(len(raw))
 		}
 		cookie := v.NewArray("[J", 2)
-		cookie.ArrInt[0] = 0
+		cookie.Ints()[0] = 0
 		if e.AllocArtDexFile != nil {
-			cookie.ArrInt[1] = int64(e.AllocArtDexFile(dexAddr, dexSize))
+			cookie.Ints()[1] = int64(e.AllocArtDexFile(dexAddr, dexSize))
 		} else {
-			cookie.ArrInt[1] = int64(0x7f80220000 + uint64(dynSeq)*0x100)
+			cookie.Ints()[1] = int64(0x7f80220000 + uint64(dynSeq)*0x100)
 		}
 		dfObj.SetField("mCookie", vm.RefVal(cookie))
 		if len(raw) > 0 {
@@ -326,7 +326,7 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 		if len(args) > 0 && args[0].Ref != nil {
 			arg0 := args[0].Ref
 			if strings.HasPrefix(arg0.Class.Descriptor, "[") {
-				for _, bb := range arg0.ArrRef {
+				for _, bb := range arg0.Refs() {
 					if bb != nil {
 						elems = append(elems, makeDexElem(loadFromBufferObj(bb)))
 					}
@@ -341,14 +341,14 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 	v.RegisterNative("Ldalvik/system/DexPathList;", "makeInMemoryDexElements", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var elems []*vm.Object
 		if len(args) > 0 && args[0].Ref != nil {
-			for _, bb := range args[0].Ref.ArrRef {
+			for _, bb := range args[0].Ref.Refs() {
 				if bb != nil {
 					elems = append(elems, makeDexElem(loadFromBufferObj(bb)))
 				}
 			}
 		}
 		arr := v.NewArray("[Ldalvik/system/DexPathList$Element;", len(elems))
-		copy(arr.ArrRef, elems)
+		copy(arr.Refs(), elems)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ldalvik/system/DexPathList;", "makeDexElements", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -365,7 +365,7 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 			}
 		}
 		arr := v.NewArray("[Ldalvik/system/DexPathList$Element;", len(elems))
-		copy(arr.ArrRef, elems)
+		copy(arr.Refs(), elems)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ldalvik/system/DexPathList$Element;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -413,8 +413,8 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 	baseDexFile := v.NewObject("Ldalvik/system/DexFile;")
 	baseDexFile.SetField("mFileName", vm.RefVal(v.NewString(apkPath)))
 	cookieArr := v.NewArray("[J", 2)
-	cookieArr.ArrInt[0] = 0x7f80210000
-	cookieArr.ArrInt[1] = 0x7f80211000
+	cookieArr.Ints()[0] = 0x7f80210000
+	cookieArr.Ints()[1] = 0x7f80211000
 	baseDexFile.SetField("mCookie", vm.RefVal(cookieArr))
 	baseElem := makeDexElem(baseDexFile)
 	baseElem.SetField("path", vm.RefVal(apkFileObj))

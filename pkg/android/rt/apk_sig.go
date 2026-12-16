@@ -181,9 +181,9 @@ func (e *Env) registerPackageSignatureClasses() {
 	v.RegisterHostClass("Landroid/content/pm/SigningInfo;", "Ljava/lang/Object;")
 
 	v.RegisterNative("Landroid/content/pm/Signature;", "<init>", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if arr := args[0].Ref; arr != nil && arr.ArrByte != nil {
-			cp := make([]byte, len(arr.ArrByte))
-			copy(cp, arr.ArrByte)
+		if arr := args[0].Ref; arr != nil && arr.Bytes() != nil {
+			cp := make([]byte, len(arr.Bytes()))
+			copy(cp, arr.Bytes())
 			self.Data = cp
 		}
 		return vm.NullVal(), nil
@@ -207,7 +207,7 @@ func (e *Env) registerPackageSignatureClasses() {
 		s := hex.EncodeToString(b)
 		arr := v.NewArray("[C", len(s))
 		for i := 0; i < len(s); i++ {
-			arr.ArrInt[i] = int64(s[i])
+			arr.Ints()[i] = int64(s[i])
 		}
 		return vm.RefVal(arr), nil
 	})
@@ -235,7 +235,7 @@ func (e *Env) registerPackageSignatureClasses() {
 			cp := make([]byte, len(cert))
 			copy(cp, cert)
 			sig := v.NewObjectWithData("Landroid/content/pm/Signature;", cp)
-			arr.ArrRef[i] = sig
+			arr.Refs()[i] = sig
 		}
 		return arr
 	}
@@ -265,7 +265,7 @@ func (e *Env) populatePackageSignatures(pi *vm.Object) {
 	for i, cert := range e.SigningCerts {
 		cp := make([]byte, len(cert))
 		copy(cp, cert)
-		arr.ArrRef[i] = e.VM.NewObjectWithData("Landroid/content/pm/Signature;", cp)
+		arr.Refs()[i] = e.VM.NewObjectWithData("Landroid/content/pm/Signature;", cp)
 	}
 	pi.SetField("signatures", vm.RefVal(arr))
 	pi.SetField("signingInfo", vm.RefVal(e.VM.NewObjectWithData("Landroid/content/pm/SigningInfo;", e.SigningCerts)))

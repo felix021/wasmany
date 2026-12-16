@@ -506,7 +506,7 @@ func (r *Runtime) initJNI() {
 			cpu.X[0] = 0
 			return nil
 		}
-		cpu.X[0] = uint64(arr.ArrLen)
+		cpu.X[0] = uint64(arr.Len())
 		return nil
 	})
 	r.regJNIFn(172, "NewObjectArray", func(cpu *arm64.CPU) error {
@@ -520,7 +520,7 @@ func (r *Runtime) initJNI() {
 		arr := r.VM.NewArray(desc, ln)
 		if initObj != nil {
 			for i := 0; i < ln; i++ {
-				arr.ArrRef[i] = initObj
+				arr.Refs()[i] = initObj
 			}
 		}
 		cpu.X[0] = r.allocHandle(arr)
@@ -529,19 +529,19 @@ func (r *Runtime) initJNI() {
 	r.regJNIFn(173, "GetObjectArrayElement", func(cpu *arm64.CPU) error {
 		arr := r.getObj(cpu.X[1])
 		idx := int(int32(cpu.X[2]))
-		if arr == nil || idx < 0 || idx >= arr.ArrLen {
+		if arr == nil || idx < 0 || idx >= arr.Len() {
 			cpu.X[0] = 0
 			return nil
 		}
-		cpu.X[0] = r.allocHandle(arr.ArrRef[idx])
+		cpu.X[0] = r.allocHandle(arr.Refs()[idx])
 		return nil
 	})
 	r.regJNIFn(174, "SetObjectArrayElement", func(cpu *arm64.CPU) error {
 		arr := r.getObj(cpu.X[1])
 		idx := int(int32(cpu.X[2]))
 		val := r.getObj(cpu.X[3])
-		if arr != nil && idx >= 0 && idx < arr.ArrLen {
-			arr.ArrRef[idx] = val
+		if arr != nil && idx >= 0 && idx < arr.Len() {
+			arr.Refs()[idx] = val
 		}
 		return nil
 	})
@@ -565,8 +565,8 @@ func (r *Runtime) initJNI() {
 				cpu.X[0] = 0
 				return nil
 			}
-			buf := r.Mem.Calloc(uint64(arr.ArrLen+1), uint64(esz))
-			r.copyArrayToMem(arr, desc, 0, arr.ArrLen, buf)
+			buf := r.Mem.Calloc(uint64(arr.Len()+1), uint64(esz))
+			r.copyArrayToMem(arr, desc, 0, arr.Len(), buf)
 			if cpu.X[2] != 0 {
 				r.Mem.Write8(cpu.X[2], 1)
 			}
@@ -577,7 +577,7 @@ func (r *Runtime) initJNI() {
 			arr := r.getObj(cpu.X[1])
 			buf, mode := cpu.X[2], int32(cpu.X[3])
 			if arr != nil && buf != 0 && mode != 2 { // != JNI_ABORT
-				r.copyMemToArray(arr, desc, 0, arr.ArrLen, buf)
+				r.copyMemToArray(arr, desc, 0, arr.Len(), buf)
 			}
 			if mode != 1 { // != JNI_COMMIT
 				r.Mem.Free(buf)
@@ -615,8 +615,8 @@ func (r *Runtime) initJNI() {
 		case "[J", "[D":
 			esz = 8
 		}
-		buf := r.Mem.Calloc(uint64(arr.ArrLen+1), uint64(esz))
-		r.copyArrayToMem(arr, desc, 0, arr.ArrLen, buf)
+		buf := r.Mem.Calloc(uint64(arr.Len()+1), uint64(esz))
+		r.copyArrayToMem(arr, desc, 0, arr.Len(), buf)
 		if cpu.X[2] != 0 {
 			r.Mem.Write8(cpu.X[2], 1)
 		}
@@ -627,7 +627,7 @@ func (r *Runtime) initJNI() {
 		arr := r.getObj(cpu.X[1])
 		buf, mode := cpu.X[2], int32(cpu.X[3])
 		if arr != nil && buf != 0 && mode != 2 {
-			r.copyMemToArray(arr, arr.Class.Descriptor, 0, arr.ArrLen, buf)
+			r.copyMemToArray(arr, arr.Class.Descriptor, 0, arr.Len(), buf)
 		}
 		if mode != 1 {
 			r.Mem.Free(buf)
@@ -982,34 +982,34 @@ func (r *Runtime) copyArrayToMem(arr *vm.Object, desc string, start, length int,
 	if start < 0 {
 		start = 0
 	}
-	if start+length > arr.ArrLen {
-		length = arr.ArrLen - start
+	if start+length > arr.Len() {
+		length = arr.Len() - start
 	}
 	if length <= 0 {
 		return
 	}
 	switch desc {
 	case "[B":
-		_ = r.Mem.WriteBytes(dst, arr.ArrByte[start:start+length])
+		_ = r.Mem.WriteBytes(dst, arr.Bytes()[start:start+length])
 	case "[Z":
 		for i := 0; i < length; i++ {
 			b := byte(0)
-			if arr.ArrInt[start+i] != 0 {
+			if arr.Ints()[start+i] != 0 {
 				b = 1
 			}
 			r.Mem.Write8(dst+uint64(i), b)
 		}
 	case "[C", "[S":
 		for i := 0; i < length; i++ {
-			r.Mem.Write16(dst+uint64(i)*2, uint16(arr.ArrInt[start+i]))
+			r.Mem.Write16(dst+uint64(i)*2, uint16(arr.Ints()[start+i]))
 		}
 	case "[I", "[F":
 		for i := 0; i < length; i++ {
-			r.Mem.Write32(dst+uint64(i)*4, uint32(arr.ArrInt[start+i]))
+			r.Mem.Write32(dst+uint64(i)*4, uint32(arr.Ints()[start+i]))
 		}
 	case "[J", "[D":
 		for i := 0; i < length; i++ {
-			r.Mem.Write64(dst+uint64(i)*8, uint64(arr.ArrInt[start+i]))
+			r.Mem.Write64(dst+uint64(i)*8, uint64(arr.Ints()[start+i]))
 		}
 	}
 }
@@ -1018,8 +1018,8 @@ func (r *Runtime) copyMemToArray(arr *vm.Object, desc string, start, length int,
 	if start < 0 {
 		start = 0
 	}
-	if start+length > arr.ArrLen {
-		length = arr.ArrLen - start
+	if start+length > arr.Len() {
+		length = arr.Len() - start
 	}
 	if length <= 0 {
 		return
@@ -1027,36 +1027,36 @@ func (r *Runtime) copyMemToArray(arr *vm.Object, desc string, start, length int,
 	switch desc {
 	case "[B":
 		if sl, ok := r.Mem.Slice(src, uint64(length)); ok {
-			copy(arr.ArrByte[start:start+length], sl)
+			copy(arr.Bytes()[start:start+length], sl)
 		}
 	case "[Z":
 		for i := 0; i < length; i++ {
 			b := r.Mem.Read8(src + uint64(i))
 			if b != 0 {
-				arr.ArrInt[start+i] = 1
+				arr.Ints()[start+i] = 1
 			} else {
-				arr.ArrInt[start+i] = 0
+				arr.Ints()[start+i] = 0
 			}
 		}
 	case "[C":
 		for i := 0; i < length; i++ {
 			v := r.Mem.Read16(src + uint64(i)*2)
-			arr.ArrInt[start+i] = int64(v)
+			arr.Ints()[start+i] = int64(v)
 		}
 	case "[S":
 		for i := 0; i < length; i++ {
 			v := r.Mem.Read16(src + uint64(i)*2)
-			arr.ArrInt[start+i] = int64(int16(v))
+			arr.Ints()[start+i] = int64(int16(v))
 		}
 	case "[I", "[F":
 		for i := 0; i < length; i++ {
 			v := r.Mem.Read32(src + uint64(i)*4)
-			arr.ArrInt[start+i] = int64(int32(v))
+			arr.Ints()[start+i] = int64(int32(v))
 		}
 	case "[J", "[D":
 		for i := 0; i < length; i++ {
 			v := r.Mem.Read64(src + uint64(i)*8)
-			arr.ArrInt[start+i] = int64(v)
+			arr.Ints()[start+i] = int64(v)
 		}
 	}
 }

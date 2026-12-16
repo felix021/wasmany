@@ -49,7 +49,7 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		signum := args[0].Int()
 		var bi *big.Int
 		if args[1].Ref != nil {
-			bi = new(big.Int).SetBytes(args[1].Ref.ArrByte)
+			bi = new(big.Int).SetBytes(args[1].Ref.Bytes())
 		} else {
 			bi = big.NewInt(0)
 		}
@@ -62,11 +62,11 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/math/BigInteger;", "<init>", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref == nil || len(args[0].Ref.ArrByte) == 0 {
+		if args[0].Ref == nil || len(args[0].Ref.Bytes()) == 0 {
 			self.Data = big.NewInt(0)
 			return vm.NullVal(), nil
 		}
-		b := args[0].Ref.ArrByte
+		b := args[0].Ref.Bytes()
 		bi := new(big.Int).SetBytes(b)
 		if (b[0] & 0x80) != 0 {
 			// Two's complement negative
@@ -122,8 +122,8 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 	v.RegisterNative("Ljava/math/BigInteger;", "divideAndRemainder", "(Ljava/math/BigInteger;)[Ljava/math/BigInteger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		q, r := new(big.Int).QuoRem(bigIntOf(self), bigIntOf(args[0].Ref), new(big.Int))
 		arr := v.NewArray("[Ljava/math/BigInteger;", 2)
-		arr.ArrRef[0] = newBigIntObj(v, q)
-		arr.ArrRef[1] = newBigIntObj(v, r)
+		arr.Refs()[0] = newBigIntObj(v, q)
+		arr.Refs()[1] = newBigIntObj(v, r)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljava/math/BigInteger;", "negate", "()Ljava/math/BigInteger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -237,7 +237,7 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 	for _, sc := range []string{"Ljava/security/spec/X509EncodedKeySpec;", "Ljava/security/spec/PKCS8EncodedKeySpec;"} {
 		v.RegisterNative(sc, "<init>", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if args[0].Ref != nil {
-				self.Data = append([]byte(nil), args[0].Ref.ArrByte...)
+				self.Data = append([]byte(nil), args[0].Ref.Bytes()...)
 			}
 			return vm.NullVal(), nil
 		})
