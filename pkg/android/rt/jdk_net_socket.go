@@ -753,20 +753,20 @@ func (e *Env) registerJavaSocketsAndTLS() {
 	v.RegisterNative("Ljava/net/InetAddress;", "getAllByName", "(Ljava/lang/String;)[Ljava/net/InetAddress;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		list := resolveHost(v.GoString(args[0].Ref))
 		arr := v.NewArray("[Ljava/net/InetAddress;", len(list))
-		copy(arr.ArrRef, list)
+		copy(arr.Refs(), list)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljava/net/InetAddress;", "getByAddress", "([B)Ljava/net/InetAddress;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var ip net.IP
 		if args[0].Ref != nil {
-			ip = net.IP(append([]byte(nil), args[0].Ref.ArrByte...))
+			ip = net.IP(append([]byte(nil), args[0].Ref.Bytes()...))
 		}
 		return vm.RefVal(makeInetAddr(ip.String(), ip)), nil
 	})
 	v.RegisterNative("Ljava/net/InetAddress;", "getByAddress", "(Ljava/lang/String;[B)Ljava/net/InetAddress;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var ip net.IP
 		if args[1].Ref != nil {
-			ip = net.IP(append([]byte(nil), args[1].Ref.ArrByte...))
+			ip = net.IP(append([]byte(nil), args[1].Ref.Bytes()...))
 		}
 		return vm.RefVal(makeInetAddr(v.GoString(args[0].Ref), ip)), nil
 	})
@@ -919,7 +919,7 @@ func (e *Env) registerJavaSocketsAndTLS() {
 	}
 	v.RegisterNative("Ljava/net/Proxy$Type;", "values", "()[Ljava/net/Proxy$Type;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljava/net/Proxy$Type;", len(proxyTypes))
-		copy(arr.ArrRef, proxyTypes)
+		copy(arr.Refs(), proxyTypes)
 		return vm.RefVal(arr), nil
 	})
 
@@ -1087,7 +1087,7 @@ func (e *Env) registerJavaSocketsAndTLS() {
 		if s != nil && len(s.peerCerts) > 0 {
 			arr := v.NewArray("[Ljava/security/cert/Certificate;", len(s.peerCerts))
 			for i, c := range s.peerCerts {
-				arr.ArrRef[i] = makeX509Obj(s.host, c)
+				arr.Refs()[i] = makeX509Obj(s.host, c)
 			}
 			return vm.RefVal(arr), nil
 		}
@@ -1096,7 +1096,7 @@ func (e *Env) registerJavaSocketsAndTLS() {
 			host = s.host
 		}
 		arr := v.NewArray("[Ljava/security/cert/Certificate;", 1)
-		arr.ArrRef[0] = makeX509Obj(host, nil)
+		arr.Refs()[0] = makeX509Obj(host, nil)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljavax/net/ssl/SSLSession;", "getLocalCertificates", "()[Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1129,7 +1129,7 @@ func (e *Env) registerJavaSocketsAndTLS() {
 			return f, nil
 		}
 		arr := v.NewArray("[Ljava/lang/String;", 1)
-		arr.ArrRef[0] = v.NewString("http/1.1")
+		arr.Refs()[0] = v.NewString("http/1.1")
 		return vm.RefVal(arr), nil
 	})
 	for _, m := range []string{"setServerNames", "getServerNames", "setEndpointIdentificationAlgorithm", "setCipherSuites", "setProtocols"} {
@@ -1322,7 +1322,7 @@ func (e *Env) registerJavaSocketsAndTLS() {
 	strArr := func(items []string) *vm.Object {
 		arr := v.NewArray("[Ljava/lang/String;", len(items))
 		for i, s := range items {
-			arr.ArrRef[i] = v.NewString(s)
+			arr.Refs()[i] = v.NewString(s)
 		}
 		return arr
 	}
