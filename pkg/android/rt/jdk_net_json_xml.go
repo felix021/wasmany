@@ -120,7 +120,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljavax/net/ssl/TrustManagerFactory;", "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljavax/net/ssl/TrustManager;", 1)
-		arr.ArrRef[0] = v.NewObject("Ljavax/net/ssl/X509ExtendedTrustManager;")
+		arr.Refs()[0] = v.NewObject("Ljavax/net/ssl/X509ExtendedTrustManager;")
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterHostClass("Ljavax/net/ssl/SSLContext;", "Ljava/lang/Object;")
@@ -153,7 +153,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljava/security/Security;", "getProviders", "()[Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljava/security/Provider;", len(secProviders))
-		copy(arr.ArrRef, secProviders)
+		copy(arr.Refs(), secProviders)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljava/security/Security;", "getProvider", "(Ljava/lang/String;)Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1446,7 +1446,7 @@ func (e *Env) registerXMLPull() {
 					break
 				}
 				for i := 0; i < int(n.Int()); i++ {
-					sb.WriteRune(rune(buf.ArrInt[i]))
+					sb.WriteRune(rune(buf.Ints()[i]))
 				}
 			}
 			raw = sb.String()
