@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/cpu/dalvikcpp"
@@ -18,11 +19,148 @@ type PendingTask struct {
 	Fn      func()
 }
 
+type clsCacheItem struct {
+	ptr    *byte
+	keyLen int
+	pin    string
+	cls    *Class
+}
+
+type classFlatEntry struct {
+	fastPtr atomic.Pointer[byte]
+	key     string
+	altPin  atomic.Pointer[string]
+	cls     *Class
+}
+
+type classSnapshot struct {
+	flat []classFlatEntry
+	m    map[string]*Class
+}
+
+func buildClassSnapshot(classes map[string]*Class) *classSnapshot {
+	cp := make(map[string]*Class, len(classes)+16)
+	for k, c := range classes {
+		cp[k] = c
+	}
+	capSize := 64
+	for capSize < len(cp)*4 {
+		capSize <<= 1
+	}
+	flat := make([]classFlatEntry, capSize)
+	mask := uint32(capSize - 1)
+	for k, c := range cp {
+		if len(k) == 0 {
+			continue
+		}
+		for idx := fastTailHash(k) & mask; ; idx = (idx + 1) & mask {
+			if flat[idx].cls == nil {
+				flat[idx].key = k
+				flat[idx].cls = c
+				flat[idx].fastPtr.Store(unsafe.StringData(k))
+				break
+			}
+		}
+	}
+	return &classSnapshot{flat: flat, m: cp}
+}
+
+func (s *classSnapshot) lookup(desc string) *Class {
+	n := len(desc)
+	if n >= 2 {
+		flat := s.flat
+		mask := uint32(len(flat) - 1)
+		h := (uint32(n) * 0x9e3779b1) ^ (uint32(desc[0]) << 8) ^ (uint32(desc[n-2]) << 16) ^ (uint32(desc[n-1]) << 24)
+		p := unsafe.StringData(desc)
+		e := &flat[h&mask]
+		if e.fastPtr.Load() == p && len(e.key) == n {
+			return e.cls
+		}
+		if e.cls == nil {
+			return nil
+		}
+		return s.lookupSlow(desc, h, mask, p)
+	}
+	return s.m[desc]
+}
+
+func (s *classSnapshot) lookupEntry(desc string) *classFlatEntry {
+	n := len(desc)
+	if n == 0 {
+		return nil
+	}
+	flat := s.flat
+	mask := uint32(len(flat) - 1)
+	h := fastTailHash(desc)
+	p := unsafe.StringData(desc)
+	for idx := h & mask; ; idx = (idx + 1) & mask {
+		e := &flat[idx]
+		if e.cls == nil {
+			return nil
+		}
+		if len(e.key) == n {
+			if e.fastPtr.Load() == p {
+				return e
+			}
+			if e.key == desc {
+				cp := desc
+				e.altPin.Store(&cp)
+				e.fastPtr.Store(p)
+				return e
+			}
+		}
+	}
+}
+
+func (s *classSnapshot) lookupSlow(desc string, h, mask uint32, p *byte) *Class {
+	n := len(desc)
+	flat := s.flat
+	for idx := h & mask; ; idx = (idx + 1) & mask {
+		e := &flat[idx]
+		if e.cls == nil {
+			return nil
+		}
+		if len(e.key) == n {
+			if e.fastPtr.Load() == p || unsafe.StringData(e.key) == p {
+				return e.cls
+			}
+			if e.key == desc {
+				cp := desc
+				e.altPin.Store(&cp)
+				e.fastPtr.Store(p)
+				return e.cls
+			}
+		}
+	}
+}
+
 type VM struct {
-	mu           sync.RWMutex
-	Classes      map[string]*Class
-	DexFiles     []*dex.File
-	nextObjID    uint64
+	mu          sync.RWMutex
+	Classes       map[string]*Class
+	classSnap     atomic.Pointer[classSnapshot]
+	clsPtrCache   [64]atomic.Pointer[clsCacheItem]
+	multiThreaded atomic.Bool
+	DexFiles    []*dex.File
+	nextObjID   uint32
+	overrideGen uint32
+
+	// Pre-resolved core bootstrap classes for zero-lookup allocation
+	objClass     *Class
+	clsClass     *Class
+	strClass     *Class
+	byteArrClass *Class
+
+	// Inlined spin-free TryLock primary slab allocator + fallback sync.Pool (zero atomicwb!)
+	allocLock atomic.Uint32
+	mainAlloc objAllocator
+	allocPool sync.Pool
+	fastArena atomic.Pointer[frameArena]
+	arenaPool sync.Pool
+
+	// Per-DEX resolved literal/type/field/method caches
+	dexCacheMu sync.RWMutex
+	dexCaches  map[*dex.File]*dexCache
+
 	Steps           uint64
 	CppSteps        uint64
 	MaxSteps        uint64
@@ -38,10 +176,9 @@ type VM struct {
 	dalvikCtxBusy bool
 
 	// Native method overrides (classDesc -> methodKey -> NativeFunc)
-	// Applied to both host and DEX classes (allows hooking okhttp3, etc.)
 	Overrides map[string]map[string]NativeFunc
 
-	// Cooperative queues for Handler/Looper/Thread execution (safe for single-threaded Wasm too)
+	// Cooperative queues for Handler/Looper/Thread execution
 	qMu        sync.Mutex
 	MainQueue  []PendingTask
 	BgQueue    []PendingTask
@@ -62,10 +199,8 @@ type VM struct {
 	monMu          sync.Mutex
 	monitors       map[uint64]*objMonitor
 
-	// NativeFallback handles DEX ACC_NATIVE methods without a Go override (e.g. ARM64 ELF JNI).
 	NativeFallback func(m *Method, self *Object, args []Val) (Val, *Object)
-	// OnMainTask wraps every MainQueue task execution so the runtime can ensure main-thread identity.
-	OnMainTask func(fn func())
+	OnMainTask     func(fn func())
 
 	LogFunc       func(msg string)
 	MissingLogged map[string]bool
@@ -74,31 +209,46 @@ type VM struct {
 
 func New() *VM {
 	v := &VM{
-		Classes:       make(map[string]*Class),
-		Overrides:     make(map[string]map[string]NativeFunc),
+		Classes:       make(map[string]*Class, 256),
+		Overrides:     make(map[string]map[string]NativeFunc, 64),
 		MissingLogged: make(map[string]bool),
 		MaxSteps:      200_000_000,
 		Done:          make(chan struct{}),
 		monitors:      make(map[uint64]*objMonitor),
+		dexCaches:     make(map[*dex.File]*dexCache, 4),
+		overrideGen:   1,
 	}
-	// Register primitive pseudo-classes
+	v.arenaPool.New = func() any { return newFrameArena() }
+	v.allocPool.New = func() any { return &objAllocator{} }
+
 	for _, p := range []string{"Z", "B", "S", "C", "I", "J", "F", "D", "V"} {
-		v.Classes[p] = &Class{
-			Descriptor:   p,
-			IsHost:       true,
-			IsPrimitive:  true,
-			InitState:    2,
-			StaticFields: make(map[string]Val),
-			FieldDefs:    make(map[string]*Field),
-			Methods:      make(map[string]*Method),
+		pc := &Class{
+			Descriptor:  p,
+			IsHost:      true,
+			IsPrimitive: true,
+			InitState:   2,
+			numPrims:    -1,
+			FieldDefs:   make(map[string]*Field),
+			Methods:     make(map[string]*Method),
 		}
+		pc.Supers = []*Class{pc}
+		pc.ensureLayout()
+		v.Classes[p] = pc
 	}
-	// Ensure java/lang/Object & java/lang/Class & java/lang/String exist early
-	v.RegisterHostClass("Ljava/lang/Object;", "")
-	v.RegisterHostClass("Ljava/lang/Class;", "Ljava/lang/Object;")
-	v.RegisterHostClass("Ljava/lang/String;", "Ljava/lang/Object;")
+	v.objClass = v.RegisterHostClass("Ljava/lang/Object;", "")
+	v.clsClass = v.RegisterHostClass("Ljava/lang/Class;", "Ljava/lang/Object;")
+	v.strClass = v.RegisterHostClass("Ljava/lang/String;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/lang/Throwable;", "Ljava/lang/Object;")
+	v.publishClassSnapshotLocked()
+	v.byteArrClass = v.ResolveClass("[B")
 	return v
+}
+
+func (v *VM) publishClassSnapshotLocked() {
+	v.classSnap.Store(buildClassSnapshot(v.Classes))
+	for i := range v.clsPtrCache {
+		v.clsPtrCache[i].Store(nil)
+	}
 }
 
 func (v *VM) Log(format string, args ...any) {
@@ -110,14 +260,14 @@ func (v *VM) Log(format string, args ...any) {
 	}
 }
 
-func (v *VM) NextID() uint64 {
-	return atomic.AddUint64(&v.nextObjID, 1)
+func (v *VM) NextID() uint32 {
+	return atomic.AddUint32(&v.nextObjID, 1)
 }
 
 func (v *VM) LoadDex(f *dex.File) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	v.DexFiles = append(v.DexFiles, f)
+	loaded := make([]*Class, 0, len(f.Classes))
 	for _, cd := range f.Classes {
 		cls := &Class{
 			Descriptor:        cd.Descriptor,
@@ -126,9 +276,9 @@ func (v *VM) LoadDex(f *dex.File) {
 			Interfaces:        cd.Interfaces,
 			Annotations:       cd.Annotations,
 			ParsedAnnotations: cd.ParsedAnnotations,
-			StaticFields:      make(map[string]Val),
-			FieldDefs:         make(map[string]*Field),
-			Methods:           make(map[string]*Method),
+			numPrims:          -1,
+			FieldDefs:         make(map[string]*Field, len(cd.StaticFields)+len(cd.InstanceFields)),
+			Methods:           make(map[string]*Method, len(cd.DirectMethods)+len(cd.VirtualMethods)),
 		}
 		for _, sf := range cd.StaticFields {
 			fld := &Field{
@@ -169,18 +319,26 @@ func (v *VM) LoadDex(f *dex.File) {
 					ParsedAnnotations: em.ParsedAnnotations,
 					ParamAnnotations:  em.ParamAnnotations,
 				}
+				m.initFastMeta()
 				cls.Methods[key] = m
 				cls.MethodList = append(cls.MethodList, m)
 			}
 		}
 		addMethods(cd.DirectMethods)
 		addMethods(cd.VirtualMethods)
-		// Don't overwrite an explicitly registered host class unless it's a DEX class
 		if existing, ok := v.Classes[cd.Descriptor]; ok && existing.IsHost {
-			// Merge DEX methods that aren't host-overridden (rare, e.g. androidx/okhttp)
 			continue
 		}
 		v.Classes[cd.Descriptor] = cls
+		loaded = append(loaded, cls)
+	}
+	v.publishClassSnapshotLocked()
+	atomic.AddUint32(&v.overrideGen, 1)
+	v.mu.Unlock()
+
+	for _, cls := range loaded {
+		v.linkSuper(cls)
+		cls.ensureLayout()
 	}
 }
 
@@ -192,49 +350,52 @@ func (v *VM) RegisterHostInterface(desc string, superIfaces ...string) *Class {
 
 func (v *VM) RegisterHostClass(desc, superDesc string, ifaces ...string) *Class {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	if c, ok := v.Classes[desc]; ok {
 		if superDesc != "" && (c.SuperName == "" || (c.SuperName == "Ljava/lang/Object;" && superDesc != "Ljava/lang/Object;")) {
 			c.SuperName = superDesc
 			c.Super = nil
+			c.Supers = nil
 		}
 		if len(ifaces) > 0 {
 			c.Interfaces = append(c.Interfaces, ifaces...)
 		}
 		c.IsHost = true
+		v.publishClassSnapshotLocked()
+		v.mu.Unlock()
 		return c
 	}
 	c := &Class{
-		Descriptor:   desc,
-		SuperName:    superDesc,
-		Interfaces:   ifaces,
-		IsHost:       true,
-		InitState:    2,
-		StaticFields: make(map[string]Val),
-		FieldDefs:    make(map[string]*Field),
-		Methods:      make(map[string]*Method),
+		Descriptor: desc,
+		SuperName:  superDesc,
+		Interfaces: ifaces,
+		IsHost:     true,
+		InitState:  2,
+		numPrims:   -1,
+		FieldDefs:  make(map[string]*Field),
+		Methods:    make(map[string]*Method),
 	}
 	v.Classes[desc] = c
+	v.publishClassSnapshotLocked()
+	v.mu.Unlock()
 	return c
 }
 
-// RegisterNative registers a Go implementation for a method on a host class or as an override on a DEX class.
-// If desc is empty (""), matches ANY signature for that method name on the class!
 func (v *VM) RegisterNative(classDesc, name, methodDesc string, fn NativeFunc) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	cls, ok := v.Classes[classDesc]
+	addedClass := false
 	if !ok {
 		cls = &Class{
-			Descriptor:   classDesc,
-			SuperName:    "Ljava/lang/Object;",
-			IsHost:       true,
-			InitState:    2,
-			StaticFields: make(map[string]Val),
-			FieldDefs:    make(map[string]*Field),
-			Methods:      make(map[string]*Method),
+			Descriptor: classDesc,
+			SuperName:  "Ljava/lang/Object;",
+			IsHost:     true,
+			InitState:  2,
+			numPrims:   -1,
+			FieldDefs:  make(map[string]*Field),
+			Methods:    make(map[string]*Method),
 		}
 		v.Classes[classDesc] = cls
+		addedClass = true
 	}
 	key := name + methodDesc
 	params, ret := ParseMethodParams(methodDesc)
@@ -246,41 +407,50 @@ func (v *VM) RegisterNative(classDesc, name, methodDesc string, fn NativeFunc) {
 		ReturnType: ret,
 		Native:     fn,
 	}
+	m.initFastMeta()
 	cls.Methods[key] = m
 	cls.MethodList = append(cls.MethodList, m)
 	if v.Overrides[classDesc] == nil {
 		v.Overrides[classDesc] = make(map[string]NativeFunc)
 	}
 	v.Overrides[classDesc][key] = fn
+	if addedClass {
+		v.publishClassSnapshotLocked()
+	}
+	atomic.AddUint32(&v.overrideGen, 1)
+	v.mu.Unlock()
 }
 
-// RegisterOverride hooks a single method on a DEX class without preventing LoadDex from loading the class.
 func (v *VM) RegisterOverride(classDesc, name, methodDesc string, fn NativeFunc) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	key := name + methodDesc
 	if v.Overrides[classDesc] == nil {
 		v.Overrides[classDesc] = make(map[string]NativeFunc)
 	}
 	v.Overrides[classDesc][key] = fn
+	atomic.AddUint32(&v.overrideGen, 1)
+	v.mu.Unlock()
 }
 
-// RegisterStaticField sets a static field value on a host class.
 func (v *VM) RegisterStaticField(classDesc, fieldName, fieldType string, val Val) {
 	cls := v.ResolveClass(classDesc)
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	cls.StaticFields[fieldName] = val
 	if _, ok := cls.FieldDefs[fieldName]; !ok {
 		f := &Field{Class: cls, Name: fieldName, Type: fieldType, AccessFlags: dex.AccPublic | dex.AccStatic}
 		cls.FieldDefs[fieldName] = f
 		cls.FieldOrder = append(cls.FieldOrder, f)
 	}
+	v.mu.Unlock()
+	cell := cls.ensureStaticCell(fieldName)
+	*cell = val
 }
 
 func (v *VM) HasClass(desc string) bool {
-	if strings.HasPrefix(desc, "[") || len(desc) == 1 {
+	if len(desc) == 1 || (len(desc) > 0 && desc[0] == '[') {
 		return true
+	}
+	if snap := v.classSnap.Load(); snap != nil {
+		return snap.lookup(desc) != nil
 	}
 	v.mu.RLock()
 	_, ok := v.Classes[desc]
@@ -289,6 +459,34 @@ func (v *VM) HasClass(desc string) bool {
 }
 
 func (v *VM) ResolveClass(desc string) *Class {
+	p := unsafe.StringData(desc)
+	cIdx := ptrHash32(p)
+	if it := v.clsPtrCache[cIdx].Load(); it != nil && it.ptr == p && it.keyLen == len(desc) {
+		return it.cls
+	}
+	if snap := v.classSnap.Load(); snap != nil {
+		if e := snap.lookupEntry(desc); e != nil {
+			if len(e.cls.Supers) == 0 {
+				v.linkSuper(e.cls)
+			}
+			if e.cls.InitState == 2 {
+				if e.cls.numPrims < 0 {
+					e.cls.ensureLayout()
+				}
+				v.clsPtrCache[cIdx].Store(&clsCacheItem{
+					ptr:    p,
+					keyLen: len(desc),
+					pin:    desc,
+					cls:    e.cls,
+				})
+			}
+			return e.cls
+		}
+	}
+	return v.resolveClassSlow(desc)
+}
+
+func (v *VM) resolveClassSlow(desc string) *Class {
 	v.mu.RLock()
 	c, ok := v.Classes[desc]
 	v.mu.RUnlock()
@@ -304,18 +502,17 @@ func (v *VM) ResolveClass(desc string) *Class {
 	}
 	if strings.HasPrefix(desc, "[") {
 		c = &Class{
-			Descriptor:   desc,
-			SuperName:    "Ljava/lang/Object;",
-			IsHost:       true,
-			IsArray:      true,
-			ElemType:     desc[1:],
-			InitState:    2,
-			StaticFields: make(map[string]Val),
-			FieldDefs:    make(map[string]*Field),
-			Methods:      make(map[string]*Method),
+			Descriptor: desc,
+			SuperName:  "Ljava/lang/Object;",
+			IsHost:     true,
+			IsArray:    true,
+			ElemType:   desc[1:],
+			InitState:  2,
+			numPrims:   -1,
+			FieldDefs:  make(map[string]*Field),
+			Methods:    make(map[string]*Method),
 		}
 	} else {
-		// Auto-stub unknown framework class; infer standard Throwable superclasses for *Exception / *Error
 		superName := "Ljava/lang/Object;"
 		if desc == "Ljava/lang/Exception;" || desc == "Ljava/lang/Error;" {
 			superName = "Ljava/lang/Throwable;"
@@ -327,69 +524,138 @@ func (v *VM) ResolveClass(desc string) *Class {
 			superName = "Ljava/lang/Error;"
 		}
 		c = &Class{
-			Descriptor:   desc,
-			SuperName:    superName,
-			IsHost:       true,
-			InitState:    2,
-			StaticFields: make(map[string]Val),
-			FieldDefs:    make(map[string]*Field),
-			Methods:      make(map[string]*Method),
+			Descriptor: desc,
+			SuperName:  superName,
+			IsHost:     true,
+			InitState:  2,
+			numPrims:   -1,
+			FieldDefs:  make(map[string]*Field),
+			Methods:    make(map[string]*Method),
 		}
 	}
 	v.Classes[desc] = c
+	v.publishClassSnapshotLocked()
 	v.mu.Unlock()
 	v.linkSuper(c)
+	c.ensureLayout()
 	return c
 }
 
 func (v *VM) linkSuper(c *Class) {
-	if c == nil || c.Super != nil || c.SuperName == "" || c.SuperName == c.Descriptor || c.Descriptor == "Ljava/lang/Object;" {
+	if c == nil || len(c.Supers) > 0 {
 		return
 	}
-	c.Super = v.ResolveClass(c.SuperName)
+	if c.SuperName == "" || c.SuperName == c.Descriptor || c.Descriptor == "Ljava/lang/Object;" {
+		c.Supers = []*Class{c}
+		return
+	}
+	if c.Super == nil {
+		sup := v.ResolveClass(c.SuperName)
+		if sup != c {
+			c.Super = sup
+		}
+	}
+	if c.Super != nil && c.Super != c {
+		v.linkSuper(c.Super)
+		for _, anc := range c.Super.Supers {
+			if anc == c {
+				c.Super = nil
+				c.Supers = []*Class{c}
+				return
+			}
+		}
+		chain := make([]*Class, len(c.Super.Supers)+1)
+		copy(chain, c.Super.Supers)
+		chain[len(c.Super.Supers)] = c
+		c.Supers = chain
+	} else {
+		c.Supers = []*Class{c}
+	}
 }
 
 func (v *VM) EnsureInit(c *Class) *Object {
-	if c == nil || c.InitState >= 1 {
+	if c == nil || atomic.LoadInt32(&c.InitState) >= 1 {
 		return nil
 	}
 	v.linkSuper(c)
-	c.InitState = 1
+	c.ensureLayout()
+	if !atomic.CompareAndSwapInt32(&c.InitState, 0, 1) {
+		return nil
+	}
 	if c.Super != nil {
 		if exc := v.EnsureInit(c.Super); exc != nil {
-			c.InitState = 2
+			atomic.StoreInt32(&c.InitState, 2)
 			return exc
 		}
 	}
-	// Populate static field initializers from DEX encoded_array
 	for _, f := range c.FieldOrder {
-		if (f.AccessFlags&dex.AccStatic) != 0 && f.StaticVal != nil {
-			switch sv := f.StaticVal.(type) {
-			case int64:
-				c.StaticFields[f.Name] = Val{I: sv}
-			case float64:
-				if f.Type == "F" {
-					c.StaticFields[f.Name] = FloatVal(float32(sv))
-				} else {
-					c.StaticFields[f.Name] = DoubleVal(sv)
+		if (f.AccessFlags & dex.AccStatic) != 0 {
+			cell := c.ensureStaticCell(f.Name)
+			if f.StaticVal != nil {
+				var initVal Val
+				hasVal := true
+				switch sv := f.StaticVal.(type) {
+				case int64:
+					initVal = Val{I: sv}
+				case float64:
+					if f.Type == "F" {
+						initVal = FloatVal(float32(sv))
+					} else {
+						initVal = DoubleVal(sv)
+					}
+				case string:
+					initVal = RefVal(v.NewString(sv))
+				case dex.TypeRef:
+					initVal = RefVal(v.ClassObject(v.ResolveClass(string(sv))))
+				default:
+					hasVal = false
 				}
-			case string:
-				c.StaticFields[f.Name] = RefVal(v.NewString(sv))
-			case dex.TypeRef:
-				c.StaticFields[f.Name] = RefVal(v.ClassObject(v.ResolveClass(string(sv))))
+				if hasVal {
+					*cell = initVal
+				}
 			}
 		}
 	}
 	if clinit, ok := c.Methods["<clinit>()V"]; ok {
 		_, exc := v.ExecMethod(clinit, nil, nil)
-		c.InitState = 2
+		atomic.StoreInt32(&c.InitState, 2)
 		if exc != nil {
 			v.Log("[clinit-exc] %s.<clinit>: %s", c.Descriptor, v.GoString(exc))
 		}
 		return exc
 	}
-	c.InitState = 2
+	atomic.StoreInt32(&c.InitState, 2)
 	return nil
+}
+
+func (v *VM) allocObjectShared(c *Class) *Object {
+	if !v.multiThreaded.Load() {
+		return v.mainAlloc.allocObject(v, c)
+	}
+	if v.allocLock.CompareAndSwap(0, 1) {
+		o := v.mainAlloc.allocObject(v, c)
+		v.allocLock.Store(0)
+		return o
+	}
+	a := v.allocPool.Get().(*objAllocator)
+	o := a.allocObject(v, c)
+	v.allocPool.Put(a)
+	return o
+}
+
+func (v *VM) allocRawShared(c *Class) *Object {
+	if !v.multiThreaded.Load() {
+		return v.mainAlloc.allocRaw(v, c)
+	}
+	if v.allocLock.CompareAndSwap(0, 1) {
+		o := v.mainAlloc.allocRaw(v, c)
+		v.allocLock.Store(0)
+		return o
+	}
+	a := v.allocPool.Get().(*objAllocator)
+	o := a.allocRaw(v, c)
+	v.allocPool.Put(a)
+	return o
 }
 
 func (v *VM) ClassObject(c *Class) *Object {
@@ -399,24 +665,58 @@ func (v *VM) ClassObject(c *Class) *Object {
 	if c.ClassObj != nil {
 		return c.ClassObj
 	}
-	obj := &Object{
-		ID:     v.NextID(),
-		Class:  v.ResolveClass("Ljava/lang/Class;"),
-		Fields: make(map[string]Val),
-		Data:   c,
+	clsCls := v.clsClass
+	if clsCls == nil {
+		clsCls = v.ResolveClass("Ljava/lang/Class;")
 	}
+	obj := v.allocObjectShared(clsCls)
+	obj.Data = c
 	c.ClassObj = obj
 	return obj
 }
 
 func (v *VM) NewObject(classDesc string) *Object {
-	c := v.ResolveClass(classDesc)
-	v.EnsureInit(c)
-	return &Object{
-		ID:     v.NextID(),
-		Class:  c,
-		Fields: make(map[string]Val),
+	p := unsafe.StringData(classDesc)
+	it := v.clsPtrCache[(uint64(uintptr(unsafe.Pointer(p)))*0x9e3779b97f4a7c15)>>58].Load()
+	if it != nil && it.ptr == p && it.keyLen == len(classDesc) && !v.multiThreaded.Load() {
+		cls := it.cls
+		a := &v.mainAlloc
+		ch := a.chunk
+		np := int(cls.numPrims)
+		nr := int(cls.numRefs)
+		if ch != nil && np >= 0 && a.objIdx < chunkObjCount && a.primIdx+np <= chunkPrimCount && a.refIdx+nr <= chunkRefCount {
+			idx := a.objIdx
+			a.objIdx = idx + 1
+			o := &ch.objs[idx]
+			o.Class = cls
+			o.ID = a.nextID
+			a.nextID++
+			oAddr := uintptr(unsafe.Pointer(o))
+			if np > 0 {
+				o.primDelta = uint32(uintptr(unsafe.Pointer(&ch.prims[a.primIdx])) - oAddr)
+				o.fastPrimCap = uint16(np)
+				a.primIdx += np
+			}
+			if nr > 0 {
+				o.refDelta = uint32(uintptr(unsafe.Pointer(&ch.refs[a.refIdx])) - oAddr)
+				o.refCap = uint16(nr)
+				a.refIdx += nr
+			}
+			return o
+		}
+		return a.allocObjectSlow(v, cls)
 	}
+	return v.newObjectSlow(classDesc)
+}
+
+func (v *VM) newObjectSlow(classDesc string) *Object {
+	c := v.ResolveClass(classDesc)
+	if c.InitState == 0 {
+		v.EnsureInit(c)
+		// Re-resolve once initialized so clsPtrCache caches it!
+		_ = v.ResolveClass(classDesc)
+	}
+	return v.allocObjectShared(c)
 }
 
 func (v *VM) NewObjectWithData(classDesc string, data any) *Object {
@@ -425,12 +725,43 @@ func (v *VM) NewObjectWithData(classDesc string, data any) *Object {
 	return o
 }
 
-func (v *VM) NewString(s string) *Object {
-	return &Object{
-		ID:    v.NextID(),
-		Class: v.ResolveClass("Ljava/lang/String;"),
-		Data:  s,
+// CloneObject performs a shallow field-and-array copy for java.lang.Object.clone().
+func (v *VM) CloneObject(self *Object) *Object {
+	if self == nil {
+		return nil
 	}
+	var cp *Object
+	if self.primTotalCap() > 0 || self.refCap > 0 {
+		cp = v.allocObjectShared(self.Class)
+		cp.CopyFieldsFrom(self)
+	} else {
+		cp = v.allocRawShared(self.Class)
+	}
+	cp.arrLen = self.arrLen
+	switch d := self.Data.(type) {
+	case []byte:
+		cp.Data = append([]byte(nil), d...)
+	case []int64:
+		cp.Data = append([]int64(nil), d...)
+	case []*Object:
+		cp.Data = append([]*Object(nil), d...)
+	default:
+		cp.Data = self.Data
+	}
+	if u := self.GetUTF16(); len(u) > 0 {
+		cp.SetUTF16(append([]uint16(nil), u...))
+	}
+	return cp
+}
+
+func (v *VM) NewString(s string) *Object {
+	sc := v.strClass
+	if sc == nil {
+		sc = v.ResolveClass("Ljava/lang/String;")
+	}
+	o := v.allocRawShared(sc)
+	o.Data = s
+	return o
 }
 
 func (v *VM) GoString(o *Object) string {
@@ -445,7 +776,6 @@ func (v *VM) GoString(o *Object) string {
 			return sb.String()
 		}
 	}
-	// Call Java toString() if available
 	if o.Class != nil {
 		if m := v.LookupVirtual(o.Class, "toString", "()Ljava/lang/String;"); m != nil {
 			res, exc := v.ExecMethod(m, o, nil)
@@ -462,12 +792,14 @@ func (v *VM) GoString(o *Object) string {
 func (v *VM) NewByteArray(b []byte) *Object {
 	cp := make([]byte, len(b))
 	copy(cp, b)
-	return &Object{
-		ID:      v.NextID(),
-		Class:   v.ResolveClass("[B"),
-		ArrLen:  len(cp),
-		ArrByte: cp,
+	bc := v.byteArrClass
+	if bc == nil {
+		bc = v.ResolveClass("[B")
 	}
+	o := v.allocRawShared(bc)
+	o.arrLen = int32(len(cp))
+	o.Data = cp
+	return o
 }
 
 func (v *VM) NewArray(arrDesc string, length int) *Object {
@@ -475,18 +807,27 @@ func (v *VM) NewArray(arrDesc string, length int) *Object {
 		length = 0
 	}
 	c := v.ResolveClass(arrDesc)
-	o := &Object{
-		ID:     v.NextID(),
-		Class:  c,
-		ArrLen: length,
+	return v.newArrayWithClass(c, length, nil)
+}
+
+func (v *VM) newArrayWithClass(c *Class, length int, fa *frameArena) *Object {
+	if length < 0 {
+		length = 0
 	}
+	var o *Object
+	if fa != nil {
+		o = fa.alloc.allocRaw(v, c)
+	} else {
+		o = v.allocRawShared(c)
+	}
+	o.arrLen = int32(length)
 	switch c.ElemType {
 	case "B":
-		o.ArrByte = make([]byte, length)
+		o.Data = make([]byte, length)
 	case "Z", "S", "C", "I", "J", "F", "D":
-		o.ArrInt = make([]int64, length)
+		o.Data = make([]int64, length)
 	default:
-		o.ArrRef = make([]*Object, length)
+		o.Data = make([]*Object, length)
 	}
 	return o
 }
@@ -497,8 +838,6 @@ func (v *VM) NewThrowable(classDesc, msg string) *Object {
 	return o
 }
 
-// FormatException returns a human-readable diagnostic summary including exception
-// class, detail message, cause (if any), and top Dalvik stack trace frames.
 func (v *VM) FormatException(exc *Object) string {
 	if exc == nil {
 		return ""
@@ -553,23 +892,62 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 	if sub == nil || super == nil {
 		return false
 	}
-	if sub.Descriptor == super.Descriptor || super.Descriptor == "Ljava/lang/Object;" {
+	if sub == super || sub.Descriptor == super.Descriptor || super.Descriptor == "Ljava/lang/Object;" {
 		return true
 	}
-	if sub.IsArray && super.IsArray {
-		return v.IsAssignableFrom(v.ResolveClass(sub.ElemType), v.ResolveClass(super.ElemType))
-	}
-	visited := make(map[string]bool)
-	var walk func(c *Class) bool
-	walk = func(c *Class) bool {
-		if c == nil || visited[c.Descriptor] {
-			return false
+	if sub.IsArray {
+		if super.IsArray {
+			return v.IsAssignableFrom(v.ResolveClass(sub.ElemType), v.ResolveClass(super.ElemType))
 		}
-		visited[c.Descriptor] = true
-		if c.Descriptor == super.Descriptor {
+		return super.Descriptor == "Ljava/lang/Cloneable;" || super.Descriptor == "Ljava/io/Serializable;"
+	}
+	if super.IsArray {
+		return false
+	}
+	if len(sub.Supers) == 0 {
+		v.linkSuper(sub)
+	}
+	if (super.AccessFlags&dex.AccInterface) == 0 && len(sub.Interfaces) == 0 {
+		if len(super.Supers) == 0 {
+			v.linkSuper(super)
+		}
+		d := len(super.Supers) - 1
+		return d >= 0 && d < len(sub.Supers) && sub.Supers[d] == super
+	}
+	if (super.AccessFlags & dex.AccInterface) == 0 {
+		if len(super.Supers) == 0 {
+			v.linkSuper(super)
+		}
+		d := len(super.Supers) - 1
+		if d >= 0 && d < len(sub.Supers) && sub.Supers[d] == super {
 			return true
 		}
-		v.linkSuper(c)
+	}
+	if cached, ok := sub.ifaceCache.Load(super); ok {
+		return cached.(bool)
+	}
+	var visited [16]*Class
+	vlen := 0
+	var walk func(c *Class) bool
+	walk = func(c *Class) bool {
+		if c == nil {
+			return false
+		}
+		for i := 0; i < vlen; i++ {
+			if visited[i] == c {
+				return false
+			}
+		}
+		if vlen < len(visited) {
+			visited[vlen] = c
+			vlen++
+		}
+		if c == super || c.Descriptor == super.Descriptor {
+			return true
+		}
+		if len(c.Supers) == 0 {
+			v.linkSuper(c)
+		}
 		if c.Super != nil && walk(c.Super) {
 			return true
 		}
@@ -580,7 +958,9 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 		}
 		return false
 	}
-	return walk(sub)
+	ok := walk(sub)
+	sub.ifaceCache.Store(super, ok)
+	return ok
 }
 
 func (v *VM) NewAnnotationObject(ann dex.Annotation) *Object {
@@ -630,9 +1010,10 @@ func (v *VM) annotationValToVM(raw any, retType string) Val {
 	case "[Ljava/lang/String;":
 		if sl, ok := raw.([]any); ok {
 			arr := v.NewArray("[Ljava/lang/String;", len(sl))
+			refs := arr.Refs()
 			for i, it := range sl {
 				s, _ := it.(string)
-				arr.ArrRef[i] = v.NewString(s)
+				refs[i] = v.NewString(s)
 			}
 			return RefVal(arr)
 		}
@@ -644,10 +1025,12 @@ func (v *VM) annotationValToVM(raw any, retType string) Val {
 			elemType := retType[1:]
 			for i, it := range sl {
 				ev := v.annotationValToVM(it, elemType)
-				if len(elemType) == 1 {
-					arr.ArrInt[i] = ev.I
+				if elemType == "B" {
+					arr.Bytes()[i] = byte(ev.I)
+				} else if len(elemType) == 1 {
+					arr.Ints()[i] = ev.I
 				} else {
-					arr.ArrRef[i] = ev.Ref
+					arr.Refs()[i] = ev.Ref
 				}
 			}
 			return RefVal(arr)
@@ -658,10 +1041,13 @@ func (v *VM) annotationValToVM(raw any, retType string) Val {
 }
 
 func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
+	if cls == nil {
+		return nil
+	}
 	key := name + desc
-	if cls != nil && cls.IsAnnotationProxy && name != "<init>" && name != "getClass" {
+	if cls.IsAnnotationProxy && name != "<init>" && name != "getClass" {
 		params, ret := ParseMethodParams(desc)
-		return &Method{
+		m := &Method{
 			Class:      cls,
 			Name:       name,
 			Descriptor: desc,
@@ -687,8 +1073,10 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 				return v.annotationValToVM(nil, ret), nil
 			},
 		}
+		m.initFastMeta()
+		return m
 	}
-	if cls != nil && cls.SuperName == "Ljava/lang/reflect/Proxy;" && name != "<init>" && name != "getClass" && name != "notify" && name != "notifyAll" && name != "wait" {
+	if cls.SuperName == "Ljava/lang/reflect/Proxy;" && name != "<init>" && name != "getClass" && name != "notify" && name != "notifyAll" && name != "wait" {
 		params, ret := ParseMethodParams(desc)
 		var ifaceMethod *Method
 		for _, iname := range cls.Interfaces {
@@ -701,7 +1089,7 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 		if ifaceMethod == nil {
 			ifaceMethod = &Method{Class: cls, Name: name, Descriptor: desc, Params: params, ReturnType: ret}
 		}
-		return &Method{
+		m := &Method{
 			Class:      cls,
 			Name:       name,
 			Descriptor: desc,
@@ -719,12 +1107,13 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 				var argsArrVal Val
 				if len(args) > 0 {
 					arr := v.NewArray("[Ljava/lang/Object;", len(args))
+					refs := arr.Refs()
 					for i, a := range args {
 						pt := "Ljava/lang/Object;"
 						if i < len(params) {
 							pt = params[i]
 						}
-						arr.ArrRef[i] = BoxValue(v, pt, a)
+						refs[i] = BoxValue(v, pt, a)
 					}
 					argsArrVal = RefVal(arr)
 				}
@@ -741,18 +1130,49 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 				return res, nil
 			},
 		}
+		m.initFastMeta()
+		return m
 	}
+
+	gen := atomic.LoadUint32(&v.overrideGen)
+	cls.vtableMu.RLock()
+	if cls.vtableGen == gen && cls.vtable != nil {
+		if m, ok := cls.vtable[key]; ok {
+			cls.vtableMu.RUnlock()
+			return m
+		}
+	}
+	cls.vtableMu.RUnlock()
+
+	m := v.lookupVirtualUncached(cls, name, desc, key)
+	cls.vtableMu.Lock()
+	if cls.vtableGen != gen || cls.vtable == nil {
+		cls.vtable = make(map[string]*Method, 16)
+		cls.vtableGen = gen
+	}
+	cls.vtable[key] = m
+	cls.vtableMu.Unlock()
+	return m
+}
+
+func (v *VM) lookupVirtualUncached(cls *Class, name, desc, key string) *Method {
 	var abstractFallback *Method
 	for cur := cls; cur != nil; cur = cur.Super {
-		v.linkSuper(cur)
+		if len(cur.Supers) == 0 {
+			v.linkSuper(cur)
+		}
 		if ov, ok := v.Overrides[cur.Descriptor]; ok {
 			if fn, ok2 := ov[key]; ok2 {
 				params, ret := ParseMethodParams(desc)
-				return &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m := &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m.initFastMeta()
+				return m
 			}
 			if fn, ok2 := ov[name]; ok2 {
 				params, ret := ParseMethodParams(desc)
-				return &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m := &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m.initFastMeta()
+				return m
 			}
 		}
 		if m, ok := cur.Methods[key]; ok {
@@ -767,7 +1187,6 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 			return m
 		}
 	}
-	// Check interface default methods
 	visited := make(map[string]bool)
 	var walkIfaces func(*Class) *Method
 	walkIfaces = func(c *Class) *Method {
@@ -775,7 +1194,9 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 			return nil
 		}
 		visited[c.Descriptor] = true
-		v.linkSuper(c)
+		if len(c.Supers) == 0 {
+			v.linkSuper(c)
+		}
 		for _, iname := range c.Interfaces {
 			ic := v.ResolveClass(iname)
 			if m, ok := ic.Methods[key]; ok && (m.Code != nil || m.Native != nil) {
@@ -800,15 +1221,21 @@ func (v *VM) LookupDirectOrStatic(classDesc, name, desc string) *Method {
 	cls := v.ResolveClass(classDesc)
 	key := name + desc
 	for cur := cls; cur != nil; cur = cur.Super {
-		v.linkSuper(cur)
+		if len(cur.Supers) == 0 {
+			v.linkSuper(cur)
+		}
 		if ov, ok := v.Overrides[cur.Descriptor]; ok {
 			if fn, ok2 := ov[key]; ok2 {
 				params, ret := ParseMethodParams(desc)
-				return &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m := &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m.initFastMeta()
+				return m
 			}
 			if fn, ok2 := ov[name]; ok2 {
 				params, ret := ParseMethodParams(desc)
-				return &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m := &Method{Class: cur, Name: name, Descriptor: desc, Params: params, ReturnType: ret, Native: fn}
+				m.initFastMeta()
+				return m
 			}
 		}
 		if m, ok := cur.Methods[key]; ok {
@@ -821,9 +1248,6 @@ func (v *VM) LookupDirectOrStatic(classDesc, name, desc string) *Method {
 	return nil
 }
 
-// ResolveInstanceFieldKey resolves the storage key for an instance field referenced via (classDesc, name).
-// DEX-declared fields are qualified by their actual declaring class descriptor so private/shadowed fields
-// in subclasses never overwrite superclass fields with the same obfuscated name.
 func (v *VM) ResolveInstanceFieldKey(classDesc, name string) string {
 	for c := v.ResolveClass(classDesc); c != nil; c = c.Super {
 		if f, ok := c.FieldDefs[name]; ok && (f.AccessFlags&dex.AccStatic) == 0 {
@@ -838,14 +1262,18 @@ func (v *VM) ResolveInstanceFieldKey(classDesc, name string) string {
 
 func (v *VM) GetStaticField(classDesc, name string) Val {
 	cls := v.ResolveClass(classDesc)
-	v.EnsureInit(cls)
+	if atomic.LoadInt32(&cls.InitState) == 0 {
+		v.EnsureInit(cls)
+	}
 	for cur := cls; cur != nil; cur = cur.Super {
-		v.linkSuper(cur)
-		if val, ok := cur.StaticFields[name]; ok {
-			return val
+		if len(cur.Supers) == 0 {
+			v.linkSuper(cur)
+		}
+		if cell, ok := cur.lookupStaticCell(name); ok {
+			return *cell
 		}
 		if _, ok := cur.FieldDefs[name]; ok {
-			return cur.StaticFields[name]
+			return NullVal()
 		}
 	}
 	return NullVal()
@@ -853,15 +1281,21 @@ func (v *VM) GetStaticField(classDesc, name string) Val {
 
 func (v *VM) SetStaticField(classDesc, name string, val Val) {
 	cls := v.ResolveClass(classDesc)
-	v.EnsureInit(cls)
+	if atomic.LoadInt32(&cls.InitState) == 0 {
+		v.EnsureInit(cls)
+	}
 	for cur := cls; cur != nil; cur = cur.Super {
-		v.linkSuper(cur)
+		if len(cur.Supers) == 0 {
+			v.linkSuper(cur)
+		}
 		if _, ok := cur.FieldDefs[name]; ok {
-			cur.StaticFields[name] = val
+			cell := cur.ensureStaticCell(name)
+			*cell = val
 			return
 		}
 	}
-	cls.StaticFields[name] = val
+	cell := cls.ensureStaticCell(name)
+	*cell = val
 }
 
 func (v *VM) PostMain(delayMs int64, fn func()) {
@@ -884,8 +1318,6 @@ func (v *VM) PostBg(delayMs int64, fn func()) {
 	v.qMu.Unlock()
 }
 
-// DrainQueues cooperatively drains immediate, wall-clock-due, and short-delay tasks on MainQueue and BgQueue,
-// and yields the GIL so any runnable background Java threads can make progress until they complete or block.
 func (v *VM) DrainQueues(maxDelayMs int64) {
 	v.LockGIL()
 	defer v.UnlockGIL()
@@ -900,7 +1332,6 @@ func (v *VM) DrainQueues(maxDelayMs int64) {
 		var task *PendingTask
 		isMain := false
 		v.qMu.Lock()
-		// 1. Immediate or wall-clock-due MainQueue tasks
 		for i, t := range v.MainQueue {
 			if t.DelayMs <= 0 || (!t.DueAt.IsZero() && !now.Before(t.DueAt)) {
 				tk := t
@@ -910,7 +1341,6 @@ func (v *VM) DrainQueues(maxDelayMs int64) {
 				break
 			}
 		}
-		// 2. Immediate or wall-clock-due BgQueue tasks
 		if task == nil {
 			for i, t := range v.BgQueue {
 				if t.DelayMs <= 0 || (!t.DueAt.IsZero() && !now.Before(t.DueAt)) {
@@ -921,7 +1351,6 @@ func (v *VM) DrainQueues(maxDelayMs int64) {
 				}
 			}
 		}
-		// 3. Short-delay tasks (<= maxDelayMs)
 		if task == nil && maxDelayMs > 0 {
 			for i, t := range v.MainQueue {
 				if t.DelayMs <= maxDelayMs {

@@ -1,0 +1,191 @@
+package vm
+
+import (
+	"sync/atomic"
+
+	"github.com/felix021/wasmany/pkg/android/dex"
+)
+
+type resolvedField struct {
+	primSlot   int16 // >= 0: fixed DEX primitive slot; -1: not primitive; -2: unresolved
+	refSlot    int16 // >= 0: fixed DEX reference slot; -1: not reference; -2: unresolved
+	staticCell *Val  // permanent *Val cell for static field (zero lock & zero map access!)
+	name       string
+}
+
+type resolvedMethod struct {
+	declClass    *Class
+	directTarget *Method // cached target for invoke-direct / invoke-static / invoke-super
+	overrideGen  uint32
+
+	// 2-way polymorphic inline cache for invoke-virtual / invoke-interface
+	icGen   uint32
+	icCls0  *Class
+	icMeth0 *Method
+	icCls1  *Class
+	icMeth1 *Method
+}
+
+// dexCache holds pre-resolved runtime pointers for a single *dex.File inside a VM instance.
+type dexCache struct {
+	strings []*Object
+	types   []*Class
+	fields  []resolvedField
+	methods []resolvedMethod
+}
+
+func newDexCache(f *dex.File) *dexCache {
+	dc := &dexCache{
+		strings: make([]*Object, len(f.Strings)),
+		types:   make([]*Class, len(f.Types)),
+		fields:  make([]resolvedField, len(f.Fields)),
+		methods: make([]resolvedMethod, len(f.Methods)),
+	}
+	for i := range dc.fields {
+		dc.fields[i].primSlot = -2
+		dc.fields[i].refSlot = -2
+	}
+	return dc
+}
+
+func (v *VM) getDexCache(f *dex.File) *dexCache {
+	if f == nil {
+		return nil
+	}
+	v.dexCacheMu.RLock()
+	dc := v.dexCaches[f]
+	v.dexCacheMu.RUnlock()
+	if dc != nil {
+		return dc
+	}
+	v.dexCacheMu.Lock()
+	if dc = v.dexCaches[f]; dc == nil {
+		dc = newDexCache(f)
+		if v.dexCaches == nil {
+			v.dexCaches = make(map[*dex.File]*dexCache, 4)
+		}
+		v.dexCaches[f] = dc
+	}
+	v.dexCacheMu.Unlock()
+	return dc
+}
+
+func (v *VM) resolveDexString(f *dex.File, dc *dexCache, idx uint32, fa *frameArena) *Object {
+	if int(idx) < len(dc.strings) {
+		if so := dc.strings[idx]; so != nil {
+			return so
+		}
+	}
+	var so *Object
+	if fa != nil {
+		so = fa.alloc.allocRaw(v, v.strClass)
+		so.Data = f.Strings[idx]
+	} else {
+		so = v.NewString(f.Strings[idx])
+	}
+	if f.StringsUTF16 != nil {
+		if u16, ok := f.StringsUTF16[idx]; ok {
+			so.SetUTF16(u16)
+		}
+	}
+	if int(idx) < len(dc.strings) {
+		dc.strings[idx] = so
+	}
+	return so
+}
+
+func (v *VM) resolveDexType(f *dex.File, dc *dexCache, idx uint16) *Class {
+	if int(idx) < len(dc.types) {
+		if c := dc.types[idx]; c != nil {
+			return c
+		}
+	}
+	c := v.ResolveClass(f.Types[idx])
+	c.ensureLayout()
+	if int(idx) < len(dc.types) {
+		dc.types[idx] = c
+	}
+	return c
+}
+
+func (v *VM) resolveDexInstanceField(f *dex.File, idx uint16, rf *resolvedField) {
+	fid := &f.Fields[idx]
+	rf.name = fid.Name
+	cls := v.ResolveClass(fid.Class)
+	cls.ensureLayout()
+	for cur := cls; cur != nil; cur = cur.Super {
+		if fld, ok := cur.FieldDefs[fid.Name]; ok && (fld.AccessFlags&dex.AccStatic) == 0 {
+			cur.ensureLayout()
+			if fld.IsRef {
+				rf.refSlot = int16(fld.Slot)
+				rf.primSlot = -1
+			} else if fld.Type != "" {
+				rf.primSlot = int16(fld.Slot)
+				rf.refSlot = -1
+			} else {
+				rf.primSlot = -1
+				rf.refSlot = -1
+			}
+			return
+		}
+	}
+	rf.primSlot = -1
+	rf.refSlot = -1
+}
+
+func (v *VM) resolveDexStaticField(f *dex.File, idx uint16, rf *resolvedField) (*Val, *Object) {
+	fid := &f.Fields[idx]
+	rf.name = fid.Name
+	cls := v.ResolveClass(fid.Class)
+	if exc := v.EnsureInit(cls); exc != nil {
+		return nil, exc
+	}
+	for cur := cls; cur != nil; cur = cur.Super {
+		if fld, ok := cur.FieldDefs[fid.Name]; ok && (fld.AccessFlags&dex.AccStatic) != 0 {
+			if exc := v.EnsureInit(cur); exc != nil {
+				return nil, exc
+			}
+			cell := cur.ensureStaticCell(fid.Name)
+			rf.staticCell = cell
+			return cell, nil
+		}
+	}
+	owner := cls
+	for cur := cls; cur != nil; cur = cur.Super {
+		if cell, has := cur.lookupStaticCell(fid.Name); has {
+			rf.staticCell = cell
+			return cell, nil
+		}
+	}
+	cell := owner.ensureStaticCell(fid.Name)
+	rf.staticCell = cell
+	return cell, nil
+}
+
+func (v *VM) lookupVirtualCached(rcvCls *Class, mid *dex.MethodID, rm *resolvedMethod, isIface bool) *Method {
+	gen := atomic.LoadUint32(&v.overrideGen)
+	if rm.icGen == gen {
+		if rcvCls == rm.icCls0 {
+			return rm.icMeth0
+		}
+		if rcvCls == rm.icCls1 {
+			return rm.icMeth1
+		}
+	} else {
+		rm.icGen = gen
+		rm.icCls0, rm.icMeth0 = nil, nil
+		rm.icCls1, rm.icMeth1 = nil, nil
+	}
+	target := v.LookupVirtual(rcvCls, mid.Name, mid.Descriptor)
+	if target == nil && isIface {
+		if rm.declClass == nil {
+			rm.declClass = v.ResolveClass(mid.Class)
+		}
+		if rm.declClass != nil {
+			target = v.LookupVirtual(rm.declClass, mid.Name, mid.Descriptor)
+		}
+	}
+	rm.icCls1, rm.icMeth1 = rm.icCls0, rm.icMeth0
+	rm.icCls0, rm.icMeth0 = rcvCls, target
+	return target
+}

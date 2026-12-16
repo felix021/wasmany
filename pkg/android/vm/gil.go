@@ -57,6 +57,7 @@ func (v *VM) LockGIL() {
 		v.gilDepth++
 		return
 	}
+	v.multiThreaded.Store(true)
 	atomic.AddInt32(&v.gilWaiters, 1)
 	v.gilMu.Lock()
 	atomic.AddInt32(&v.gilWaiters, -1)
@@ -102,6 +103,7 @@ func (v *VM) YieldGIL(fn func()) {
 	if isBg {
 		atomic.AddInt32(&v.runnableBg, -1)
 	}
+	v.multiThreaded.Store(true)
 	v.gilDepth = 0
 	atomic.StoreInt64(&v.gilOwner, 0)
 	v.gilMu.Unlock()
@@ -134,6 +136,7 @@ func (v *VM) SpawnThread(fn func()) bool {
 		return false
 	default:
 	}
+	v.multiThreaded.Store(true)
 	atomic.AddInt32(&v.activeBg, 1)
 	atomic.AddInt32(&v.runnableBg, 1)
 	go func() {
@@ -194,7 +197,7 @@ func (v *VM) MonitorEnter(obj *Object) {
 	if gid == 0 {
 		return
 	}
-	m := v.getMonitor(obj.ID)
+	m := v.getMonitor(uint64(obj.ID))
 	for {
 		m.mu.Lock()
 		if m.owner == 0 || m.owner == gid {
@@ -230,7 +233,7 @@ func (v *VM) MonitorExit(obj *Object) {
 		return
 	}
 	v.monMu.Lock()
-	m := v.monitors[obj.ID]
+	m := v.monitors[uint64(obj.ID)]
 	v.monMu.Unlock()
 	if m == nil {
 		return
@@ -288,7 +291,7 @@ func (v *VM) WaitMonitor(obj *Object, timeoutMs int64) bool {
 		return false
 	}
 	gid := atomic.LoadInt64(&v.gilOwner)
-	m := v.getMonitor(obj.ID)
+	m := v.getMonitor(uint64(obj.ID))
 	ch := make(chan struct{}, 1)
 	var savedDepth int32
 	m.mu.Lock()
@@ -351,7 +354,7 @@ func (v *VM) NotifyMonitor(obj *Object, all bool) {
 		return
 	}
 	v.monMu.Lock()
-	m := v.monitors[obj.ID]
+	m := v.monitors[uint64(obj.ID)]
 	v.monMu.Unlock()
 	if m == nil {
 		return
