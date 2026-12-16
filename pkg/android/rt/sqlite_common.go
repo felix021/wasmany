@@ -129,7 +129,7 @@ func (e *Env) RegisterSQLite() {
 		if args[1].Ref == nil {
 			getCV(self).m[k] = nil
 		} else {
-			getCV(self).m[k] = append([]byte(nil), args[1].Ref.ArrByte...)
+			getCV(self).m[k] = append([]byte(nil), args[1].Ref.Bytes()...)
 		}
 		return vm.NullVal(), nil
 	})
@@ -269,7 +269,7 @@ func (e *Env) RegisterSQLite() {
 		}
 		arr := v.NewArray("[Ljava/lang/String;", len(cs.res.Columns))
 		for i, c := range cs.res.Columns {
-			arr.ArrRef[i] = v.NewString(c)
+			arr.Refs()[i] = v.NewString(c)
 		}
 		return vm.RefVal(arr), nil
 	})
@@ -386,12 +386,12 @@ func (e *Env) RegisterSQLite() {
 		if o == nil {
 			return nil
 		}
-		out := make([]any, o.ArrLen)
-		for i := 0; i < o.ArrLen; i++ {
-			if o.ArrRef[i] == nil {
+		out := make([]any, o.Len())
+		for i := 0; i < o.Len(); i++ {
+			if o.Refs()[i] == nil {
 				out[i] = nil
 			} else {
-				out[i] = v.GoString(o.ArrRef[i])
+				out[i] = v.GoString(o.Refs()[i])
 			}
 		}
 		return out
@@ -400,13 +400,13 @@ func (e *Env) RegisterSQLite() {
 		if o == nil {
 			return nil
 		}
-		out := make([]any, o.ArrLen)
-		for i := 0; i < o.ArrLen; i++ {
-			el := o.ArrRef[i]
+		out := make([]any, o.Len())
+		for i := 0; i < o.Len(); i++ {
+			el := o.Refs()[i]
 			if el == nil {
 				out[i] = nil
 			} else if el.Class != nil && el.Class.Descriptor == "[B" {
-				out[i] = el.ArrByte
+				out[i] = el.Bytes()
 			} else {
 				out[i] = v.GoString(el)
 			}
@@ -617,10 +617,10 @@ func (e *Env) RegisterSQLite() {
 		}
 		table := v.GoString(args[off].Ref)
 		colStr := "*"
-		if off+1 < len(args) && args[off+1].Ref != nil && args[off+1].Ref.ArrLen > 0 {
-			cols := make([]string, args[off+1].Ref.ArrLen)
-			for i := 0; i < args[off+1].Ref.ArrLen; i++ {
-				cols[i] = v.GoString(args[off+1].Ref.ArrRef[i])
+		if off+1 < len(args) && args[off+1].Ref != nil && args[off+1].Ref.Len() > 0 {
+			cols := make([]string, args[off+1].Ref.Len())
+			for i := 0; i < args[off+1].Ref.Len(); i++ {
+				cols[i] = v.GoString(args[off+1].Ref.Refs()[i])
 			}
 			colStr = strings.Join(cols, ",")
 		}
@@ -759,7 +759,7 @@ func (e *Env) RegisterSQLite() {
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindBlob", "(I[B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if st, ok := self.Data.(*sqlStmtState); ok && args[1].Ref != nil {
-			st.args[int(args[0].Int())] = append([]byte(nil), args[1].Ref.ArrByte...)
+			st.args[int(args[0].Int())] = append([]byte(nil), args[1].Ref.Bytes()...)
 		}
 		return vm.NullVal(), nil
 	})
