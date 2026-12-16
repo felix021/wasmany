@@ -21,6 +21,7 @@ func main() {
 	webDir := flag.String("web", "./web", "Directory containing WasmAny web frontend assets")
 	catalogPath := flag.String("catalog", "", "Optional JSON catalog file defining preloaded apps")
 	authConfigPath := flag.String("auth-config", "", "Optional JSON OAuth2/OIDC & relay whitelist config file (see docs/auth-config.example.json)")
+	playVaultPath := flag.String("play-accounts", "", "Optional encrypted vault path for multi-account Google Play sessions")
 	netPolicyPath := flag.String("net-policy", "", "Optional JSON network security policy file (see docs/net-policy.example.json)")
 	allowPrivate := flag.Bool("allow-private", false, "Allow HTTP/TCP/UDP relay to reach RFC1918 private LAN (still blocks loopback & cloud metadata)")
 	allowLoopback := flag.Bool("allow-loopback", false, "Allow HTTP/TCP/UDP relay to reach server loopback (NOT recommended; browser handles loopback locally)")
@@ -129,6 +130,7 @@ func main() {
 		Policy:      netPolicy,
 		PolicyPath:  *netPolicyPath,
 		Auth:        authMgr,
+		PlayVault:   *playVaultPath,
 		Admin: server.AdminOptions{
 			Enabled:       adminOn,
 			Addr:          *adminAddr,

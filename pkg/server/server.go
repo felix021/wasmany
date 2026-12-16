@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/felix021/wasmany/pkg/playstore"
 )
 
 // Exported helpers wrapping internal constructors for CLI & mobile callers.
@@ -41,6 +43,7 @@ type Options struct {
 	Policy      *NetPolicy        // Required compiled NetPolicy (defaults applied if nil)
 	PolicyPath  string            // Optional JSON file path backing -net-policy (for admin save-to-file)
 	Auth        *AuthManager      // Optional AuthManager (disabled if nil)
+	PlayVault   string            // Optional encrypted file path for multi-account Google Play vault
 	Admin       AdminOptions      // Optional dedicated admin HTTP(S) control panel
 }
 
@@ -96,6 +99,7 @@ type Instance struct {
 	Auth       *AuthManager
 	Tailscale  *TailscaleManager
 	NetFS      *NetFSManager
+	PlayStore  *playstore.Manager
 	Audit      *AuditLog
 	ListenAddr string
 	PolicyPath string
@@ -469,6 +473,8 @@ func New(opts Options) (*Instance, error) {
 	inst.maxProxyMB.Store(opts.MaxProxyMB)
 
 	client := newHTTPClient(inst.CurrentPolicy, tsMgr)
+	playMgr := playstore.NewManager(func() *http.Client { return client }, opts.PlayVault, os.Getenv("WASMANY_PLAY_SECRET"))
+	inst.PlayStore = playMgr
 	pastes := newPasteStore()
 	mux := http.NewServeMux()
 
@@ -488,6 +494,7 @@ func New(opts Options) (*Instance, error) {
 
 	tsMgr.RegisterRoutes(mux, authMgr, setAPICORS)
 	netFSMgr.RegisterRoutes(mux, authMgr, setAPICORS)
+	registerPlayStoreRoutes(mux, playMgr, authMgr, setAPICORS)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {
@@ -495,7 +502,7 @@ func New(opts Options) (*Instance, error) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(`{"ok":true,"service":"wasmany-server","features":["tailscale","netfs"]}`))
+		_, _ = w.Write([]byte(`{"ok":true,"service":"wasmany-server","features":["tailscale","netfs","playstore","aab"]}`))
 	})
 	mux.HandleFunc("/api/net-policy", func(w http.ResponseWriter, r *http.Request) {
 		if setAPICORS(w, r) {

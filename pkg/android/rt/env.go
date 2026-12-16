@@ -612,6 +612,13 @@ func unwrapSplitArchive(archiveBytes []byte) (baseBytes []byte, splits []SplitAP
 	if err != nil {
 		return nil, nil, false, err
 	}
+	if isAABZipReader(zr) {
+		b, sp, aerr := ConvertAABToAPK(archiveBytes)
+		if aerr != nil {
+			return nil, nil, true, aerr
+		}
+		return b, sp, true, nil
+	}
 	var innerAPKs []*zip.File
 	for _, f := range zr.File {
 		if f.Name == "AndroidManifest.xml" {
@@ -692,6 +699,14 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 }
 
 func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
+	if IsAABArchive(apkBytes) {
+		convBase, convSplits, cerr := ConvertAABToAPK(apkBytes)
+		if cerr != nil {
+			return cerr
+		}
+		apkBytes = convBase
+		splits = append(convSplits, splits...)
+	}
 	zr, err := zip.NewReader(bytes.NewReader(apkBytes), int64(len(apkBytes)))
 	if err != nil {
 		return fmt.Errorf("open apk zip: %w", err)
@@ -719,6 +734,10 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	}
 	if arsc, ok := e.APKFiles["resources.arsc"]; ok {
 		if rt, err := dex.ParseARSC(arsc); err == nil {
+			e.ResTable = rt
+		}
+	} else if rpb, ok := e.APKFiles["resources.pb"]; ok {
+		if rt, err := dex.ParseProtoARSC(rpb); err == nil {
 			e.ResTable = rt
 		}
 	}
@@ -752,7 +771,7 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			}
 			b, _ := io.ReadAll(rc)
 			rc.Close()
-			if f.Name == "resources.arsc" {
+			if f.Name == "resources.arsc" || f.Name == "resources.pb" {
 				if srt, rerr := dex.ParseARSC(b); rerr == nil {
 					if e.ResTable == nil {
 						e.ResTable = srt

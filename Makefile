@@ -1,5 +1,6 @@
 GO ?= go
 CLANGXX ?= clang++
+CLANG_WASM_FLAGS ?= -mmutable-globals -msign-ext -mbulk-memory -mnontrapping-fptoint
 WASM_LD ?= wasm-ld
 LLVM_OBJDUMP ?= llvm-objdump
 WASM_OPT ?= $(shell command -v wasm-opt 2>/dev/null || { [ -x "$$HOME/.local/bin/wasm-opt" ] && echo "$$HOME/.local/bin/wasm-opt"; })
@@ -19,9 +20,9 @@ build-version:
 
 build-arm64-core:
 	@mkdir -p /tmp/wasmany-cpp-obj
-	$(CLANGXX) --target=wasm32 -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/arm64cpp/arm64_interp.cpp -o /tmp/wasmany-cpp-obj/arm64_interp.o
-	$(CLANGXX) --target=wasm32 -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/arm64cpp/arm64_dbt.cpp -o /tmp/wasmany-cpp-obj/arm64_dbt.o
 	$(WASM_LD) --no-entry --import-memory --initial-memory=65536 -z stack-size=0 --strip-all \
 		--export=__stack_pointer \
@@ -39,9 +40,9 @@ build-arm64-core:
 
 build-dalvik-core:
 	@mkdir -p /tmp/wasmany-dalvik-obj
-	$(CLANGXX) --target=wasm32 -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/dalvikcpp/dalvik_interp.cpp -o /tmp/wasmany-dalvik-obj/dalvik_interp.o
-	$(CLANGXX) --target=wasm32 -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/dalvikcpp/dalvik_dbt.cpp -o /tmp/wasmany-dalvik-obj/dalvik_dbt.o
 	$(WASM_LD) --no-entry --import-memory --initial-memory=65536 -z stack-size=0 --strip-all \
 		--export=__stack_pointer \
@@ -59,14 +60,16 @@ build-dalvik-core:
 build-wasm: build-version build-arm64-core build-dalvik-core
 	GOOS=js GOARCH=wasm $(GO) build -tags wasmany_android -trimpath -ldflags="-s -w" -o web/runtime/wasmany-android.wasm ./cmd/wasmany-wasm
 	GOOS=js GOARCH=wasm $(GO) build -tags wasmany_ios -trimpath -ldflags="-s -w" -o web/runtime/wasmany-ios.wasm ./cmd/wasmany-wasm
+	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm
 	@if [ -n "$(WASM_OPT)" ]; then \
-		echo "==> Optimizing split Wasm binaries with $(WASM_OPT) $(WASM_OPT_FLAGS)..."; \
+		echo "==> Optimizing Wasm binaries with $(WASM_OPT) $(WASM_OPT_FLAGS)..."; \
 		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-android.wasm -o web/runtime/wasmany-android.wasm.opt && mv web/runtime/wasmany-android.wasm.opt web/runtime/wasmany-android.wasm; \
 		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-ios.wasm -o web/runtime/wasmany-ios.wasm.opt && mv web/runtime/wasmany-ios.wasm.opt web/runtime/wasmany-ios.wasm; \
+		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany.wasm -o web/runtime/wasmany.wasm.opt && mv web/runtime/wasmany.wasm.opt web/runtime/wasmany.wasm; \
 	else \
 		echo "==> wasm-opt not found in PATH; skipping Binaryen -Oz pass"; \
 	fi
-	gzip -9 -k -f web/runtime/wasmany-android.wasm web/runtime/wasmany-ios.wasm
+	gzip -9 -k -f web/runtime/wasmany-android.wasm web/runtime/wasmany-ios.wasm web/runtime/wasmany.wasm
 
 build-wasm-unified: build-version build-arm64-core build-dalvik-core
 	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm

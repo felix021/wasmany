@@ -16,31 +16,52 @@ import (
 	"github.com/felix021/wasmany/pkg/android/elfjni"
 	androidrt "github.com/felix021/wasmany/pkg/android/rt"
 	androidvm "github.com/felix021/wasmany/pkg/android/vm"
+	"github.com/felix021/wasmany/pkg/harmony"
 	iosfw "github.com/felix021/wasmany/pkg/ios/frameworks"
 	"github.com/felix021/wasmany/pkg/ios/macho"
 	"github.com/felix021/wasmany/pkg/ios/mem"
 	"github.com/felix021/wasmany/pkg/ios/objc"
+	"github.com/felix021/wasmany/pkg/linux"
+	"github.com/felix021/wasmany/pkg/vbox"
+	"github.com/felix021/wasmany/pkg/win32"
 )
 
-func detectPlatform(b []byte) (string, error) {
+func detectPlatform(b []byte, fileName string) (string, error) {
+	if linux.IsLinuxBinary(b) {
+		return "linux", nil
+	}
+	if win32.IsWindowsBinary(b) {
+		return "win32", nil
+	}
+	if androidrt.IsAABArchive(b) {
+		return "android", nil
+	}
+	if harmony.IsHarmonyPackage(b) {
+		return "harmony", nil
+	}
+	if vbox.IsVirtualBoxArtifact(fileName, b) {
+		return "vbox", nil
+	}
 	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("unknown binary/package format (expected .ipa, .apk, .aab, .hap/.hpa, x86 ELF, Win32/64 .exe, or .vbox/.vdi/.iso)")
 	}
 	for _, f := range zr.File {
 		if strings.HasPrefix(f.Name, "Payload/") && strings.Contains(f.Name, ".app/") {
 			return "ios", nil
 		}
-		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" || strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
+		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" ||
+			f.Name == "base/manifest/AndroidManifest.xml" || strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
 			return "android", nil
 		}
 	}
-	return "", fmt.Errorf("unknown archive format (expected .ipa or .apk)")
+	return "", fmt.Errorf("unknown archive format")
 }
 
 func main() {
-	appPath := flag.String("app", "", "Path to .ipa, .apk, .apks/.xapk bundle, or directory containing Split APKs")
+	appPath := flag.String("app", "", "Path to .ipa, .apk, .aab, .hap/.hpa, x86/x86_64 ELF, Win32/Win64 .exe, or VirtualBox .vbox/.vdi/.iso")
 	splitsArg := flag.String("splits", "", "Optional comma-separated split .apk paths")
+	procArgs := flag.String("args", "", "Optional space-separated process arguments for Linux / Windows executables")
 	dumpUI := flag.Bool("ui", false, "Print full UI JSON snapshot after boot")
 	dumpVFS := flag.Bool("vfs", false, "List VFS files and sizes after boot")
 	traceExc := flag.Bool("trace-exc", false, "Log caught Dalvik exceptions")
@@ -54,7 +75,7 @@ func main() {
 	flag.Parse()
 
 	if *appPath == "" {
-		fmt.Fprintln(os.Stderr, "Usage: wasmany-cli -app <path/to/app.ipa|app.apk> [-ui]")
+		fmt.Fprintln(os.Stderr, "Usage: wasmany-cli -app <path/to/app> [-args '...'] [-ui]")
 		os.Exit(2)
 	}
 	var pkgBytes []byte
@@ -128,11 +149,105 @@ func main() {
 			splitAPKs = append(splitAPKs, androidrt.SplitAPK{Name: filepath.Base(sp), Bytes: sb})
 		}
 	}
-	platform, err := detectPlatform(pkgBytes)
+	baseName := filepath.Base(*appPath)
+	platform, err := detectPlatform(pkgBytes, baseName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "detect platform: %v\n", err)
 		os.Exit(1)
 	}
+
+	var extraArgs []string
+	if strings.TrimSpace(*procArgs) != "" {
+		extraArgs = strings.Fields(*procArgs)
+	}
+
+	switch platform {
+	case "linux":
+		argv := append([]string{baseName}, extraArgs...)
+		rt, err := linux.NewRuntime(pkgBytes, baseName, argv, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "linux load: %v\n", err)
+			os.Exit(1)
+		}
+		if err := rt.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "linux run: %v\n", err)
+			os.Exit(1)
+		}
+		ui := rt.ExportUI()
+		fmt.Printf("[wasmany-cli] Executed Linux %s binary %s (exit=%d, %d x86 steps)\n", ui.Arch, baseName, ui.ExitCode, ui.Steps)
+		if ui.Stdout != "" {
+			fmt.Print(ui.Stdout)
+			if !strings.HasSuffix(ui.Stdout, "\n") {
+				fmt.Println()
+			}
+		}
+		if *dumpUI {
+			b, _ := json.MarshalIndent(ui, "", "  ")
+			fmt.Println(string(b))
+		}
+		return
+
+	case "win32":
+		var argv []string
+		if len(extraArgs) > 0 {
+			argv = append([]string{baseName}, extraArgs...)
+		}
+		rt, err := win32.NewRuntime(pkgBytes, baseName, argv)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "win32 load: %v\n", err)
+			os.Exit(1)
+		}
+		if err := rt.Boot(); err != nil {
+			fmt.Fprintf(os.Stderr, "win32 boot: %v\n", err)
+			os.Exit(1)
+		}
+		ui := rt.ExportUI()
+		fmt.Printf("[wasmany-cli] Executed Windows %s (%s / api=%s) %q (frames=%d, exit=%d, %d x86 steps)\n",
+			ui.Arch, ui.Subsystem, ui.GraphicsAPI, ui.WindowTitle, ui.FrameCount, ui.ExitCode, ui.Steps)
+		if ui.Stdout != "" {
+			fmt.Print(ui.Stdout)
+			if !strings.HasSuffix(ui.Stdout, "\n") {
+				fmt.Println()
+			}
+		}
+		if *dumpUI {
+			ui.FrameDataURI = ""
+			b, _ := json.MarshalIndent(ui, "", "  ")
+			fmt.Println(string(b))
+		}
+		return
+
+	case "harmony":
+		rt, err := harmony.NewRuntime(pkgBytes, baseName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "harmony load: %v\n", err)
+			os.Exit(1)
+		}
+		ui := rt.ExportUI()
+		fmt.Printf("[wasmany-cli] Booted HarmonyOS %s %s (%s, %s, %d Panda classes, %d pages)\n",
+			strings.ToUpper(ui.PackageFormat), ui.BundleName, ui.AppName, ui.ArkVMVersion, ui.ABCClassCount, len(ui.Pages))
+		if *dumpUI {
+			ui.IconDataURI = ""
+			b, _ := json.MarshalIndent(ui, "", "  ")
+			fmt.Println(string(b))
+		}
+		return
+
+	case "vbox":
+		info, err := vbox.InspectAppliance(baseName, pkgBytes)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vbox inspect: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("[wasmany-cli] Inspected VirtualBox %s %q (os=%s, bootableX86=%v, gui=%v, size=%d bytes)\n",
+			info.Kind, info.Name, info.OSType, info.BootableX86, info.HasGUIExt, info.ImageSize)
+		if *dumpUI {
+			b, _ := json.MarshalIndent(info, "", "  ")
+			fmt.Println(string(b))
+		}
+		return
+	}
+
 	tmpDir, err := os.MkdirTemp("", "wasmany-cli-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err)
@@ -209,7 +324,7 @@ func main() {
 			mountErr = env.MountAPK(pkgBytes)
 		}
 		if mountErr != nil {
-			fmt.Fprintf(os.Stderr, "mount apk: %v\n", mountErr)
+			fmt.Fprintf(os.Stderr, "mount apk/aab: %v\n", mountErr)
 			os.Exit(1)
 		}
 		if *prefArg != "" {
@@ -225,10 +340,9 @@ func main() {
 			}
 		}
 		if err := env.Boot(); err != nil {
-			fmt.Fprintf(os.Stderr, "boot apk: %v\n", err)
+			fmt.Fprintf(os.Stderr, "boot apk/aab: %v\n", err)
 			os.Exit(1)
 		}
-		// Give background native threads and splash timers time to progress
 		iters := *waitMs / 50
 		if iters < 1 {
 			iters = 1
