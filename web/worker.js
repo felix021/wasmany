@@ -140,7 +140,7 @@ function detectZipPlatform(bytes) {
         hasIOS = true;
         break;
       }
-      if (name === 'classes.dex' || name === 'AndroidManifest.xml' || name.toLowerCase().endsWith('.apk')) {
+      if (name === 'classes.dex' || name === 'AndroidManifest.xml' || name === 'base/manifest/AndroidManifest.xml' || name === 'BundleConfig.pb' || name.toLowerCase().endsWith('.apk')) {
         hasAndroid = true;
       }
     }
@@ -480,6 +480,7 @@ self.onmessage = async (ev) => {
         ? msg.splits.map((s) => ({ name: String(s.name || ''), bytes: new Uint8Array(s.buf) }))
         : [];
       const opts = Object.assign({}, msg.options || {}, {
+        fileName: msg.fileName || '',
         surfaceWidth: msg.surfaceWidth || 760,
         surfaceHeight: msg.surfaceHeight || 1448,
         logicalWidth: msg.logicalWidth || 0,
@@ -701,6 +702,16 @@ self.onmessage = async (ev) => {
       }
       case 'sampleSensors': {
         const snap = WasmAny.sampleSensors ? JSON.parse(WasmAny.sampleSensors() || '{}') : null;
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'sendStdin': {
+        const snap = WasmAny.sendStdin ? await WasmAny.sendStdin(msg.text || '') : WasmAny.getUI();
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'harmonyAction': {
+        const snap = WasmAny.harmonyAction ? await WasmAny.harmonyAction(msg.action || '', msg.value || '') : WasmAny.getUI();
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }

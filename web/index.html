@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WasmAny OS — Browser Desktop for iOS (.ipa) &amp; Android (.apk)</title>
+  <title>WasmAny OS — Browser Desktop for Android (.apk/.aab), iOS (.ipa), Linux ELF, Win32/64 DirectX &amp; HarmonyOS (.hap/.hpa)</title>
   <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png" />
   <link rel="icon" href="./favicon.ico" sizes="any" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body class="os-body">
-  <input id="fileInput" type="file" accept=".ipa,.apk,.apks,.xapk,.apkm,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
+  <input id="fileInput" type="file" accept=".ipa,.apk,.aab,.apks,.xapk,.apkm,.hap,.hpa,.exe,.elf,.bin,.zip,.tar.gz,.tgz,.vbox,.ova,.ovf,.vdi,.iso,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
   <input id="dirInput" type="file" webkitdirectory multiple hidden />
 
   <main class="os-workspace" id="osWorkspace">
@@ -19,6 +19,14 @@
         <button class="os-desk-icon" id="deskIconInstall">
           <div class="os-desk-glyph">📲</div>
           <span data-i18n="desktopInstall">安装应用</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconPlayStore">
+          <div class="os-desk-glyph">▶️</div>
+          <span>Play 商店</span>
+        </button>
+        <button class="os-desk-icon" id="deskIconVBox">
+          <div class="os-desk-glyph">📦</div>
+          <span>VirtualBox</span>
         </button>
         <button class="os-desk-icon" id="deskIconFiles">
           <div class="os-desk-glyph">📁</div>
@@ -80,7 +88,7 @@
     <div class="toolbar os-bar-right" id="osRightToolbar">
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeTile" title="Tile Windows">⊞</button>
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeCascade" title="Cascade Windows">❐</button>
-      <button class="auth-pill os-tray-ts" id="btnTrayTailscale" title="Tailscale"><span class="auth-dot off"></span><span>TS</span></button>
+      <button class="btn btn-sm btn-ghost auth-pill os-tray-ts" id="btnTrayTailscale" title="Tailscale"><span class="auth-dot off"></span><span>TS</span></button>
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnThemeToggle" title="Toggle Dark/Light Theme">☀️</button>
       <div id="backendSlot" class="auth-slot" style="display:none;"></div>
       <div id="authSlot" class="auth-slot" style="display:none;"></div>
@@ -185,5 +193,8 @@
   <script src="./runtime/os-browser.js"></script>
   <script src="./runtime/os-terminal.js"></script>
   <script src="./runtime/os-help.js"></script>
+  <script src="./runtime/os-multiplatform.js"></script>
+  <script src="./runtime/os-playstore.js"></script>
+  <script src="./runtime/os-vbox.js"></script>
 </body>
 </html>
