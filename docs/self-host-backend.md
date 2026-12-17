@@ -125,3 +125,37 @@ WasmAny OS includes a native desktop **Tailscale** app backed by `/api/tailscale
   - Built-in live **DERP / STUN Prober** (`POST /api/tailscale/probe-derp`) verifies real TLS + HTTP `Upgrade: derp` (`101 Switching Protocols`) and RFC 5389 UDP STUN connectivity, and extracts the server certificate SHA-256 for one-click `CertName` pinning.
   - Exports ready-to-paste Tailscale ACL `derpMap` JSON and Headscale `derp.yaml`.
 
+---
+
+## Admin Control Panel / 独立管理控制面板
+
+`wasmany-server` includes an optional dedicated HTTP(S) admin control panel for inspecting server status, auditing relay decisions, managing Tailscale, and hot-reloading `NetPolicy` rules without restarting the server:
+
+```bash
+# 1. Local loopback mode (default 127.0.0.1:8089, HTTP)
+./wasmany-server -addr :8080 -admin
+
+# 2. Local loopback with HTTP Basic Auth and self-signed HTTPS
+./wasmany-server -addr :8080 -admin -admin-self-signed -admin-user admin -admin-pass "change-me"
+
+# 3. Remote / LAN bind (HTTPS + Basic Auth are mandatory automatically;
+#    uses your cert/key if provided, or auto-generates a self-signed ECDSA cert)
+./wasmany-server -addr :8080 \
+  -admin-addr 0.0.0.0:8443 \
+  -admin-tls-cert /path/to/fullchain.pem \
+  -admin-tls-key /path/to/privkey.pem \
+  -admin-pass "strong-secret"
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-admin` | `false` | Enable the dedicated admin control panel server |
+| `-admin-addr` | `127.0.0.1:8089` | Bind address (passing any `-admin-*` flag enables the panel) |
+| `-admin-tls-cert` / `-admin-tls-key` | *(empty)* | PEM certificate & private key for HTTPS |
+| `-admin-self-signed` | `false` | Force HTTPS using an auto-generated ECDSA P-256 self-signed cert |
+| `-admin-user` | `admin` | HTTP Basic Auth username |
+| `-admin-pass` | `""` (`WASMANY_ADMIN_PASS`) | HTTP Basic Auth password (auto-generated on non-loopback bind if omitted) |
+
+> **Security guardrails**: Whenever `-admin-addr` is not loopback (`127.0.0.1`, `::1`, or `localhost`), `wasmany-server` **enforces HTTPS** (auto-generating a self-signed certificate and logging its SHA-256 fingerprint if no cert/key is supplied) and **enforces HTTP Basic Auth** (auto-generating a random temporary password printed once to logs if `-admin-pass` / `WASMANY_ADMIN_PASS` is unset).
+
+

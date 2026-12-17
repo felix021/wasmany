@@ -26,10 +26,23 @@ WasmAny runs unmodified mobile binaries (`.ipa` and `.apk`) directly inside a st
 | `pkg/android/vm` | 220-opcode Dalvik register VM, exception unwinding + stack traces, `<clinit>`, overrides |
 | `pkg/android/rt` | JDK core (including JCE AES/GCM/ECB/CTR/CBC & `Unsafe`), SQLite, Android Activity/AppCompat/View/WebView/Media |
 | `pkg/android/elfjni` | 64-bit Android ELF `.so` loader, bionic libc/pthread/futex/epoll/ALooper shims, pooled `JNIEnv` bridge, POSIX TCP/UDP sockets & browser-local loopback bus |
-| `cmd/wasmany-wasm` | Unified `js/wasm` entrypoint auto-detecting `.ipa` vs `.apk` |
-| `cmd/wasmany-cli` | Headless native CLI runner for `.ipa` and `.apk` |
+| `pkg/cpu/x86` | Clean-room x86 / x86_64 interpreter (GP, x87 FPU, SSE/AVX/VEX, BMI1/BMI2) |
+| `pkg/linux` | ELF32/ELF64 loader, POSIX syscalls, `libc.so.6`/`libm.so.6` shims, `/dev/fb0` |
+| `pkg/win32` | PE32/PE32+ loader, TEB/PEB, `kernel32`/`msvcrt`/`ucrtbase`/`user32`/`gdi32`, DirectX 9 / DXGI / 11 / 12 rasterizer |
+| `pkg/harmony` | HarmonyOS `.hap`/`.hpa`/`.app` loader, JSON5 `module.json5`, `resources.index`, Panda `.abc` bytecode, ArkUI renderer |
+| `pkg/playstore` | Multi-account Google Play login, AES-256-GCM vault, AAB download flow |
+| `cmd/wasmany-wasm` | Unified `js/wasm` entrypoint auto-detecting `.ipa`, `.apk`, Linux ELF, `.exe`, and Harmony HAP/HPA |
+| `cmd/wasmany-cli` | Headless native CLI runner for `.ipa`, `.apk`, `.hap`/`.hpa`, Linux ELF, and Win32 PE |
 | `cmd/wasmany-server` | Zero-dependency Go HTTP/WebSocket server: `.gz` passthrough, policy-enforced `/api/fetch` (HTTP) and `/api/net` (TCP+UDP), `/api/net-policy` |
-| `web/` | Multi-App Studio frontend (`index.html`, `webview-frame.html`, `styles.css`, `app.js`, `worker.js`) |
+| `web/` | WasmAny OS desktop & Multi-App Studio frontend (`index.html`, `webview-frame.html`, `styles.css`, `app.js`, `worker.js`, `runtime/os-*.js`, `runtime/harmony-webapp.js`) |
+
+## Multi-Platform & OS Layers (v0.6.0)
+
+Beyond iOS/Android app compatibility:
+
+- **WasmAny OS desktop** (`web/runtime/os-wm.js`, `os-fs.js`, `os-terminal.js`, `os-agent.js`, `os-browser.js`): multi-window desktop shell, dock / launchpad, Control Center, persistent IndexedDB VFS, BusyBox / Bash / Zsh WebAssembly terminals, and the built-in **Wabo** agent.
+- **Multi-platform runtimes** (`web/runtime/os-multiplatform.js`, `os-playstore.js`, `harmony-webapp.js`): Linux x86/x86_64 ELF, Win32/Win64 DirectX, HarmonyOS HAP/HPA, and multi-account Google Play / AAB installation — see [multi-platform-runtime.md](multi-platform-runtime.md).
+- **VM & performance** (`pkg/android/vm`): lock-free `vm.Object` slab arena (48 B / 32 B), Tier-2 Dalvik hot-loop engine, zero-copy 2-level inlining, and zero-allocation `String` fast paths — see [perf-vm-object-design.md](perf-vm-object-design.md).
 
 ## Network Relay & Security Model
 

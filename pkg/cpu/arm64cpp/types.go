@@ -19,7 +19,7 @@ const (
 	ExitCompiledPC   uint32 = 8
 	ExitContinue     uint32 = 9
 
-	MaxExtraRegions = 32
+	MaxExtraRegions = 256
 	ProfileSlots    = 2048
 	ScratchArenaCap = 256 * 1024 // 256 KB scratch arena for DBT Wasm emission
 )
@@ -81,7 +81,7 @@ type ExecContext struct {
 	Mem           MemMap
 	Profile       ProfileTable
 	Arena         [ScratchArenaCap]byte
-	lastRegionCnt int
+	lastRegionGen uint32
 }
 
 func init() {
@@ -113,12 +113,12 @@ func slicePtr(b []byte) uint64 {
 	return uint64(uintptr(unsafe.Pointer(&b[0])))
 }
 
-// SyncMemMap updates dst from m when regions have been added or initialized.
+// SyncMemMap updates dst from m when regions have been added, removed, or re-protected.
 func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
-	n := len(m.Regions)
-	if n == ctx.lastRegionCnt && ctx.Mem.Heap.Len != 0 {
+	if gen := m.RegionGen(); gen == ctx.lastRegionGen && ctx.Mem.Heap.Len != 0 {
 		return
 	}
+	gen, regions := m.SnapshotRegions()
 	mm := &ctx.Mem
 	imgBase, imgData := m.CodeRegion()
 	mm.Img = MemRegion{Base: imgBase, Ptr: slicePtr(imgData), Len: uint64(len(imgData))}
@@ -133,7 +133,7 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 	mm.TrampBase = mem.ImportBase
 
 	extraCnt := uint32(0)
-	for _, r := range m.Regions {
+	for _, r := range regions {
 		if len(r.Data) == 0 {
 			continue
 		}
@@ -152,5 +152,5 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 	}
 	mm.ExtraCount = extraCnt
 	mm.MapGen++
-	ctx.lastRegionCnt = n
+	ctx.lastRegionGen = gen
 }

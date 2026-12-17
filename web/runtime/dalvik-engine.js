@@ -94,7 +94,7 @@
     };
 
     function readU64Num(byteOff) {
-      const idx = byteOff >> 2;
+      const idx = byteOff >>> 2;
       return u32[idx] + u32[idx + 1] * 4294967296;
     }
 
@@ -103,8 +103,8 @@
       if (jitCache.size >= MAX_JIT_BLOCKS) {
         jitCache.clear();
         syncViews();
-        const profWords = (2048 * 16) >> 2;
-        const pBase = profilePtr >> 2;
+        const profWords = (2048 * 16) >>> 2;
+        const pBase = profilePtr >>> 2;
         for (let i = 0; i < profWords; i++) u32[pBase + i] = 0;
         stats.cacheEvictions++;
       }
@@ -151,7 +151,7 @@
         syncViews();
         const startSteps = readU64Num(stPtr + OFF_STEPS);
         const targetSteps = startSteps + maxSteps;
-        const methodKey = u32[(stPtr + OFF_METHOD_KEY) >> 2] >>> 0;
+        const methodKey = u32[(stPtr + OFF_METHOD_KEY) >>> 2] >>> 0;
         const effProfile = (enableDBT && methodKey !== 0) ? profilePtr : 0;
 
         for (;;) {
@@ -162,7 +162,7 @@
             return EXIT_STEP_BUDGET;
           }
 
-          const pc = u32[(stPtr + OFF_PC) >> 2] >>> 0;
+          const pc = u32[(stPtr + OFF_PC) >>> 2] >>> 0;
           const cacheKey = methodKey * 4294967296 + pc;
           const jitFn = (enableDBT && methodKey !== 0) ? jitCache.get(cacheKey) : undefined;
           let reason;
@@ -184,7 +184,7 @@
           }
           if (reason === EXIT_COMPILED_PC && enableDBT && methodKey !== 0) {
             syncViews();
-            const nextPC = u32[(stPtr + OFF_PC) >> 2] >>> 0;
+            const nextPC = u32[(stPtr + OFF_PC) >>> 2] >>> 0;
             const nextKey = methodKey * 4294967296 + nextPC;
             if (!jitCache.has(nextKey)) {
               compileAndCache(stPtr, profilePtr, arenaPtr, arenaCap, methodKey, nextPC, nextKey);
@@ -193,7 +193,7 @@
           }
           if (reason === EXIT_HOT_PC && enableDBT && methodKey !== 0) {
             syncViews();
-            const hotPC = u32[(stPtr + OFF_PC) >> 2] >>> 0;
+            const hotPC = u32[(stPtr + OFF_PC) >>> 2] >>> 0;
             const hotKey = methodKey * 4294967296 + hotPC;
             if (!jitCache.has(hotKey)) {
               compileAndCache(stPtr, profilePtr, arenaPtr, arenaCap, methodKey, hotPC, hotKey);

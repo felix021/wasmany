@@ -73,11 +73,9 @@ func shouldEnterDalvikCpp(insns []uint16, pc uint32, numRegs int, force bool) bo
 	if force {
 		return true
 	}
-	// Always accelerate branches / switches (may jump into hot loops).
 	if op >= 0x28 && op <= 0x3d {
 		return true
 	}
-	// Avoid boundary crossing for isolated 1-insn glue (e.g. single `const/4; invoke` or trailing `return`).
 	nextPC := int(pc) + int(w)
 	if nextPC >= len(insns) {
 		return false
@@ -123,15 +121,15 @@ func (v *VM) runDalvikCpp(m *Method, insns []uint16, regs []Val, pc uint32) (nex
 		if obj.ID == 0 {
 			obj.ID = v.NextID()
 		}
-		st.RefID[r] = obj.ID
+		oid := uint64(obj.ID)
+		st.RefID[r] = oid
 
-		// Record ref for fast zero-alloc reverse lookup on exit.
 		if refMap != nil {
-			refMap[obj.ID] = obj
+			refMap[oid] = obj
 		} else {
 			seen := false
 			for i := 0; i < refLen; i++ {
-				if refList[i].ID == obj.ID {
+				if uint64(refList[i].ID) == oid {
 					seen = true
 					break
 				}
@@ -143,47 +141,51 @@ func (v *VM) runDalvikCpp(m *Method, insns []uint16, regs []Val, pc uint32) (nex
 				} else {
 					refMap = make(map[uint64]*Object, refLen+8)
 					for i := 0; i < refLen; i++ {
-						refMap[refList[i].ID] = refList[i]
+						refMap[uint64(refList[i].ID)] = refList[i]
 					}
-					refMap[obj.ID] = obj
+					refMap[oid] = obj
 				}
 			}
 		}
 
-		// Pin primitive arrays (ArrByte or ArrInt) for zero-copy C++/DBT aget*/aput*/array-length.
-		if arrCnt < dalvikcpp.MaxArrs && (obj.ArrByte != nil || obj.ArrInt != nil) {
-			dup := false
-			for i := uint32(0); i < arrCnt; i++ {
-				if st.Arrs[i].ObjID == obj.ID {
-					dup = true
-					break
+		// Pin primitive arrays (Bytes or Ints) for zero-copy C++/DBT aget*/aput*/array-length.
+		if arrCnt < dalvikcpp.MaxArrs && obj.arrLen >= 0 {
+			arrB := obj.Bytes()
+			arrI := obj.Ints()
+			if arrB != nil || arrI != nil {
+				dup := false
+				for i := uint32(0); i < arrCnt; i++ {
+					if st.Arrs[i].ObjID == oid {
+						dup = true
+						break
+					}
 				}
-			}
-			if !dup {
-				if obj.ArrByte != nil {
-					var ptr uint64
-					if len(obj.ArrByte) > 0 {
-						ptr = uint64(uintptr(unsafe.Pointer(&obj.ArrByte[0])))
+				if !dup {
+					if arrB != nil {
+						var ptr uint64
+						if len(arrB) > 0 {
+							ptr = uint64(uintptr(unsafe.Pointer(&arrB[0])))
+						}
+						st.Arrs[arrCnt] = dalvikcpp.ArrSlot{
+							ObjID:   oid,
+							DataPtr: ptr,
+							ArrLen:  uint32(obj.arrLen),
+							Kind:    dalvikcpp.ArrKindByte,
+						}
+						arrCnt++
+					} else if arrI != nil {
+						var ptr uint64
+						if len(arrI) > 0 {
+							ptr = uint64(uintptr(unsafe.Pointer(&arrI[0])))
+						}
+						st.Arrs[arrCnt] = dalvikcpp.ArrSlot{
+							ObjID:   oid,
+							DataPtr: ptr,
+							ArrLen:  uint32(obj.arrLen),
+							Kind:    dalvikcpp.ArrKindInt,
+						}
+						arrCnt++
 					}
-					st.Arrs[arrCnt] = dalvikcpp.ArrSlot{
-						ObjID:   obj.ID,
-						DataPtr: ptr,
-						ArrLen:  uint32(obj.ArrLen),
-						Kind:    dalvikcpp.ArrKindByte,
-					}
-					arrCnt++
-				} else if obj.ArrInt != nil {
-					var ptr uint64
-					if len(obj.ArrInt) > 0 {
-						ptr = uint64(uintptr(unsafe.Pointer(&obj.ArrInt[0])))
-					}
-					st.Arrs[arrCnt] = dalvikcpp.ArrSlot{
-						ObjID:   obj.ID,
-						DataPtr: ptr,
-						ArrLen:  uint32(obj.ArrLen),
-						Kind:    dalvikcpp.ArrKindInt,
-					}
-					arrCnt++
 				}
 			}
 		}
@@ -210,13 +212,12 @@ func (v *VM) runDalvikCpp(m *Method, insns []uint16, regs []Val, pc uint32) (nex
 	v.Steps += st.Steps
 	v.CppSteps += st.Steps
 
-	// Sync registers back to Go frame.
 	lookupRef := func(id uint64) *Object {
 		if refMap != nil {
 			return refMap[id]
 		}
 		for i := 0; i < refLen; i++ {
-			if refList[i].ID == id {
+			if uint64(refList[i].ID) == id {
 				return refList[i]
 			}
 		}
@@ -226,7 +227,7 @@ func (v *VM) runDalvikCpp(m *Method, insns []uint16, regs []Val, pc uint32) (nex
 		rid := st.RefID[r]
 		if rid == 0 {
 			regs[r] = Val{I: st.Num[r]}
-		} else if cur := regs[r].Ref; cur != nil && cur.ID == rid {
+		} else if cur := regs[r].Ref; cur != nil && uint64(cur.ID) == rid {
 			regs[r].I = st.Num[r]
 		} else {
 			regs[r] = Val{I: st.Num[r], Ref: lookupRef(rid)}

@@ -16,7 +16,7 @@ const (
 	afInet6     = 10
 	sockStream  = 1
 	sockDgram   = 2
-	sockNonBlk  = 0x800  // O_NONBLOCK on Linux/Android AArch64
+	sockNonBlk  = 0x800 // O_NONBLOCK on Linux/Android AArch64
 	sockCloexec = 0x80000
 
 	errEINPROGRESS  = 115
@@ -797,12 +797,12 @@ func (r *Runtime) initBionicNet() {
 		r.Mem.Write8(sa+7, byte(ipU32))
 
 		ai := r.Mem.Calloc(1, 48)
-		r.Mem.Write32(ai+0, 0)                  // ai_flags
-		r.Mem.Write32(ai+4, afInet)             // ai_family
-		r.Mem.Write32(ai+8, uint32(sockType))   // ai_socktype
-		r.Mem.Write32(ai+12, 0)                 // ai_protocol
-		r.Mem.Write32(ai+16, 16)                // ai_addrlen
-		r.Mem.Write64(ai+24, sa)                // ai_addr (offset 24 on Android Bionic AArch64? Wait: Bionic swaps ai_canonname & ai_addr? Let's check!)
+		r.Mem.Write32(ai+0, 0)                // ai_flags
+		r.Mem.Write32(ai+4, afInet)           // ai_family
+		r.Mem.Write32(ai+8, uint32(sockType)) // ai_socktype
+		r.Mem.Write32(ai+12, 0)               // ai_protocol
+		r.Mem.Write32(ai+16, 16)              // ai_addrlen
+		r.Mem.Write64(ai+24, sa)              // ai_addr (offset 24 on Android Bionic AArch64? Wait: Bionic swaps ai_canonname & ai_addr? Let's check!)
 		// CRITICAL: On Android Bionic (Linux/POSIX), struct addrinfo layout is:
 		//   int ai_flags(0), ai_family(4), ai_socktype(8), ai_protocol(12), socklen_t ai_addrlen(16), pad(20),
 		//   char *ai_canonname(24), struct sockaddr *ai_addr(32), struct addrinfo *ai_next(40)!!

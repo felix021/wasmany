@@ -23,7 +23,13 @@ type urlRewrite struct {
 	To   string
 }
 
+type splitPackage struct {
+	Name  string
+	Bytes []byte
+}
+
 type bootOptions struct {
+	fileName    string
 	surfW       int32
 	surfH       int32
 	logicalW    float64
@@ -35,6 +41,7 @@ type bootOptions struct {
 	rewrites    []urlRewrite
 	processArgs []string
 	initPrefs   map[string]map[string]any
+	splits      []splitPackage
 }
 
 type unifiedSnapshot struct {
@@ -44,6 +51,9 @@ type unifiedSnapshot struct {
 	LastVideoSource string `json:"lastVideoSource,omitempty"`
 	IOS             any    `json:"ios,omitempty"`
 	Android         any    `json:"android,omitempty"`
+	Linux           any    `json:"linux,omitempty"`
+	Win32           any    `json:"win32,omitempty"`
+	Harmony         any    `json:"harmony,omitempty"`
 }
 
 type appSession struct {
@@ -67,6 +77,7 @@ type appSession struct {
 
 	ios     iosSessionState
 	android androidSessionState
+	extra   extraSessionState
 }
 
 var sess *appSession
@@ -89,28 +100,31 @@ func makePromise(fn func() (any, error)) js.Value {
 	return p
 }
 
-func detectPackagePlatform(pkgBytes []byte) (string, error) {
-	zr, err := zip.NewReader(bytes.NewReader(pkgBytes), int64(len(pkgBytes)))
-	if err != nil {
-		return "", fmt.Errorf("invalid archive (expected .ipa or .apk): %w", err)
-	}
-	hasPayloadApp := false
-	hasDexOrManifest := false
-	for _, f := range zr.File {
-		if strings.HasPrefix(f.Name, "Payload/") && strings.Contains(f.Name, ".app/") {
-			hasPayloadApp = true
+func detectPackagePlatform(pkgBytes []byte, fileName string) (string, error) {
+	if zr, err := zip.NewReader(bytes.NewReader(pkgBytes), int64(len(pkgBytes))); err == nil {
+		hasPayloadApp := false
+		hasDexOrManifest := false
+		for _, f := range zr.File {
+			if strings.HasPrefix(f.Name, "Payload/") && strings.Contains(f.Name, ".app/") {
+				hasPayloadApp = true
+			}
+			if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" ||
+				f.Name == "base/manifest/AndroidManifest.xml" || f.Name == "BundleConfig.pb" ||
+				strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
+				hasDexOrManifest = true
+			}
 		}
-		if f.Name == "classes.dex" || f.Name == "AndroidManifest.xml" {
-			hasDexOrManifest = true
+		if hasPayloadApp {
+			return "ios", nil
+		}
+		if hasDexOrManifest {
+			return "android", nil
 		}
 	}
-	if hasPayloadApp {
-		return "ios", nil
+	if extPlat := detectExtraPlatform(pkgBytes, fileName); extPlat != "" {
+		return extPlat, nil
 	}
-	if hasDexOrManifest {
-		return "android", nil
-	}
-	return "", fmt.Errorf("unrecognized package format: neither iOS .ipa (Payload/*.app) nor Android .apk (classes.dex)")
+	return "", fmt.Errorf("unrecognized binary/package format (%s)", fileName)
 }
 
 type fetchResult struct {
@@ -167,12 +181,37 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 		method = "GET"
 	}
 	opts.Set("method", method)
-	if viaProxy && authToken != "" {
-		hdrs := js.Global().Get("Object").New()
-		hdrs.Set("Authorization", "Bearer "+authToken)
-		if ct := headers["Content-Type"]; ct != "" && method != "GET" && method != "HEAD" {
-			hdrs.Set("Content-Type", ct)
+	hdrs := js.Global().Get("Object").New()
+	hasHdrs := false
+	if viaProxy {
+		if authToken != "" {
+			hdrs.Set("Authorization", "Bearer "+authToken)
+			hasHdrs = true
 		}
+		if len(headers) > 0 {
+			if jb, jerr := json.Marshal(headers); jerr == nil && len(jb) <= 32768 {
+				hdrs.Set("X-WasmAny-Headers", string(jb))
+				hasHdrs = true
+			}
+			for k, val := range headers {
+				if strings.EqualFold(k, "Content-Type") && val != "" && method != "GET" && method != "HEAD" {
+					hdrs.Set("Content-Type", val)
+					hasHdrs = true
+					break
+				}
+			}
+		}
+	} else if len(headers) > 0 {
+		for k, val := range headers {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			if kl == "" || kl == "host" || kl == "connection" || kl == "content-length" || kl == "user-agent" || kl == "origin" || kl == "referer" || kl == "cookie" || kl == "accept-encoding" || kl == "content-encoding" {
+				continue
+			}
+			hdrs.Set(k, val)
+			hasHdrs = true
+		}
+	}
+	if hasHdrs {
 		opts.Set("headers", hdrs)
 	}
 	if len(body) > 0 && method != "GET" && method != "HEAD" {
@@ -207,9 +246,20 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 	onResp = js.FuncOf(func(this js.Value, args []js.Value) any {
 		resp := args[0]
 		statusCode = resp.Get("status").Int()
-		ct := resp.Get("headers").Call("get", "content-type")
+		hdrObj := resp.Get("headers")
+		if rawHdrs := hdrObj.Call("get", "x-wasmany-resp-headers"); !rawHdrs.IsNull() && !rawHdrs.IsUndefined() {
+			var parsed map[string]string
+			if json.Unmarshal([]byte(rawHdrs.String()), &parsed) == nil {
+				for k, val := range parsed {
+					respHeaders[k] = val
+				}
+			}
+		}
+		ct := hdrObj.Call("get", "content-type")
 		if !ct.IsNull() && !ct.IsUndefined() {
-			respHeaders["Content-Type"] = ct.String()
+			if _, ok := respHeaders["Content-Type"]; !ok {
+				respHeaders["Content-Type"] = ct.String()
+			}
 		}
 		resp.Call("arrayBuffer").Call("then", onBuf, onErr)
 		return nil
@@ -234,6 +284,8 @@ func (s *appSession) snapshotJSON() string {
 		us.IOS = s.exportIOSUI()
 	} else if s.platform == "android" {
 		us.Android = s.exportAndroidUI()
+	} else {
+		s.populateExtraSnapshot(us)
 	}
 	b, _ := json.Marshal(us)
 	return string(b)
@@ -310,6 +362,9 @@ func main() {
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
+			if v := opts.Get("fileName"); v.Type() == js.TypeString {
+				bopts.fileName = v.String()
+			}
 			if v := opts.Get("surfaceWidth"); v.Type() == js.TypeNumber && v.Int() > 0 {
 				bopts.surfW = int32(v.Int())
 			}
@@ -372,6 +427,30 @@ func main() {
 			if pfStr := opts.Get("prefsJSON"); pfStr.Type() == js.TypeString && pfStr.String() != "" {
 				_ = json.Unmarshal([]byte(pfStr.String()), &bopts.initPrefs)
 			}
+			if spArr := opts.Get("splits"); spArr.Type() == js.TypeObject {
+				spLen := spArr.Get("length").Int()
+				for i := 0; i < spLen; i++ {
+					item := spArr.Index(i)
+					var spName string
+					var spU8 js.Value
+					if item.InstanceOf(js.Global().Get("Uint8Array")) {
+						spU8 = item
+					} else if item.Type() == js.TypeObject {
+						if nv := item.Get("name"); nv.Type() == js.TypeString {
+							spName = nv.String()
+						}
+						spU8 = item.Get("bytes")
+					}
+					if spU8.Type() == js.TypeObject {
+						sn := spU8.Get("byteLength").Int()
+						if sn > 0 {
+							sb := make([]byte, sn)
+							js.CopyBytesToGo(sb, spU8)
+							bopts.splits = append(bopts.splits, splitPackage{Name: spName, Bytes: sb})
+						}
+					}
+				}
+			}
 		}
 
 		return makePromise(func() (any, error) {
@@ -381,7 +460,7 @@ func main() {
 				}
 			}
 
-			platform, err := detectPackagePlatform(pkgBytes)
+			platform, err := detectPackagePlatform(pkgBytes, bopts.fileName)
 			if err != nil {
 				return nil, err
 			}
@@ -413,8 +492,12 @@ func main() {
 				if err := s.bootIOS(pkgBytes, bopts, sharedHW, gpuSink); err != nil {
 					return nil, err
 				}
-			} else {
+			} else if platform == "android" {
 				if err := s.bootAndroid(pkgBytes, bopts, sharedHW, gpuSink); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := s.bootExtra(platform, pkgBytes, bopts, gpuSink); err != nil {
 					return nil, err
 				}
 			}
@@ -436,8 +519,29 @@ func main() {
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
 				sess.tapViewIOS(id)
-			} else {
+			} else if sess.platform == "android" {
 				sess.tapViewAndroid(id)
+			} else {
+				sess.tapViewExtra(id)
+			}
+			return sess.snapshotJSON(), nil
+		})
+	}))
+
+	api.Set("setViewText", js.FuncOf(func(this js.Value, args []js.Value) any {
+		id := uint64(args[0].Float())
+		txt := ""
+		if len(args) >= 2 && args[1].Type() == js.TypeString {
+			txt = args[1].String()
+		}
+		return makePromise(func() (any, error) {
+			if sess == nil {
+				return nil, fmt.Errorf("not booted")
+			}
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			if sess.platform != "ios" {
+				sess.setViewTextAndroid(id, txt)
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -534,8 +638,10 @@ func main() {
 			defer sess.mu.Unlock()
 			if sess.platform == "ios" {
 				sess.tickTimersIOS()
-			} else {
+			} else if sess.platform == "android" {
 				sess.tickTimersAndroid()
+			} else {
+				sess.tickTimersExtra()
 			}
 			return sess.snapshotJSON(), nil
 		})
@@ -572,8 +678,10 @@ func main() {
 		var out any
 		if sess.platform == "ios" {
 			out = sess.listVfsIOS(dir)
-		} else {
+		} else if sess.platform == "android" {
 			out = sess.listVfsAndroid(dir)
+		} else {
+			out = sess.listVfsExtra(dir)
 		}
 		b, _ := json.Marshal(out)
 		return string(b)
@@ -639,6 +747,7 @@ func main() {
 		reqURL := ""
 		method := "GET"
 		headersJSON := ""
+		bodyBase64 := ""
 		if len(args) >= 1 {
 			reqURL = args[0].String()
 		}
@@ -648,15 +757,31 @@ func main() {
 		if len(args) >= 3 && args[2].Type() == js.TypeString {
 			headersJSON = args[2].String()
 		}
+		if len(args) >= 4 && args[3].Type() == js.TypeString {
+			bodyBase64 = args[3].String()
+		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" {
+			if sess == nil {
 				return `{"handled":false}`, nil
 			}
 			var hdrs map[string]string
 			if headersJSON != "" {
 				_ = json.Unmarshal([]byte(headersJSON), &hdrs)
 			}
-			st, mime, respHdrs, data, handled := sess.webInterceptAndroid(reqURL, method, hdrs)
+			var body []byte
+			if bodyBase64 != "" {
+				body, _ = base64.StdEncoding.DecodeString(bodyBase64)
+			}
+			var st int
+			var mime string
+			var respHdrs map[string]string
+			var data []byte
+			var handled bool
+			if sess.platform == "ios" {
+				st, mime, respHdrs, data, handled = sess.webInterceptIOS(reqURL, method, hdrs, body)
+			} else if sess.platform == "android" {
+				st, mime, respHdrs, data, handled = sess.webInterceptAndroid(reqURL, method, hdrs)
+			}
 			out, _ := json.Marshal(map[string]any{
 				"handled":    handled,
 				"status":     st,
@@ -680,7 +805,13 @@ func main() {
 			argsJSON = args[2].String()
 		}
 		return makePromise(func() (any, error) {
-			if sess == nil || sess.platform != "android" {
+			if sess == nil {
+				return "", fmt.Errorf("not booted")
+			}
+			if sess.platform == "ios" {
+				return sess.webCallJSInterfaceIOS(iface, meth, argsJSON)
+			}
+			if sess.platform != "android" {
 				return "", fmt.Errorf("not booted")
 			}
 			var callArgs []string
@@ -738,6 +869,10 @@ func main() {
 				sess.mu.Unlock()
 			} else if sess.platform == "android" {
 				sess.sendTouchAndroid(action, ptrID, x, y)
+			} else {
+				sess.mu.Lock()
+				sess.sendTouchExtra(action, x, y)
+				sess.mu.Unlock()
 			}
 		}()
 		return nil
@@ -752,6 +887,10 @@ func main() {
 		go func() {
 			if sess.platform == "android" {
 				sess.sendKeyAndroid(action, keyCode)
+			} else {
+				sess.mu.Lock()
+				sess.sendKeyExtra(action, keyCode)
+				sess.mu.Unlock()
 			}
 		}()
 		return nil
@@ -880,6 +1019,42 @@ func main() {
 		}
 		b, _ := json.Marshal(out)
 		return string(b)
+	}))
+
+
+	api.Set("sendStdin", js.FuncOf(func(this js.Value, args []js.Value) any {
+		txt := ""
+		if len(args) >= 1 {
+			txt = args[0].String()
+		}
+		return makePromise(func() (any, error) {
+			if sess == nil {
+				return nil, fmt.Errorf("not booted")
+			}
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			sess.sendStdinExtra(txt)
+			return sess.snapshotJSON(), nil
+		})
+	}))
+
+	api.Set("harmonyAction", js.FuncOf(func(this js.Value, args []js.Value) any {
+		act, val := "", ""
+		if len(args) >= 1 {
+			act = args[0].String()
+		}
+		if len(args) >= 2 && args[1].Type() == js.TypeString {
+			val = args[1].String()
+		}
+		return makePromise(func() (any, error) {
+			if sess == nil {
+				return nil, fmt.Errorf("not booted")
+			}
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			sess.harmonyActionExtra(act, val)
+			return sess.snapshotJSON(), nil
+		})
 	}))
 
 	js.Global().Set("WasmAny", api)

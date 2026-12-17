@@ -1,5 +1,6 @@
 bin/
 dist/
+_site/
 mobile/ios/Vendor/
 mobile/ios/.build/
 mobile/ios/.bsp/

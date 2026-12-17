@@ -196,13 +196,13 @@
   <main class="container">
     <section class="hero">
       <div class="badge-row">
-        <span class="pill">iOS (.ipa) + Android (.apk)</span>
+        <span class="pill">iOS / Android / Linux / Win32 / HarmonyOS</span>
         <span class="pill">C++ ARM64 + Dalvik DBT JIT</span>
-        <span class="pill pill-green">Web Desktop OS · Multi-Window · Shared FS</span>
+        <span class="pill pill-green">Web Desktop OS · v0.6.0 · Multi-Window · Shared FS</span>
       </div>
       <h1 data-i18n="heroTitle">在浏览器里原生运行 iOS 与 Android 应用</h1>
       <p data-i18n="heroDesc">
-        WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传你的 .ipa 或 .apk，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。
+        WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="./studio/" data-i18n="ctaStudio">立即打开无后端 Demo 工作台 →</a>
@@ -211,13 +211,13 @@
       </div>
 
       <div class="drop-card" id="heroDrop">
-        <div class="drop-title" data-i18n="dropTitle">拖放或选择你的 .ipa / .apk，直接本地运行</div>
+        <div class="drop-title" data-i18n="dropTitle">拖放或选择 .ipa / .apk / .aab / .hap / .exe / ELF，直接本地运行</div>
         <div class="drop-sub" data-i18n="dropSub">所有解析、二进制翻译与渲染均在你的浏览器 Web Worker 内完成，安装包绝不会上传到任何服务器。</div>
         <label class="btn btn-primary" for="heroFileInput" style="cursor:pointer;">
           <span>+</span>
-          <span data-i18n="dropBtn">选择本地 .ipa / .apk</span>
+          <span data-i18n="dropBtn">选择本地应用包</span>
         </label>
-        <input id="heroFileInput" type="file" accept=".ipa,.apk,application/octet-stream,application/vnd.android.package-archive,*/*" hidden />
+        <input id="heroFileInput" type="file" accept=".ipa,.apk,.aab,.apks,.xapk,.apkm,.hap,.hpa,.exe,.elf,.bin,application/octet-stream,application/vnd.android.package-archive,*/*" hidden />
         <div class="drop-note">
           <span data-i18n="dropPrivacy">🔒 100% 纯前端离线执行 · 隐私零上传</span>
           <span>·</span>
@@ -249,6 +249,11 @@
           <span class="card-tag">Zero-Backend + Optional Relay</span>
           <h3 data-i18n="f4Title">无后端开箱即用，自建后端无缝扩展</h3>
           <p data-i18n="f4Desc">静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。</p>
+        </div>
+        <div class="card">
+          <span class="card-tag">v0.6.0 · Multi-Platform</span>
+          <h3 data-i18n="f5Title">WasmAny OS 与多平台运行时</h3>
+          <p data-i18n="f5Desc">浏览器桌面工作区（多窗口 / Dock / Control Center / Wabo 智能体 / 持久化 VFS / BusyBox·Bash·Zsh 终端），并支持 Linux x86/x86_64 ELF、Win32 DirectX 9–12、HarmonyOS HAP/HPA 与 Google Play 多账号 AAB 直接安装。</p>
         </div>
       </div>
     </section>
@@ -300,12 +305,12 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
     const I18N = {
       zh: {
         navFeatures: '核心能力', navSelfHost: '自建后端', navDocs: '部署文档', navLaunch: '打开 Demo 工作台 →',
-        heroTitle: '在浏览器里原生运行 iOS 与 Android 应用',
-        heroDesc: 'WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传你的 .ipa 或 .apk，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。',
+        heroTitle: '在浏览器里原生运行多平台应用',
+        heroDesc: 'WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。',
         ctaStudio: '立即打开无后端 Demo 工作台 →', ctaBackendDoc: '阅读自建后端文档',
-        dropTitle: '拖放或选择你的 .ipa / .apk，直接本地运行',
+        dropTitle: '拖放或选择 .ipa / .apk / .aab / .hap / .exe / ELF，直接本地运行',
         dropSub: '所有解析、二进制翻译与渲染均在你的浏览器 Web Worker 内完成，安装包绝不会上传到任何服务器。',
-        dropBtn: '选择本地 .ipa / .apk',
+        dropBtn: '选择本地应用包',
         dropPrivacy: '🔒 100% 纯前端离线执行 · 隐私零上传',
         dropOpenEmpty: '或直接进入工作台同页多开',
         featTitle: '单一引擎，双端原生执行',
@@ -318,6 +323,8 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
         f3Desc: 'iOS 支持 Mach-O、Objective-C 运行时、UIKit/WebKit/CoreGraphics；Android 支持 Multi-DEX Dalvik、64 位 ARM64 ELF .so、JNI、pthread/epoll/ALooper 与全屏交互式 WebView。',
         f4Title: '无后端开箱即用，自建后端无缝扩展',
         f4Desc: '静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。',
+        f5Title: 'WasmAny OS 与多平台运行时',
+        f5Desc: '浏览器桌面工作区（多窗口 / Dock / Control Center / Wabo 智能体 / 持久化 VFS / BusyBox·Bash·Zsh 终端），并支持 Linux x86/x86_64 ELF、Win32 DirectX 9–12、HarmonyOS HAP/HPA 与 Google Play 多账号 AAB 直接安装。',
         shTitle: '自建后端解锁完整网络能力',
         shSub: '静态 Demo 站默认离线运行。只需一条命令启动你自己的 wasmany-server，即可为应用提供受 NetPolicy 与 OAuth 白名单保护的 HTTP(S) / TCP / UDP 中继。',
         shS1: '在本机或自己的服务器上编译运行零依赖 Go 后端 wasmany-server（默认已开启跨域 CORS 支持）。',
@@ -328,12 +335,12 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
       },
       en: {
         navFeatures: 'Features', navSelfHost: 'Self-Host Backend', navDocs: 'Backend Docs', navLaunch: 'Open WasmAny OS →',
-        heroTitle: 'Run iOS & Android Apps Natively in Your Browser',
-        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~3.5–4.5 MB gzipped) with zero VM images and zero cloud streaming. Drop your own .ipa or .apk to run locally at 60 FPS WebGL2 inside a multi-window browser OS with shared filesystem & sensor simulator.',
+        heroTitle: 'Run Multi-Platform Apps Natively in Your Browser',
+        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~4 MB gzipped) with zero VM images and zero cloud streaming. Drop .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe to run locally at 60 FPS WebGL2 inside a multi-window browser OS with shared filesystem & sensor simulator.',
         ctaStudio: 'Launch WasmAny Browser OS →', ctaBackendDoc: 'Self-Host Backend Guide',
-        dropTitle: 'Drop or pick an .ipa / .apk to run locally right now',
+        dropTitle: 'Drop or pick .ipa / .apk / .aab / .hap / .exe / ELF to run locally right now',
         dropSub: 'All parsing, binary translation, and WebGL2 rendering run strictly inside your browser Web Worker — your files are never uploaded anywhere.',
-        dropBtn: 'Choose Local .ipa / .apk',
+        dropBtn: 'Choose Local App Package',
         dropPrivacy: '🔒 100% Client-Side Offline Execution · Zero Upload',
         dropOpenEmpty: 'or open WasmAny OS Desktop for multi-window apps',
         featTitle: 'One Engine, Native Dual-Platform Execution',
@@ -346,6 +353,8 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
         f3Desc: 'iOS Mach-O/ObjC/UIKit alongside Android Multi-DEX Dalvik/ELF JNI/bionic/SQLite/WebView — each app runs in an isolated sandbox with configurable shared OS folder mounts (Downloads / iOS Files).',
         f4Title: 'Zero-Backend Demo + Optional Self-Hosted Relay',
         f4Desc: 'Works completely offline on static hosting. Need non-CORS HTTP or raw TCP/UDP sockets? Run the zero-dependency Go backend and point the OS UI at your own server URL.',
+        f5Title: 'WasmAny OS & Multi-Platform Runtimes',
+        f5Desc: 'Browser desktop workspace (multi-window / Dock / Control Center / Wabo agent / persistent VFS / BusyBox·Bash·Zsh terminal) plus Linux x86/x86_64 ELF, Win32 DirectX 9–12, HarmonyOS HAP/HPA, and multi-account Google Play AAB direct install.',
         shTitle: 'Self-Host the Backend for Full Networking',
         shSub: 'This static demo runs offline by default. Start your own wasmany-server in one command to unlock NetPolicy-guarded HTTP(S), TCP, and UDP relay.',
         shS1: 'Build and run the zero-dependency Go backend wasmany-server on your machine or server (CORS enabled by default).',

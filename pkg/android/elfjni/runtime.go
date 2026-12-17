@@ -2,6 +2,7 @@ package elfjni
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,10 +47,17 @@ type VFSFile struct {
 	LooperData uint64
 }
 
+type libLoadState struct {
+	owner int64
+	done  chan struct{}
+}
+
 type threadState struct {
 	tid       uint64
 	cpu       *arm64.CPU
 	errnoAddr uint64
+	stackBase uint64
+	stackSize uint64
 	pthKeys   map[uint32]uint64
 	doneCh    chan struct{}
 	retVal    uint64
@@ -62,9 +70,12 @@ type Runtime struct {
 	CPU *arm64.CPU
 
 	mu           sync.Mutex
+	loadMu       sync.Mutex
+	loadingLibs  map[string]*libLoadState
 	mainCPUMu    sync.Mutex
-	mainCPUBusy  atomic.Bool
 	booted       bool
+	mainGID      int64
+	traceTraps   bool
 	jniPoolMu    sync.Mutex
 	jniPool      []*arm64.CPU
 	nextLoadBase uint64
@@ -77,6 +88,7 @@ type Runtime struct {
 	traps        map[uint64]TrapFunc
 	trapNames    map[uint64]string
 	symTramp     map[string]uint64
+	hostSyms     map[string]uint64
 	unimplLogged map[string]bool
 
 	// Bionic / POSIX / Threading state
@@ -86,11 +98,13 @@ type Runtime struct {
 	fdMu        sync.Mutex
 	nextFD      int32
 	fds         map[int32]*VFSFile
+	fileLocks   *fileLockTable
+	symlinks    map[string]string
 
-	thMu       sync.Mutex
-	nextTid    uint64
-	threads    map[uint64]*threadState
-	nextPthKey uint32
+	thMu          sync.Mutex
+	nextTid       uint64
+	threads       map[uint64]*threadState
+	nextPthKey    uint32
 	pthOnceMu     sync.Mutex
 	pthOnce       map[uint64]chan struct{}
 	bootMonoStart time.Time
@@ -123,31 +137,45 @@ type Runtime struct {
 	dnsIPHost map[uint32]string
 	nextDynIP uint32
 
+	// Synthetic AOSP art::DexFile objects allocated for InMemoryDexClassLoader mCookie
+	artDexMu        sync.Mutex
+	artDexFiles     []*artDexFileEntry
+	artDexSeq       int
+	loadedDexHashes map[string]uint64
+
 	// JNI state
-	jniMu         sync.Mutex
-	jniCallMu     sync.Mutex // serializes Dalvik VM execution across native pthreads
-	jniEnvPtr     uint64     // JNIEnv* (points to jniTableAddr)
-	jniTableAddr  uint64     // JNINativeInterface* (234 * 8 bytes)
-	javaVMPtr     uint64     // JavaVM* (points to jvmTableAddr)
-	jvmTableAddr  uint64     // JNIInvokeInterface* (8 * 8 bytes)
-	nextHandle    uint64
-	handles       map[uint64]*vm.Object
-	objToGlobal   map[*vm.Object]uint64
-	nextMid       uint64
-	methodIDs     map[uint64]*vm.Method
-	methodKeyToID map[string]uint64
-	nextFid       uint64
-	fieldIDs      map[uint64]*jniFieldRef
-	fieldKeyToID  map[string]uint64
-	registeredNat map[string]uint64 // "Lcls;.name(desc)" -> guest VA
-	pendingExc    map[uint64]*vm.Object
-	jniFuncs      map[uint64]TrapFunc
-	jniFuncNames  map[uint64]string
+	jniMu          sync.Mutex
+	jniCallMu      sync.Mutex // serializes Dalvik VM execution across native pthreads
+	jniEnvPtr      uint64     // JNIEnv* (points to jniTableAddr)
+	jniTableAddr   uint64     // JNINativeInterface* (234 * 8 bytes)
+	javaVMPtr      uint64     // JavaVM* (points to jvmTableAddr)
+	jvmTableAddr   uint64     // JNIInvokeInterface* (8 * 8 bytes)
+	nextHandle     uint64
+	handles        map[uint64]*vm.Object
+	objToGlobal    map[*vm.Object]uint64
+	nextMid        uint64
+	methodIDs      map[uint64]*vm.Method
+	methodKeyToID  map[string]uint64
+	nextFid        uint64
+	fieldIDs       map[uint64]*jniFieldRef
+	fieldKeyToID   map[string]uint64
+	registeredNat  map[string]uint64 // "Lcls;.name(desc)" -> guest VA
+	pendingExc     map[uint64]*vm.Object
+	jniFuncs       map[uint64]TrapFunc
+	jniFuncNames   map[uint64]string
 	totalSteps     uint64
 	gfx            *ndkGfxState
 	sigMu          sync.RWMutex
 	sigActions     map[int]sigActionEntry
 	seccompFilters [][]bpfInsn
+
+	// Debug trace for allocator/object diagnostics
+	dbgTrace bool
+
+	// Track the ARM64 CPU currently executing a trap handler per goroutine so nested
+	// Java->native callbacks reuse the originating native thread's CPU (same ThreadID/TLS/stack).
+	curCPUMu    sync.Mutex
+	curCPUByGid map[int64]*arm64.CPU
 }
 
 type looperWatch struct {
@@ -159,6 +187,12 @@ type looperWatch struct {
 	data   uint64
 }
 
+type artDexFileEntry struct {
+	ptr       uint64
+	lastBegin uint64
+	lastSize  uint64
+}
+
 type jniFieldRef struct {
 	Class  *vm.Class
 	Name   string
@@ -168,6 +202,9 @@ type jniFieldRef struct {
 
 func New(v *vm.VM, env *rt.Env) *Runtime {
 	m := mem.New()
+	if os.Getenv("WASMANY_NO_REUSE") != "" {
+		m.SetNoReuse(true)
+	}
 	r := &Runtime{
 		VM:            v,
 		Env:           env,
@@ -175,11 +212,14 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 		nextLoadBase:  mem.ImageBase,
 		LoadedLibs:    make(map[string]*LoadedELF),
 		ExportSyms:    make(map[string]uint64),
+		loadingLibs:   make(map[string]*libLoadState),
 		nextTrapAddr:  mem.ImportBase,
 		traps:         make(map[uint64]TrapFunc),
 		trapNames:     make(map[uint64]string),
 		symTramp:      make(map[string]uint64),
+		hostSyms:      make(map[string]uint64),
 		unimplLogged:  make(map[string]bool),
+		traceTraps:    os.Getenv("WASMANY_TRACE_TRAPS") != "",
 		nextFD:        10,
 		fds:           make(map[int32]*VFSFile),
 		sigActions:    make(map[int]sigActionEntry),
@@ -209,14 +249,20 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 		pendingExc:    make(map[uint64]*vm.Object),
 		jniFuncs:      make(map[uint64]TrapFunc),
 		jniFuncNames:  make(map[uint64]string),
+		dbgTrace:      os.Getenv("WASMANY_DBG_TRACE") != "",
+		mainGID:       curGoID(),
 	}
 	r.CPU = arm64.New(m, r.onTrap)
 	r.CPU.OnSVC = r.handleLinuxSVC
 	r.CPU.MaxSteps = 0 // long-lived interactive native runtime
 	r.CPU.ThreadID = 1000
+	r.CPU.TLSAddr = m.TLSAddr()
 	r.threads[1000] = &threadState{
 		tid:       1000,
+		cpu:       r.CPU,
 		errnoAddr: m.Calloc(1, 16),
+		stackBase: mem.StackBase,
+		stackSize: mem.StackSize,
 		pthKeys:   make(map[uint32]uint64),
 		doneCh:    make(chan struct{}),
 	}
@@ -227,13 +273,149 @@ func New(v *vm.VM, env *rt.Env) *Runtime {
 	r.fds[2] = &VFSFile{Path: "/dev/stderr", Kind: "stderr"}
 
 	r.initBionic()
+	r.initZlibAndExtraBionic()
 	r.initJNI()
 	r.initGraphicsAndGameNDK()
+	r.mountSystemELFs()
 	if env != nil {
 		env.OpenNativeFD = r.OpenVFSFile
 		env.CloseNativeFD = r.CloseFD
+		env.AllocGuestMem = func(size int) (uint64, []byte) {
+			if size <= 0 {
+				return 0, nil
+			}
+			ptr := r.Mem.Malloc(uint64(size))
+			if ptr == 0 {
+				return 0, nil
+			}
+			sl, ok := r.Mem.Slice(ptr, uint64(size))
+			if !ok {
+				return 0, nil
+			}
+			clear(sl)
+			return ptr, sl
+		}
+		env.AllocArtDexFile = func(dexAddr, dexSize uint64) uint64 {
+			// Allocate a standard AOSP Android 10-14 64-bit art::DexFile object in guest memory:
+			//   +0x00: vtable*
+			//   +0x08: begin_          +0x10: size_
+			//   +0x18: data_begin_     +0x20: data_size_
+			//   +0x28: location_ (24B libc++ SSO std::string)
+			//   +0x40: location_checksum_
+			//   +0x48: header_         +0x50: string_ids_
+			//   +0x58: type_ids_       +0x60: field_ids_
+			//   +0x68: method_ids_     +0x70: proto_ids_
+			//   +0x78: class_defs_     +0x80: oat_dex_file_
+			//   +0x88: container_
+			ptr := r.Mem.Calloc(1, 256)
+			r.Mem.Write64(ptr+0x00, 0x7f80248000)
+			r.Mem.Write64(ptr+0x08, dexAddr)
+			r.Mem.Write64(ptr+0x10, dexSize)
+			r.Mem.Write64(ptr+0x18, dexAddr)
+			r.Mem.Write64(ptr+0x20, dexSize)
+			// libc++ short string "[anonymous]" (len=11 -> tag=22)
+			r.Mem.Write8(ptr+0x28, 11<<1)
+			_ = r.Mem.WriteBytes(ptr+0x29, []byte("[anonymous]\x00"))
+			if dexAddr != 0 && dexSize >= 112 {
+				r.Mem.Write32(ptr+0x40, r.Mem.Read32(dexAddr+0x08)) // checksum
+				r.Mem.Write64(ptr+0x48, dexAddr)
+				if off := uint64(r.Mem.Read32(dexAddr + 0x3c)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x50, dexAddr+off)
+				}
+				if off := uint64(r.Mem.Read32(dexAddr + 0x44)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x58, dexAddr+off)
+				}
+				if off := uint64(r.Mem.Read32(dexAddr + 0x54)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x60, dexAddr+off)
+				}
+				if off := uint64(r.Mem.Read32(dexAddr + 0x5c)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x68, dexAddr+off)
+				}
+				if off := uint64(r.Mem.Read32(dexAddr + 0x4c)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x70, dexAddr+off)
+				}
+				if off := uint64(r.Mem.Read32(dexAddr + 0x64)); off > 0 && off < dexSize {
+					r.Mem.Write64(ptr+0x78, dexAddr+off)
+				}
+			}
+			r.Mem.Write64(ptr+0x88, ptr+0xc0) // non-null DexFileContainer*
+			r.artDexMu.Lock()
+			r.artDexFiles = append(r.artDexFiles, &artDexFileEntry{
+				ptr:       ptr,
+				lastBegin: dexAddr,
+				lastSize:  dexSize,
+			})
+			r.artDexMu.Unlock()
+			return ptr
+		}
 	}
 	return r
+}
+
+// syncArtDexFiles inspects tracked synthetic art::DexFile structs (allocated for
+// InMemoryDexClassLoader mCookie entries) and loads any newly patched in-memory DEX
+// buffers into the Dalvik VM.
+func (r *Runtime) syncArtDexFiles() {
+	if r.Env == nil {
+		return
+	}
+	r.artDexMu.Lock()
+	entries := append([]*artDexFileEntry(nil), r.artDexFiles...)
+	r.artDexMu.Unlock()
+	for _, ent := range entries {
+		begin := r.Mem.Read64(ent.ptr + 0x08)
+		size := r.Mem.Read64(ent.ptr + 0x10)
+		hdr := r.Mem.Read64(ent.ptr + 0x48)
+		if (begin == 0 || begin == ent.lastBegin) && hdr != 0 && hdr != ent.lastBegin {
+			begin = hdr
+		}
+		if begin == 0 || (begin == ent.lastBegin && size == ent.lastSize) {
+			continue
+		}
+		if hdrSz := uint64(r.Mem.Read32(begin + 0x20)); hdrSz >= 112 && hdrSz <= 64<<20 && hdrSz > size {
+			size = hdrSz
+		}
+		if size < 112 || size > 64<<20 {
+			continue
+		}
+		if raw, ok := r.Mem.Slice(begin, size); ok && len(raw) >= 8 && raw[0] == 'd' && raw[1] == 'e' && raw[2] == 'x' && raw[3] == '\n' {
+			ent.lastBegin = begin
+			ent.lastSize = size
+			if size <= 512 {
+				continue
+			}
+			key := fmt.Sprintf("%x:%x", begin, size)
+			fp := dexContentFingerprint(raw)
+			r.artDexMu.Lock()
+			if r.loadedDexHashes == nil {
+				r.loadedDexHashes = make(map[string]uint64)
+			}
+			prev, already := r.loadedDexHashes[key]
+			changed := !already || prev != fp
+			if changed {
+				r.loadedDexHashes[key] = fp
+				r.artDexSeq++
+			}
+			seq := r.artDexSeq
+			r.artDexMu.Unlock()
+			if changed {
+				r.Env.LoadDynamicDexBytesLive(fmt.Sprintf("art_cookie_%d.dex", seq), raw)
+			}
+		}
+	}
+}
+
+func dexContentFingerprint(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
 }
 
 func (r *Runtime) OpenVFSFile(p string, flags int) int32 {
@@ -241,7 +423,17 @@ func (r *Runtime) OpenVFSFile(p string, flags int) int32 {
 		return -1
 	}
 	p = r.Env.VFS.Norm(p)
-	data, ok := r.Env.VFS.ReadFile(p)
+	wantsWrite := (flags&0x40) != 0 || (flags&0x200) != 0 || (flags&0x3) != 0
+	if wantsWrite && !isAppWritableAndroidPath(r.Env.PkgName, p) {
+		return -1
+	}
+	var data []byte
+	var ok bool
+	if wantsWrite {
+		data, ok = r.Env.VFS.ReadFile(p)
+	} else {
+		data, ok = r.Env.VFS.ReadFileView(p)
+	}
 	if !ok {
 		if (flags & 0x40) != 0 { // O_CREAT
 			_ = r.Env.VFS.WriteFile(p, []byte{})
@@ -345,6 +537,52 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) error {
 	}
 	r.trapMu.RUnlock()
 	if ok {
+		if r.curCPUByGid == nil {
+			r.curCPUMu.Lock()
+			if r.curCPUByGid == nil {
+				r.curCPUByGid = make(map[int64]*arm64.CPU)
+			}
+			r.curCPUMu.Unlock()
+		}
+		gid := curGoID()
+		r.curCPUMu.Lock()
+		prevCPU := r.curCPUByGid[gid]
+		r.curCPUByGid[gid] = cpu
+		r.curCPUMu.Unlock()
+		defer func() {
+			r.curCPUMu.Lock()
+			if prevCPU != nil {
+				r.curCPUByGid[gid] = prevCPU
+			} else {
+				delete(r.curCPUByGid, gid)
+			}
+			r.curCPUMu.Unlock()
+		}()
+		if r.traceTraps {
+			if name == "strcmp" || name == "strncmp" {
+				if cpu.ThreadID == 1000 && !strings.Contains(r.Mem.ReadCString(cpu.X[1]), "classes.dex") {
+					r.log("[trap t=%d] %s LR=0x%x X0=0x%x(%q) X1=0x%x(%q) X2=%d", cpu.ThreadID, name, cpu.X[30], cpu.X[0], r.Mem.ReadCString(cpu.X[0]), cpu.X[1], r.Mem.ReadCString(cpu.X[1]), cpu.X[2])
+				}
+			} else if name == "__vsprintf_chk" {
+				dst := cpu.X[0]
+				err := fn(cpu)
+				r.log("[trap t=%d] __vsprintf_chk LR=0x%x -> %q", cpu.ThreadID, cpu.X[30], r.Mem.ReadCString(dst))
+				return err
+			} else if name == "posix_memalign" {
+				fp := cpu.X[29]
+				r.log("[trap t=%d] posix_memalign LR=0x%x bt=[0x%x, 0x%x, 0x%x, 0x%x, 0x%x]",
+					cpu.ThreadID, cpu.X[30],
+					r.Mem.Read64(fp+8),
+					r.Mem.Read64(r.Mem.Read64(fp)+8),
+					r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(fp))+8),
+					r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(fp)))+8),
+					r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(fp))))+8))
+			} else if name == "sscanf" || name == "JNI:FindClass" || name == "JNI:GetMethodID" || name == "JNI:GetStaticMethodID" || name == "JNI:GetFieldID" || name == "open" || name == "fopen" || name == "__open_2" {
+				r.log("[trap t=%d] %s LR=0x%x X0=0x%x(%q) X1=0x%x(%q) X2=0x%x(%q)", cpu.ThreadID, name, cpu.X[30], cpu.X[0], r.Mem.ReadCString(cpu.X[0]), cpu.X[1], r.Mem.ReadCString(cpu.X[1]), cpu.X[2], r.Mem.ReadCString(cpu.X[2]))
+			} else if cpu.ThreadID == 1000 && name != "fread" && name != "fseek" && name != "inflate" && name != "crc32" && name != "memchr" && name != "memcmp" && name != "memset" && name != "memcpy" && name != "malloc" && name != "free" && name != "strlen" {
+				r.log("[trap t=%d] %s LR=0x%x X0=0x%x X1=0x%x", cpu.ThreadID, name, cpu.X[30], cpu.X[0], cpu.X[1])
+			}
+		}
 		return fn(cpu)
 	}
 	r.trapMu.Lock()
@@ -371,13 +609,19 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) error {
 
 // LoadFromAPK locates lib/arm64-v8a/lib<name>.so inside the mounted APK and loads it.
 func (r *Runtime) LoadFromAPK(libName string) error {
-	r.mu.Lock()
-	if _, ok := r.LoadedLibs[libName]; ok {
-		r.mu.Unlock()
-		return nil
-	}
-	r.mu.Unlock()
+	return r.loadFromAPKWithCPU(libName, nil)
+}
 
+// currentNativeCPU returns the CPU of the native trap currently executing on this goroutine, if any.
+func (r *Runtime) currentNativeCPU() *arm64.CPU {
+	gid := curGoID()
+	r.curCPUMu.Lock()
+	c := r.curCPUByGid[gid]
+	r.curCPUMu.Unlock()
+	return c
+}
+
+func (r *Runtime) loadFromAPKWithCPU(libName string, cpu *arm64.CPU) error {
 	candidates := []string{
 		"lib/arm64-v8a/lib" + libName + ".so",
 		"lib/arm64-v8a/" + libName,
@@ -395,7 +639,7 @@ func (r *Runtime) LoadFromAPK(libName string) error {
 		return fmt.Errorf("native library %q not found in APK (tried lib/arm64-v8a)", libName)
 	}
 	r.log("[elf] Loading %s (%d bytes)", found, len(data))
-	return r.LoadLibrary(libName, data)
+	return r.loadLibraryWithCPU(libName, data, cpu)
 }
 
 // MarkBooted signals that initial main-thread Activity boot is complete and
@@ -434,6 +678,8 @@ func (r *Runtime) acquireJNICPU() *arm64.CPU {
 	c.ThreadID = tid
 	c.MaxSteps = 0
 	ts.cpu = c
+	ts.stackBase = stackBase
+	ts.stackSize = stackSize
 	r.threads[tid] = ts
 	r.thMu.Unlock()
 	return c

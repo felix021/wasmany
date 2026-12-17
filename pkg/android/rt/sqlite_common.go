@@ -129,7 +129,7 @@ func (e *Env) RegisterSQLite() {
 		if args[1].Ref == nil {
 			getCV(self).m[k] = nil
 		} else {
-			getCV(self).m[k] = append([]byte(nil), args[1].Ref.ArrByte...)
+			getCV(self).m[k] = append([]byte(nil), args[1].Ref.Bytes()...)
 		}
 		return vm.NullVal(), nil
 	})
@@ -154,10 +154,11 @@ func (e *Env) RegisterSQLite() {
 	})
 
 	// android.database.Cursor & MatrixCursor
-	v.RegisterHostClass("Landroid/database/Cursor;", "Ljava/lang/Object;", "Ljava/io/Closeable;")
+	v.RegisterHostInterface("Landroid/database/Cursor;", "Ljava/io/Closeable;")
 	v.RegisterHostClass("Landroid/database/AbstractCursor;", "Ljava/lang/Object;", "Landroid/database/Cursor;")
+	v.RegisterHostClass("Landroid/database/AbstractWindowedCursor;", "Landroid/database/AbstractCursor;")
 	v.RegisterHostClass("Landroid/database/MatrixCursor;", "Landroid/database/AbstractCursor;")
-	v.RegisterHostClass("Landroid/database/sqlite/SQLiteCursor;", "Landroid/database/AbstractCursor;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteCursor;", "Landroid/database/AbstractWindowedCursor;")
 
 	getCur := func(o *vm.Object) *cursorState {
 		if o == nil {
@@ -269,7 +270,7 @@ func (e *Env) RegisterSQLite() {
 		}
 		arr := v.NewArray("[Ljava/lang/String;", len(cs.res.Columns))
 		for i, c := range cs.res.Columns {
-			arr.ArrRef[i] = v.NewString(c)
+			arr.Refs()[i] = v.NewString(c)
 		}
 		return vm.RefVal(arr), nil
 	})
@@ -386,12 +387,12 @@ func (e *Env) RegisterSQLite() {
 		if o == nil {
 			return nil
 		}
-		out := make([]any, o.ArrLen)
-		for i := 0; i < o.ArrLen; i++ {
-			if o.ArrRef[i] == nil {
+		out := make([]any, o.Len())
+		for i := 0; i < o.Len(); i++ {
+			if o.Refs()[i] == nil {
 				out[i] = nil
 			} else {
-				out[i] = v.GoString(o.ArrRef[i])
+				out[i] = v.GoString(o.Refs()[i])
 			}
 		}
 		return out
@@ -400,13 +401,13 @@ func (e *Env) RegisterSQLite() {
 		if o == nil {
 			return nil
 		}
-		out := make([]any, o.ArrLen)
-		for i := 0; i < o.ArrLen; i++ {
-			el := o.ArrRef[i]
+		out := make([]any, o.Len())
+		for i := 0; i < o.Len(); i++ {
+			el := o.Refs()[i]
 			if el == nil {
 				out[i] = nil
 			} else if el.Class != nil && el.Class.Descriptor == "[B" {
-				out[i] = el.ArrByte
+				out[i] = el.Bytes()
 			} else {
 				out[i] = v.GoString(el)
 			}
@@ -435,12 +436,77 @@ func (e *Env) RegisterSQLite() {
 		}
 		return vm.NullVal(), nil
 	})
+	type sqlStmtState struct {
+		db   sqlDBHandle
+		sql  string
+		args map[int]any
+	}
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteProgram;", "Landroid/database/sqlite/SQLiteClosable;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteStatement;", "Landroid/database/sqlite/SQLiteProgram;")
+	v.RegisterHostClass("Landroid/database/sqlite/SQLiteQuery;", "Landroid/database/sqlite/SQLiteProgram;")
+	v.RegisterNative("Landroid/database/sqlite/SQLiteCursor;", "<init>", "(Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 3 && args[2].Ref != nil {
+			if st, ok := args[2].Ref.Data.(*sqlStmtState); ok {
+				self.Data = st
+			}
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "rawQuery", "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		db := getDB(self)
 		if db == nil {
 			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: &sqlQueryResult{}, pos: -1})), nil
 		}
 		res, err := db.Query(v.GoString(args[0].Ref), strArrToAny(args[1].Ref))
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: res, pos: -1})), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "rawQueryWithFactory", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		db := getDB(self)
+		if db == nil || len(args) < 3 {
+			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: &sqlQueryResult{}, pos: -1})), nil
+		}
+		sqlStr := v.GoString(args[1].Ref)
+		bindArgs := strArrToAny(args[2].Ref)
+		if args[0].Ref != nil {
+			st := &sqlStmtState{db: db, sql: sqlStr, args: make(map[int]any)}
+			for i, a := range bindArgs {
+				st.args[i+1] = a
+			}
+			qObj := v.NewObjectWithData("Landroid/database/sqlite/SQLiteQuery;", st)
+			editTable := vm.NullVal()
+			if len(args) >= 4 {
+				editTable = args[3]
+			}
+			curVal, _ := v.CallVirtual(args[0].Ref, "newCursor",
+				"(Landroid/database/sqlite/SQLiteDatabase;Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)Landroid/database/Cursor;",
+				vm.RefVal(self), vm.NullVal(), editTable, vm.RefVal(qObj))
+			if len(st.args) > 0 {
+				maxIdx := 0
+				for k := range st.args {
+					if k > maxIdx {
+						maxIdx = k
+					}
+				}
+				ordered := make([]any, 0, maxIdx)
+				for i := 1; i <= maxIdx; i++ {
+					ordered = append(ordered, st.args[i])
+				}
+				bindArgs = ordered
+			}
+			res, err := db.Query(sqlStr, bindArgs)
+			if err != nil {
+				return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
+			}
+			if curVal.Ref != nil {
+				curVal.Ref.Data = &cursorState{res: res, pos: -1}
+				return curVal, nil
+			}
+			return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteCursor;", &cursorState{res: res, pos: -1})), nil
+		}
+		res, err := db.Query(sqlStr, bindArgs)
 		if err != nil {
 			return vm.NullVal(), v.NewThrowable("Landroid/database/sqlite/SQLiteException;", err.Error())
 		}
@@ -552,10 +618,10 @@ func (e *Env) RegisterSQLite() {
 		}
 		table := v.GoString(args[off].Ref)
 		colStr := "*"
-		if off+1 < len(args) && args[off+1].Ref != nil && args[off+1].Ref.ArrLen > 0 {
-			cols := make([]string, args[off+1].Ref.ArrLen)
-			for i := 0; i < args[off+1].Ref.ArrLen; i++ {
-				cols[i] = v.GoString(args[off+1].Ref.ArrRef[i])
+		if off+1 < len(args) && args[off+1].Ref != nil && args[off+1].Ref.Len() > 0 {
+			cols := make([]string, args[off+1].Ref.Len())
+			for i := 0; i < args[off+1].Ref.Len(); i++ {
+				cols[i] = v.GoString(args[off+1].Ref.Refs()[i])
 			}
 			colStr = strings.Join(cols, ",")
 		}
@@ -670,13 +736,6 @@ func (e *Env) RegisterSQLite() {
 		dbObj := v.NewObjectWithData("Landroid/database/sqlite/SQLiteDatabase;", h)
 		return vm.RefVal(dbObj), nil
 	})
-	v.RegisterHostClass("Landroid/database/sqlite/SQLiteProgram;", "Landroid/database/sqlite/SQLiteClosable;")
-	v.RegisterHostClass("Landroid/database/sqlite/SQLiteStatement;", "Landroid/database/sqlite/SQLiteProgram;")
-	type sqlStmtState struct {
-		db   sqlDBHandle
-		sql  string
-		args map[int]any
-	}
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "compileStatement", "(Ljava/lang/String;)Landroid/database/sqlite/SQLiteStatement;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := &sqlStmtState{db: getDB(self), sql: v.GoString(args[0].Ref), args: make(map[int]any)}
 		return vm.RefVal(v.NewObjectWithData("Landroid/database/sqlite/SQLiteStatement;", st)), nil
@@ -701,7 +760,7 @@ func (e *Env) RegisterSQLite() {
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteProgram;", "bindBlob", "(I[B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if st, ok := self.Data.(*sqlStmtState); ok && args[1].Ref != nil {
-			st.args[int(args[0].Int())] = append([]byte(nil), args[1].Ref.ArrByte...)
+			st.args[int(args[0].Int())] = append([]byte(nil), args[1].Ref.Bytes()...)
 		}
 		return vm.NullVal(), nil
 	})
@@ -812,5 +871,14 @@ func (e *Env) RegisterSQLite() {
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "setWriteAheadLoggingEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteOpenHelper;", "getDatabaseName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if hs, ok := self.Data.(*helperState); ok && hs != nil && hs.name != "" {
+			return vm.RefVal(v.NewString(hs.name)), nil
+		}
+		return vm.RefVal(v.NewString("app.db")), nil
 	})
 }

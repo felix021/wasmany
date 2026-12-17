@@ -59,13 +59,13 @@ type mtlRenderPassDescData struct {
 }
 
 type mtlEncoderData struct {
-	Pipeline    *mtlPipelineStateData
-	VertBufs    map[int]mtlBoundBuf
-	FragBufs    map[int]mtlBoundBuf
-	FragTexs    map[int]*mtlTextureData
-	DepthTest   bool
-	DepthWrite  bool
-	CullMode    uint32
+	Pipeline   *mtlPipelineStateData
+	VertBufs   map[int]mtlBoundBuf
+	FragBufs   map[int]mtlBoundBuf
+	FragTexs   map[int]*mtlTextureData
+	DepthTest  bool
+	DepthWrite bool
+	CullMode   uint32
 }
 
 type mtlBoundBuf struct {
@@ -96,15 +96,15 @@ type mtlCmdBufData struct {
 }
 
 type mtkViewData struct {
-	Device      uint64
-	Delegate    uint64
-	Paused      bool
+	Device       uint64
+	Delegate     uint64
+	Paused       bool
 	PreferredFPS int64
-	ClearR      float32
-	ClearG      float32
-	ClearB      float32
-	ClearA      float32
-	ClearDepth  float32
+	ClearR       float32
+	ClearG       float32
+	ClearB       float32
+	ClearA       float32
+	ClearDepth   float32
 }
 
 func (e *Env) RegisterMetal() {

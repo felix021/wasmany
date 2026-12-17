@@ -154,6 +154,7 @@ type UISnapshot struct {
 	Root    *UISnapshotNode  `json:"root"`
 	Alert   *UIAlertSnapshot `json:"alert,omitempty"`
 	Overlay *UIModalOverlay  `json:"overlay,omitempty"`
+	WebView *UIWebViewSnap   `json:"webView,omitempty"`
 }
 
 func (e *Env) RegisterUIKit() {
@@ -203,6 +204,19 @@ func (e *Env) RegisterUIKit() {
 	rt.RegisterHostClass("UIPasteboard", "NSObject")
 	rt.RegisterHostClass("UIGestureRecognizer", "NSObject")
 	rt.RegisterHostClass("UITapGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UIPinchGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UIPanGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UISwipeGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UILongPressGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UIRotationGestureRecognizer", "UIGestureRecognizer")
+	rt.RegisterHostClass("UIScreenEdgePanGestureRecognizer", "UIPanGestureRecognizer")
+	rt.RegisterHostClass("UIActivityViewController", "UIViewController")
+	rt.RegisterHostClass("UIDocumentPickerViewController", "UIViewController")
+	rt.RegisterHostClass("UIImagePickerController", "UINavigationController")
+	rt.RegisterHostClass("UISceneActivationRequestOptions", "NSObject")
+	rt.RegisterHostClass("UISceneSessionActivationRequest", "NSObject")
+	rt.RegisterHostClass("ASWebAuthenticationSession", "NSObject")
+	rt.RegisterHostClass("NSHTTPCookie", "NSObject")
 	rt.RegisterHostClass("UIPanGestureRecognizer", "UIGestureRecognizer")
 	rt.RegisterHostClass("UITraitCollection", "NSObject")
 	rt.RegisterHostClass("UIWindowScene", "UIResponder")
@@ -578,10 +592,17 @@ func (e *Env) registerUIKitClasses() {
 		e.PostNotification("UIApplicationDidBecomeActiveNotification", app, 0)
 		// Drain initial startup tasks
 		rt.DrainQueues(2000)
+		if e.RunLoopReady != nil {
+			e.RunLoopReady()
+		}
+		rt.DrainQueues(2000)
 		if e.OnUIUpdate != nil {
 			e.OnUIUpdate()
 		}
 		rt.CPU.X[0] = 0
+		// On real iOS, UIApplicationMain never returns to main() (frameworks like Rust tao/wry
+		// put unreachable!() immediately after UIApplicationMain). Jump cleanly to Call's stopPC.
+		rt.CPU.X[30] = 0x7FFF_00000
 	}
 	rt.RegisterSymbol("_UIApplicationMain", func(rt *objc.Runtime) {
 		runUIApplicationMain(rt, rt.GoString(rt.CPU.X[3]))
@@ -594,12 +615,96 @@ func (e *Env) registerUIKitClasses() {
 		}
 		runUIApplicationMain(rt, delName)
 	})
-
-	// UIApplication
-	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.App == 0 {
-			e.App = rt.AllocHostObj("UIApplication", nil)
+	rt.RegisterSymbol("_$s7SwiftUI3AppPAAE4mainyyFZ", func(rt *objc.Runtime) {
+		// SwiftUI.App.main() — bootstrap UIApplication + any UIApplicationDelegateAdaptor,
+		// and materialize a UIWindow/UIViewController container for SwiftUI scenes.
+		delName := ""
+		for name := range rt.Classes {
+			if strings.HasSuffix(name, "AppDelegate") && !strings.HasPrefix(name, "UI") {
+				delName = name
+				break
+			}
 		}
+		runUIApplicationMain(rt, delName)
+		if e.KeyWindow == 0 {
+			sw, sh, _ := e.screenSize()
+			winNode := &UIViewNode{
+				ClassName: "UIWindow", Frame: [4]float64{0, 0, sw, sh}, Bounds: [4]float64{0, 0, sw, sh},
+				Alpha: 1, BgColor: &CGColorVal{1, 1, 1, 1}, Enabled: true, UserInteraction: true,
+			}
+			win := rt.AllocHostObj("UIWindow", winNode)
+			winNode.Ptr = win
+			rootNode := &UIViewNode{
+				ClassName: "UIView", Frame: [4]float64{0, 0, sw, sh}, Bounds: [4]float64{0, 0, sw, sh},
+				Alpha: 1, BgColor: &CGColorVal{0.96, 0.97, 0.99, 1}, Enabled: true, UserInteraction: true,
+				Superview: win,
+			}
+			rv := rt.AllocHostObj("UIView", rootNode)
+			rootNode.Ptr = rv
+			titleText := e.AppName
+			if titleText == "" {
+				titleText = e.ExecutableName
+			}
+			titleNode := &UIViewNode{
+				ClassName: "UILabel", Frame: [4]float64{24, 96, sw - 48, 36}, Bounds: [4]float64{0, 0, sw - 48, 36},
+				Alpha: 1, Text: titleText, TextColor: &CGColorVal{0.07, 0.09, 0.15, 1},
+				Font: &UIFontVal{Name: "System", Size: 22, Weight: 700}, TextAlign: 1, Superview: rv,
+			}
+			titleLbl := rt.AllocHostObj("UILabel", titleNode)
+			titleNode.Ptr = titleLbl
+			subNode := &UIViewNode{
+				ClassName: "UILabel", Frame: [4]float64{24, 144, sw - 48, 48}, Bounds: [4]float64{0, 0, sw - 48, 48},
+				Alpha: 1, Text: "SwiftUI Scene (" + e.BundleID + ")", TextColor: &CGColorVal{0.42, 0.45, 0.50, 1},
+				Font: &UIFontVal{Name: "System", Size: 13, Weight: 400}, TextAlign: 1, NumLines: 2, Superview: rv,
+			}
+			subLbl := rt.AllocHostObj("UILabel", subNode)
+			subNode.Ptr = subLbl
+			rootNode.Subviews = append(rootNode.Subviews, titleLbl, subLbl)
+			winNode.Subviews = append(winNode.Subviews, rv)
+			vc := rt.AllocHostObj("UIViewController", &UIVCData{Title: titleText, View: rv})
+			rootNode.OwnerVC = vc
+			e.KeyWindow = win
+			e.RootVC = vc
+			if e.OnUIUpdate != nil {
+				e.OnUIUpdate()
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	rt.AddClassMethod("UIView", "layerClass", func(rt *objc.Runtime, self uint64, sel string) {
+		if cls := rt.Classes["CALayer"]; cls != nil {
+			rt.CPU.X[0] = cls.Addr
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.AddMethod("UIView", "setMultipleTouchEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "setNeedsDisplay", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScreen", "coordinateSpace", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("UIView", "contentScaleFactor", func(rt *objc.Runtime, self uint64, sel string) {
+		_, _, scale := e.screenSize()
+		rt.CPU.SetD(0, scale)
+	})
+	rt.AddMethod("UIView", "setContentScaleFactor:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIView", "convertRect:toCoordinateSpace:", func(rt *objc.Runtime, self uint64, sel string) {
+		// Preserves CGRect passed in D0..D3 as the converted rect.
+	})
+	rt.AddMethod("UIView", "convertRect:fromCoordinateSpace:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIWindow", "screen", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.CallObjC(rt.Classes["UIScreen"].Addr, "mainScreen")
+	})
+	rt.AddMethod("UIApplication", "supportsMultipleScenes", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("UIViewController", "setNeedsStatusBarAppearanceUpdate", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setNeedsUpdateOfHomeIndicatorAutoHidden", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIViewController", "setNeedsUpdateOfScreenEdgesDeferringSystemGestures", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddClassMethod("UIViewController", "attemptRotationToDeviceOrientation", func(rt *objc.Runtime, self uint64, sel string) {})
+	// UIApplication (returns nil before UIApplicationMain, matching real iOS)
+	rt.AddClassMethod("UIApplication", "sharedApplication", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = e.App
 	})
 	rt.AddMethod("UIApplication", "delegate", func(rt *objc.Runtime, self uint64, sel string) {
@@ -725,7 +830,7 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIDevice", "model", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("iPhone") })
 	rt.AddMethod("UIDevice", "name", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = rt.MakeNSString("iPhone") })
 	rt.AddMethod("UIDevice", "userInterfaceIdiom", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 }) // Phone
-	rt.AddMethod("UIDevice", "orientation", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })         // Portrait
+	rt.AddMethod("UIDevice", "orientation", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })        // Portrait
 	rt.AddMethod("UIDevice", "identifierForVendor", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("NSUUID", "00001234-5678-9ABC-DEF0-123456789ABC")
 	})
@@ -1127,6 +1232,11 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("UIGestureRecognizer", "setDelegate:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIGestureRecognizer", "setEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIGestureRecognizer", "isEnabled", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.AddMethod("UIGestureRecognizer", "setCancelsTouchesInView:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIGestureRecognizer", "setDelaysTouchesBegan:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIGestureRecognizer", "setDelaysTouchesEnded:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIGestureRecognizer", "view", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
 	rt.AddMethod("UIBlurEffect", "effectWithStyle:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("UIBlurEffect", nil)
@@ -1587,6 +1697,21 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIScrollView", "setShowsVerticalScrollIndicator:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIScrollView", "setShowsHorizontalScrollIndicator:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIScrollView", "setBounces:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "bounces", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("UIScrollView", "setBouncesZoom:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "bouncesZoom", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("UIScrollView", "setScrollEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("UIScrollView", "isScrollEnabled", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.AddMethod("UIScrollView", "minimumZoomScale", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.V[0][0] = math.Float64bits(1.0) })
+	rt.AddMethod("UIScrollView", "maximumZoomScale", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.V[0][0] = math.Float64bits(1.0) })
+	rt.AddMethod("UIScrollView", "zoomScale", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.V[0][0] = math.Float64bits(1.0) })
+	rt.AddMethod("UIScrollView", "pinchGestureRecognizer", func(rt *objc.Runtime, self uint64, sel string) {
+		ho := rt.EnsureHostObj(self)
+		if ho.Props["pinchGR"] == 0 {
+			ho.Props["pinchGR"] = rt.AllocHostObj("UIPinchGestureRecognizer", nil)
+		}
+		rt.CPU.X[0] = ho.Props["pinchGR"]
+	})
 	rt.AddMethod("UIScrollView", "setDelegate:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIScrollView", "setContentOffset:animated:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIStackView", "addArrangedSubview:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -1867,6 +1992,7 @@ func (e *Env) ExportUI() UISnapshot {
 		}
 		snap.Overlay = ov
 	}
+	snap.WebView = e.ExportActiveWebView()
 	return snap
 }
 

@@ -212,7 +212,7 @@ func TestDalvikCppDifferentialOpcodes(t *testing.T) {
 			ba := v.NewArray("[B", 128)
 			ia := v.NewArray("[I", 128)
 			for i := 0; i < 128; i++ {
-				ba.ArrByte[i] = byte(i*3 - 64)
+				ba.Bytes()[i] = byte(i*3 - 64)
 			}
 			return []Val{RefVal(ba), RefVal(ia)}
 		},
@@ -220,8 +220,8 @@ func TestDalvikCppDifferentialOpcodes(t *testing.T) {
 			ba, ia := args[0].Ref, args[1].Ref
 			for i := 0; i < 128; i++ {
 				want := int8(byte(i*3-64)) ^ 0x5a
-				if int8(ba.ArrByte[i]) != want || ia.ArrInt[i] != int64(want) {
-					t.Fatalf("%s: array mismatch at %d: byte=%d int=%d want=%d", label, i, int8(ba.ArrByte[i]), ia.ArrInt[i], want)
+				if int8(ba.Bytes()[i]) != want || ia.Ints()[i] != int64(want) {
+					t.Fatalf("%s: array mismatch at %d: byte=%d int=%d want=%d", label, i, int8(ba.Bytes()[i]), ia.Ints()[i], want)
 				}
 			}
 		})
@@ -323,8 +323,8 @@ func TestDalvikTier2DBTInNodeV8(t *testing.T) {
 	ba := vGo.NewArray("[B", 4096)
 	ia := vGo.NewArray("[I", 4096)
 	for i := 0; i < 4096; i++ {
-		ba.ArrByte[i] = byte(i*7 + 13)
-		ia.ArrInt[i] = int64(i*3 - 1000)
+		ba.Bytes()[i] = byte(i*7 + 13)
+		ia.Ints()[i] = int64(i*3 - 1000)
 	}
 	vGo.Steps = 0
 	wantArr, exc := vGo.ExecMethod(mArr, nil, []Val{RefVal(ba), RefVal(ia)})
@@ -369,18 +369,19 @@ func TestDalvikTier2DBTInNodeV8(t *testing.T) {
 		"wantIntSteps": wantIntSteps,
 		"wantArr":      wantArr.Int(),
 		"wantArrSteps": wantArrSteps,
-		"wantByte0":    ba.ArrByte[0],
-		"wantByte4095": ba.ArrByte[4095],
+		"wantByte0":    ba.Bytes()[0],
+		"wantByte4095": ba.Bytes()[4095],
 	})
 
 	nodeScript := `
 const fs = require('fs');
+const zlib = require('zlib');
 const cfg = JSON.parse(process.argv[1]);
 const { initWasmAnyDalvikEngine } = require(cfg.engineJSPath);
 
 (async () => {
   const mem = new WebAssembly.Memory({ initial: 32, maximum: 64 });
-  const coreBytes = fs.readFileSync(cfg.coreWasmPath);
+  const coreBytes = fs.existsSync(cfg.coreWasmPath) ? fs.readFileSync(cfg.coreWasmPath) : zlib.gunzipSync(fs.readFileSync(cfg.coreWasmPath + '.gz'));
   const eng = await initWasmAnyDalvikEngine(mem, coreBytes, {
     mode: 'dbt',
     onCompileError: (k, e) => { throw new Error('DBT compile error ' + k + ': ' + e); }

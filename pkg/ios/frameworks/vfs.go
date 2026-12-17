@@ -333,6 +333,17 @@ func (v *VFS) writeFileInternal(guestPath string, data []byte, notify bool) {
 	}
 }
 
+// SnapshotFiles returns a consistent shallow copy of the VFS file map.
+func (v *VFS) SnapshotFiles() map[string][]byte {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	out := make(map[string][]byte, len(v.Files))
+	for p, d := range v.Files {
+		out[p] = d
+	}
+	return out
+}
+
 func (v *VFS) ReadFile(guestPath string) ([]byte, bool) {
 	c := v.clean(guestPath)
 	if v.HostRoot != "" {

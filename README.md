@@ -1,8 +1,17 @@
-# WasmAny
+<p align="center">
+  <img src="web/logo.png" alt="WasmAny Logo" width="128" height="128" />
+</p>
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Live Demo (`wasmany.felix021.com`)](https://wasmany.felix021.com) | [Self-Host Backend Guide](docs/self-host-backend.md)
+<h1 align="center">WasmAny</h1>
 
-**WasmAny** is a lightweight, clean-room WebAssembly runtime that runs **both iOS (`.ipa`) and Android (`.apk`) apps natively inside a web browser** — side by side on the same page, with zero VM images, zero server-side emulators, and zero cloud streaming.
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.zh-CN.md">简体中文</a> |
+  <a href="https://wasmany.felix021.com">Live Demo (<code>wasmany.felix021.com</code>)</a> |
+  <a href="docs/self-host-backend.md">Self-Host Backend Guide</a>
+</p>
+
+**WasmAny v0.6.0** is a lightweight, clean-room WebAssembly runtime that runs **iOS (`.ipa`), Android (`.apk` / `.aab`), POSIX Linux x86 / x86_64 ELF, Win32 / Win64 DirectX 9–12 executables, and HarmonyOS NEXT (`.hap` / `.hpa`) apps natively inside a web browser** — side by side on the same page, with zero VM images for app execution, zero server-side emulators, and zero cloud streaming.
 
 - **Single ~4.0 MB gzipped Wasm binary + ~33 KB C++ ARM64 DBT core** covering both platforms:
   - **iOS**: ARM64 Mach-O + Objective-C runtime + UIKit / WebKit / AVFoundation + **Metal (`MTKView` + MSL→GLSL ES 3.00) / OpenGL ES / `CADisplayLink` / CoreGraphics**.
@@ -11,6 +20,10 @@
 - **Real TCP + UDP networking, browser-local loopback & configurable security policy**:
   - Guest loopback traffic (`127.0.0.0/8`, `::1`, `localhost`) **never** leaves the browser — it routes directly in-memory or across running WasmAny app Workers via `BroadcastChannel("wasmany-loopback-v1")`.
   - External HTTP(S) (`/api/fetch`) and raw TCP/UDP (`/api/net?proto=tcp|udp`) are relayed by the zero-dependency Go backend (`cmd/wasmany-server`) behind a unified, DNS-rebinding-resistant `NetPolicy` (default-deny on loopback, cloud metadata, and private LAN; configurable per CIDR, host, port, and HTTP method).
+- **WasmAny OS desktop & multi-platform runtimes (v0.6.0)**:
+  - Browser desktop workspace with multi-window manager, dock / launchpad, Control Center, built-in **Wabo** agent, persistent IndexedDB filesystem, shared folders, SMB / NFS mounts, and a truecolor WebAssembly Unix terminal (BusyBox / Bash / Zsh).
+  - Multi-account Google Play with an encrypted vault and direct `.aab` / `.apks` / `.xapk` install (zero-dependency `resources.pb` → AXML / ARSC conversion); clean-room x86 / x86_64 Linux binary runtime; Win32 / Win64 PE loader with DirectX 9 / DXGI / 11 / 12 software rasterizer; HarmonyOS NEXT HAP / HPA runtime (JSON5 `module.json5`, `restool` `resources.index`, Panda `.abc` bytecode, ArkUI renderer, WebApp fast path).
+- **Performance & VM (v0.6.0)**: lock-free 48 B (64-bit) / 32 B (`wasm32`) `vm.Object` slab arena and Tier-2 Dalvik hot-loop engine deliver ~10× faster object/graph workloads and ~13× faster `String` operations — see [docs/perf-vm-object-design.md](docs/perf-vm-object-design.md).
 
 ---
 
@@ -40,6 +53,21 @@ wasmany-server (Zero-dep Go HTTP / WebSocket Server)
   └── /api/catalog                    (Optional JSON catalog for preloaded apps)
 ```
 
+### WasmAny OS & Multi-Platform Runtimes (v0.6.0)
+
+WasmAny OS (`web/index.html` + `web/runtime/*.js`) turns the studio into a browser desktop:
+
+- **Desktop shell**: multi-window manager, dock, launchpad, Control Center, clock, wallpaper, device manager, built-in browser, and persistent OS filesystem (`os-fs.js`).
+- **Wabo agent**: zero-dependency built-in assistant (`os-agent.js`) that can inspect running apps / UI snapshots / exceptions, run terminal commands, edit files, and automate windows.
+- **Terminal**: BusyBox / Bash / Zsh compiled to WebAssembly with pipes, redirections, `flock`, shared mounts, and SMB / NFS.
+- **Additional runtimes** — drag any of `.ipa`, `.apk`, `.aab`, `.apks`, `.xapk`, `.apkm`, `.hap`, `.hpa`, `.exe`, `.elf`, `.bin` into the workspace:
+  - **Linux x86 / x86_64** (`pkg/cpu/x86`, `pkg/linux`, `web/runtime/os-multiplatform.js`): 32/64-bit interpreter with SSE / AVX / x87, ELF32/ELF64 loader, POSIX syscalls, `libc` / `libm` shims, `/dev/fb0`.
+  - **Win32 / Win64** (`pkg/win32`): PE32 / PE32+ loader, TEB / PEB, `kernel32` / `msvcrt` / `user32` / `gdi32`, COM vtables, and a DirectX 9 / 11 / 12 triangle rasterizer.
+  - **HarmonyOS NEXT** (`pkg/harmony`, `web/runtime/harmony-webapp.js`): `.hap` / `.hpa` / `.app` loading, `module.json5`, `resources.index`, Panda `.abc` bytecode inspection, ArkUI fallback rendering, and full hybrid WebApp execution.
+  - **Google Play** (`pkg/playstore`, `web/runtime/os-playstore.js`): multi-account sign-in, AES-256-GCM vault, account switching, and direct AAB installation.
+
+See [docs/multi-platform-runtime.md](docs/multi-platform-runtime.md) for details.
+
 ---
 
 ## Quick Start
@@ -61,15 +89,17 @@ make all
 ./bin/wasmany-server -addr :8080 -web ./web
 ```
 
-Open `http://localhost:8080`, then drag and drop any `.ipa` or `.apk` file onto the page (or drop multiple files to launch them side by side).
+Open `http://localhost:8080`, then drag and drop any `.ipa`, `.apk`, `.aab`, `.hap` / `.hpa`, `.exe`, or Linux ELF onto the page (or drop multiple files to launch them side by side).
 
 ### Native CLI Smoke Test
 
-Run an `.ipa` or `.apk` headlessly in your terminal without a browser:
+Run an `.ipa`, `.apk`, `.aab`, `.hap` / `.hpa`, Linux ELF, or Windows `.exe` headlessly in your terminal without a browser:
 
 ```bash
 ./bin/wasmany-cli -app /path/to/MyApp.ipa -ui
 ./bin/wasmany-cli -app /path/to/MyApp.apk -ui
+./bin/wasmany-cli -app /path/to/MyApp.hap -wait 2500 -ui
+./bin/wasmany-cli -app /path/to/app.exe -ui
 ```
 
 ### Standalone Mobile Apps (Android `.apk` & iOS `.ipa`)
@@ -166,11 +196,24 @@ Example `catalog.json`:
 
 ---
 
+## Compatibility Notes
+
+WasmAny is an evolving clean-room runtime; some apps still hit missing framework APIs or architecture gaps. Notable known limitations in v0.6.0:
+
+- FairPlay-DRM encrypted App Store `.ipa` binaries are rejected by design; open-source / unsigned / decrypted IPAs run.
+- Some iOS games/binaries depending on system `libc++` / `libSystem` symbols (e.g., PPSSPP, Delta) abort at `PC=0x0`; simple WebView / UIKit apps (e.g., Oh My Term) render fully in-browser.
+- Some modern Android Compose / AppCompat apps still encounter layout-inflation edge cases or VM step limits (e.g., Fossify Gallery), and GPU-heavy games may render 0 draws until all Canvas / GL paths are bridged.
+- HarmonyOS native HAPs currently run via ArkUI fallback / WebApp fast path; full ArkTS `.abc` JIT execution is partial.
+
+---
+
 ## Documentation
 
 - [Architecture Overview & Network Security](docs/architecture.md)
+- [Multi-Platform Runtimes & WasmAny OS](docs/multi-platform-runtime.md)
 - [iOS ARM64 Runtime Internals](docs/ios-runtime.md)
 - [Android Multi-DEX / Dalvik & ARM64 ELF/JNI Runtime Internals](docs/android-runtime.md)
+- [vm.Object Slab Arena & Tier-2 Dalvik Engine Performance](docs/perf-vm-object-design.md)
 - [Web Worker RPC & UI Snapshot Protocol](docs/worker-protocol.md)
 - [Example Network Policy Config](docs/net-policy.example.json)
 - [Example OAuth2 / OIDC & Whitelist Config](docs/auth-config.example.json)

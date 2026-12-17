@@ -64,6 +64,9 @@
       backendUrlLabel: '后端地址（留空表示纯前端离线模式）',
       backendSaveBtn: '测试并保存',
       backendOfflineBtn: '切换离线模式',
+      backendOfflineSwitch: '离线模式（保留下方已保存地址，随时可切回）',
+      backendClearBtn: '清空地址',
+      backendCleared: '✓ 已清空保存的后端地址',
       backendDocLink: '查看自建后端文档 →',
       backendTesting: '正在探测后端 /healthz …',
       backendSavedOk: '✓ 已连接并保存（新启动或重启实例生效）',
@@ -80,6 +83,24 @@
       desktopFiles: '文件管理器',
       desktopBrowser: '浏览器',
       desktopTerminal: '终端',
+      desktopWabo: 'Wabo 助手',
+      askWaboBtn: '🤖 Wabo 排障',
+      appCtxOpen: '打开应用',
+      appCtxInfo: '应用详情',
+      appCtxRename: '重命名',
+      appCtxDelete: '卸载删除',
+      ccTitle: '控制中心',
+      ccToday: '今天',
+      ccNetwork: '网络后端',
+      ccOnline: '已开启',
+      ccOffline: '离线模式',
+      ccTailscale: 'Tailscale',
+      ccConnected: '已连接',
+      ccDisconnected: '未连接',
+      ccAppearance: '色彩模式',
+      ccDark: '暗色',
+      ccLight: '亮色',
+      ccLanguage: '语言',
       desktopWallpaper: '桌面背景',
       desktopDevices: '设备管理器',
       desktopBackend: '网络后端',
@@ -121,6 +142,21 @@
       cloneCreate: '开启独立分身',
       renamePrompt: '输入新的应用名称：',
       uninstallConfirm: '确定要从 /Applications 卸载「{name}」及其数据吗？',
+      installWinTitle: '安装应用',
+      installDesc: '仅在本地浏览器沙箱运行，不上传服务器；重复安装可开分身。',
+      installDropTitle: '拖放安装包到此处',
+      installDropSub: '支持 .ipa / .apk / .apks / .xapk 或多包目录',
+      installPickBtn: '📂 选择文件',
+      installPickDirBtn: '📁 Split APK 目录',
+      installUrlLabel: '或从直链 URL 安装',
+      installUrlPlaceholder: 'https://example.com/app.apk 或 .ipa',
+      installUrlBtn: '⬇ 安装',
+      installUrlDownloading: '正在下载安装包…',
+      installUrlInvalid: '请输入有效的 http:// 或 https:// 安装包地址',
+      installUrlCorsHint: '下载失败（可能是目标站点未开放 CORS）。请开启「网络后端」后重试。',
+      installUrlDone: '✓ 下载完成，正在安装…',
+      installRecentTitle: '已安装应用（点击直接启动）',
+      installEmptyRecent: '尚未安装应用，拖入或选择一个 .ipa / .apk 即可开始。',
     },
     en: {
       subtitle: 'Pure-browser WebAssembly runtime · Run multiple iOS (.ipa) & Android (.apk) apps side-by-side',
@@ -183,6 +219,9 @@
       backendUrlLabel: 'Backend URL (leave empty for pure-browser offline mode)',
       backendSaveBtn: 'Test & Save',
       backendOfflineBtn: 'Use Offline Mode',
+      backendOfflineSwitch: 'Offline Mode (keeps saved backend URL for quick toggle)',
+      backendClearBtn: 'Clear URL',
+      backendCleared: '✓ Saved backend URL cleared',
       backendDocLink: 'Self-Host Backend Docs →',
       backendTesting: 'Probing backend /healthz …',
       backendSavedOk: '✓ Connected and saved (applies to new or restarted apps)',
@@ -199,6 +238,24 @@
       desktopFiles: 'File Manager',
       desktopBrowser: 'Browser',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Wabo Agent',
+      askWaboBtn: '🤖 Ask Wabo',
+      appCtxOpen: 'Open',
+      appCtxInfo: 'App Info',
+      appCtxRename: 'Rename',
+      appCtxDelete: 'Uninstall',
+      ccTitle: 'Control Center',
+      ccToday: 'Today',
+      ccNetwork: 'Network',
+      ccOnline: 'Online',
+      ccOffline: 'Offline',
+      ccTailscale: 'Tailscale',
+      ccConnected: 'Connected',
+      ccDisconnected: 'Disconnected',
+      ccAppearance: 'Appearance',
+      ccDark: 'Dark',
+      ccLight: 'Light',
+      ccLanguage: 'Language',
       desktopWallpaper: 'Wallpaper',
       desktopDevices: 'Devices',
       desktopBackend: 'Backend',
@@ -240,6 +297,21 @@
       cloneCreate: 'Create Clone',
       renamePrompt: 'Enter new application name:',
       uninstallConfirm: 'Uninstall "{name}" and remove it from /Applications?',
+      installWinTitle: 'Install App',
+      installDesc: 'Runs 100% locally in your browser sandbox — never uploaded. Duplicates can launch as clones.',
+      installDropTitle: 'Drop packages here',
+      installDropSub: 'Supports .ipa / .apk / .apks / .xapk or split APK folders',
+      installPickBtn: '📂 Choose Files',
+      installPickDirBtn: '📁 Split APK Folder',
+      installUrlLabel: 'Or install from direct URL',
+      installUrlPlaceholder: 'https://example.com/app.apk or .ipa',
+      installUrlBtn: '⬇ Install',
+      installUrlDownloading: 'Downloading package…',
+      installUrlInvalid: 'Please enter a valid http:// or https:// package URL',
+      installUrlCorsHint: 'Download failed (target may block browser CORS). Enable Network Backend and retry.',
+      installUrlDone: '✓ Downloaded, installing…',
+      installRecentTitle: 'Installed Applications (click to launch)',
+      installEmptyRecent: 'No installed apps yet — drop or choose an .ipa / .apk above.',
     },
     fr: {
       subtitle: 'Runtime WebAssembly navigateur · Exécutez iOS (.ipa) et Android (.apk) côte à côte',
@@ -270,6 +342,11 @@
       desktopFiles: 'Fichiers',
       desktopBrowser: 'Navigateur',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Agent Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Ouvrir', appCtxInfo: 'Détails', appCtxRename: 'Renommer', appCtxDelete: 'Supprimer',
+      ccTitle: 'Centre de contrôle', ccToday: 'Aujourd’hui', ccNetwork: 'Réseau', ccOnline: 'En ligne', ccOffline: 'Hors ligne',
+      ccTailscale: 'Tailscale', ccConnected: 'Connecté', ccDisconnected: 'Déconnecté', ccAppearance: 'Apparence', ccDark: 'Sombre', ccLight: 'Clair', ccLanguage: 'Langue',
       desktopWallpaper: 'Fond d’écran',
       desktopDevices: 'Appareils',
       desktopBackend: 'Serveur',
@@ -297,6 +374,19 @@
       cloneCreate: 'Créer un clone',
       renamePrompt: 'Nouveau nom de l’application :',
       uninstallConfirm: 'Désinstaller « {name} » de /Applications ?',
+      installWinTitle: 'Installer une app',
+      installDesc: '100% local dans le navigateur, sans envoi serveur.',
+      installDropTitle: 'Déposez vos paquets ici',
+      installDropSub: '.ipa / .apk / .apks / .xapk ou dossier Split APK',
+      installPickBtn: '📂 Fichiers',
+      installPickDirBtn: '📁 Dossier Split APK',
+      installUrlLabel: 'Ou installer depuis une URL',
+      installUrlPlaceholder: 'https://example.com/app.apk ou .ipa',
+      installUrlBtn: '⬇ Installer',
+      backendOfflineSwitch: 'Mode hors-ligne (conserve l’URL du backend)',
+      backendClearBtn: 'Effacer l’URL',
+      installRecentTitle: 'Applications installées',
+      installEmptyRecent: 'Aucune application installée pour le moment.',
     },
     es: {
       subtitle: 'Entorno WebAssembly en navegador · Ejecuta iOS (.ipa) y Android (.apk) en paralelo',
@@ -327,6 +417,11 @@
       desktopFiles: 'Archivos',
       desktopBrowser: 'Navegador',
       desktopTerminal: 'Terminal',
+      desktopWabo: 'Agente Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Abrir', appCtxInfo: 'Detalles', appCtxRename: 'Renombrar', appCtxDelete: 'Eliminar',
+      ccTitle: 'Centro de control', ccToday: 'Hoy', ccNetwork: 'Red', ccOnline: 'En línea', ccOffline: 'Sin conexión',
+      ccTailscale: 'Tailscale', ccConnected: 'Conectado', ccDisconnected: 'Desconectado', ccAppearance: 'Apariencia', ccDark: 'Oscuro', ccLight: 'Claro', ccLanguage: 'Idioma',
       desktopWallpaper: 'Fondo',
       desktopDevices: 'Dispositivos',
       desktopBackend: 'Backend',
@@ -354,6 +449,19 @@
       cloneCreate: 'Crear clon',
       renamePrompt: 'Nuevo nombre de la aplicación:',
       uninstallConfirm: '¿Desinstalar "{name}" de /Applications?',
+      installWinTitle: 'Instalar app',
+      installDesc: '100% local en el navegador, sin subir archivos.',
+      installDropTitle: 'Suelta paquetes aquí',
+      installDropSub: '.ipa / .apk / .apks / .xapk o carpeta Split APK',
+      installPickBtn: '📂 Archivos',
+      installPickDirBtn: '📁 Carpeta Split APK',
+      installUrlLabel: 'O instalar desde URL directa',
+      installUrlPlaceholder: 'https://example.com/app.apk o .ipa',
+      installUrlBtn: '⬇ Instalar',
+      backendOfflineSwitch: 'Modo sin conexión (conserva la URL guardada)',
+      backendClearBtn: 'Borrar URL',
+      installRecentTitle: 'Aplicaciones instaladas',
+      installEmptyRecent: 'Aún no hay aplicaciones instaladas.',
     },
     ru: {
       subtitle: 'Среда WebAssembly в браузере · Запуск iOS (.ipa) и Android (.apk) рядом',
@@ -384,6 +492,11 @@
       desktopFiles: 'Файлы',
       desktopBrowser: 'Браузер',
       desktopTerminal: 'Терминал',
+      desktopWabo: 'Агент Wabo',
+      askWaboBtn: '🤖 Wabo',
+      appCtxOpen: 'Открыть', appCtxInfo: 'Сведения', appCtxRename: 'Переименовать', appCtxDelete: 'Удалить',
+      ccTitle: 'Центр управления', ccToday: 'Сегодня', ccNetwork: 'Сеть', ccOnline: 'В сети', ccOffline: 'Офлайн',
+      ccTailscale: 'Tailscale', ccConnected: 'Подключено', ccDisconnected: 'Отключено', ccAppearance: 'Тема', ccDark: 'Тёмная', ccLight: 'Светлая', ccLanguage: 'Язык',
       desktopWallpaper: 'Обои',
       desktopDevices: 'Устройства',
       desktopBackend: 'Бэкенд',
@@ -411,6 +524,19 @@
       cloneCreate: 'Создать клон',
       renamePrompt: 'Новое имя приложения:',
       uninstallConfirm: 'Удалить «{name}» из /Applications?',
+      installWinTitle: 'Установить приложение',
+      installDesc: '100% локально в браузере, без отправки на сервер.',
+      installDropTitle: 'Перетащите пакеты сюда',
+      installDropSub: '.ipa / .apk / .apks / .xapk или папка Split APK',
+      installPickBtn: '📂 Файлы',
+      installPickDirBtn: '📁 Папка Split APK',
+      installUrlLabel: 'Или установить по прямой ссылке',
+      installUrlPlaceholder: 'https://example.com/app.apk или .ipa',
+      installUrlBtn: '⬇ Установить',
+      backendOfflineSwitch: 'Автономный режим (сохраняет адрес сервера)',
+      backendClearBtn: 'Очистить URL',
+      installRecentTitle: 'Установленные приложения',
+      installEmptyRecent: 'Приложения пока не установлены.',
     },
   };
 
@@ -507,7 +633,9 @@
   const GITHUB_NEW_ISSUE_URL = 'https://github.com/felix021/wasmany/issues/new';
   let backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
   let customBackendURL = '';
+  let backendOffline = false;
   try { customBackendURL = (localStorage.getItem('wasmany_backend_url') || '').trim(); } catch (_) {}
+  try { backendOffline = localStorage.getItem('wasmany_backend_offline') === '1'; } catch (_) {}
 
   function normalizeBackendOrigin(raw) {
     const s = String(raw || '').trim();
@@ -547,7 +675,22 @@
         const pr = await fetch(clean + '/api/net-policy', { cache: 'no-store' });
         if (pr.ok) policy = await pr.json();
       } catch (_) {}
-      return { ok: true, origin: clean, policy };
+      // Check whether this backend serves the exact same build commit so workers can fast-load Wasm locally.
+      let runtimeBaseMatch = '';
+      try {
+        const myCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+        if (myCommit && clean !== location.origin) {
+          const vr = await fetch(clean + '/version.js', { cache: 'no-store' });
+          if (vr.ok) {
+            const txt = await vr.text();
+            const m = txt.match(/commit\s*:\s*["']([^"']+)["']/);
+            if (m && m[1] === myCommit) {
+              runtimeBaseMatch = clean + '/runtime/';
+            }
+          }
+        }
+      } catch (_) {}
+      return { ok: true, origin: clean, policy, runtimeBaseMatch };
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e) };
     }
@@ -622,6 +765,8 @@
     }
 
     inp.value = customBackendURL || (backendState.mode === 'custom' ? backendState.origin : '');
+    const offToggle = document.getElementById('backendOfflineToggle');
+    if (offToggle) offToggle.checked = backendState.mode === 'offline';
     if (msg && !preserveMsg) { msg.textContent = ''; msg.style.color = '#94a3b8'; }
     const dotCls = backendState.mode === 'offline' ? 'warn' : 'ok';
     const modeLabel = backendState.mode === 'local' ? t('backendLocal') : (backendState.mode === 'custom' ? t('backendCustom') : t('backendOffline'));
@@ -1512,6 +1657,10 @@
         this.runtimeStats.arm64Steps = Number(m[2]);
         return;
       }
+      if ((m = line.match(/^\[wasmany\/ios\] Ready \((\d+) ARM64 steps\)/))) {
+        this.runtimeStats.arm64Steps = Number(m[1]);
+        return;
+      }
       // Track deduplicated missing APIs / native symbols
       if ((m = line.match(/^\[(UNIMPL|UNIMPL-SYM|elf-unimpl)\]\s+(.+)$/))) {
         const key = `[${m[1]}] ${m[2].trim()}`;
@@ -1549,9 +1698,11 @@
     hasAndroidVisibleNode(node) {
       if (!node || node.visibility === 8) return false;
       if (node.text && String(node.text).trim()) return true;
-      if (node.imageB64 || node.webHtml || node.webUrl) return true;
+      if (node.imageB64 || node.bgImage || node.srcImage || node.webHtml || node.webUrl) return true;
+      const tag = node.tag || '';
+      const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
       const visibleTags = new Set(['Button', 'EditText', 'ImageView', 'Switch', 'CheckBox', 'SeekBar', 'ProgressBar', 'SurfaceView', 'GLSurfaceView', 'WebView', 'VideoView']);
-      if (visibleTags.has(node.tag)) return true;
+      if (visibleTags.has(shortTag) || shortTag.endsWith('Button') || shortTag.includes('EditText')) return true;
       for (const ch of node.children || []) {
         if (this.hasAndroidVisibleNode(ch)) return true;
       }
@@ -1576,7 +1727,8 @@
       const s = this.snapshot;
       if (!s) return false;
       if (s.platform === 'android' && s.android) {
-        if (s.android.overlay) return true;
+        const ov = s.android.overlay;
+        if (ov && (ov.isModalSheet || (!ov.videoEnded && ov.videoUrl) || ov.webHtml || ov.webUrl)) return true;
         if (s.android.webView && (s.android.webView.html || s.android.webView.url)) return true;
         if (this.findAndroidInlineWeb(s.android.root)) return true;
         return this.hasAndroidVisibleNode(s.android.root);
@@ -1603,7 +1755,8 @@
         return;
       }
       const hasUI = this.hasVisibleUI();
-      const hasExc = this.exceptions.length > 0 || !!this.bootError;
+      const fgExceptions = this.exceptions.filter((x) => !String(x.message || '').startsWith('[elf-thread '));
+      const hasExc = (hasUI ? fgExceptions.length > 0 : this.exceptions.length > 0) || !!this.bootError;
       const isBlankAfterBoot = this.bootCompleted && !hasUI && (hasExc || allowBlankAlert);
 
       // Hide while healthy or still booting without fatal error
@@ -1617,7 +1770,8 @@
       }
 
       const mode = (this.bootError || isBlankAfterBoot) ? 'card' : 'bar';
-      const firstErr = this.bootError || (this.exceptions[0] ? this.exceptions[0].message : '');
+      const activeExcs = (hasUI && fgExceptions.length > 0) ? fgExceptions : this.exceptions;
+      const firstErr = this.bootError || (activeExcs[0] ? activeExcs[0].message : '');
 
       if (mode === 'card') {
         const title = hasExc ? t('anomalyTitleExc') : t('anomalyTitleBlank');
@@ -1677,6 +1831,12 @@
         };
         row.appendChild(logBtn);
 
+        const waboBtn = document.createElement('button');
+        waboBtn.className = 'btn btn-sm';
+        waboBtn.textContent = t('askWaboBtn');
+        waboBtn.onclick = () => window.__wasmanyAgent && window.__wasmanyAgent.debugInstance(this.id);
+        row.appendChild(waboBtn);
+
         const dismissBtn = document.createElement('button');
         dismissBtn.className = 'btn btn-sm btn-ghost';
         dismissBtn.textContent = t('anomalyDismiss');
@@ -1704,6 +1864,12 @@
 
         const acts = document.createElement('div');
         acts.className = 'anomaly-bar-actions';
+
+        const waboBarBtn = document.createElement('button');
+        waboBarBtn.className = 'btn btn-sm';
+        waboBarBtn.textContent = t('askWaboBtn');
+        waboBarBtn.onclick = () => window.__wasmanyAgent && window.__wasmanyAgent.debugInstance(this.id);
+        acts.appendChild(waboBarBtn);
 
         const repBtn = document.createElement('button');
         repBtn.className = 'btn btn-sm btn-primary';
@@ -1808,10 +1974,12 @@
       stage.addEventListener('pointerup', (ev) => sendPtr(1, ev)); // ACTION_UP
       stage.addEventListener('pointercancel', (ev) => sendPtr(3, ev)); // ACTION_CANCEL
       stage.addEventListener('keydown', (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (!this.worker || !this.gpuActiveKind) return;
         this.worker.postMessage({ cmd: 'key', action: 0, keyCode: ev.keyCode || 0 });
       });
       stage.addEventListener('keyup', (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (!this.worker || !this.gpuActiveKind) return;
         this.worker.postMessage({ cmd: 'key', action: 1, keyCode: ev.keyCode || 0 });
       });
@@ -2013,7 +2181,8 @@
         }
 
         this.elBootText.textContent = t('booting');
-        this.worker = new Worker('./worker.js');
+        const _wv = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+        this.worker = new Worker('./worker.js' + (_wv ? ('?v=' + encodeURIComponent(_wv)) : ''));
         this.worker.onmessage = (ev) => {
           const msg = ev.data || {};
           if (msg.type === 'bootStatus') {
@@ -2098,14 +2267,27 @@
 
         const copy = new Uint8Array(pkgBytes);
         const transfers = [copy.buffer];
+        const splitTransfers = [];
+        if (Array.isArray(this.spec.splits) && this.spec.splits.length > 0) {
+          for (const sp of this.spec.splits) {
+            if (!sp || !sp.bytes) continue;
+            const sc = new Uint8Array(sp.bytes);
+            splitTransfers.push({ name: sp.name || 'split.apk', buf: sc.buffer });
+            transfers.push(sc.buffer);
+          }
+        }
         if (offGL) transfers.push(offGL);
         if (off2D) transfers.push(off2D);
+        const buildCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
         const snapJSON = await this.callWorker(
           'boot',
           {
             runtimeBase: new URL('./runtime/', location.href).href,
+            buildCommit,
+            localRuntimeBase: backendState.runtimeBaseMatch || '',
             platform: this.spec.platform || '',
             bytes: copy.buffer,
+            splits: splitTransfers,
             offscreenGL: offGL,
             offscreen2D: off2D,
             surfaceWidth: this.surfaceWidth,
@@ -2168,7 +2350,8 @@
 
         // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
         this.timerHandle = setInterval(() => {
-          if (this.worker && this.pending.size === 0 && !this.fullWebFrame && !this.gpuActiveKind) {
+          const nonVsyncPending = this.pending.size - (this.vsyncInFlight ? 1 : 0);
+          if (this.worker && nonVsyncPending <= 0 && !this.fullWebFrame && !this.gpuActiveKind) {
             this.callWorker('tickTimers').then((sj) => this.applySnapshotJSON(sj)).catch(() => {});
           }
         }, 2000);
@@ -2241,6 +2424,10 @@
 
     // ==================== Native iOS UIKit Renderer ====================
     renderIOSNative(snap) {
+      if (snap.webView && (snap.webView.html || snap.webView.url)) {
+        this.renderFullWebView(snap.webView);
+        return;
+      }
       const inlineWeb = this.findIOSInlineWeb(snap.root);
       const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
       let preservedFrame = null;
@@ -2452,6 +2639,9 @@
 
       const syncVals = wv.jsSyncValues || {};
       const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
+      const wkHandlers = Array.isArray(wv.messageHandlers) ? wv.messageHandlers : [];
+      const wkUserScripts = Array.isArray(wv.userScripts) ? wv.userScripts : [];
+      const customSchemes = Array.isArray(wv.customSchemes) ? wv.customSchemes.map((s) => String(s).toLowerCase()) : [];
       const self = this;
 
       const stripRestrictiveCSP = (html) => {
@@ -2464,6 +2654,13 @@
         if (/^https?:\/\/(tauri\.localhost|ipc\.localhost|appassets\.androidplatform\.net)(\/|$)/i.test(rawUrl)) {
           return rawUrl;
         }
+        const sm = rawUrl.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        if (sm) {
+          const sc = sm[1].toLowerCase();
+          if (sc === 'tauri' || sc === 'ipc' || sc === 'asset' || customSchemes.includes(sc)) {
+            return rawUrl;
+          }
+        }
         if (rawUrl.startsWith('/') && !/^\/(api|apps|runtime|ios|ios-runtime|webview-frame\.html)(\/|$)/i.test(rawUrl)) {
           try {
             return new URL(rawUrl, baseURL).href;
@@ -2472,6 +2669,25 @@
           }
         }
         return null;
+      };
+
+      const encodeBodyBase64 = async (body) => {
+        if (body === undefined || body === null) return '';
+        let bytes;
+        if (typeof body === 'string') {
+          bytes = new TextEncoder().encode(body);
+        } else if (body instanceof ArrayBuffer) {
+          bytes = new Uint8Array(body);
+        } else if (ArrayBuffer.isView(body)) {
+          bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
+          bytes = new Uint8Array(await body.arrayBuffer());
+        } else {
+          bytes = new TextEncoder().encode(String(body));
+        }
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
       };
 
       const installBridge = (w) => {
@@ -2512,7 +2728,34 @@
           }
         }
 
-        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets)
+        // 1b. Expose iOS WKWebView window.webkit.messageHandlers.<name>.postMessage(body)
+        if (wkHandlers.length > 0) {
+          const handlersObj = {};
+          for (const hName of wkHandlers) {
+            handlersObj[hName] = {
+              postMessage(body) {
+                if (hName === 'ipc') self.inFlightWebIpc++;
+                const preview = typeof body === 'string' ? body : JSON.stringify(body);
+                self.appendLog(`[wk-ipc] ${hName}.postMessage(${String(preview || '').slice(0, 140)})`);
+                self.callWorker('webCallJSInterface', {
+                  iface: '__webkit__',
+                  method: hName,
+                  argsJSON: JSON.stringify([body]),
+                }).catch((e) => {
+                  if (hName === 'ipc' && self.inFlightWebIpc > 0) self.inFlightWebIpc--;
+                  self.appendLog(`[wk-ipc-err] ${hName}: ${e.message || e}`);
+                });
+              },
+            };
+          }
+          try {
+            Object.defineProperty(w, 'webkit', { value: { messageHandlers: handlersObj }, configurable: true, writable: true });
+          } catch (_) {
+            w.webkit = { messageHandlers: handlersObj };
+          }
+        }
+
+        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets, tauri://, ipc://)
         if (!w.__wasmanyFetchHooked) {
           const origFetch = w.fetch.bind(w);
           w.fetch = async (input, init) => {
@@ -2533,10 +2776,12 @@
                 Object.assign(hdrObj, hIn);
               }
             }
+            const bodyBase64 = await encodeBodyBase64(init && init.body);
             const resJSON = await self.callWorker('webInterceptRequest', {
               url: targetUrl,
               method,
               headersJSON: JSON.stringify(hdrObj),
+              bodyBase64,
             });
             const r = JSON.parse(resJSON || '{}');
             if (!r.handled) {
@@ -2641,19 +2886,31 @@
           const w = ifr.contentWindow;
           const d = ifr.contentDocument;
           if (!w || !d) return;
+          const runUserScripts = (timing) => {
+            for (const us of wkUserScripts) {
+              if ((us.injectionTime || 0) !== timing || !us.source) continue;
+              try {
+                w.eval(us.source);
+              } catch (ue) {
+                self.appendLog('[wk-userscript-err] ' + String((ue && ue.message) || ue));
+              }
+            }
+          };
           installBridge(w);
           d.open();
           try {
             w.history.replaceState(null, '', urlPath);
           } catch (_) {}
+          runUserScripts(0);
           d.write(stripRestrictiveCSP(wv.html || ''));
           d.close();
           try {
             w.history.replaceState(null, '', urlPath);
           } catch (_) {}
           installBridge(w);
+          runUserScripts(1);
           this.fullWebReady = true;
-          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}])`);
+          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
           const queued = this.pendingEvalScripts.splice(0);
           for (const sc of queued) {
             this.evalInFullWebView(sc);
@@ -2687,6 +2944,7 @@
       const walk = (node, parentEl) => {
         if (!node || node.visibility === 8 || node.visibility === 4) return;
         const tag = node.tag || 'View';
+        const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
         const rn = node.resName || '';
 
         if (node.webHtml || node.webUrl) {
@@ -2707,7 +2965,83 @@
           return;
         }
 
-        if (tag === 'Button' || (tag === 'TextView' && node.clickable)) {
+        const isEditText = shortTag.includes('EditText');
+        const isImageView = shortTag.includes('ImageView') || shortTag.includes('ImageButton');
+        const isButton = !isImageView && !isEditText && (shortTag === 'Button' || shortTag.endsWith('Button'));
+        const isTextView = !isEditText && !isButton && shortTag.includes('TextView');
+
+        if (isEditText) {
+          const inp = document.createElement('input');
+          inp.className = 'and-input';
+          inp.dataset.viewId = String(node.id);
+          const rnLow = rn.toLowerCase();
+          const tagLow = shortTag.toLowerCase();
+          inp.type = (rnLow.includes('pass') || rnLow.includes('pin') || tagLow.includes('secure')) ? 'password' : 'text';
+          inp.placeholder = node.hint || rn || '';
+          inp.value = node.text || '';
+          inp.disabled = node.enabled === false;
+          inp.style.width = '100%';
+          inp.style.padding = '10px 12px';
+          inp.style.borderRadius = '8px';
+          inp.style.border = '1px solid rgba(148,163,184,0.35)';
+          inp.style.background = 'rgba(255,255,255,0.92)';
+          inp.style.color = '#0f172a';
+          inp.style.fontSize = '14px';
+          const syncText = async (refresh) => {
+            const val = inp.value;
+            const sj = await this.callWorker('setViewText', { id: node.id, text: val });
+            if (refresh && sj) {
+              const wasFocused = document.activeElement === inp;
+              const selStart = inp.selectionStart;
+              const selEnd = inp.selectionEnd;
+              this.applySnapshotJSON(sj);
+              if (wasFocused) {
+                const nextInp = this.screenEl.querySelector(`input[data-view-id="${node.id}"]`);
+                if (nextInp) {
+                  nextInp.focus();
+                  if (typeof selStart === 'number') {
+                    try { nextInp.setSelectionRange(selStart, selEnd ?? selStart); } catch {}
+                  }
+                }
+              }
+            }
+          };
+          let debounceTimer = null;
+          inp.oninput = () => {
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => syncText(true), 120);
+          };
+          inp.onchange = () => {
+            if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+            syncText(true);
+          };
+          parentEl.appendChild(inp);
+          return;
+        }
+
+        if (isImageView) {
+          const imgSrc = node.srcImage || node.bgImage;
+          if (!imgSrc) return;
+          const img = document.createElement('img');
+          img.src = imgSrc;
+          img.alt = node.text || rn || '';
+          img.style.maxWidth = '100%';
+          img.style.maxHeight = '320px';
+          img.style.objectFit = 'contain';
+          img.style.display = 'block';
+          img.style.margin = '0 auto';
+          if (node.clickable) {
+            img.style.cursor = 'pointer';
+            img.onclick = async () => {
+              const sj = await this.callWorker('tapView', { id: node.id });
+              this.applySnapshotJSON(sj);
+            };
+          }
+          parentEl.appendChild(img);
+          return;
+        }
+
+        if (isButton || (isTextView && node.clickable)) {
           const el = document.createElement('button');
           const bgName = node.bgResName || '';
           const isChip = rn.startsWith('chip') || bgName.includes('chip');
@@ -2727,7 +3061,8 @@
           return;
         }
 
-        if (tag === 'TextView') {
+        if (isTextView) {
+          if (!node.text && !node.bgImage && !node.bgColor) return;
           const el = document.createElement('div');
           if (rn === 'tvLog' || node.monospace) el.className = 'and-log';
           else {
@@ -2747,12 +3082,30 @@
         const el = document.createElement('div');
         if (node.bgResName === 'primary') el.className = 'and-header ' + (node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v');
         else if (node.bgResName === 'bg_card') { el.className = 'and-card and-ll-v'; el.style.gap = '8px'; }
-        else if (tag === 'LinearLayout') { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        else if (shortTag.includes('LinearLayout')) { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        if (node.bgColor) el.style.backgroundColor = node.bgColor;
+        if (node.bgImage) {
+          el.style.backgroundImage = `url("${node.bgImage}")`;
+          el.style.backgroundSize = 'contain';
+          el.style.backgroundPosition = 'center';
+          el.style.backgroundRepeat = 'no-repeat';
+          el.style.minHeight = '100%';
+          el.style.width = '100%';
+          el.style.flex = '1';
+          if (!node.bgColor) el.style.backgroundColor = '#ffffff';
+        }
         if (node.weight > 0) el.style.flex = '1';
+        if (shortTag.includes('FrameLayout') || shortTag.includes('FitWindows') || shortTag === 'merge') {
+          el.style.display = 'flex';
+          el.style.flexDirection = 'column';
+          el.style.flex = '1';
+          el.style.width = '100%';
+        }
         parentEl.appendChild(el);
         for (const ch of node.children || []) walk(ch, el);
       };
 
+      rootEl.style.minHeight = '100%';
       if (snap.root) walk(snap.root, rootEl);
       this.elScreen.innerHTML = '';
       this.elScreen.appendChild(rootEl);
@@ -2821,7 +3174,8 @@
     }
 
     async renderOverlay(ov) {
-      if (!ov) {
+      const hasMediaOrWeb = ov && (ov.isModalSheet || (!ov.videoEnded && ov.videoUrl) || ov.webHtml || ov.webUrl);
+      if (!hasMediaOrWeb) {
         if (this.lastRenderedOverlayKey !== '') {
           this.lastRenderedOverlayKey = '';
           this.elOverlay.style.display = 'none';
@@ -3371,23 +3725,27 @@
       };
     }
 
-    document.getElementById('btnLang').onclick = (e) => {
-      e.stopPropagation();
-      if (window.__wasmanyI18n && typeof window.__wasmanyI18n.openLangMenu === 'function') {
-        window.__wasmanyI18n.openLangMenu(e.currentTarget);
-      } else if (window.__wasmanyI18n) {
-        window.__wasmanyI18n.cycleLang();
-      } else {
-        lang = lang === 'zh' ? 'en' : 'zh';
-        applyI18n();
-        renderBackendUI();
-      }
-    };
+    const btnLangEl = document.getElementById('btnLang');
+    if (btnLangEl) {
+      btnLangEl.onclick = (e) => {
+        e.stopPropagation();
+        if (window.__wasmanyI18n && typeof window.__wasmanyI18n.openLangMenu === 'function') {
+          window.__wasmanyI18n.openLangMenu(e.currentTarget);
+        } else if (window.__wasmanyI18n) {
+          window.__wasmanyI18n.cycleLang();
+        } else {
+          lang = lang === 'zh' ? 'en' : 'zh';
+          applyI18n();
+          renderBackendUI();
+        }
+      };
+    }
     if (window.__wasmanyI18n) {
       window.__wasmanyI18n.onLangChange((next) => {
         lang = next;
         applyI18n();
         renderBackendUI();
+        if (ccOpen) renderControlCenter();
       });
     }
 
@@ -3396,10 +3754,11 @@
     bindClick('deskIconFiles', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconBrowser', () => window.__wasmanyBrowser && window.__wasmanyBrowser.open());
     bindClick('deskIconTerminal', () => window.__wasmanyTerminal && window.__wasmanyTerminal.open());
+    bindClick('deskIconWabo', () => window.__wasmanyAgent && window.__wasmanyAgent.open());
     bindClick('emptyOpenFilesBtn', () => window.__wasmanyFS && window.__wasmanyFS.openFileManager());
     bindClick('deskIconWallpaper', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
     bindClick('emptyOpenWpBtn', () => window.__wasmanyWM && window.__wasmanyWM.openWallpaperPicker());
-    bindClick('deskIconInstall', () => document.getElementById('fileInput')?.click());
+    bindClick('deskIconInstall', () => openInstallWindow());
     bindClick('deskIconDevices', () => window.__wasmanyHWPanel && window.__wasmanyHWPanel.toggle());
     bindClick('deskIconBackend', () => openBackendModal());
     bindClick('deskIconTailscale', () => window.__wasmanyTailscale && window.__wasmanyTailscale.open());
@@ -3415,6 +3774,241 @@
           inst.applyThemeToApp(mode);
         }
       });
+    }
+
+    function renderAppGlyphInner(app) {
+      if (app && app.iconDataUrl) {
+        return `<img class="os-app-logo" src="${app.iconDataUrl}" alt="">`;
+      }
+      return app && app.platform === 'ios' ? IOS_ICON_SVG : ANDROID_ICON_SVG;
+    }
+
+    async function downloadAndInstallFromUrl(rawUrl, statusEl, btnEl) {
+      const s = String(rawUrl || '').trim();
+      let u;
+      try {
+        u = new URL(s);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
+      } catch (_) {
+        if (statusEl) { statusEl.textContent = t('installUrlInvalid'); statusEl.style.color = '#f87171'; }
+        return;
+      }
+      if (btnEl) btnEl.disabled = true;
+      if (statusEl) { statusEl.textContent = t('installUrlDownloading'); statusEl.style.color = '#94a3b8'; }
+      try {
+        const isSameOrigin = u.origin === window.location.origin;
+        const relayUrl = isSameOrigin ? '' : apiURL('/api/fetch?url=' + encodeURIComponent(u.toString()));
+        const fetchUrl = relayUrl || u.toString();
+        const resp = await fetch(fetchUrl, { headers: relayUrl ? authHeaders() : undefined });
+        if (!resp.ok) {
+          const errTxt = (await resp.text().catch(() => '')).trim();
+          throw new Error(`HTTP ${resp.status}${errTxt ? ': ' + errTxt.slice(0, 120) : ''}`);
+        }
+        const total = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+        let bytes;
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          let received = 0;
+          let lastPaint = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.byteLength;
+              const now = performance.now();
+              if (statusEl && (now - lastPaint > 120)) {
+                lastPaint = now;
+                const mb = (received / (1024 * 1024)).toFixed(1);
+                const pct = total > 0 ? ` (${Math.min(100, Math.round((received / total) * 100))}%)` : '';
+                statusEl.textContent = `${t('installUrlDownloading')} ${mb} MB${pct}`;
+              }
+            }
+          }
+          bytes = new Uint8Array(received);
+          let off = 0;
+          for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+        } else {
+          bytes = new Uint8Array(await resp.arrayBuffer());
+        }
+        // Infer filename from Content-Disposition, X-Final-URL, or original URL path
+        let fname = '';
+        const cd = resp.headers.get('content-disposition') || '';
+        const mFn = cd.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
+        if (mFn && mFn[1]) {
+          try { fname = decodeURIComponent(mFn[1].replace(/^"|"$/g, '').trim()); } catch (_) { fname = mFn[1].trim(); }
+        }
+        if (!fname) {
+          const finalUrl = resp.headers.get('x-final-url') || u.toString();
+          try {
+            const fu = new URL(finalUrl);
+            const seg = fu.pathname.split('/').filter(Boolean).pop() || '';
+            fname = decodeURIComponent(seg);
+          } catch (_) {}
+        }
+        if (!fname || !/\.(ipa|apk|apks|xapk|apkm|zip)$/i.test(fname)) {
+          const meta = window.__wasmanyFS && window.__wasmanyFS.inspectAPKMetadata
+            ? await window.__wasmanyFS.inspectAPKMetadata(bytes) : null;
+          const ext = meta && meta.isIOS ? '.ipa' : '.apk';
+          fname = (fname ? fname.replace(/[^a-zA-Z0-9._-]/g, '_') : 'downloaded-app') + ext;
+        }
+        if (statusEl) { statusEl.textContent = t('installUrlDone'); statusEl.style.color = '#34d399'; }
+        const file = new File([bytes], fname, { type: 'application/octet-stream' });
+        await handleIncomingPackageFiles([file]);
+        await renderInstallWindowBody();
+      } catch (err) {
+        const msg = (err && err.message) || String(err);
+        const hint = (!activeBackendOrigin() && /failed to fetch|cors|networkerror/i.test(msg))
+          ? t('installUrlCorsHint')
+          : msg;
+        if (statusEl) { statusEl.textContent = hint; statusEl.style.color = '#f87171'; }
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
+    // ---- Standard OS Install App Window (informs formats + drag/drop + choose file + URL download) ----
+    let installWinEl = null;
+    function fitInstallWindowToContent() {
+      if (!installWinEl || !document.body.contains(installWinEl)) return;
+      const body = installWinEl.querySelector('[data-inst="body"]');
+      const titlebar = installWinEl.querySelector('.os-win-titlebar');
+      if (!body) return;
+      const maxW = Math.max(380, window.innerWidth - 64);
+      const maxH = Math.max(320, window.innerHeight - 96);
+      const idealW = Math.min(580, maxW);
+      installWinEl.style.width = `${idealW}px`;
+      const prevH = installWinEl.style.height;
+      installWinEl.style.height = 'auto';
+      const neededH = Math.ceil((titlebar ? titlebar.offsetHeight : 38) + body.scrollHeight + 8);
+      const finalH = Math.min(maxH, Math.max(320, neededH));
+      installWinEl.style.height = `${finalH}px`;
+      const curLeft = parseFloat(installWinEl.style.left) || 0;
+      const curTop = parseFloat(installWinEl.style.top) || 0;
+      if (curLeft + idealW > window.innerWidth - 12) {
+        installWinEl.style.left = `${Math.max(16, Math.round((window.innerWidth - idealW) / 2))}px`;
+      }
+      if (curTop + finalH > window.innerHeight - 56) {
+        installWinEl.style.top = `${Math.max(16, Math.round((window.innerHeight - finalH - 52) / 2))}px`;
+      }
+      void prevH;
+    }
+
+    async function renderInstallWindowBody() {
+      if (!installWinEl) return;
+      const titleEl = installWinEl.querySelector('[data-inst="title"]');
+      if (titleEl) titleEl.textContent = t('installWinTitle');
+      if (window.__wasmanyWM) window.__wasmanyWM.updateWindowTitle('os-install', t('installWinTitle'), 'tool');
+      const body = installWinEl.querySelector('[data-inst="body"]');
+      if (!body) return;
+      body.innerHTML = `
+        <div style="font-size:12.5px;color:#94a3b8;line-height:1.45;">${escapeHtml(t('installDesc'))}</div>
+        <div class="os-install-badges">
+          <span class="os-install-badge ios">${IOS_ICON_SVG}<span>iOS (.ipa)</span></span>
+          <span class="os-install-badge and">${ANDROID_ICON_SVG}<span>Android (.apk / .apks / .xapk)</span></span>
+          <span class="os-install-badge local">🔒 Local Wasm</span>
+        </div>
+        <div class="os-install-dropzone" id="osInstallDropzone">
+          <div style="font-size:26px;line-height:1;">📦</div>
+          <div style="font-size:13.5px;font-weight:700;">${escapeHtml(t('installDropTitle'))}</div>
+          <div style="font-size:11.5px;color:#94a3b8;">${escapeHtml(t('installDropSub'))}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
+            <button class="btn btn-primary btn-sm" id="btnInstallChooseFile">${escapeHtml(t('installPickBtn'))}</button>
+            <button class="btn btn-sm" id="btnInstallChooseDir">${escapeHtml(t('installPickDirBtn'))}</button>
+          </div>
+        </div>
+        <div class="os-install-url-box">
+          <label for="installUrlInput" style="font-size:11.5px;font-weight:600;color:#94a3b8;">${escapeHtml(t('installUrlLabel'))}</label>
+          <div style="display:flex;gap:6px;margin-top:5px;">
+            <input id="installUrlInput" class="ts-input" type="url" style="flex:1;min-width:0;" placeholder="${escapeHtml(t('installUrlPlaceholder'))}" />
+            <button class="btn btn-primary btn-sm" id="btnInstallFromUrl" style="white-space:nowrap;">${escapeHtml(t('installUrlBtn'))}</button>
+          </div>
+          <div id="installUrlStatus" style="font-size:11.5px;min-height:14px;margin-top:4px;color:#94a3b8;"></div>
+        </div>
+      `;
+      const pickBtn = body.querySelector('#btnInstallChooseFile');
+      if (pickBtn) pickBtn.onclick = () => document.getElementById('fileInput')?.click();
+      const pickDirBtn = body.querySelector('#btnInstallChooseDir');
+      if (pickDirBtn) pickDirBtn.onclick = () => document.getElementById('dirInput')?.click();
+      const urlInp = body.querySelector('#installUrlInput');
+      const urlBtn = body.querySelector('#btnInstallFromUrl');
+      const urlStatus = body.querySelector('#installUrlStatus');
+      if (urlBtn && urlInp) {
+        const triggerUrl = () => downloadAndInstallFromUrl(urlInp.value, urlStatus, urlBtn);
+        urlBtn.onclick = triggerUrl;
+        urlInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); triggerUrl(); } });
+      }
+      const dz = body.querySelector('#osInstallDropzone');
+      if (dz) {
+        dz.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add('over'); });
+        dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+        dz.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dz.classList.remove('over');
+          const files = await extractDroppedFiles(e.dataTransfer);
+          await handleIncomingPackageFiles(files);
+        });
+      }
+      requestAnimationFrame(() => fitInstallWindowToContent());
+    }
+
+    function openInstallWindow() {
+      if (installWinEl && document.body.contains(installWinEl)) {
+        installWinEl.style.display = 'flex';
+        if (window.__wasmanyWM) window.__wasmanyWM.restoreWindow('os-install');
+        renderInstallWindowBody();
+        return;
+      }
+      const grid = document.getElementById('devicesGrid');
+      if (!grid) return;
+      const icons = window.__wasmanyWM ? window.__wasmanyWM.icons : { min: '−', max: '□', close: '&times;' };
+      const el = document.createElement('div');
+      el.className = 'os-window os-tool-window os-install-window';
+      el.id = 'osInstallWindow';
+      el.innerHTML = `
+        <div class="os-win-titlebar" data-drag-handle="1">
+          <div class="os-win-title-group">
+            <span>📲</span>
+            <span class="os-win-title" data-inst="title"></span>
+          </div>
+          <div class="os-win-controls">
+            <button class="os-win-btn" data-inst-win="min" title="Minimize">${icons.min}</button>
+            <button class="os-win-btn" data-inst-win="max" title="Maximize">${icons.max}</button>
+            <button class="os-win-btn os-win-btn-close" data-inst-win="close" title="Close">${icons.close}</button>
+          </div>
+        </div>
+        <div class="os-tool-body" data-inst="body" style="display:flex;flex-direction:column;gap:12px;"></div>
+      `;
+      grid.appendChild(el);
+      installWinEl = el;
+      const closeInst = () => {
+        if (window.__wasmanyWM) window.__wasmanyWM.unregisterWindow('os-install');
+        el.remove();
+        installWinEl = null;
+      };
+      el.querySelector('[data-inst-win="min"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.minimizeWindow('os-install');
+      el.querySelector('[data-inst-win="max"]').onclick = () => window.__wasmanyWM && window.__wasmanyWM.toggleMaximize('os-install');
+      el.querySelector('[data-inst-win="close"]').onclick = closeInst;
+
+      const w = Math.min(580, Math.max(400, window.innerWidth - 64));
+      const h = Math.min(420, Math.max(340, window.innerHeight - 96));
+      if (window.__wasmanyWM) {
+        window.__wasmanyWM.registerWindow({
+          id: 'os-install',
+          el,
+          title: t('installWinTitle'),
+          platform: 'tool',
+          width: w,
+          height: h,
+          minWidth: 380,
+          minHeight: 340,
+          x: Math.max(116, Math.round((window.innerWidth - w) / 2)),
+          y: Math.max(24, Math.round((window.innerHeight - h - 52) / 2)),
+        });
+      }
+      renderInstallWindowBody();
     }
 
     // ---- Duplicate Upload / Clone Modal ----
@@ -3476,20 +4070,173 @@
         isClone: !!loaded.meta.isClone,
         userRenamed: !!loaded.meta.userRenamed,
         bytes: loaded.bytes,
+        splits: loaded.splits || [],
       });
     }
 
-    async function handleIncomingPackageFile(file, opts = {}) {
-      const lower = (file.name || '').toLowerCase();
-      const platform = lower.endsWith('.ipa') ? 'ios' : 'android';
-      if (!window.__wasmanyFS) {
-        return addInstance({ name: file.name, platform, file });
+    async function extractDroppedFiles(dt) {
+      if (!dt) return [];
+      const out = [];
+      const readEntry = (entry, parentFolder = '') => new Promise((resolve) => {
+        if (!entry) return resolve();
+        if (entry.isFile) {
+          entry.file((f) => {
+            if (parentFolder && !f.__parentFolder) f.__parentFolder = parentFolder;
+            out.push(f);
+            resolve();
+          }, () => resolve());
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const all = [];
+          const step = () => {
+            reader.readEntries(async (batch) => {
+              if (!batch || !batch.length) {
+                for (const ch of all) await readEntry(ch, entry.name);
+                return resolve();
+              }
+              all.push(...batch);
+              step();
+            }, () => resolve());
+          };
+          step();
+        } else {
+          resolve();
+        }
+      });
+      if (dt.items && dt.items.length && typeof dt.items[0].webkitGetAsEntry === 'function') {
+        const entries = [];
+        for (const it of Array.from(dt.items)) {
+          const ent = it.webkitGetAsEntry();
+          if (ent) entries.push(ent);
+        }
+        if (entries.length) {
+          for (const ent of entries) await readEntry(ent, '');
+          return out;
+        }
       }
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const hash = await window.__wasmanyFS.sha256Hex(bytes);
+      return Array.from(dt.files || []);
+    }
+
+    function deriveFriendlyBundleName(file, pkg) {
+      const folder = file.__parentFolder || (file.webkitRelativePath ? file.webkitRelativePath.split('/')[0] : '');
+      const base = window.__wasmanyFS ? window.__wasmanyFS.deriveDisplayName(file.name) : file.name;
+      const isGenericBase = /^base(\.apk)?$/i.test(base);
+      if (isGenericBase && folder && !/^base$/i.test(folder)) return folder;
+      if (isGenericBase && pkg) {
+        const parts = pkg.split('.').filter((p) => p && p !== 'com' && p !== 'org' && p !== 'net' && p !== 'android' && p !== 'app' && p !== 'mobile');
+        if (parts.length) return parts[0];
+      }
+      return base;
+    }
+
+    async function handleIncomingPackageFiles(rawFiles, opts = {}) {
+      const files = Array.from(rawFiles || []).filter((f) => {
+        const l = (f && f.name ? f.name : '').toLowerCase();
+        return l.endsWith('.ipa') || l.endsWith('.apk') || l.endsWith('.apks') || l.endsWith('.xapk') || l.endsWith('.apkm');
+      });
+      if (!files.length) return [];
+
+      // Fast path when FS isn't ready
+      if (!window.__wasmanyFS || typeof window.__wasmanyFS.inspectAPKMetadata !== 'function') {
+        const res = [];
+        for (const f of files) res.push(await handleIncomingPackageFile(f, opts));
+        return res;
+      }
+
+      // Inspect every incoming package so Android Split APKs sharing the same package name
+      // (e.g. base.apk + split_config.arm64_v8a.apk + split_config.zh.apk) install as ONE app!
+      const items = [];
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const meta = await window.__wasmanyFS.inspectAPKMetadata(bytes);
+        const isIOS = lower.endsWith('.ipa') || meta.isIOS;
+        const isSplit = !isIOS && !meta.isBundle && (Boolean(meta.split) || (!meta.hasDex && /^(split_|config\.)/i.test(lower)));
+        items.push({ file, bytes, meta, isIOS, isSplit });
+      }
+
+      const results = [];
+      // Separate iOS & single-archive bundles (.apks/.xapk) from raw .apk files
+      const apkItems = [];
+      for (const it of items) {
+        if (it.isIOS || it.meta.isBundle) {
+          results.push(await installSingleOrSplitGroup({
+            baseFile: it.file,
+            baseBytes: it.bytes,
+            platform: it.isIOS ? 'ios' : 'android',
+            bundleId: it.meta.pkg || '',
+            splits: [],
+          }, opts));
+        } else {
+          apkItems.push(it);
+        }
+      }
+
+      // Group raw .apk files by Android package name (falling back to folder/batch group if manifest unreadable)
+      const groups = new Map();
+      for (const it of apkItems) {
+        const folder = it.file.__parentFolder || (it.file.webkitRelativePath ? it.file.webkitRelativePath.split('/')[0] : '');
+        const key = it.meta.pkg ? ('pkg:' + it.meta.pkg) : (folder ? ('dir:' + folder) : 'batch:default');
+        if (!groups.has(key)) groups.set(key, { bases: [], splits: [], pkg: it.meta.pkg || '' });
+        const g = groups.get(key);
+        if (!g.pkg && it.meta.pkg) g.pkg = it.meta.pkg;
+        if (it.isSplit) g.splits.push(it);
+        else g.bases.push(it);
+      }
+
+      for (const g of groups.values()) {
+        if (g.bases.length > 0) {
+          // Install primary base APK with all sibling split_config.*.apk attached as ONE single app!
+          const primary = g.bases.find((b) => /^base\.apk$/i.test(b.file.name)) || g.bases[0];
+          const extraSplits = [
+            ...g.bases.filter((b) => b !== primary),
+            ...g.splits,
+          ].map((s) => ({ name: s.file.name, bytes: s.bytes }));
+          results.push(await installSingleOrSplitGroup({
+            baseFile: primary.file,
+            baseBytes: primary.bytes,
+            platform: 'android',
+            bundleId: g.pkg || primary.meta.pkg || '',
+            splits: extraSplits,
+          }, opts));
+        } else if (g.splits.length > 0) {
+          // Split APK(s) dropped without base.apk: merge into existing installed app if package matches!
+          const existing = g.pkg ? await window.__wasmanyFS.findAppsByBundleId(g.pkg) : [];
+          if (existing.length > 0) {
+            const target = existing[0];
+            const splitPayload = g.splits.map((s) => ({ name: s.file.name, bytes: s.bytes }));
+            const updated = await window.__wasmanyFS.mergeSplitsIntoApp(target.appDir, splitPayload);
+            if (updated) {
+              // If already running, restart it so newly merged native .so / resources take effect!
+              for (const inst of instances.values()) {
+                if (inst.spec && inst.spec.appDir === updated.appDir) {
+                  inst.destroy();
+                }
+              }
+              results.push(await launchInstalledApp(updated));
+            }
+          } else {
+            const names = g.splits.map((s) => s.file.name).join(', ');
+            alert(
+              lang === 'zh'
+                ? `检测到 Android Split 分包（${names}${g.pkg ? ' · ' + g.pkg : ''}），缺少主包 base.apk。\n\n请同时多选 base.apk 与所有 split_config.*.apk，或直接拖入包含它们的整个文件夹。`
+                : `Detected Android Split APK(s) (${names}${g.pkg ? ' · ' + g.pkg : ''}) without base.apk.\n\nPlease select base.apk together with all split_config.*.apk files, or drag the entire folder.`
+            );
+          }
+        }
+      }
+      return results;
+    }
+
+    async function installSingleOrSplitGroup({ baseFile, baseBytes, platform, bundleId, splits }, opts = {}) {
+      const hash = await window.__wasmanyFS.sha256Hex(baseBytes);
       const matches = await window.__wasmanyFS.findAppsByHash(hash);
       if (matches.length > 0) {
         const orig = matches[0];
+        if (splits && splits.length > 0) {
+          const updated = await window.__wasmanyFS.mergeSplitsIntoApp(orig.appDir, splits);
+          return launchInstalledApp(updated || orig);
+        }
         const nextClone = await window.__wasmanyFS.nextCloneName(orig.name);
         const choice = opts.autoAction
           ? { action: opts.autoAction, app: orig, name: opts.cloneName || nextClone.name }
@@ -3500,24 +4247,32 @@
         }
         const cloneMeta = await window.__wasmanyFS.installApp({
           name: choice.name || nextClone.name,
-          originalName: file.name,
+          originalName: baseFile.name,
           platform,
-          bundleId: orig.bundleId || '',
+          bundleId: orig.bundleId || bundleId || '',
           hash,
-          bytes,
+          bytes: baseBytes,
+          splits,
           isClone: true,
           cloneIndex: nextClone.cloneIndex,
         });
         return launchInstalledApp(cloneMeta);
       }
       const meta = await window.__wasmanyFS.installApp({
-        name: window.__wasmanyFS.deriveDisplayName(file.name),
-        originalName: file.name,
+        name: deriveFriendlyBundleName(baseFile, bundleId),
+        originalName: baseFile.name,
         platform,
+        bundleId: bundleId || '',
         hash,
-        bytes,
+        bytes: baseBytes,
+        splits,
       });
       return launchInstalledApp(meta);
+    }
+
+    async function handleIncomingPackageFile(file, opts = {}) {
+      const res = await handleIncomingPackageFiles([file], opts);
+      return res[0] || null;
     }
 
     // ---- Render Installed /Applications on Desktop & macOS Launchpad ----
@@ -3559,6 +4314,132 @@
       }
     }
 
+    // ---- App Context Menu (Right-click & Long-press) + App Details Modal ----
+    let appCtxMenuEl = null;
+    function closeAppContextMenu() {
+      if (appCtxMenuEl) { appCtxMenuEl.remove(); appCtxMenuEl = null; }
+    }
+    document.addEventListener('pointerdown', (ev) => {
+      if (appCtxMenuEl && !appCtxMenuEl.contains(ev.target)) closeAppContextMenu();
+    }, true);
+    window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeAppContextMenu(); });
+
+    function openAppInfoModal(app) {
+      if (!app) return;
+      const old = document.getElementById('osAppInfoModal');
+      if (old) old.remove();
+      const backdrop = document.createElement('div');
+      backdrop.className = 'os-modal-backdrop';
+      backdrop.id = 'osAppInfoModal';
+      const isIOS = app.platform === 'ios';
+      const sizeStr = app.size ? (app.size > 1048576 ? (app.size / 1048576).toFixed(2) + ' MB' : Math.round(app.size / 1024) + ' KB') : '—';
+      const splitsCnt = Array.isArray(app.splits) ? app.splits.length : 0;
+      backdrop.innerHTML = `
+        <div class="os-app-info-card">
+          <div class="os-app-info-hdr">
+            <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}" style="width:44px;height:44px;flex-shrink:0;">${renderAppGlyphInner(app)}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:15px;font-weight:700;">${escapeHtml(app.name)}</div>
+              <div style="font-size:12px;color:var(--muted);font-family:var(--mono);word-break:break-all;">${escapeHtml(app.bundleId || '(unknown)')}</div>
+            </div>
+            <button class="os-win-btn os-win-btn-close" data-info-act="close">&times;</button>
+          </div>
+          <div class="os-app-info-grid">
+            <div><span>Platform</span><strong>${isIOS ? 'iOS (.ipa)' : 'Android (.apk)'}${splitsCnt ? ` (+${splitsCnt} splits)` : ''}</strong></div>
+            <div><span>Size</span><strong>${escapeHtml(sizeStr)}</strong></div>
+            <div><span>SHA-256</span><strong style="font-family:var(--mono);font-size:11px;">${escapeHtml(app.hash ? app.hash.slice(0, 16) + '…' : '—')}</strong></div>
+            <div><span>Path</span><strong style="font-family:var(--mono);font-size:11px;word-break:break-all;">${escapeHtml(app.appDir || '—')}</strong></div>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+            <button class="btn btn-sm" data-info-act="rename">${escapeHtml(t('appCtxRename'))}</button>
+            <button class="btn btn-sm btn-danger" data-info-act="delete">${escapeHtml(t('appCtxDelete'))}</button>
+            <button class="btn btn-sm btn-primary" data-info-act="open">${escapeHtml(t('appCtxOpen'))}</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(backdrop);
+      backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
+      backdrop.querySelector('[data-info-act="close"]').onclick = () => backdrop.remove();
+      backdrop.querySelector('[data-info-act="open"]').onclick = () => { backdrop.remove(); launchInstalledApp(app); };
+      backdrop.querySelector('[data-info-act="rename"]').onclick = () => { backdrop.remove(); promptRenameInstalledApp(app); };
+      backdrop.querySelector('[data-info-act="delete"]').onclick = async () => {
+        if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+          backdrop.remove();
+          await window.__wasmanyFS.uninstallApp(app.appDir);
+        }
+      };
+    }
+
+    function openAppContextMenu(app, clientX, clientY, opts) {
+      closeAppContextMenu();
+      const menu = document.createElement('div');
+      menu.className = 'os-ctx-menu os-app-ctx-menu';
+      const mkItem = (icon, label, fn, danger = false) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'os-ctx-item' + (danger ? ' danger' : '');
+        b.innerHTML = `<span class="os-ctx-ico">${icon}</span><span>${escapeHtml(label)}</span>`;
+        b.onclick = (e) => { e.stopPropagation(); closeAppContextMenu(); fn(); };
+        return b;
+      };
+      const sep = () => { const d = document.createElement('div'); d.className = 'os-ctx-sep'; return d; };
+      menu.append(
+        mkItem('▶', t('appCtxOpen'), () => { if (opts && opts.fromLaunchpad) setLaunchpadOpen(false); launchInstalledApp(app); }),
+        mkItem('ℹ️', t('appCtxInfo'), () => { if (opts && opts.fromLaunchpad) setLaunchpadOpen(false); openAppInfoModal(app); }),
+        sep(),
+        mkItem('✏️', t('appCtxRename'), () => promptRenameInstalledApp(app)),
+        mkItem('🗑', t('appCtxDelete'), async () => {
+          if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
+            await window.__wasmanyFS.uninstallApp(app.appDir);
+          }
+        }, true),
+      );
+      document.body.appendChild(menu);
+      const r = menu.getBoundingClientRect();
+      const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - r.width - 8));
+      const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - r.height - 54));
+      menu.style.left = x + 'px';
+      menu.style.top = y + 'px';
+      appCtxMenuEl = menu;
+    }
+
+    function bindAppContextTrigger(el, app, opts) {
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openAppContextMenu(app, e.clientX, e.clientY, opts);
+      });
+      let lpTimer = 0;
+      let startX = 0;
+      let startY = 0;
+      let triggeredLongPress = false;
+      const clearLP = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = 0; } };
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button === 2) return;
+        triggeredLongPress = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        clearLP();
+        lpTimer = setTimeout(() => {
+          lpTimer = 0;
+          triggeredLongPress = true;
+          openAppContextMenu(app, startX, startY, opts);
+        }, 520);
+      });
+      el.addEventListener('pointermove', (e) => {
+        if (lpTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 8) clearLP();
+      });
+      el.addEventListener('pointerup', clearLP);
+      el.addEventListener('pointercancel', clearLP);
+      el.addEventListener('click', (e) => {
+        if (triggeredLongPress) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          triggeredLongPress = false;
+        }
+      }, true);
+    }
+
     async function renderDesktopInstalledApps() {
       const container = document.getElementById('osDesktopApps');
       if (!container || !window.__wasmanyFS) return;
@@ -3573,29 +4454,15 @@
         btn.title = app.bundleId ? `${app.name}\n${app.bundleId}` : app.name;
         const isIOS = app.platform === 'ios';
         btn.innerHTML = `
-          <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+          <div class="os-desk-glyph ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(app)}</div>
           <span>${escapeHtml(app.name)}</span>
         `;
+        if (!app.iconDataUrl && !app.iconChecked && window.__wasmanyFS && window.__wasmanyFS.ensureAppIcon) {
+          window.__wasmanyFS.ensureAppIcon(app).catch(() => {});
+        }
         btn.onclick = () => launchInstalledApp(app);
-        const acts = document.createElement('div');
-        acts.className = 'os-desk-app-acts';
-        const renBtn = document.createElement('button');
-        renBtn.className = 'os-desk-mini-btn';
-        renBtn.title = t('lpRename');
-        renBtn.textContent = '✎';
-        renBtn.onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
-        const delBtn = document.createElement('button');
-        delBtn.className = 'os-desk-mini-btn danger';
-        delBtn.title = t('lpDelete');
-        delBtn.textContent = '×';
-        delBtn.onclick = async (e) => {
-          e.stopPropagation();
-          if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
-            await window.__wasmanyFS.uninstallApp(app.appDir);
-          }
-        };
-        acts.append(renBtn, delBtn);
-        wrap.append(btn, acts);
+        bindAppContextTrigger(wrap, app, { fromLaunchpad: false });
+        wrap.append(btn);
         container.appendChild(wrap);
       }
       if (window.__wasmanyWM && typeof window.__wasmanyWM.layoutDesktopIcons === 'function') {
@@ -3624,31 +4491,22 @@
           card.className = 'os-lp-app';
           const isIOS = app.platform === 'ios';
           card.innerHTML = `
-            <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}">${isIOS ? IOS_ICON_SVG : ANDROID_ICON_SVG}</div>
+            <div class="os-lp-app-tile ${isIOS ? 'app-glyph-ios' : 'app-glyph-android'}${app.iconDataUrl ? ' has-logo' : ''}">${renderAppGlyphInner(app)}</div>
             <div class="os-lp-app-name" title="${escapeHtml(app.bundleId || app.name)}">${escapeHtml(app.name)}</div>
             <div class="os-lp-app-sub">${escapeHtml(app.bundleId || (app.hash ? app.hash.slice(0, 8) : ''))}</div>
-            <div class="os-lp-app-actions">
-              <button class="os-desk-mini-btn" data-lpact="ren" title="${escapeHtml(t('lpRename'))}">✎</button>
-              <button class="os-desk-mini-btn danger" data-lpact="del" title="${escapeHtml(t('lpDelete'))}">×</button>
-            </div>
           `;
           card.onclick = () => { setLaunchpadOpen(false); launchInstalledApp(app); };
-          card.querySelector('[data-lpact="ren"]').onclick = (e) => { e.stopPropagation(); promptRenameInstalledApp(app); };
-          card.querySelector('[data-lpact="del"]').onclick = async (e) => {
-            e.stopPropagation();
-            if (confirm(t('uninstallConfirm').replace('{name}', app.name))) {
-              await window.__wasmanyFS.uninstallApp(app.appDir);
-            }
-          };
+          bindAppContextTrigger(card, app, { fromLaunchpad: true });
           appsGrid.appendChild(card);
         }
       }
 
       const quickItems = [
-        { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); document.getElementById('fileInput')?.click(); } },
+        { glyph: '📲', label: t('desktopInstall'), fn: () => { setLaunchpadOpen(false); openInstallWindow(); } },
         { glyph: '📁', label: t('desktopFiles'), fn: () => { setLaunchpadOpen(false); window.__wasmanyFS && window.__wasmanyFS.openFileManager(); } },
         { glyph: '🧭', label: t('desktopBrowser'), fn: () => { setLaunchpadOpen(false); window.__wasmanyBrowser && window.__wasmanyBrowser.open(); } },
         { glyph: '>_', label: t('desktopTerminal'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTerminal && window.__wasmanyTerminal.open(); } },
+        { glyph: '🤖', label: t('desktopWabo'), fn: () => { setLaunchpadOpen(false); window.__wasmanyAgent && window.__wasmanyAgent.open(); } },
         { glyph: '🎛', label: t('desktopDevices'), fn: () => { setLaunchpadOpen(false); window.__wasmanyHWPanel && window.__wasmanyHWPanel.open(); } },
         { glyph: '🔗', label: t('desktopTailscale'), fn: () => { setLaunchpadOpen(false); window.__wasmanyTailscale && window.__wasmanyTailscale.open(); } },
         { glyph: '🌐', label: t('lpBackend'), fn: () => { setLaunchpadOpen(false); openBackendModal(); } },
@@ -3699,6 +4557,7 @@
       window.__wasmanyFS.onInstalledAppsChange(() => {
         renderDesktopInstalledApps();
         if (launchpadOpen) renderLaunchpad();
+        if (installWinEl) renderInstallWindowBody();
       });
       renderDesktopInstalledApps();
     }
@@ -3706,34 +4565,229 @@
       window.__wasmanyI18n.onLangChange(() => {
         renderDesktopInstalledApps();
         if (launchpadOpen) renderLaunchpad();
+        if (installWinEl) renderInstallWindowBody();
       });
     }
 
     window.__wasmanyStudio.handleIncomingPackageFile = handleIncomingPackageFile;
+    window.__wasmanyStudio.handleIncomingPackageFiles = handleIncomingPackageFiles;
     window.__wasmanyStudio.launchInstalledApp = launchInstalledApp;
     window.__wasmanyStudio.setLaunchpadOpen = setLaunchpadOpen;
     window.__wasmanyStudio.apiURL = apiURL;
+    window.__wasmanyStudio.hasBackend = () => Boolean(activeBackendOrigin());
+    window.__wasmanyStudio.getBackendMode = () => backendState.mode;
     window.__wasmanyStudio.authHeaders = authHeaders;
     window.__wasmanyStudio.openBackendModal = openBackendModal;
+    window.__wasmanyStudio.openInstallWindow = openInstallWindow;
 
-    // Render Build Version + Commit Hash badge in bottom OS bar
-    const buildBadge = document.getElementById('osBuildBadge');
-    const bInfo = window.__WASMANY_BUILD__;
-    if (buildBadge && bInfo && bInfo.version) {
-      const txt = bInfo.commit && bInfo.commit !== 'dev' ? `${bInfo.version} · ${bInfo.commit}` : bInfo.version;
-      buildBadge.textContent = txt;
-      if (bInfo.fullCommit) buildBadge.href = `https://github.com/felix021/wasmany/commit/${bInfo.fullCommit}`;
-      if (bInfo.buildTime) buildBadge.title = `WasmAny ${txt} (${bInfo.buildTime})`;
-      buildBadge.style.display = 'inline-flex';
+    const beDocLink = document.getElementById('backendDocLink');
+    if (beDocLink) {
+      beDocLink.onclick = (e) => {
+        if (window.__wasmanyBrowser && window.__wasmanyBrowser.hasBackend && window.__wasmanyBrowser.hasBackend()) {
+          e.preventDefault();
+          window.__wasmanyBrowser.open(beDocLink.href);
+        }
+      };
     }
+
+    // ---- Bottom-Right Control Center (Clock, Calendar, Theme, Language, Network, Tailscale, Version) ----
+    let ccOpen = false;
+    let ccCalYear = new Date().getFullYear();
+    let ccCalMonth = new Date().getMonth();
+    let ccClockTimer = 0;
+
+    function buildCalendarGridHtml(year, month) {
+      const today = new Date();
+      const firstDay = new Date(year, month, 1).getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const wkLabels = lang === 'zh'
+        ? ['日', '一', '二', '三', '四', '五', '六']
+        : ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+      const cells = wkLabels.map((w) => `<div class="os-cc-cal-wk">${w}</div>`);
+      for (let i = 0; i < firstDay; i++) cells.push('<div class="os-cc-cal-day empty"></div>');
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === today.getDate() && month === today.getMonth() && year === today.getFullYear();
+        cells.push(`<div class="os-cc-cal-day${isToday ? ' today' : ''}">${d}</div>`);
+      }
+      return cells.join('');
+    }
+
+    function renderControlCenter() {
+      const pop = document.getElementById('osControlCenter');
+      if (!pop) return;
+      const now = new Date();
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+      const dateStr = now.toLocaleDateString(lang === 'zh' ? 'zh-CN' : (lang === 'fr' ? 'fr-FR' : (lang === 'es' ? 'es-ES' : (lang === 'ru' ? 'ru-RU' : 'en-US'))), {
+        year: 'numeric', month: 'long', day: 'numeric', weekday: 'short',
+      });
+      const calTitle = `${ccCalYear}-${String(ccCalMonth + 1).padStart(2, '0')}`;
+      const isLight = currentThemeMode() === 'light';
+      const netOnline = backendState.mode !== 'offline' && Boolean(activeBackendOrigin());
+      const tsStatus = (window.__wasmanyTailscale && window.__wasmanyTailscale.getStatus) ? window.__wasmanyTailscale.getStatus() : { state: 'disconnected' };
+      const tsConnected = tsStatus.state === 'connected';
+      const tsSub = tsConnected ? (tsStatus.selfIp || t('ccConnected')) : t('ccDisconnected');
+      const bInfo = window.__WASMANY_BUILD__ || {};
+      const verTxt = bInfo.version ? (bInfo.commit && bInfo.commit !== 'dev' ? `${bInfo.version} · ${bInfo.commit}` : bInfo.version) : 'dev';
+      const verHref = bInfo.fullCommit ? `https://github.com/felix021/wasmany/commit/${bInfo.fullCommit}` : 'https://github.com/felix021/wasmany';
+      const langs = [
+        { code: 'zh', label: '中文' },
+        { code: 'en', label: 'EN' },
+        { code: 'fr', label: 'FR' },
+        { code: 'es', label: 'ES' },
+        { code: 'ru', label: 'RU' },
+      ];
+
+      pop.innerHTML = `
+        <div class="os-cc-hero">
+          <div class="os-cc-time" id="osCcTime">${timeStr}</div>
+          <div class="os-cc-date">${escapeHtml(dateStr)}</div>
+        </div>
+        <div class="os-cc-cal">
+          <div class="os-cc-cal-hdr">
+            <button type="button" class="os-cc-cal-nav" data-cc="prevM">‹</button>
+            <span class="os-cc-cal-title">${calTitle}</span>
+            <button type="button" class="os-cc-cal-today" data-cc="today">${escapeHtml(t('ccToday'))}</button>
+            <button type="button" class="os-cc-cal-nav" data-cc="nextM">›</button>
+          </div>
+          <div class="os-cc-cal-grid">${buildCalendarGridHtml(ccCalYear, ccCalMonth)}</div>
+        </div>
+        <div class="os-cc-tiles">
+          <div class="os-cc-tile ${netOnline ? 'on' : ''}" data-cc="netToggle">
+            <div class="os-cc-tile-ico">🌐</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccNetwork'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(netOnline ? t('ccOnline') : t('ccOffline'))}</div>
+            </div>
+            <button type="button" class="os-cc-tile-cfg" data-cc="netCfg" title="Settings">⚙</button>
+          </div>
+          <div class="os-cc-tile ${tsConnected ? 'on' : ''}" data-cc="tsOpen">
+            <div class="os-cc-tile-ico">🔗</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccTailscale'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(tsSub)}</div>
+            </div>
+          </div>
+          <div class="os-cc-tile ${isLight ? 'on' : ''}" data-cc="themeToggle">
+            <div class="os-cc-tile-ico">${isLight ? '☀️' : '🌙'}</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('ccAppearance'))}</div>
+              <div class="os-cc-tile-sub">${escapeHtml(isLight ? t('ccLight') : t('ccDark'))}</div>
+            </div>
+          </div>
+          <div class="os-cc-tile" data-cc="openWabo">
+            <div class="os-cc-tile-ico">🤖</div>
+            <div class="os-cc-tile-info">
+              <div class="os-cc-tile-name">${escapeHtml(t('desktopWabo'))}</div>
+              <div class="os-cc-tile-sub">AI Agent</div>
+            </div>
+          </div>
+        </div>
+        <div class="os-cc-lang-section">
+          <div class="os-cc-sec-lbl">${escapeHtml(t('ccLanguage'))}</div>
+          <div class="os-cc-lang-row">
+            ${langs.map((l) => `<button type="button" class="os-cc-lang-btn${lang === l.code ? ' active' : ''}" data-cc-lang="${l.code}">${l.label}</button>`).join('')}
+          </div>
+        </div>
+        <div class="os-cc-footer">
+          <a class="os-cc-ver-link" id="osBuildBadge" href="${escapeHtml(verHref)}" target="_blank" rel="noopener">WasmAny ${escapeHtml(verTxt)}</a>
+        </div>
+      `;
+
+      pop.querySelector('[data-cc="prevM"]').onclick = () => { ccCalMonth--; if (ccCalMonth < 0) { ccCalMonth = 11; ccCalYear--; } renderControlCenter(); };
+      pop.querySelector('[data-cc="nextM"]').onclick = () => { ccCalMonth++; if (ccCalMonth > 11) { ccCalMonth = 0; ccCalYear++; } renderControlCenter(); };
+      pop.querySelector('[data-cc="today"]').onclick = () => { const d = new Date(); ccCalYear = d.getFullYear(); ccCalMonth = d.getMonth(); renderControlCenter(); };
+      pop.querySelector('[data-cc="netCfg"]').onclick = (e) => { e.stopPropagation(); setControlCenterOpen(false); openBackendModal(); };
+      pop.querySelector('[data-cc="netToggle"]').onclick = () => {
+        if (backendState.mode === 'offline') {
+          if (backendState.customUrl || (typeof DEFAULT_ORIGIN !== 'undefined' && DEFAULT_ORIGIN)) {
+            backendState.mode = backendState.customUrl ? 'custom' : 'same-origin';
+            saveBackendState();
+            renderBackendUI();
+            renderControlCenter();
+          } else {
+            setControlCenterOpen(false);
+            openBackendModal();
+          }
+        } else {
+          backendState.mode = 'offline';
+          saveBackendState();
+          renderBackendUI();
+          renderControlCenter();
+        }
+      };
+      pop.querySelector('[data-cc="tsOpen"]').onclick = () => {
+        setControlCenterOpen(false);
+        window.__wasmanyTailscale && window.__wasmanyTailscale.open();
+      };
+      pop.querySelector('[data-cc="themeToggle"]').onclick = () => {
+        window.__wasmanyTheme && window.__wasmanyTheme.toggleTheme();
+        renderControlCenter();
+      };
+      pop.querySelector('[data-cc="openWabo"]').onclick = () => {
+        setControlCenterOpen(false);
+        window.__wasmanyAgent && window.__wasmanyAgent.open();
+      };
+      pop.querySelectorAll('[data-cc-lang]').forEach((b) => {
+        b.onclick = () => {
+          const nextL = b.dataset.ccLang;
+          if (window.__wasmanyI18n && window.__wasmanyI18n.setLang) window.__wasmanyI18n.setLang(nextL);
+          else { lang = nextL; applyI18n(); renderBackendUI(); }
+          renderControlCenter();
+        };
+      });
+    }
+
+    function setControlCenterOpen(open) {
+      ccOpen = !!open;
+      const pop = document.getElementById('osControlCenter');
+      const btn = document.getElementById('btnControlCenter');
+      if (pop) pop.style.display = ccOpen ? 'flex' : 'none';
+      if (btn) {
+        btn.classList.toggle('active', ccOpen);
+        btn.setAttribute('aria-expanded', ccOpen ? 'true' : 'false');
+      }
+      if (ccClockTimer) { clearInterval(ccClockTimer); ccClockTimer = 0; }
+      if (ccOpen) {
+        const d = new Date();
+        ccCalYear = d.getFullYear();
+        ccCalMonth = d.getMonth();
+        renderControlCenter();
+        ccClockTimer = setInterval(() => {
+          const el = document.getElementById('osCcTime');
+          if (!el) return;
+          const n = new Date();
+          el.textContent = `${String(n.getHours()).padStart(2, '0')}:${String(n.getMinutes()).padStart(2, '0')}:${String(n.getSeconds()).padStart(2, '0')}`;
+        }, 1000);
+      }
+    }
+
+    const ccBtn = document.getElementById('btnControlCenter');
+    if (ccBtn) {
+      ccBtn.onclick = (e) => { e.stopPropagation(); setControlCenterOpen(!ccOpen); };
+    }
+    document.addEventListener('pointerdown', (ev) => {
+      if (!ccOpen) return;
+      const pop = document.getElementById('osControlCenter');
+      const btn = document.getElementById('btnControlCenter');
+      if (pop && !pop.contains(ev.target) && (!btn || !btn.contains(ev.target))) {
+        setControlCenterOpen(false);
+      }
+    });
+    window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && ccOpen) setControlCenterOpen(false); });
+    window.addEventListener('wasmany-tailscale-status', () => { if (ccOpen) renderControlCenter(); });
 
     const fileInput = document.getElementById('fileInput');
     fileInput.onchange = async () => {
-      for (const file of Array.from(fileInput.files || [])) {
-        await handleIncomingPackageFile(file);
-      }
+      await handleIncomingPackageFiles(Array.from(fileInput.files || []));
       fileInput.value = '';
     };
+    const dirInput = document.getElementById('dirInput');
+    if (dirInput) {
+      dirInput.onchange = async () => {
+        await handleIncomingPackageFiles(Array.from(dirInput.files || []));
+        dirInput.value = '';
+      };
+    }
 
     let dragDepth = 0;
     window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('drag-active'); });
@@ -3743,12 +4797,8 @@
       e.preventDefault();
       dragDepth = 0;
       document.body.classList.remove('drag-active');
-      for (const file of Array.from(e.dataTransfer.files || [])) {
-        const lower = file.name.toLowerCase();
-        if (lower.endsWith('.ipa') || lower.endsWith('.apk')) {
-          await handleIncomingPackageFile(file);
-        }
-      }
+      const dropped = await extractDroppedFiles(e.dataTransfer);
+      await handleIncomingPackageFiles(dropped);
     });
 
     const btnCloseAuth = document.getElementById('btnCloseAuth');
@@ -3768,11 +4818,9 @@
         const msg = document.getElementById('backendTestMsg');
         const raw = (inp ? inp.value : '').trim();
         if (!raw) {
-          customBackendURL = '';
-          try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
-          backendState = backendState.sameOriginAvailable
-            ? { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: backendState.policy }
-            : { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
           renderBackendUI();
           await refreshAuthStatus();
           if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
@@ -3786,12 +4834,72 @@
           return;
         }
         customBackendURL = res.origin;
-        try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+        backendOffline = false;
+        try {
+          localStorage.setItem('wasmany_backend_url', customBackendURL);
+          localStorage.setItem('wasmany_backend_offline', '0');
+        } catch (_) {}
         backendState = {
           mode: res.origin === location.origin ? 'local' : 'custom',
           origin: res.origin,
           sameOriginAvailable: backendState.sameOriginAvailable,
           policy: res.policy,
+          runtimeBaseMatch: res.runtimeBaseMatch || '',
+        };
+        renderBackendUI();
+        await refreshAuthStatus();
+        if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
+        if (msg) { msg.textContent = t('backendSavedOk'); msg.style.color = '#34d399'; }
+        openBackendModal(true);
+      };
+    }
+    const backendOfflineToggle = document.getElementById('backendOfflineToggle');
+    if (backendOfflineToggle) {
+      backendOfflineToggle.onchange = async () => {
+        const msg = document.getElementById('backendTestMsg');
+        const inp = document.getElementById('backendUrlInput');
+        if (backendOfflineToggle.checked) {
+          // Switch to offline WITHOUT clearing customBackendURL
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
+          renderBackendUI();
+          await refreshAuthStatus();
+          if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
+          if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+          openBackendModal(true);
+          return;
+        }
+        // Re-enable backend using saved URL (or input URL / same-origin)
+        backendOffline = false;
+        try { localStorage.setItem('wasmany_backend_offline', '0'); } catch (_) {}
+        const target = normalizeBackendOrigin((inp ? inp.value : '') || customBackendURL) || (backendState.sameOriginAvailable ? location.origin : '');
+        if (!target) {
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendOfflineToggle.checked = true;
+          if (msg) { msg.textContent = t('backendUrlLabel'); msg.style.color = '#f59e0b'; }
+          return;
+        }
+        if (msg) { msg.textContent = t('backendTesting'); msg.style.color = '#94a3b8'; }
+        const res = await probeBackend(target);
+        if (!res.ok) {
+          backendOffline = true;
+          try { localStorage.setItem('wasmany_backend_offline', '1'); } catch (_) {}
+          backendOfflineToggle.checked = true;
+          if (msg) { msg.textContent = t('backendErrReach') + ' (' + res.error + ')'; msg.style.color = '#f87171'; }
+          return;
+        }
+        if (res.origin !== location.origin) {
+          customBackendURL = res.origin;
+          try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+        }
+        backendState = {
+          mode: res.origin === location.origin ? 'local' : 'custom',
+          origin: res.origin,
+          sameOriginAvailable: backendState.sameOriginAvailable,
+          policy: res.policy,
+          runtimeBaseMatch: res.runtimeBaseMatch || '',
         };
         renderBackendUI();
         await refreshAuthStatus();
@@ -3804,41 +4912,84 @@
     if (btnClearBackend) {
       btnClearBackend.onclick = async () => {
         customBackendURL = '';
-        try { localStorage.removeItem('wasmany_backend_url'); } catch (_) {}
+        backendOffline = true;
+        try {
+          localStorage.removeItem('wasmany_backend_url');
+          localStorage.setItem('wasmany_backend_offline', '1');
+        } catch (_) {}
         backendState = { mode: 'offline', origin: '', sameOriginAvailable: backendState.sameOriginAvailable, policy: null };
         renderBackendUI();
         await refreshAuthStatus();
         if (window.__wasmanyTailscale && window.__wasmanyTailscale.syncStatus) window.__wasmanyTailscale.syncStatus();
         const msg = document.getElementById('backendTestMsg');
-        if (msg) { msg.textContent = t('backendSavedOffline'); msg.style.color = '#34d399'; }
+        if (msg) { msg.textContent = t('backendCleared'); msg.style.color = '#94a3b8'; }
         openBackendModal(true);
       };
     }
 
-    // Detect backend: ?backend= query param -> saved custom backend -> same-origin /healthz -> serverless offline mode
+    // Detect backend: ?backend= query param -> offline toggle -> saved custom backend -> same-origin /healthz -> serverless offline mode
     const qp = new URLSearchParams(location.search);
     const qpBackend = normalizeBackendOrigin(qp.get('backend') || '');
     if (qpBackend) {
       customBackendURL = qpBackend;
-      try { localStorage.setItem('wasmany_backend_url', customBackendURL); } catch (_) {}
+      backendOffline = false;
+      try {
+        localStorage.setItem('wasmany_backend_url', customBackendURL);
+        localStorage.setItem('wasmany_backend_offline', '0');
+      } catch (_) {}
     }
     const localProbe = await probeBackend(location.origin);
     backendState.sameOriginAvailable = localProbe.ok;
-    if (customBackendURL) {
+    if (backendOffline) {
+      backendState = { mode: 'offline', origin: '', sameOriginAvailable: localProbe.ok, policy: null };
+    } else if (customBackendURL) {
       const customProbe = await probeBackend(customBackendURL);
       if (customProbe.ok) {
-        backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy };
+        backendState = { mode: customProbe.origin === location.origin ? 'local' : 'custom', origin: customProbe.origin, sameOriginAvailable: localProbe.ok, policy: customProbe.policy, runtimeBaseMatch: customProbe.runtimeBaseMatch || '' };
       } else if (localProbe.ok) {
-        backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+        backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy, runtimeBaseMatch: '' };
       } else {
-        backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+        backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null, runtimeBaseMatch: '' };
       }
     } else if (localProbe.ok) {
-      backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy };
+      backendState = { mode: 'local', origin: location.origin, sameOriginAvailable: true, policy: localProbe.policy, runtimeBaseMatch: '' };
     } else {
-      backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null };
+      backendState = { mode: 'offline', origin: '', sameOriginAvailable: false, policy: null, runtimeBaseMatch: '' };
     }
     renderBackendUI();
+
+    // Gently pre-warm core Wasm binaries into versioned Cache Storage while idle on the desktop.
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function' && typeof DecompressionStream === 'function') {
+      setTimeout(async () => {
+        try {
+          const commitTag = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+          const versionQ = commitTag ? ('?v=' + encodeURIComponent(commitTag)) : '';
+          const cacheName = 'wasmany-wasm-v1-' + (commitTag || 'dev');
+          const cache = await caches.open(cacheName);
+          const base = new URL('./runtime/', location.href).href;
+          const localBase = backendState.runtimeBaseMatch || '';
+          const targets = ['sql-wasm.wasm.gz', 'arm64_core.wasm.gz', 'dalvik_core.wasm.gz'];
+          if (window.__wasmanyFS && window.__wasmanyFS.listInstalledApps) {
+            const installed = await window.__wasmanyFS.listInstalledApps();
+            if (installed.some((a) => a.platform === 'android')) targets.push('wasmany-android.wasm.gz');
+            if (installed.some((a) => a.platform === 'ios')) targets.push('wasmany-ios.wasm.gz');
+          }
+          for (const file of targets) {
+            const key = base + file + versionQ;
+            const hit = await cache.match(key);
+            if (hit && hit.ok) continue;
+            const srcUrl = (localBase ? (localBase + file + versionQ) : key);
+            const r = await fetch(srcUrl).catch(() => null);
+            if (r && r.ok) {
+              const raw = new Uint8Array(await r.arrayBuffer());
+              if (raw.byteLength > 0) {
+                await cache.put(key, new Response(raw, { status: 200, headers: { 'Content-Type': 'application/gzip' } }));
+              }
+            }
+          }
+        } catch (_) {}
+      }, 2500);
+    }
 
     await refreshAuthStatus();
     const catalogURL = apiURL('/api/catalog');

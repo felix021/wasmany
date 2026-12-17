@@ -428,14 +428,20 @@ func (e *Env) RegisterGLESAndDisplay() {
 	})
 	rt.RegisterSymbol("_glUseProgram", func(rt *objc.Runtime) { gl.UseProgram(argU32(0)) })
 	rt.RegisterSymbol("_glBindAttribLocation", func(rt *objc.Runtime) { gl.BindAttribLocation(argU32(0), argU32(1), rt.Mem.ReadCString(rt.CPU.X[2])) })
-	rt.RegisterSymbol("_glGetAttribLocation", func(rt *objc.Runtime) { rt.CPU.X[0] = uint64(int64(gl.GetAttribLocation(argU32(0), rt.Mem.ReadCString(rt.CPU.X[1])))) })
-	rt.RegisterSymbol("_glGetUniformLocation", func(rt *objc.Runtime) { rt.CPU.X[0] = uint64(int64(gl.GetUniformLocation(argU32(0), rt.Mem.ReadCString(rt.CPU.X[1])))) })
+	rt.RegisterSymbol("_glGetAttribLocation", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = uint64(int64(gl.GetAttribLocation(argU32(0), rt.Mem.ReadCString(rt.CPU.X[1]))))
+	})
+	rt.RegisterSymbol("_glGetUniformLocation", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = uint64(int64(gl.GetUniformLocation(argU32(0), rt.Mem.ReadCString(rt.CPU.X[1]))))
+	})
 
 	rt.RegisterSymbol("_glUniform1i", func(rt *objc.Runtime) { gl.Uniform1i(argI32(0), argI32(1)) })
 	rt.RegisterSymbol("_glUniform1f", func(rt *objc.Runtime) { gl.Uniform1f(argI32(0), rt.CPU.GetS(0)) })
 	rt.RegisterSymbol("_glUniform2f", func(rt *objc.Runtime) { gl.Uniform2f(argI32(0), rt.CPU.GetS(0), rt.CPU.GetS(1)) })
 	rt.RegisterSymbol("_glUniform3f", func(rt *objc.Runtime) { gl.Uniform3f(argI32(0), rt.CPU.GetS(0), rt.CPU.GetS(1), rt.CPU.GetS(2)) })
-	rt.RegisterSymbol("_glUniform4f", func(rt *objc.Runtime) { gl.Uniform4f(argI32(0), rt.CPU.GetS(0), rt.CPU.GetS(1), rt.CPU.GetS(2), rt.CPU.GetS(3)) })
+	rt.RegisterSymbol("_glUniform4f", func(rt *objc.Runtime) {
+		gl.Uniform4f(argI32(0), rt.CPU.GetS(0), rt.CPU.GetS(1), rt.CPU.GetS(2), rt.CPU.GetS(3))
+	})
 	rt.RegisterSymbol("_glUniformMatrix4fv", func(rt *objc.Runtime) {
 		cnt := int(argI32(1))
 		if cnt > 0 && rt.CPU.X[3] != 0 {
@@ -462,7 +468,9 @@ func (e *Env) RegisterGLESAndDisplay() {
 	rt.RegisterSymbol("_glDrawArrays", func(rt *objc.Runtime) { gl.DrawArrays(argU32(0), argI32(1), argI32(2), gm) })
 	rt.RegisterSymbol("_glDrawElements", func(rt *objc.Runtime) { gl.DrawElements(argU32(0), argI32(1), argU32(2), rt.CPU.X[3], gm) })
 	rt.RegisterSymbol("_glDrawArraysInstanced", func(rt *objc.Runtime) { gl.DrawArraysInstanced(argU32(0), argI32(1), argI32(2), argI32(3), gm) })
-	rt.RegisterSymbol("_glDrawElementsInstanced", func(rt *objc.Runtime) { gl.DrawElementsInstanced(argU32(0), argI32(1), argU32(2), rt.CPU.X[3], argI32(4), gm) })
+	rt.RegisterSymbol("_glDrawElementsInstanced", func(rt *objc.Runtime) {
+		gl.DrawElementsInstanced(argU32(0), argI32(1), argU32(2), rt.CPU.X[3], argI32(4), gm)
+	})
 
 	rt.RegisterSymbol("_glGenTextures", func(rt *objc.Runtime) { writeIDs(rt.CPU.X[1], gl.GenTextures(int(argI32(0)))) })
 	rt.RegisterSymbol("_glDeleteTextures", func(rt *objc.Runtime) { gl.DeleteTextures(readIDs(int(argI32(0)), rt.CPU.X[1])) })

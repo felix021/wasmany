@@ -32,3 +32,9 @@ func (s *appSession) onVSyncIOS(ts float64)                             {}
 func (s *appSession) sendTouchIOS(action, ptrID int32, x, y float32)    {}
 func (s *appSession) resizeSurfaceIOS(w, h int32, logicalW, logicalH, scale float64) {}
 func (s *appSession) gpuStatsIOS(out map[string]any)                    {}
+func (s *appSession) webInterceptIOS(reqURL, method string, headers map[string]string, body []byte) (int, string, map[string]string, []byte, bool) {
+	return 0, "", nil, nil, false
+}
+func (s *appSession) webCallJSInterfaceIOS(iface, meth, rawArgsJSON string) (string, error) {
+	return "", fmt.Errorf("iOS runtime not included")
+}

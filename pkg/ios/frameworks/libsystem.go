@@ -8,6 +8,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
+	crand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -18,8 +19,10 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/felix021/wasmany/pkg/ios/arm64"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -38,6 +41,8 @@ func (e *Env) RegisterLibSystem() {
 	rt.Mem.Write8(loopback+15, 1)
 	machTask := rt.AllocDataSymbol("_mach_task_self_", 8)
 	rt.Mem.Write32(machTask, 1)
+	swiftIsaMask := rt.AllocDataSymbol("_swift_isaMask", 8)
+	rt.Mem.Write64(swiftIsaMask, 0x0000ffffffffffff)
 
 	// Memory allocation & C++ new/delete
 	rt.RegisterSymbol("_malloc", func(rt *objc.Runtime) {
@@ -199,6 +204,18 @@ func (e *Env) RegisterLibSystem() {
 		}
 		rt.CPU.X[0] = t
 	})
+	rt.RegisterSymbol("_clock_gettime", func(rt *objc.Runtime) {
+		tp := rt.CPU.X[1]
+		if tp != 0 {
+			now := time.Now()
+			rt.Mem.Write64(tp, uint64(now.Unix()))
+			rt.Mem.Write64(tp+8, uint64(now.Nanosecond()))
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_clock_gettime_nsec_np", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = uint64(time.Now().UnixNano())
+	})
 	rt.RegisterSymbol("_pow", func(rt *objc.Runtime) {
 		rt.CPU.SetD(0, math.Pow(rt.CPU.GetD(0), rt.CPU.GetD(1)))
 	})
@@ -258,8 +275,12 @@ func (e *Env) RegisterLibSystem() {
 	regMath2("fmax", math.Max)
 	regMath2("copysign", math.Copysign)
 	rt.RegisterSymbol("_ldexp", func(rt *objc.Runtime) { rt.CPU.SetD(0, math.Ldexp(rt.CPU.GetD(0), int(int32(rt.CPU.X[0])))) })
-	rt.RegisterSymbol("_ldexpf", func(rt *objc.Runtime) { rt.CPU.SetS(0, float32(math.Ldexp(float64(rt.CPU.GetS(0)), int(int32(rt.CPU.X[0]))))) })
+	rt.RegisterSymbol("_ldexpf", func(rt *objc.Runtime) {
+		rt.CPU.SetS(0, float32(math.Ldexp(float64(rt.CPU.GetS(0)), int(int32(rt.CPU.X[0])))))
+	})
 	rt.RegisterSymbol("_sleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_usleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_nanosleep", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
 	// Error / Lock / Thread / Atomic
 	rt.RegisterSymbol("___error", func(rt *objc.Runtime) {
@@ -275,17 +296,183 @@ func (e *Env) RegisterLibSystem() {
 		"_os_unfair_lock_lock", "_os_unfair_lock_unlock",
 		"_pthread_mutex_init", "_pthread_mutex_destroy",
 		"_pthread_mutex_lock", "_pthread_mutex_trylock", "_pthread_mutex_unlock",
+		"_pthread_mutexattr_init", "_pthread_mutexattr_settype", "_pthread_mutexattr_destroy",
+		"_pthread_condattr_init", "_pthread_condattr_destroy",
+		"_pthread_rwlock_init", "_pthread_rwlock_rdlock", "_pthread_rwlock_wrlock",
+		"_pthread_rwlock_tryrdlock", "_pthread_rwlock_trywrlock",
+		"_pthread_rwlock_unlock", "_pthread_rwlock_destroy",
 		"_sigaction", "_signal", "_perror", "_voucher_adopt",
 	} {
 		rt.RegisterSymbol(lockSym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	}
-	rt.RegisterSymbol("_pthread_getspecific", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = e.tlsMap[rt.CPU.X[0]]
-	})
-	rt.RegisterSymbol("_pthread_setspecific", func(rt *objc.Runtime) {
-		e.tlsMap[rt.CPU.X[0]] = rt.CPU.X[1]
+	rt.RegisterSymbol("_pthread_threadid_np", func(rt *objc.Runtime) {
+		if outPtr := rt.CPU.X[1]; outPtr != 0 {
+			rt.Mem.Write64(outPtr, 1)
+		}
 		rt.CPU.X[0] = 0
 	})
+	rt.RegisterSymbol("_pthread_main_np", func(rt *objc.Runtime) { rt.CPU.X[0] = 1 })
+	currentTID := uint64(1)
+	threadTLS := map[uint64]map[uint64]uint64{1: e.tlsMap}
+	getThreadTLS := func(tid uint64) map[uint64]uint64 {
+		m := threadTLS[tid]
+		if m == nil {
+			m = map[uint64]uint64{}
+			threadTLS[tid] = m
+		}
+		return m
+	}
+	rt.RegisterSymbol("_pthread_self", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = currentTID
+	})
+	rt.RegisterSymbol("_pthread_getspecific", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = getThreadTLS(currentTID)[rt.CPU.X[0]]
+	})
+	rt.RegisterSymbol("_pthread_setspecific", func(rt *objc.Runtime) {
+		getThreadTLS(currentTID)[rt.CPU.X[0]] = rt.CPU.X[1]
+		rt.CPU.X[0] = 0
+	})
+	for _, sym := range []string{"_pthread_attr_init", "_pthread_attr_destroy", "_pthread_attr_setdetachstate", "_pthread_attr_setstacksize"} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	}
+	type darwinThread struct {
+		tid      uint64
+		fn       uint64
+		arg      uint64
+		started  bool
+		done     bool
+		parked   bool
+		parkCond uint64 // 0=runnable, 1=kqueue, >1=pthread_cond_t addr
+		ret      uint64
+		savedCPU arm64.CPU
+	}
+	const threadStopPC uint64 = 0x7FFF_00008
+	var threadMu sync.Mutex
+	threads := map[uint64]*darwinThread{}
+	var threadOrder []*darwinThread
+	nextTID := uint64(0x2001)
+	var activeWorker *darwinThread
+
+	stepDarwinThread := func(th *darwinThread, budget uint64) {
+		if th == nil || th.done || th.fn == 0 || activeWorker != nil {
+			return
+		}
+		if !th.started {
+			const stackSize = 256 * 1024
+			stackBase := rt.Mem.AllocThreadStack(stackSize)
+			th.savedCPU = *rt.CPU
+			th.savedCPU.X = [31]uint64{}
+			th.savedCPU.V = [32][2]uint64{}
+			th.savedCPU.SP = (stackBase + stackSize - 64) &^ 15
+			th.savedCPU.PC = th.fn
+			th.savedCPU.X[0] = th.arg
+			th.savedCPU.X[30] = threadStopPC
+			th.savedCPU.ThreadID = th.tid
+			th.savedCPU.Steps = 0
+			th.started = true
+		}
+		savedCaller := *rt.CPU
+		prevTID := currentTID
+		*rt.CPU = th.savedCPU
+		rt.CPU.MaxSteps = rt.CPU.Steps + budget
+		stepsBefore := rt.CPU.Steps
+		activeWorker = th
+		currentTID = th.tid
+		th.parked = false
+		th.parkCond = 0
+
+		_ = rt.CPU.RunUntil(threadStopPC)
+
+		deltaSteps := rt.CPU.Steps - stepsBefore
+		if rt.CPU.PC == threadStopPC {
+			th.done = true
+			th.ret = rt.CPU.X[0]
+		} else {
+			th.savedCPU = *rt.CPU
+		}
+		*rt.CPU = savedCaller
+		rt.CPU.Steps += deltaSteps
+		currentTID = prevTID
+		activeWorker = nil
+	}
+	wakeThreadsForCond := func(cond uint64, all bool) {
+		for _, th := range threadOrder {
+			if th.done || !th.parked {
+				continue
+			}
+			if cond == 0 || th.parkCond == cond || th.parkCond == 1 {
+				th.parked = false
+				th.parkCond = 0
+				if !all {
+					return
+				}
+			}
+		}
+	}
+	e.PumpThreads = func(maxRounds int) {
+		if activeWorker != nil {
+			return
+		}
+		for round := 0; round < maxRounds; round++ {
+			ran := false
+			for _, th := range threadOrder {
+				if th.done {
+					continue
+				}
+				if th.parked && round == 0 {
+					// Periodically give parked worker threads (e.g. Tokio condvar/kevent workers)
+					// a cooperative wakeup turn to drain newly enqueued lock-free work.
+					th.parked = false
+					th.parkCond = 0
+				}
+				if th.parked {
+					continue
+				}
+				stepDarwinThread(th, 2_000_000)
+				ran = true
+			}
+			rt.DrainQueues(200)
+			if !ran {
+				break
+			}
+		}
+	}
+	rt.RegisterSymbol("_pthread_create", func(rt *objc.Runtime) {
+		tidPtr, startFn, arg := rt.CPU.X[0], rt.CPU.X[2], rt.CPU.X[3]
+		threadMu.Lock()
+		tid := nextTID
+		nextTID++
+		th := &darwinThread{tid: tid, fn: startFn, arg: arg}
+		threads[tid] = th
+		threadOrder = append(threadOrder, th)
+		threadMu.Unlock()
+		if tidPtr != 0 {
+			rt.Mem.Write64(tidPtr, tid)
+		}
+		if startFn != 0 {
+			rt.AsyncQueue = append(rt.AsyncQueue, objc.DispatchTask{Fn: func() {
+				stepDarwinThread(th, 2_000_000)
+			}})
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pthread_join", func(rt *objc.Runtime) {
+		tid, retPtr := rt.CPU.X[0], rt.CPU.X[1]
+		threadMu.Lock()
+		th := threads[tid]
+		threadMu.Unlock()
+		for i := 0; i < 8 && th != nil && !th.done; i++ {
+			th.parked = false
+			stepDarwinThread(th, 4_000_000)
+		}
+		if retPtr != 0 && th != nil {
+			rt.Mem.Write64(retPtr, th.ret)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pthread_detach", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_pthread_setname_np", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("__tlv_atexit", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
 	// GCD (Grand Central Dispatch)
 	rt.RegisterSymbol("_dispatch_once", func(rt *objc.Runtime) {
@@ -1122,6 +1309,11 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_swift_getObjCClassMetadata", func(rt *objc.Runtime) {
 		// Identity for ObjC Class -> Swift metadata pointer.
 	})
+	rt.RegisterSymbol("_swift_getObjectType", func(rt *objc.Runtime) {
+		if obj := rt.CPU.X[0]; obj != 0 {
+			rt.CPU.X[0] = rt.Mem.Read64(obj) & 0x0000ffffffffffff
+		}
+	})
 	rt.RegisterSymbol("_swift_dynamicCastClass", func(rt *objc.Runtime) {
 		obj, clsAddr := rt.CPU.X[0], rt.CPU.X[1]
 		target := rt.ClassByAddr[clsAddr]
@@ -1131,15 +1323,15 @@ func (e *Env) RegisterLibSystem() {
 			rt.CPU.X[0] = 0
 		}
 	})
-	rt.RegisterSymbol("_swift_getWitnessTable", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = rt.Mem.Calloc(1, 64)
+	rt.RegisterSymbol("_swift_dynamicCastClassUnconditional", func(rt *objc.Runtime) {
+		// Preserves X0 (object pointer).
 	})
-	rt.RegisterSymbol("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", func(rt *objc.Runtime) {
-		// Swift String (X0=countAndFlagsOrSmallLo, X1=objectOrSmallHi) -> NSString*
-		lo, hi := rt.CPU.X[0], rt.CPU.X[1]
-		var s string
+	rt.RegisterSymbol("_$sSS10FoundationE8EncodingV4utf8ACvgZ", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 4 // NSUTF8StringEncoding
+	})
+	decodeSwiftString := func(rt *objc.Runtime, lo, hi uint64) string {
 		if (hi & (1 << 61)) != 0 {
-			// Small Swift String (up to 15 UTF-8 bytes packed in lo[0..7], hi[0..6]; length in low nibble of hi>>56)
+			// Small Swift String (up to 15 UTF-8 bytes packed in lo[0..7], hi[0..6])
 			n := int((hi >> 56) & 0x0f)
 			if n > 15 {
 				n = 15
@@ -1149,27 +1341,274 @@ func (e *Env) RegisterLibSystem() {
 				buf[i] = byte(lo >> (i * 8))
 				buf[8+i] = byte(hi >> (i * 8))
 			}
-			s = string(buf[:n])
-		} else if (hi & (1 << 63)) != 0 {
-			// Bridged NSString tagged pointer
-			s = rt.GoString(hi &^ (uint64(1) << 63))
-		} else if hi != 0 {
-			n := int(lo & 0x0000ffffffffffff)
-			if n > 0 && n < 1<<20 {
-				s = string(rt.Mem.ReadBytes(hi&0x0000ffffffffffff+32, uint64(n)))
+			return string(buf[:n])
+		}
+		if hi == 0 {
+			return ""
+		}
+		addr := hi & 0x0000ffffffffffff
+		if (hi&(1<<62)) != 0 || rt.GetHostObj(addr) != nil {
+			return rt.GoString(addr)
+		}
+		n := int(lo & 0x0000ffffffffffff)
+		if n > 0 && n < 1<<20 && addr != 0 {
+			return string(rt.Mem.ReadBytes(addr+32, uint64(n)))
+		}
+		return ""
+	}
+	encodeSwiftString := func(rt *objc.Runtime, s string) (uint64, uint64) {
+		b := []byte(s)
+		isASCII := true
+		for _, c := range b {
+			if c >= 0x80 {
+				isASCII = false
+				break
 			}
 		}
-		rt.CPU.X[0] = rt.MakeNSString(s)
+		if len(b) <= 15 {
+			var lo, hi uint64
+			for i := 0; i < len(b) && i < 8; i++ {
+				lo |= uint64(b[i]) << (i * 8)
+			}
+			for i := 8; i < len(b); i++ {
+				hi |= uint64(b[i]) << ((i - 8) * 8)
+			}
+			tag := uint64(0xA0 | len(b))
+			if isASCII {
+				tag = uint64(0xE0 | len(b))
+			}
+			hi |= tag << 56
+			return lo, hi
+		}
+		buf := rt.Mem.Calloc(1, uint64(len(b))+33)
+		_ = rt.Mem.WriteBytes(buf+32, b)
+		lo := uint64(len(b)) | (1 << 62) // NFC
+		if isASCII {
+			lo |= 1 << 63
+		}
+		hi := buf | (1 << 63) // immortal native UTF-8
+		return lo, hi
+	}
+	rt.RegisterSymbol("_$ss6HasherV5_seedABSi_tcfC", func(rt *objc.Runtime) {
+		if dst := rt.CPU.X[8]; dst != 0 {
+			seed := rt.CPU.X[0]
+			if seed == 0 {
+				seed = 14695981039346656037
+			}
+			rt.Mem.Write64(dst, seed)
+		}
 	})
+	rt.RegisterSymbol("_$sSS4hash4intoys6HasherVz_tF", func(rt *objc.Runtime) {
+		// Method on String (X0=lo, X1=hi) with inout Hasher* in X2 (or X0 when self is in X20)
+		hasherPtr := rt.CPU.X[0]
+		s := decodeSwiftString(rt, rt.CPU.X[20], rt.CPU.X[21])
+		if s == "" && rt.CPU.X[2] != 0 {
+			// Fallback register layout: self=(X0,X1), hasher=X2
+			s = decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1])
+			hasherPtr = rt.CPU.X[2]
+		}
+		if hasherPtr != 0 {
+			h := rt.Mem.Read64(hasherPtr)
+			if h == 0 {
+				h = 14695981039346656037
+			}
+			for i := 0; i < len(s); i++ {
+				h ^= uint64(s[i])
+				h *= 1099511628211
+			}
+			rt.Mem.Write64(hasherPtr, h)
+		}
+	})
+	rt.RegisterSymbol("_$ss6HasherV9_finalizeSiyF", func(rt *objc.Runtime) {
+		h := uint64(1)
+		if ptr := rt.CPU.X[20]; ptr != 0 {
+			if v := rt.Mem.Read64(ptr); v != 0 {
+				h = v
+			}
+		}
+		rt.CPU.X[0] = h
+	})
+	rt.RegisterSymbol("_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ", func(rt *objc.Runtime) {
+		// Allocate a valid Swift 5 _DictionaryStorage with 64 buckets (scale=6, capacity=48),
+		// proper _rawKeys (+0x30), _rawValues (+0x38), and inline 64-bit hash bitmap (+0x40).
+		const scale = 6
+		const buckets = 1 << scale
+		const capVal = 48
+		st := rt.Mem.Calloc(1, 0x48)
+		rawKeys := rt.Mem.Calloc(buckets, 32)
+		rawVals := rt.Mem.Calloc(buckets, 32)
+		rt.Mem.Write64(st+0x00, rt.CPU.X[20]) // isa
+		rt.Mem.Write64(st+0x10, 0)            // _count
+		rt.Mem.Write64(st+0x18, capVal)       // _capacity
+		rt.Mem.Write8(st+0x20, scale)         // _scale (1<<6 = 64 buckets)
+		rt.Mem.Write64(st+0x28, 1)            // _seed
+		rt.Mem.Write64(st+0x30, rawKeys)      // _rawKeys
+		rt.Mem.Write64(st+0x38, rawVals)      // _rawValues
+		// If original had entries and fits in 64 buckets, preserve its bitmap/keys/values
+		if orig := rt.CPU.X[0]; orig != 0 {
+			origCnt := rt.Mem.Read64(orig + 0x10)
+			origScale := rt.Mem.Read8(orig + 0x20)
+			if origCnt > 0 && origScale <= scale {
+				origBuckets := uint64(1) << origScale
+				origKeys := rt.Mem.Read64(orig + 0x30)
+				origVals := rt.Mem.Read64(orig + 0x38)
+				if origKeys != 0 && origVals != 0 {
+					rt.Mem.Write64(st+0x10, origCnt)
+					rt.Mem.Write64(st+0x40, rt.Mem.Read64(orig+0x40))
+					_ = rt.Mem.WriteBytes(rawKeys, rt.Mem.ReadBytes(origKeys, origBuckets*32))
+					_ = rt.Mem.WriteBytes(rawVals, rt.Mem.ReadBytes(origVals, origBuckets*32))
+				}
+			}
+		}
+		rt.CPU.X[0] = st
+	})
+	rt.RegisterSymbol("_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF", func(rt *objc.Runtime) {
+		// Compare two Swift _StringGuts (X0/X1 vs X2/X3) for equality (X4=0) or less-than (X4=1).
+		s1 := decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1])
+		s2 := decodeSwiftString(rt, rt.CPU.X[2], rt.CPU.X[3])
+		if rt.CPU.X[4] == 0 {
+			if s1 == s2 {
+				rt.CPU.X[0] = 1
+			} else {
+				rt.CPU.X[0] = 0
+			}
+		} else {
+			if s1 < s2 {
+				rt.CPU.X[0] = 1
+			} else {
+				rt.CPU.X[0] = 0
+			}
+		}
+	})
+	rt.RegisterSymbol("_$sSS10FoundationE5bytes8encodingSSSgxh_SSAAE8EncodingVtcSTRzs5UInt8V7ElementRtzlufC", func(rt *objc.Runtime) {
+		// String.init?<S: Sequence>(bytes: S, encoding: String.Encoding) where S.Element == UInt8
+		// X0 = pointer to sequence value (typically Swift [UInt8] whose storage ptr is at *X0).
+		seqPtr := rt.CPU.X[0]
+		var outBytes []byte
+		if seqPtr != 0 {
+			arrStorage := rt.Mem.Read64(seqPtr)
+			if arrStorage != 0 {
+				cnt := rt.Mem.Read64(arrStorage + 0x10)
+				if cnt > 0 && cnt < (4<<20) {
+					outBytes = rt.Mem.ReadBytes(arrStorage+0x20, cnt)
+				}
+			}
+		}
+		lo, hi := encodeSwiftString(rt, string(outBytes))
+		rt.CPU.X[0] = lo
+		rt.CPU.X[1] = hi
+	})
+	rt.RegisterSymbol("_swift_initClassMetadata2", func(rt *objc.Runtime) {
+		// X0 = self metadata, X1 = flags, X2 = numFields, X3 = fieldTypes, X4 = fieldOffsets
+		// Copy superclass vtable entries into any zero slots if superclass exists, return self (X0) & state 0 (X1).
+		selfMeta := rt.CPU.X[0]
+		if selfMeta != 0 {
+			superMeta := rt.Mem.Read64(selfMeta + 8)
+			if superMeta != 0 {
+				supSize := uint64(rt.Mem.Read32(superMeta + 0x38))
+				selfSize := uint64(rt.Mem.Read32(selfMeta + 0x38))
+				limit := supSize
+				if selfSize < limit {
+					limit = selfSize
+				}
+				if limit > 0x50 && limit < 0x2000 {
+					for off := uint64(0x50); off+8 <= limit; off += 8 {
+						if rt.Mem.Read64(selfMeta+off) == 0 {
+							if v := rt.Mem.Read64(superMeta + off); v != 0 {
+								rt.Mem.Write64(selfMeta+off, v)
+							}
+						}
+					}
+				}
+			}
+		}
+		rt.CPU.X[0] = selfMeta
+		rt.CPU.X[1] = 0
+	})
+	rt.RegisterSymbol("_swift_dynamicCastObjCClassUnconditional", func(rt *objc.Runtime) {
+		// Preserves X0 (object pointer).
+	})
+	// Real executable ARM64 stubs for Swift 5 Value Witness Table & Protocol Witness Table slots.
+	swiftNoopFn := rt.Mem.Calloc(1, 16)
+	rt.Mem.Write32(swiftNoopFn, 0xd65f03c0) // RET (preserves X0)
+
+	swiftRetZeroFn := rt.Mem.Calloc(1, 16)
+	rt.Mem.Write32(swiftRetZeroFn, 0xd2800000)   // MOV X0, #0
+	rt.Mem.Write32(swiftRetZeroFn+4, 0xd65f03c0) // RET
+
+	swiftCopy16Fn := rt.Mem.Calloc(1, 16)
+	rt.Mem.Write32(swiftCopy16Fn, 0xa9402829)   // LDP X9, X10, [X1]
+	rt.Mem.Write32(swiftCopy16Fn+4, 0xa9002809) // STP X9, X10, [X0]
+	rt.Mem.Write32(swiftCopy16Fn+8, 0xd65f03c0) // RET (returns dest in X0)
+
+	swiftInjectTagFn := rt.Mem.Calloc(1, 16)
+	rt.Mem.Write32(swiftInjectTagFn, 0xb9000001)   // STR W1, [X0]
+	rt.Mem.Write32(swiftInjectTagFn+4, 0xd65f03c0) // RET
+
+	swiftGetTagFn := rt.Mem.Calloc(1, 16)
+	rt.Mem.Write32(swiftGetTagFn, 0xb9400000)   // LDR W0, [X0]
+	rt.Mem.Write32(swiftGetTagFn+4, 0xd65f03c0) // RET
+
 	makeSwiftOpaqueMeta := func(rt *objc.Runtime, size uint64) uint64 {
-		vwt := rt.Mem.Calloc(1, 128)
-		rt.Mem.Write64(vwt+64, size)
-		rt.Mem.Write64(vwt+72, size)
-		rt.Mem.Write32(vwt+80, 7)
-		meta := rt.Mem.Calloc(1, 64)
+		vwt := rt.Mem.Calloc(1, 160)
+		// Swift 5 ValueWitnessTable function slots (0x00..0x38 + enum witnesses 0x58..0x68)
+		rt.Mem.Write64(vwt+0x00, swiftCopy16Fn)    // initializeBufferWithCopyOfBuffer
+		rt.Mem.Write64(vwt+0x08, swiftNoopFn)      // destroy
+		rt.Mem.Write64(vwt+0x10, swiftCopy16Fn)    // initializeWithCopy
+		rt.Mem.Write64(vwt+0x18, swiftCopy16Fn)    // assignWithCopy
+		rt.Mem.Write64(vwt+0x20, swiftCopy16Fn)    // initializeWithTake
+		rt.Mem.Write64(vwt+0x28, swiftCopy16Fn)    // assignWithTake
+		rt.Mem.Write64(vwt+0x30, swiftRetZeroFn)   // getEnumTagSinglePayload
+		rt.Mem.Write64(vwt+0x38, swiftNoopFn)      // storeEnumTagSinglePayload
+		rt.Mem.Write64(vwt+0x40, size)             // size
+		rt.Mem.Write64(vwt+0x48, size)             // stride
+		rt.Mem.Write32(vwt+0x50, 7)                // flags (alignMask=7)
+		rt.Mem.Write32(vwt+0x54, 0)                // extraInhabitantCount
+		rt.Mem.Write64(vwt+0x58, swiftGetTagFn)    // getEnumTag
+		rt.Mem.Write64(vwt+0x60, swiftNoopFn)      // destructiveProjectEnumData
+		rt.Mem.Write64(vwt+0x68, swiftInjectTagFn) // destructiveInjectEnumTag
+		meta := rt.Mem.Calloc(1, 128)
 		rt.Mem.Write64(meta, vwt)
 		return meta + 8
 	}
+	rt.RegisterSymbol("_swift_getWitnessTable", func(rt *objc.Runtime) {
+		pwt := rt.Mem.Calloc(1, 128)
+		for off := uint64(0); off < 128; off += 8 {
+			rt.Mem.Write64(pwt+off, swiftNoopFn)
+		}
+		rt.CPU.X[0] = pwt
+	})
+	rt.RegisterSymbol("_swift_getSingletonMetadata", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = makeSwiftOpaqueMeta(rt, 64)
+		rt.CPU.X[1] = 0
+	})
+	autoSwiftMetaCache := map[string]uint64{}
+	rt.DefaultSwiftMetaFunc = func(symName string) (uint64, bool) {
+		if strings.HasSuffix(symName, "Ma") || strings.HasSuffix(symName, "MD") {
+			if m, ok := autoSwiftMetaCache[symName]; ok {
+				return m, true
+			}
+			m := makeSwiftOpaqueMeta(rt, 64)
+			autoSwiftMetaCache[symName] = m
+			return m, true
+		}
+		if strings.HasSuffix(symName, "WI") || strings.HasSuffix(symName, "WL") || strings.HasSuffix(symName, "WP") {
+			if w, ok := autoSwiftMetaCache[symName]; ok {
+				return w, true
+			}
+			pwt := rt.Mem.Calloc(1, 128)
+			for off := uint64(0); off < 128; off += 8 {
+				rt.Mem.Write64(pwt+off, swiftNoopFn)
+			}
+			autoSwiftMetaCache[symName] = pwt
+			return pwt, true
+		}
+		return 0, false
+	}
+	rt.RegisterSymbol("_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF", func(rt *objc.Runtime) {
+		// Swift String (X0=countAndFlagsOrSmallLo, X1=objectOrSmallHi) -> NSString*
+		rt.CPU.X[0] = rt.MakeNSString(decodeSwiftString(rt, rt.CPU.X[0], rt.CPU.X[1]))
+	})
 	for _, metaSym := range []string{
 		"_$s10Foundation3URLVMa",
 		"_$s8Dispatch0A13WorkItemFlagsVMa",
@@ -1193,22 +1632,1115 @@ func (e *Env) RegisterLibSystem() {
 			rt.CPU.X[0] = 0
 		}
 	})
+	argcPtr := rt.Mem.Calloc(1, 8)
+	rt.Mem.Write32(argcPtr, 1)
+	arg0Str := rt.Mem.Calloc(1, 16)
+	_ = rt.Mem.WriteBytes(arg0Str, []byte("app\x00"))
+	argvArr := rt.Mem.Calloc(2, 8)
+	rt.Mem.Write64(argvArr, arg0Str)
+	argvPtrPtr := rt.Mem.Calloc(1, 8)
+	rt.Mem.Write64(argvPtrPtr, argvArr)
+	rt.RegisterSymbol("__NSGetArgc", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = argcPtr
+	})
+	rt.RegisterSymbol("__NSGetArgv", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = argvPtrPtr
+	})
 	rt.RegisterSymbol("_$ss11CommandLineO4argcs5Int32VvgZ", func(rt *objc.Runtime) {
 		rt.CPU.X[0] = 1
 	})
 	rt.RegisterSymbol("_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ", func(rt *objc.Runtime) {
-		arg0 := rt.Mem.Calloc(1, 8)
-		_ = rt.Mem.WriteBytes(arg0, []byte("app\x00"))
-		argv := rt.Mem.Calloc(2, 8)
-		rt.Mem.Write64(argv, arg0)
-		rt.CPU.X[0] = argv
+		rt.CPU.X[0] = argvArr
 	})
 	rt.RegisterSymbol("_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ", func(rt *objc.Runtime) {
-		// Bridge NSString* (X0) into Swift String (X0=countAndFlags, X1=tagged NSString pointer)
-		ns := rt.CPU.X[0]
-		s := rt.GoString(ns)
-		rt.CPU.X[0] = uint64(len(s))
-		rt.CPU.X[1] = ns | (1 << 63) // tag as bridged NSString object
+		// Bridge NSString* (X0) into native Swift 5 String (works with both Swift stdlib & ObjC bridges)
+		s := rt.GoString(rt.CPU.X[0])
+		lo, hi := encodeSwiftString(rt, s)
+		rt.CPU.X[0] = lo
+		rt.CPU.X[1] = hi
+	})
+
+	// Additional Swift 5 ABI runtime primitives (static/stack objects, exclusivity, CoW, mangled type lookup)
+	rt.RegisterSymbol("_swift_initStaticObject", func(rt *objc.Runtime) {
+		meta, obj := rt.CPU.X[0], rt.CPU.X[1]
+		if obj != 0 && meta != 0 {
+			rt.Mem.Write64(obj, meta)
+		}
+		rt.CPU.X[0] = obj
+	})
+	rt.RegisterSymbol("_swift_initStackObject", func(rt *objc.Runtime) {
+		meta, obj := rt.CPU.X[0], rt.CPU.X[1]
+		if obj != 0 && meta != 0 {
+			rt.Mem.Write64(obj, meta)
+		}
+		rt.CPU.X[0] = obj
+	})
+	rt.RegisterSymbol("_swift_beginAccess", func(rt *objc.Runtime) {
+		// Exclusivity tracking: no-op in single-threaded emulator; clear scratch buffer safely.
+		if buf := rt.CPU.X[1]; buf != 0 {
+			rt.Mem.Write64(buf, 0)
+			rt.Mem.Write64(buf+8, 0)
+		}
+	})
+	rt.RegisterSymbol("_swift_endAccess", func(rt *objc.Runtime) {})
+	for _, sym := range []string{
+		"_swift_isUniquelyReferenced_nonNull_native",
+		"_swift_isUniquelyReferencedNonObjC_nonNull",
+		"_swift_isUniquelyReferenced_nonNull_bridgeObject",
+		"_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject",
+		"_swift_isUniquelyReferenced_native",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {
+			if rt.CPU.X[0] != 0 {
+				rt.CPU.X[0] = 1
+			} else {
+				rt.CPU.X[0] = 0
+			}
+		})
+	}
+	for _, sym := range []string{
+		"_swift_unknownObjectRetain", "_swift_unknownObjectRetain_n",
+		"_swift_weakRetain", "_swift_unownedRetain", "_swift_unownedRetainStrong",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {}) // preserves X0
+	}
+	for _, sym := range []string{
+		"_swift_unknownObjectRelease", "_swift_unknownObjectRelease_n",
+		"_swift_weakRelease", "_swift_unownedRelease", "_swift_unknownObjectWeakDestroy",
+		"_swift_arrayDestroy", "_swift_slowDealloc",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
+	}
+	rt.RegisterSymbol("_swift_slowAlloc", func(rt *objc.Runtime) {
+		sz := rt.CPU.X[0]
+		if sz == 0 {
+			sz = 16
+		}
+		rt.CPU.X[0] = rt.Mem.Calloc(1, sz)
+	})
+	rt.RegisterSymbol("_swift_unknownObjectWeakInit", func(rt *objc.Runtime) {
+		ref, val := rt.CPU.X[0], rt.CPU.X[1]
+		if ref != 0 {
+			rt.Mem.Write64(ref, val)
+		}
+		rt.CPU.X[0] = ref
+	})
+	rt.RegisterSymbol("_swift_unknownObjectWeakAssign", func(rt *objc.Runtime) {
+		ref, val := rt.CPU.X[0], rt.CPU.X[1]
+		if ref != 0 {
+			rt.Mem.Write64(ref, val)
+		}
+		rt.CPU.X[0] = ref
+	})
+	rt.RegisterSymbol("_swift_unknownObjectWeakLoadStrong", func(rt *objc.Runtime) {
+		if ref := rt.CPU.X[0]; ref != 0 {
+			rt.CPU.X[0] = rt.Mem.Read64(ref)
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	swiftTypeMetaCache := map[string]uint64{}
+	resolveSwiftMangled := func(rt *objc.Runtime, namePtr, nameLen uint64) uint64 {
+		var mangled string
+		if namePtr != 0 && nameLen > 0 && nameLen < 512 {
+			mangled = string(rt.Mem.ReadBytes(namePtr, nameLen))
+		}
+		if m, ok := swiftTypeMetaCache[mangled]; ok {
+			return m
+		}
+		// Try resolving Objective-C class mangling: So<len><Name>C (e.g. So14UIApplicationC)
+		if strings.HasPrefix(mangled, "So") && len(mangled) > 4 {
+			rest := mangled[2:]
+			i := 0
+			for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+				i++
+			}
+			if i > 0 {
+				n, _ := strconv.Atoi(rest[:i])
+				if n > 0 && i+n <= len(rest) {
+					clsName := rest[i : i+n]
+					if cls := rt.Classes[clsName]; cls != nil {
+						swiftTypeMetaCache[mangled] = cls.Addr
+						return cls.Addr
+					}
+				}
+			}
+		}
+		meta := makeSwiftOpaqueMeta(rt, 64)
+		swiftTypeMetaCache[mangled] = meta
+		return meta
+	}
+	for _, sym := range []string{
+		"_swift_getTypeByMangledNameInContext",
+		"_swift_getTypeByMangledNameInContext2",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {
+			rt.CPU.X[0] = resolveSwiftMangled(rt, rt.CPU.X[0], rt.CPU.X[1])
+		})
+	}
+	rt.RegisterSymbol("_swift_getTypeByMangledNameInContextInMetadataState", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = resolveSwiftMangled(rt, rt.CPU.X[1], rt.CPU.X[2])
+		rt.CPU.X[1] = 0
+	})
+
+	// Darwin environment, atexit, executable path, and POSIX FD/pipe/dup primitives
+	homeDir := "/var/mobile/Containers/Data/Application/WASMANY"
+	bundleDir := "/var/containers/Bundle/Application/WASMANY/App.app"
+	if e.VFS != nil {
+		if e.VFS.HomeDir != "" {
+			homeDir = e.VFS.HomeDir
+		}
+		if e.VFS.BundleDir != "" {
+			bundleDir = e.VFS.BundleDir
+		}
+	}
+	darwinEnv := map[string]string{
+		"HOME":              homeDir,
+		"CFFIXED_USER_HOME": homeDir,
+		"TMPDIR":            homeDir + "/tmp",
+		"PATH":              "/usr/bin:/bin",
+		"LANG":              "en_US.UTF-8",
+	}
+	darwinEnvPtrs := map[string]uint64{}
+	rt.RegisterSymbol("_getenv", func(rt *objc.Runtime) {
+		k := rt.Mem.ReadCString(rt.CPU.X[0])
+		val, ok := darwinEnv[k]
+		if !ok {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if p, exists := darwinEnvPtrs[k]; exists {
+			rt.CPU.X[0] = p
+			return
+		}
+		p := rt.Mem.Calloc(1, uint64(len(val)+1))
+		_ = rt.Mem.WriteBytes(p, append([]byte(val), 0))
+		darwinEnvPtrs[k] = p
+		rt.CPU.X[0] = p
+	})
+	rt.RegisterSymbol("_setenv", func(rt *objc.Runtime) {
+		k := rt.Mem.ReadCString(rt.CPU.X[0])
+		v := rt.Mem.ReadCString(rt.CPU.X[1])
+		overwrite := int32(rt.CPU.X[2]) != 0
+		if k != "" && (overwrite || darwinEnv[k] == "") {
+			darwinEnv[k] = v
+			delete(darwinEnvPtrs, k)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_unsetenv", func(rt *objc.Runtime) {
+		k := rt.Mem.ReadCString(rt.CPU.X[0])
+		delete(darwinEnv, k)
+		delete(darwinEnvPtrs, k)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("___cxa_atexit", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_atexit", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("__NSGetExecutablePath", func(rt *objc.Runtime) {
+		bufPtr, sizePtr := rt.CPU.X[0], rt.CPU.X[1]
+		exeName := e.ExecutableName
+		if exeName == "" {
+			exeName = "App"
+		}
+		execPath := bundleDir + "/" + exeName
+		need := uint32(len(execPath) + 1)
+		if sizePtr == 0 {
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		capBytes := rt.Mem.Read32(sizePtr)
+		if bufPtr == 0 || capBytes < need {
+			rt.Mem.Write32(sizePtr, need)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		_ = rt.Mem.WriteBytes(bufPtr, append([]byte(execPath), 0))
+		rt.CPU.X[0] = 0
+	})
+
+	type darwinPipe struct {
+		mu  sync.Mutex
+		buf []byte
+	}
+	type darwinFD struct {
+		kind  string // "stdin", "stdout", "stderr", "pipe-r", "pipe-w", "file"
+		pipe  *darwinPipe
+		path  string
+		data  []byte
+		pos   int64
+		flags int32
+	}
+	var fdMu sync.Mutex
+	fdTable := map[int32]*darwinFD{
+		0: {kind: "stdin"},
+		1: {kind: "stdout"},
+		2: {kind: "stderr"},
+	}
+	nextFD := int32(3)
+	allocFD := func(entry *darwinFD) int32 {
+		for {
+			if _, used := fdTable[nextFD]; !used {
+				fd := nextFD
+				nextFD++
+				fdTable[fd] = entry
+				return fd
+			}
+			nextFD++
+		}
+	}
+	writeDarwinStat := func(statPtr uint64, size int64, isDir bool) {
+		if statPtr == 0 {
+			return
+		}
+		// Darwin ARM64 struct stat (144 bytes): st_mode@4 (uint16), st_nlink@6 (uint16), st_size@96 (int64), st_blksize@112 (int32)
+		for off := uint64(0); off < 144; off += 8 {
+			rt.Mem.Write64(statPtr+off, 0)
+		}
+		mode := uint16(0100644)
+		if isDir {
+			mode = uint16(0040755)
+		}
+		rt.Mem.Write16(statPtr+4, mode)
+		rt.Mem.Write16(statPtr+6, 1)
+		rt.Mem.Write64(statPtr+96, uint64(size))
+		rt.Mem.Write32(statPtr+112, 4096)
+	}
+	rt.RegisterSymbol("_CCRandomGenerateBytes", func(rt *objc.Runtime) {
+		bufPtr, count := rt.CPU.X[0], rt.CPU.X[1]
+		if bufPtr != 0 && count > 0 && count <= 1<<20 {
+			tmp := make([]byte, count)
+			_, _ = crand.Read(tmp)
+			_ = rt.Mem.WriteBytes(bufPtr, tmp)
+		}
+		rt.CPU.X[0] = 0 // kCCSuccess
+	})
+
+	// Darwin Mach-O Thread Local Variables (__tlv_bootstrap), isolated per-thread!
+	var tlvTemplate []byte
+	var tlvSize uint64
+	tlvInitialized := false
+	tlvByThread := map[uint64]uint64{}
+	tlvFallbackByThread := map[uint64]map[uint64]uint64{}
+	ensureTLVForThread := func(tid uint64) uint64 {
+		if !tlvInitialized {
+			tlvInitialized = true
+			var tdAddr, tdSize, tbSize uint64
+			if rt.Img != nil {
+				for k, sec := range rt.Img.Sections {
+					if strings.HasSuffix(k, ",__thread_data") {
+						tdAddr = sec.Addr
+						tdSize = sec.Size
+					} else if strings.HasSuffix(k, ",__thread_bss") {
+						tbSize += sec.Size
+					}
+				}
+			}
+			tlvSize = tdSize + tbSize
+			if tlvSize < 65536 {
+				tlvSize = 65536
+			}
+			if tdAddr != 0 && tdSize > 0 {
+				tlvTemplate = append([]byte(nil), rt.Mem.ReadBytes(tdAddr, tdSize)...)
+			}
+		}
+		if base, ok := tlvByThread[tid]; ok {
+			return base
+		}
+		base := rt.Mem.Calloc(1, tlvSize+4096)
+		if len(tlvTemplate) > 0 {
+			_ = rt.Mem.WriteBytes(base, tlvTemplate)
+		}
+		tlvByThread[tid] = base
+		return base
+	}
+	rt.RegisterSymbol("__tlv_bootstrap", func(rt *objc.Runtime) {
+		base := ensureTLVForThread(currentTID)
+		desc := rt.CPU.X[0]
+		if desc == 0 {
+			rt.CPU.X[0] = base
+			return
+		}
+		off := rt.Mem.Read64(desc + 16)
+		if off < tlvSize {
+			rt.CPU.X[0] = base + off
+			return
+		}
+		fb := tlvFallbackByThread[currentTID]
+		if fb == nil {
+			fb = map[uint64]uint64{}
+			tlvFallbackByThread[currentTID] = fb
+		}
+		if p, ok := fb[desc]; ok {
+			rt.CPU.X[0] = p
+			return
+		}
+		p := rt.Mem.Calloc(1, 4096)
+		fb[desc] = p
+		rt.CPU.X[0] = p
+	})
+
+	// Swift Dispatch wrappers (used by Swift apps & Tauri/Wry iOS)
+	rt.RegisterSymbol("_$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = e.MainQueueAddr
+	})
+	rt.RegisterSymbol("_$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = e.MainQueueAddr
+	})
+	rt.RegisterSymbol("_$sSo18OS_dispatch_sourceC8DispatchE14makeReadSource14fileDescriptor5queueSo0a1_b1_C5_read_ps5Int32V_So0a1_b1_J0CSgtFZ", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
+	})
+	rt.RegisterSymbol("_$s8Dispatch0A3QoSV11unspecifiedACvgZ", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 0
+		rt.CPU.X[1] = 0
+	})
+	rt.RegisterSymbol("_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj", func(rt *objc.Runtime) {
+		// Initialize empty OptionSet / SetAlgebra value in indirect result X8 (if present) or X0.
+		if rt.CPU.X[8] != 0 {
+			rt.Mem.Write64(rt.CPU.X[8], 0)
+		}
+		rt.CPU.X[0] = 0
+	})
+	for _, sym := range []string{
+		"_$sSo18OS_dispatch_sourceP8DispatchE15setEventHandler3qos5flags7handleryAC0D3QoSV_AC0D13WorkItemFlagsVyyXBSgtF",
+		"_$sSo18OS_dispatch_sourceP8DispatchE16setCancelHandler3qos5flags7handleryAC0D3QoSV_AC0D13WorkItemFlagsVyyXBSgtF",
+		"_$sSo18OS_dispatch_sourceP8DispatchE6resumeyyF",
+		"_$sSo18OS_dispatch_sourceP8DispatchE6cancelyyF",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
+	}
+
+	// POSIX filesystem syscalls backed by e.VFS
+	rt.RegisterSymbol("_mkdir", func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		if p == "" || e.VFS == nil {
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = homeDir + "/" + p
+		}
+		e.VFS.MkdirAll(p)
+		rt.CPU.X[0] = 0
+	})
+	openFn := func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		oflag := int32(rt.CPU.X[1])
+		if p == "" || e.VFS == nil {
+			rt.Mem.Write32(e.errnoAddr, 2) // ENOENT
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = homeDir + "/" + p
+		}
+		const (
+			oAppend = 0x0008
+			oCreat  = 0x0200
+			oTrunc  = 0x0400
+			oExcl   = 0x0800
+		)
+		var data []byte
+		exists, isDir := e.VFS.Exists(p)
+		if isDir {
+			fdMu.Lock()
+			nfd := allocFD(&darwinFD{kind: "dir", path: p, flags: oflag})
+			fdMu.Unlock()
+			rt.CPU.X[0] = uint64(int64(nfd))
+			return
+		}
+		if exists && (oflag&oCreat) != 0 && (oflag&oExcl) != 0 {
+			rt.Mem.Write32(e.errnoAddr, 17) // EEXIST
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if !exists {
+			if (oflag & oCreat) == 0 {
+				rt.Mem.Write32(e.errnoAddr, 2) // ENOENT
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			e.VFS.WriteFile(p, []byte{})
+		} else if (oflag & oTrunc) != 0 {
+			e.VFS.WriteFile(p, []byte{})
+		} else if b, ok := e.VFS.ReadFile(p); ok {
+			data = append([]byte(nil), b...)
+		}
+		pos := int64(0)
+		if (oflag & oAppend) != 0 {
+			pos = int64(len(data))
+		}
+		fdMu.Lock()
+		nfd := allocFD(&darwinFD{kind: "file", path: p, data: data, pos: pos, flags: oflag})
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(int64(nfd))
+	}
+	rt.RegisterSymbol("_open", openFn)
+	rt.RegisterSymbol("_open$NOCANCEL", openFn)
+	statPathFn := func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		stPtr := rt.CPU.X[1]
+		if p == "" || e.VFS == nil {
+			rt.Mem.Write32(e.errnoAddr, 2)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = homeDir + "/" + p
+		}
+		exists, isDir := e.VFS.Exists(p)
+		if !exists {
+			rt.Mem.Write32(e.errnoAddr, 2)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		var sz int64
+		if !isDir {
+			if b, ok := e.VFS.ReadFile(p); ok {
+				sz = int64(len(b))
+			}
+		}
+		writeDarwinStat(stPtr, sz, isDir)
+		rt.CPU.X[0] = 0
+	}
+	rt.RegisterSymbol("_stat", statPathFn)
+	rt.RegisterSymbol("_lstat", statPathFn)
+	rt.RegisterSymbol("_fstat", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		stPtr := rt.CPU.X[1]
+		fdMu.Lock()
+		ent := fdTable[fd]
+		fdMu.Unlock()
+		if ent == nil {
+			rt.Mem.Write32(e.errnoAddr, 9) // EBADF
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		writeDarwinStat(stPtr, int64(len(ent.data)), ent.kind == "dir")
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_lseek", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		offset := int64(rt.CPU.X[1])
+		whence := int32(rt.CPU.X[2])
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent == nil || ent.kind != "file" {
+			fdMu.Unlock()
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		var next int64
+		switch whence {
+		case 0: // SEEK_SET
+			next = offset
+		case 1: // SEEK_CUR
+			next = ent.pos + offset
+		case 2: // SEEK_END
+			next = int64(len(ent.data)) + offset
+		}
+		if next < 0 {
+			next = 0
+		}
+		ent.pos = next
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(next)
+	})
+	rt.RegisterSymbol("_ftruncate", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		length := int64(rt.CPU.X[1])
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent != nil && ent.kind == "file" && length >= 0 {
+			if length < int64(len(ent.data)) {
+				ent.data = ent.data[:length]
+			} else if length > int64(len(ent.data)) && length < 64<<20 {
+				pad := make([]byte, int(length)-len(ent.data))
+				ent.data = append(ent.data, pad...)
+			}
+			if e.VFS != nil && ent.path != "" {
+				e.VFS.WriteFile(ent.path, ent.data)
+			}
+		}
+		fdMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_fsync", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_unlink", func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		if e.VFS != nil && p != "" {
+			if !strings.HasPrefix(p, "/") {
+				p = homeDir + "/" + p
+			}
+			e.VFS.Remove(p)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_rename", func(rt *objc.Runtime) {
+		oldP := rt.Mem.ReadCString(rt.CPU.X[0])
+		newP := rt.Mem.ReadCString(rt.CPU.X[1])
+		if e.VFS != nil && oldP != "" && newP != "" {
+			if !strings.HasPrefix(oldP, "/") {
+				oldP = homeDir + "/" + oldP
+			}
+			if !strings.HasPrefix(newP, "/") {
+				newP = homeDir + "/" + newP
+			}
+			if b, ok := e.VFS.ReadFile(oldP); ok {
+				e.VFS.WriteFile(newP, b)
+				e.VFS.Remove(oldP)
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pipe", func(rt *objc.Runtime) {
+		fdsPtr := rt.CPU.X[0]
+		if fdsPtr == 0 {
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		p := &darwinPipe{}
+		fdMu.Lock()
+		rfd := allocFD(&darwinFD{kind: "pipe-r", pipe: p})
+		wfd := allocFD(&darwinFD{kind: "pipe-w", pipe: p})
+		fdMu.Unlock()
+		rt.Mem.Write32(fdsPtr, uint32(rfd))
+		rt.Mem.Write32(fdsPtr+4, uint32(wfd))
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_socketpair", func(rt *objc.Runtime) {
+		svPtr := rt.CPU.X[3]
+		if svPtr == 0 {
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		p := &darwinPipe{}
+		fdMu.Lock()
+		fd0 := allocFD(&darwinFD{kind: "pipe-r", pipe: p})
+		fd1 := allocFD(&darwinFD{kind: "pipe-w", pipe: p})
+		fdMu.Unlock()
+		rt.Mem.Write32(svPtr, uint32(fd0))
+		rt.Mem.Write32(svPtr+4, uint32(fd1))
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_kqueue", func(rt *objc.Runtime) {
+		fdMu.Lock()
+		kfd := allocFD(&darwinFD{kind: "kqueue"})
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(int64(kfd))
+	})
+	keventFn := func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 0
+		if activeWorker != nil {
+			activeWorker.parked = true
+			activeWorker.parkCond = 1
+			rt.CPU.Steps = rt.CPU.MaxSteps + 1
+		}
+	}
+	rt.RegisterSymbol("_kevent", keventFn)
+	rt.RegisterSymbol("_kevent64", keventFn)
+	condWaitFn := func(rt *objc.Runtime) {
+		condAddr := rt.CPU.X[0]
+		rt.CPU.X[0] = 0
+		if activeWorker != nil {
+			activeWorker.parked = true
+			activeWorker.parkCond = condAddr
+			if activeWorker.parkCond == 0 {
+				activeWorker.parkCond = 2
+			}
+			rt.CPU.Steps = rt.CPU.MaxSteps + 1
+		}
+	}
+	rt.RegisterSymbol("_pthread_cond_wait", condWaitFn)
+	rt.RegisterSymbol("_pthread_cond_timedwait", condWaitFn)
+	rt.RegisterSymbol("_pthread_cond_timedwait_relative_np", condWaitFn)
+	rt.RegisterSymbol("_pthread_cond_init", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_pthread_cond_destroy", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_pthread_cond_signal", func(rt *objc.Runtime) {
+		wakeThreadsForCond(rt.CPU.X[0], false)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pthread_cond_broadcast", func(rt *objc.Runtime) {
+		wakeThreadsForCond(rt.CPU.X[0], true)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_sysconf", func(rt *objc.Runtime) {
+		switch int32(rt.CPU.X[0]) {
+		case 29: // _SC_PAGESIZE
+			rt.CPU.X[0] = 16384
+		case 57, 58: // _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
+			rt.CPU.X[0] = 4
+		case 5: // _SC_OPEN_MAX
+			rt.CPU.X[0] = 1024
+		default:
+			rt.CPU.X[0] = 4096
+		}
+	})
+	rt.RegisterSymbol("_dup", func(rt *objc.Runtime) {
+		oldFD := int32(rt.CPU.X[0])
+		fdMu.Lock()
+		ent := fdTable[oldFD]
+		if ent == nil {
+			ent = &darwinFD{kind: "stdout"}
+		}
+		nfd := allocFD(ent)
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(int64(nfd))
+	})
+	rt.RegisterSymbol("_dup2", func(rt *objc.Runtime) {
+		oldFD, newFD := int32(rt.CPU.X[0]), int32(rt.CPU.X[1])
+		fdMu.Lock()
+		ent := fdTable[oldFD]
+		if ent == nil {
+			ent = &darwinFD{kind: "stdout"}
+		}
+		fdTable[newFD] = ent
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(int64(newFD))
+	})
+	flockMap := map[string]map[int32]int{} // path -> fd -> LOCK_SH(1)|LOCK_EX(2)
+	releaseDarwinLocks := func(fd int32) {
+		for p, m := range flockMap {
+			if _, ok := m[fd]; ok {
+				delete(m, fd)
+				if len(m) == 0 {
+					delete(flockMap, p)
+				}
+			}
+		}
+	}
+	rt.RegisterSymbol("_close", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		fdMu.Lock()
+		if ent := fdTable[fd]; ent != nil && ent.kind == "file" && e.VFS != nil && ent.path != "" {
+			e.VFS.WriteFile(ent.path, ent.data)
+		}
+		delete(fdTable, fd)
+		releaseDarwinLocks(fd)
+		fdMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_write", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, count := rt.CPU.X[1], rt.CPU.X[2]
+		if count == 0 || bufPtr == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if count > 1<<20 {
+			count = 1 << 20
+		}
+		data := rt.Mem.ReadBytes(bufPtr, count)
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent != nil && ent.kind == "file" {
+			end := ent.pos + int64(len(data))
+			if end > int64(len(ent.data)) {
+				grown := make([]byte, end)
+				copy(grown, ent.data)
+				ent.data = grown
+			}
+			copy(ent.data[ent.pos:], data)
+			ent.pos = end
+			if e.VFS != nil && ent.path != "" {
+				e.VFS.WriteFile(ent.path, ent.data)
+			}
+			fdMu.Unlock()
+			rt.CPU.X[0] = count
+			return
+		}
+		fdMu.Unlock()
+		if ent != nil && ent.pipe != nil {
+			ent.pipe.mu.Lock()
+			if len(ent.pipe.buf) < 1<<20 {
+				ent.pipe.buf = append(ent.pipe.buf, data...)
+			}
+			ent.pipe.mu.Unlock()
+			wakeThreadsForCond(1, true)
+		}
+		if fd == 1 || fd == 2 || (ent != nil && (ent.kind == "stdout" || ent.kind == "stderr")) {
+			s := strings.TrimRight(string(data), "\r\n")
+			if s != "" {
+				rt.Log("[stdio/%d] %s", fd, s)
+			}
+		}
+		rt.CPU.X[0] = count
+	})
+	rt.RegisterSymbol("_read", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, count := rt.CPU.X[1], rt.CPU.X[2]
+		if count == 0 || bufPtr == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent != nil && ent.kind == "file" {
+			if ent.pos >= int64(len(ent.data)) {
+				fdMu.Unlock()
+				rt.CPU.X[0] = 0
+				return
+			}
+			avail := int64(len(ent.data)) - ent.pos
+			if int64(count) < avail {
+				avail = int64(count)
+			}
+			chunk := append([]byte(nil), ent.data[ent.pos:ent.pos+avail]...)
+			ent.pos += avail
+			fdMu.Unlock()
+			_ = rt.Mem.WriteBytes(bufPtr, chunk)
+			rt.CPU.X[0] = uint64(avail)
+			return
+		}
+		fdMu.Unlock()
+		if ent != nil && ent.pipe != nil {
+			ent.pipe.mu.Lock()
+			n := len(ent.pipe.buf)
+			if uint64(n) > count {
+				n = int(count)
+			}
+			var chunk []byte
+			if n > 0 {
+				chunk = append([]byte(nil), ent.pipe.buf[:n]...)
+				ent.pipe.buf = ent.pipe.buf[n:]
+			}
+			ent.pipe.mu.Unlock()
+			if n > 0 {
+				_ = rt.Mem.WriteBytes(bufPtr, chunk)
+				rt.CPU.X[0] = uint64(n)
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_fcntl", func(rt *objc.Runtime) {
+		fd, cmd := int32(rt.CPU.X[0]), int32(rt.CPU.X[1])
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if cmd == 0 { // F_DUPFD
+			if ent == nil {
+				ent = &darwinFD{kind: "stdout"}
+			}
+			nfd := allocFD(ent)
+			fdMu.Unlock()
+			rt.CPU.X[0] = uint64(int64(nfd))
+			return
+		}
+		if cmd == 3 && ent != nil { // F_GETFL
+			f := ent.flags
+			fdMu.Unlock()
+			rt.CPU.X[0] = uint64(int64(f))
+			return
+		}
+		if cmd == 4 && ent != nil { // F_SETFL
+			ent.flags = int32(rt.CPU.X[2])
+		}
+		if (cmd == 7 || cmd == 8 || cmd == 9) && ent != nil && ent.path != "" { // Darwin F_GETLK=7, F_SETLK=8, F_SETLKW=9
+			flPtr := rt.CPU.X[2]
+			if flPtr != 0 {
+				// Darwin struct flock: l_start(0..8), l_len(8..16), l_pid(16..20), l_type(20..22), l_whence(22..24)
+				// Darwin F_RDLCK=1, F_UNLCK=2, F_WRLCK=3
+				ltype := int16(rt.Mem.Read16(flPtr + 20))
+				m := flockMap[ent.path]
+				if cmd == 7 { // F_GETLK
+					conflict := false
+					for otherFD, otherMode := range m {
+						if otherFD == fd {
+							continue
+						}
+						if ltype == 3 || otherMode == 2 {
+							rt.Mem.Write32(flPtr+16, 1000)
+							if otherMode == 2 {
+								rt.Mem.Write16(flPtr+20, 3)
+							} else {
+								rt.Mem.Write16(flPtr+20, 1)
+							}
+							conflict = true
+							break
+						}
+					}
+					if !conflict {
+						rt.Mem.Write16(flPtr+20, 2) // F_UNLCK
+					}
+				} else if ltype == 2 { // F_UNLCK
+					if m != nil {
+						delete(m, fd)
+						if len(m) == 0 {
+							delete(flockMap, ent.path)
+						}
+					}
+				} else {
+					wantMode := 1
+					if ltype == 3 {
+						wantMode = 2
+					}
+					conflict := false
+					for otherFD, otherMode := range m {
+						if otherFD != fd && (wantMode == 2 || otherMode == 2) {
+							conflict = true
+							break
+						}
+					}
+					if conflict {
+						fdMu.Unlock()
+						rt.CPU.X[0] = ^uint64(0)
+						return
+					}
+					if flockMap[ent.path] == nil {
+						flockMap[ent.path] = map[int32]int{}
+					}
+					flockMap[ent.path][fd] = wantMode
+				}
+			}
+		}
+		fdMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_flock", func(rt *objc.Runtime) {
+		fd, op := int32(rt.CPU.X[0]), int(rt.CPU.X[1])
+		mode := op & (1 | 2 | 8)
+		fdMu.Lock()
+		ent := fdTable[fd]
+		if ent == nil {
+			fdMu.Unlock()
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		p := ent.path
+		if p == "" {
+			fdMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		if mode == 8 { // LOCK_UN
+			if m := flockMap[p]; m != nil {
+				delete(m, fd)
+				if len(m) == 0 {
+					delete(flockMap, p)
+				}
+			}
+			fdMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		if mode != 1 && mode != 2 {
+			fdMu.Unlock()
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		for otherFD, otherMode := range flockMap[p] {
+			if otherFD != fd && (mode == 2 || otherMode == 2) {
+				fdMu.Unlock()
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+		}
+		if flockMap[p] == nil {
+			flockMap[p] = map[int32]int{}
+		}
+		flockMap[p][fd] = mode
+		fdMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_isatty", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	realpathFn := func(rt *objc.Runtime) {
+		inPath := rt.Mem.ReadCString(rt.CPU.X[0])
+		outPtr := rt.CPU.X[1]
+		if inPath == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		cleaned := inPath
+		if !strings.HasPrefix(cleaned, "/") {
+			cleaned = homeDir + "/" + cleaned
+		}
+		if outPtr == 0 {
+			outPtr = rt.Mem.Calloc(1, uint64(len(cleaned)+1))
+		}
+		_ = rt.Mem.WriteBytes(outPtr, append([]byte(cleaned), 0))
+		rt.CPU.X[0] = outPtr
+	}
+	rt.RegisterSymbol("_realpath", realpathFn)
+	rt.RegisterSymbol("_realpath$DARWIN_EXTSN", realpathFn)
+	rt.RegisterSymbol("_getcwd", func(rt *objc.Runtime) {
+		bufPtr, sz := rt.CPU.X[0], rt.CPU.X[1]
+		cwd := homeDir
+		if bufPtr == 0 {
+			sz = uint64(len(cwd) + 1)
+			bufPtr = rt.Mem.Calloc(1, sz)
+		}
+		if sz == 0 || uint64(len(cwd)+1) > sz {
+			rt.Mem.Write32(e.errnoAddr, 34) // ERANGE
+			rt.CPU.X[0] = 0
+			return
+		}
+		_ = rt.Mem.WriteBytes(bufPtr, append([]byte(cwd), 0))
+		rt.CPU.X[0] = bufPtr
+	})
+	rt.RegisterSymbol("_strerror_r", func(rt *objc.Runtime) {
+		errNum, bufPtr, buflen := int32(rt.CPU.X[0]), rt.CPU.X[1], rt.CPU.X[2]
+		msg := "errno " + strconv.Itoa(int(errNum))
+		if bufPtr != 0 && buflen > 1 {
+			if uint64(len(msg)+1) > buflen {
+				msg = msg[:buflen-1]
+			}
+			_ = rt.Mem.WriteBytes(bufPtr, append([]byte(msg), 0))
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_access", func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		if p != "" && e.VFS != nil {
+			if !strings.HasPrefix(p, "/") {
+				p = homeDir + "/" + p
+			}
+			if ok, _ := e.VFS.Exists(p); ok {
+				rt.CPU.X[0] = 0
+				return
+			}
+		}
+		rt.Mem.Write32(e.errnoAddr, 2)
+		rt.CPU.X[0] = ^uint64(0)
+	})
+	rt.RegisterSymbol("_chmod", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_fchmod", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_rmdir", func(rt *objc.Runtime) {
+		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		if p != "" && e.VFS != nil {
+			if !strings.HasPrefix(p, "/") {
+				p = homeDir + "/" + p
+			}
+			e.VFS.Remove(p)
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	type darwinDir struct {
+		path    string
+		fd      int32
+		entries []VFSEntry
+		idx     int
+		dirent  uint64
+	}
+	var dirMu sync.Mutex
+	openDirs := map[uint64]*darwinDir{}
+	openDirPath := func(p string) uint64 {
+		if p == "" || e.VFS == nil {
+			rt.Mem.Write32(e.errnoAddr, 2)
+			return 0
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = homeDir + "/" + p
+		}
+		exists, isDir := e.VFS.Exists(p)
+		if !exists {
+			rt.Mem.Write32(e.errnoAddr, 2) // ENOENT
+			return 0
+		}
+		if !isDir {
+			rt.Mem.Write32(e.errnoAddr, 20) // ENOTDIR
+			return 0
+		}
+		fdMu.Lock()
+		dfd := allocFD(&darwinFD{kind: "dir", path: p})
+		fdMu.Unlock()
+		handle := rt.Mem.Calloc(1, 32)
+		dirent := rt.Mem.Calloc(1, 1088)
+		dirMu.Lock()
+		openDirs[handle] = &darwinDir{path: p, fd: dfd, entries: e.VFS.ListEntries(p), dirent: dirent}
+		dirMu.Unlock()
+		return handle
+	}
+	rt.RegisterSymbol("_dirfd", func(rt *objc.Runtime) {
+		dirMu.Lock()
+		d := openDirs[rt.CPU.X[0]]
+		dirMu.Unlock()
+		if d == nil {
+			rt.Mem.Write32(e.errnoAddr, 22)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		rt.CPU.X[0] = uint64(int64(d.fd))
+	})
+	rt.RegisterSymbol("_opendir", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = openDirPath(rt.Mem.ReadCString(rt.CPU.X[0]))
+	})
+	rt.RegisterSymbol("_fdopendir", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		fdMu.Lock()
+		ent := fdTable[fd]
+		fdMu.Unlock()
+		if ent == nil || ent.path == "" {
+			rt.Mem.Write32(e.errnoAddr, 9)
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = openDirPath(ent.path)
+	})
+	writeDarwinDirent := func(buf uint64, ent VFSEntry, ino uint64) {
+		// Darwin 64-bit struct dirent: d_ino@0(8), d_seekoff@8(8), d_reclen@16(2), d_namlen@18(2), d_type@20(1), d_name@21
+		name := ent.Name
+		if len(name) > 255 {
+			name = name[:255]
+		}
+		dtype := uint8(8) // DT_REG
+		if ent.IsDir {
+			dtype = 4 // DT_DIR
+		}
+		reclen := uint16((21 + len(name) + 1 + 7) &^ 7)
+		rt.Mem.Write64(buf+0, ino)
+		rt.Mem.Write64(buf+8, ino)
+		rt.Mem.Write16(buf+16, reclen)
+		rt.Mem.Write16(buf+18, uint16(len(name)))
+		rt.Mem.Write8(buf+20, dtype)
+		_ = rt.Mem.WriteBytes(buf+21, append([]byte(name), 0))
+	}
+	rt.RegisterSymbol("_readdir", func(rt *objc.Runtime) {
+		h := rt.CPU.X[0]
+		dirMu.Lock()
+		d := openDirs[h]
+		if d == nil || d.idx >= len(d.entries) {
+			dirMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		ent := d.entries[d.idx]
+		d.idx++
+		ino := uint64(1000 + d.idx)
+		buf := d.dirent
+		dirMu.Unlock()
+		writeDarwinDirent(buf, ent, ino)
+		rt.CPU.X[0] = buf
+	})
+	rt.RegisterSymbol("_readdir_r", func(rt *objc.Runtime) {
+		h, entryPtr, resPtr := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
+		dirMu.Lock()
+		d := openDirs[h]
+		if d == nil || d.idx >= len(d.entries) {
+			dirMu.Unlock()
+			if resPtr != 0 {
+				rt.Mem.Write64(resPtr, 0)
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		ent := d.entries[d.idx]
+		d.idx++
+		ino := uint64(1000 + d.idx)
+		dirMu.Unlock()
+		if entryPtr != 0 {
+			writeDarwinDirent(entryPtr, ent, ino)
+		}
+		if resPtr != 0 {
+			rt.Mem.Write64(resPtr, entryPtr)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_closedir", func(rt *objc.Runtime) {
+		h := rt.CPU.X[0]
+		dirMu.Lock()
+		delete(openDirs, h)
+		dirMu.Unlock()
+		rt.CPU.X[0] = 0
 	})
 }
 

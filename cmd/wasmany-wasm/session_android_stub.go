@@ -19,6 +19,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 
 func (s *appSession) exportAndroidUI() any                       { return nil }
 func (s *appSession) tapViewAndroid(id uint64)                   {}
+func (s *appSession) setViewTextAndroid(id uint64, text string)  {}
 func (s *appSession) tapDialogAndroid(idx int, txt string)       {}
 func (s *appSession) setClipboardAndroid(v string)               {}
 func (s *appSession) videoEndedAndroid()                         {}

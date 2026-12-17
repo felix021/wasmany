@@ -275,6 +275,18 @@ func (v *VFS) ReadFile(p string) ([]byte, bool) {
 	return nil, false
 }
 
+// SnapshotFiles returns a consistent shallow copy of the VFS file map.
+// Callers can safely range over the result while background threads write.
+func (v *VFS) SnapshotFiles() map[string][]byte {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	out := make(map[string][]byte, len(v.Files))
+	for p, d := range v.Files {
+		out[p] = d
+	}
+	return out
+}
+
 func (v *VFS) Exists(p string) (bool, bool) {
 	v.SyncPath(p)
 	np := v.Norm(p)
@@ -461,6 +473,7 @@ type Env struct {
 	StartTime time.Time
 
 	APKFiles          map[string][]byte
+	SplitAPKPaths     []string
 	SigningCerts      [][]byte
 	ResTable          *dex.ResourceTable
 	PkgName           string
@@ -473,6 +486,9 @@ type Env struct {
 	Providers         []ManifestProvider
 	Services          []ManifestProvider
 	AppObj            *vm.Object
+	BaseCtx           *vm.Object
+	ActThread         *vm.Object
+	LoadedApk         *vm.Object
 	MainAct           *vm.Object
 	TopAct            *vm.Object
 	MainThread        *vm.Object
@@ -484,16 +500,19 @@ type Env struct {
 	LastToast string
 
 	// UI & Ad Presentation state
-	RootView      *ViewNode
-	ActiveDialog  *DialogState
-	PresentedActivity   *ActivityPresentation
-	LastOpenedVideoPath string
-	ActiveWebHTML   string
-	ActiveWebURL    string
-	ActiveWebView   *vm.Object
-	ActiveWebClient *vm.Object
-	WebJSInterfaces map[string]*vm.Object
-	OnEvalJS        func(script string)
+	RootView             *ViewNode
+	ActiveDialog         *DialogState
+	NeedLayout           bool
+	LayoutBusy           bool
+	DidInitialLayout     bool
+	PresentedActivity    *ActivityPresentation
+	LastOpenedVideoPath  string
+	ActiveWebHTML        string
+	ActiveWebURL         string
+	ActiveWebView        *vm.Object
+	ActiveWebClient      *vm.Object
+	WebJSInterfaces      map[string]*vm.Object
+	OnEvalJS             func(script string)
 	OnUIUpdate           func()
 	OnOpenURL            func(url string)
 	OnNeedVSync          func()
@@ -501,6 +520,8 @@ type Env struct {
 	OnBootNativeActivity func(libName string) error
 	OpenNativeFD         func(path string, flags int) int32
 	CloseNativeFD        func(fd int32)
+	AllocArtDexFile      func(dexAddr, dexSize uint64) uint64
+	AllocGuestMem        func(size int) (uint64, []byte)
 
 	// Hardware Graphics & Audio Backends
 	GLES     *gpu.GLESContext
@@ -508,18 +529,22 @@ type Env struct {
 	Audio    *gpu.AudioBridge
 
 	// Active Java Graphics Views, Surfaces, Choreographer & Input
-	ActiveGLView       *vm.Object
-	ActiveGLRenderer   *vm.Object
-	GLSurfaceReady     bool
-	ActiveSurfaceView  *vm.Object
-	ActiveCustomView   *vm.Object
-	SurfaceCallbacks   []*vm.Object
-	ChoreographerCbs   []*vm.Object
-	NativeVSyncHook    func(tsMs float64)
-	NativeTouchHook    func(action, pointerID int32, x, y float32)
-	NativeKeyHook      func(action, keyCode int32)
-	SurfaceWidth       int32
-	SurfaceHeight      int32
+	ActiveGLView      *vm.Object
+	ActiveGLRenderer  *vm.Object
+	GLSurfaceReady    bool
+	ActiveSurfaceView *vm.Object
+	ActiveCustomView  *vm.Object
+	SurfaceCallbacks  []*vm.Object
+	PendingSurfaces   []*vm.Object
+	ChoreographerCbs  []*vm.Object
+	FlutterViews      []*vm.Object
+	FlutterViewWidth  map[uint32]bool
+	TextureListeners  []*vm.Object
+	NativeVSyncHook   func(tsMs float64)
+	NativeTouchHook   func(action, pointerID int32, x, y float32)
+	NativeKeyHook     func(action, keyCode int32)
+	SurfaceWidth      int32
+	SurfaceHeight     int32
 
 	// Hardware & Sensor Simulator (shared device profile, GPS, motion sensors, camera, mic)
 	HW             *hwsim.State
@@ -527,8 +552,9 @@ type Env struct {
 	locationRegs   []locationReg
 	lastLocDeliver time.Time
 
-	// Internal SQLite tracking
-	sqlMu sync.Mutex
+	// Internal SQLite & Drawable URI cache
+	sqlMu            sync.Mutex
+	drawableURICache map[string]string
 }
 
 type ActivityPresentation struct {
@@ -549,20 +575,21 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 		vfs.HW = hw
 	}
 	e := &Env{
-		VM:              v,
-		VFS:             vfs,
-		HW:              hw,
-		StartTime:       time.Now(),
-		APKFiles:        make(map[string][]byte),
-		AppMetaData:     make(map[string]any),
-		PkgName:         "app.wasmany.sandbox",
-		Prefs:           make(map[string]map[string]any),
-		WebJSInterfaces: make(map[string]*vm.Object),
-		SurfaceWidth:    760,
-		SurfaceHeight:   1448,
-		GLES:            gpu.NewGLESContext(nil, 760, 1448),
-		Canvas2D:        gpu.NewCanvas2D(nil, 760, 1448),
-		Audio:           gpu.NewAudioBridge(nil),
+		VM:               v,
+		VFS:              vfs,
+		HW:               hw,
+		StartTime:        time.Now(),
+		APKFiles:         make(map[string][]byte),
+		AppMetaData:      make(map[string]any),
+		PkgName:          "app.wasmany.sandbox",
+		Prefs:            make(map[string]map[string]any),
+		WebJSInterfaces:  make(map[string]*vm.Object),
+		SurfaceWidth:     760,
+		SurfaceHeight:    1448,
+		FlutterViewWidth: make(map[uint32]bool),
+		GLES:             gpu.NewGLESContext(nil, 760, 1448),
+		Canvas2D:         gpu.NewCanvas2D(nil, 760, 1448),
+		Audio:            gpu.NewAudioBridge(nil),
 	}
 	e.HTTPFetch = defaultHTTPFetch
 	v.OnMainTask = func(fn func()) {
@@ -572,7 +599,12 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 		fn()
 	}
 	v.OnYieldSave = func() any {
-		return e.ActiveThread
+		saved := e.ActiveThread
+		// ActiveThread is shared VM state; clear it while the GIL is
+		// released so the next GIL holder does not observe another
+		// goroutine's Java thread identity.
+		e.ActiveThread = nil
+		return saved
 	}
 	v.OnYieldRestore = func(saved any) {
 		if th, ok := saved.(*vm.Object); ok {
@@ -590,10 +622,120 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.RegisterAndroidGraphics()
 	e.registerHardwareAndDevicePrimitives()
 	e.registerRSACryptoAndBigInteger()
+	e.RegisterAndroidV06Compat()
+	e.RegisterAndroidLayout()
 	return e
 }
 
+// SplitAPK represents an additional Android App Bundle split APK (ABI, density, locale, or feature module).
+type SplitAPK struct {
+	Name  string
+	Bytes []byte
+}
+
+// unwrapSplitArchive checks whether archiveBytes is an .apks / .xapk / .apkm container
+// (a ZIP containing inner *.apk files instead of a top-level AndroidManifest.xml).
+// If so, it extracts the base APK and all split APKs cleanly.
+func unwrapSplitArchive(archiveBytes []byte) (baseBytes []byte, splits []SplitAPK, isBundle bool, err error) {
+	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if isAABZipReader(zr) {
+		b, sp, aerr := ConvertAABToAPK(archiveBytes)
+		if aerr != nil {
+			return nil, nil, true, aerr
+		}
+		return b, sp, true, nil
+	}
+	var innerAPKs []*zip.File
+	for _, f := range zr.File {
+		if f.Name == "AndroidManifest.xml" {
+			return archiveBytes, nil, false, nil
+		}
+		if strings.HasSuffix(strings.ToLower(f.Name), ".apk") && !f.FileInfo().IsDir() {
+			innerAPKs = append(innerAPKs, f)
+		}
+	}
+	if len(innerAPKs) == 0 {
+		return archiveBytes, nil, false, nil
+	}
+	baseIdx := -1
+	type loadedInner struct {
+		name   string
+		bytes  []byte
+		isBase bool
+	}
+	items := make([]loadedInner, 0, len(innerAPKs))
+	for i, f := range innerAPKs {
+		rc, oerr := f.Open()
+		if oerr != nil {
+			continue
+		}
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		bn := path.Base(f.Name)
+		isB := strings.EqualFold(bn, "base.apk")
+		if !isB && !strings.HasPrefix(strings.ToLower(bn), "split_") && !strings.HasPrefix(strings.ToLower(bn), "config.") {
+			if iz, zerr := zip.NewReader(bytes.NewReader(b), int64(len(b))); zerr == nil {
+				for _, e := range iz.File {
+					if e.Name == "AndroidManifest.xml" {
+						if mrc, merr := e.Open(); merr == nil {
+							mb, _ := io.ReadAll(mrc)
+							mrc.Close()
+							if root, perr := dex.ParseAXML(mb); perr == nil && root != nil {
+								if _, hasSplit := root.Attrs["split"]; !hasSplit {
+									isB = true
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		if isB && baseIdx < 0 {
+			baseIdx = len(items)
+		}
+		items = append(items, loadedInner{name: bn, bytes: b, isBase: isB})
+		_ = i
+	}
+	if len(items) == 0 {
+		return nil, nil, true, fmt.Errorf("bundle archive contains no readable .apk files")
+	}
+	if baseIdx < 0 {
+		baseIdx = 0
+	}
+	baseBytes = items[baseIdx].bytes
+	for i, it := range items {
+		if i == baseIdx {
+			continue
+		}
+		splits = append(splits, SplitAPK{Name: it.name, Bytes: it.bytes})
+	}
+	return baseBytes, splits, true, nil
+}
+
 func (e *Env) MountAPK(apkBytes []byte) error {
+	base, splits, isBundle, err := unwrapSplitArchive(apkBytes)
+	if err != nil {
+		return fmt.Errorf("open apk zip: %w", err)
+	}
+	if isBundle {
+		return e.MountAPKWithSplits(base, splits)
+	}
+	return e.MountAPKWithSplits(apkBytes, nil)
+}
+
+func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
+	if IsAABArchive(apkBytes) {
+		convBase, convSplits, cerr := ConvertAABToAPK(apkBytes)
+		if cerr != nil {
+			return cerr
+		}
+		apkBytes = convBase
+		splits = append(convSplits, splits...)
+	}
 	zr, err := zip.NewReader(bytes.NewReader(apkBytes), int64(len(apkBytes)))
 	if err != nil {
 		return fmt.Errorf("open apk zip: %w", err)
@@ -623,6 +765,67 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 		if rt, err := dex.ParseARSC(arsc); err == nil {
 			e.ResTable = rt
 		}
+	} else if rpb, ok := e.APKFiles["resources.pb"]; ok {
+		if rt, err := dex.ParseProtoARSC(rpb); err == nil {
+			e.ResTable = rt
+		}
+	}
+	// Overlay split APKs (ABI native libs, DPI/locale resources, dynamic feature DEXes)
+	var splitMounted []SplitAPK
+	for idx, sp := range splits {
+		if len(sp.Bytes) == 0 {
+			continue
+		}
+		szr, serr := zip.NewReader(bytes.NewReader(sp.Bytes), int64(len(sp.Bytes)))
+		if serr != nil {
+			continue
+		}
+		spName := sp.Name
+		if spName == "" {
+			spName = fmt.Sprintf("split_%d.apk", idx+1)
+		}
+		var splitDexNames []string
+		splitDexData := map[string][]byte{}
+		for _, f := range szr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			// Never overwrite base AndroidManifest.xml or base META-INF signing metadata
+			if f.Name == "AndroidManifest.xml" || strings.HasPrefix(f.Name, "META-INF/") {
+				continue
+			}
+			rc, oerr := f.Open()
+			if oerr != nil {
+				continue
+			}
+			b, _ := io.ReadAll(rc)
+			rc.Close()
+			if f.Name == "resources.arsc" || f.Name == "resources.pb" {
+				if srt, rerr := dex.ParseARSC(b); rerr == nil {
+					if e.ResTable == nil {
+						e.ResTable = srt
+					} else {
+						e.ResTable.MergeFrom(srt)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex") {
+				key := fmt.Sprintf("%s:%s", spName, f.Name)
+				splitDexNames = append(splitDexNames, key)
+				splitDexData[key] = b
+				continue
+			}
+			// Overlay lib/*, assets/*, res/* (config splits enrich base entries)
+			e.APKFiles[f.Name] = b
+		}
+		sort.Strings(splitDexNames)
+		for _, dn := range splitDexNames {
+			if df, derr := dex.Parse(dn, splitDexData[dn]); derr == nil {
+				e.VM.LoadDex(df)
+			}
+		}
+		splitMounted = append(splitMounted, SplitAPK{Name: spName, Bytes: sp.Bytes})
 	}
 	// Parse AndroidManifest.xml to auto-discover package name, Application class, and launcher Activity
 	if mb, ok := e.APKFiles["AndroidManifest.xml"]; ok {
@@ -634,9 +837,15 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 					e.HW.SetAppPackage(e.PkgName)
 				}
 			}
-			// Mount APK bytes at standard /data/app/<pkg>/base.apk and native .so libs under /data/app/<pkg>/lib/arm64/
+			// Mount APK bytes at standard /data/app/<pkg>/base.apk and any split APKs + merged arm64-v8a .so libs
 			apkPath := "/data/app/" + e.PkgName + "/base.apk"
 			e.VFS.MountReadOnly(apkPath, apkBytes)
+			e.SplitAPKPaths = nil
+			for _, sp := range splitMounted {
+				spPath := "/data/app/" + e.PkgName + "/" + sp.Name
+				e.VFS.MountReadOnly(spPath, sp.Bytes)
+				e.SplitAPKPaths = append(e.SplitAPKPaths, spPath)
+			}
 			for fn, fb := range e.APKFiles {
 				if strings.HasPrefix(fn, "lib/arm64-v8a/") && strings.HasSuffix(fn, ".so") {
 					base := strings.TrimPrefix(fn, "lib/arm64-v8a/")
@@ -731,6 +940,11 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 							continue
 						}
 						cls := resolveCls(na.RawValue)
+						if ac.Tag == "activity-alias" {
+							if ta, ok := ac.Attrs["targetActivity"]; ok && ta.RawValue != "" {
+								cls = resolveCls(ta.RawValue)
+							}
+						}
 						if firstAct == "" {
 							firstAct = cls
 						}
@@ -784,13 +998,29 @@ func (e *Env) Boot() error {
 	}
 	appObj := e.VM.NewObject(appDesc)
 	e.AppObj = appObj
+	baseCtx := e.BaseCtx
+	if baseCtx == nil {
+		baseCtx = appObj
+	}
+	if e.LoadedApk != nil {
+		e.LoadedApk.SetField("mApplication", vm.RefVal(appObj))
+	}
+	if e.ActThread != nil {
+		e.ActThread.SetField("mInitialApplication", vm.RefVal(appObj))
+		if listObj := e.ActThread.GetField("mAllApplications").Ref; listObj != nil {
+			if sl, ok := listObj.Data.(*[]vm.Val); ok && sl != nil {
+				*sl = append(*sl, vm.RefVal(appObj))
+			}
+		}
+	}
+	appObj.SetField("mBase", vm.RefVal(baseCtx))
 	if initM := e.VM.LookupDirectOrStatic(appDesc, "<init>", "()V"); initM != nil {
 		if _, exc := e.VM.ExecMethod(initM, appObj, nil); exc != nil {
 			e.VM.Log("[boot] Application.<init> exc: %s", e.VM.FormatException(exc))
 		}
 	}
 	if abm := e.VM.LookupVirtual(appObj.Class, "attachBaseContext", "(Landroid/content/Context;)V"); abm != nil && abm.Code != nil {
-		if _, exc := e.VM.ExecMethod(abm, appObj, []vm.Val{vm.RefVal(appObj)}); exc != nil {
+		if _, exc := e.VM.ExecMethod(abm, appObj, []vm.Val{vm.RefVal(baseCtx)}); exc != nil {
 			e.VM.Log("[boot] Application.attachBaseContext exc: %s", e.VM.FormatException(exc))
 		}
 	}
@@ -810,6 +1040,12 @@ func (e *Env) Boot() error {
 	}
 	if _, exc := e.VM.CallVirtual(appObj, "onCreate", "()V"); exc != nil {
 		e.VM.Log("[boot] Application.onCreate exc: %s", e.VM.FormatException(exc))
+	}
+	// If a wrapper Application replaced ActivityThread.mInitialApplication with the real Application, adopt it.
+	if e.ActThread != nil {
+		if realApp := e.ActThread.GetField("mInitialApplication").Ref; realApp != nil {
+			e.AppObj = realApp
+		}
 	}
 	e.VM.DrainQueues(100)
 	if e.MainActivityClass == "" {
@@ -847,6 +1083,12 @@ func (e *Env) Boot() error {
 	}
 	e.dispatchLifecycleCallbacks(actObj, "onActivityCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
 	e.dispatchLifecycleCallbacks(actObj, "onActivityPostCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
+	// Standard Activity lifecycle calls onPostCreate(Bundle) between onCreate and onStart.
+	if m := e.VM.LookupVirtual(actObj.Class, "onPostCreate", "(Landroid/os/Bundle;)V"); m != nil && m.Code != nil {
+		if _, exc := e.VM.ExecMethod(m, actObj, []vm.Val{vm.NullVal()}); exc != nil {
+			e.VM.Log("[boot] MainActivity.onPostCreate exc: %s", e.VM.FormatException(exc))
+		}
+	}
 	if !actObj.GetField("_finishing").Bool() && e.TopAct == actObj {
 		if m := e.VM.LookupVirtual(actObj.Class, "onStart", "()V"); m != nil && m.Code != nil {
 			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
@@ -864,6 +1106,7 @@ func (e *Env) Boot() error {
 		e.dispatchLifecycleCallbacks(actObj, "onActivityPostResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
 	}
 	e.VM.DrainQueues(2000)
+	e.LayoutIfNeeded()
 	// Kick initial GLSurfaceView / SurfaceView / custom Canvas onDraw frame if present
 	e.NotifySurfaceReady()
 	if e.OnUIUpdate != nil {
@@ -919,10 +1162,14 @@ func defaultHTTPFetch(method, targetURL string, headers map[string]string, body 
 		return HTTPResponse{Err: err}
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+	timeout := 30 * time.Second
 	for k, val := range headers {
 		req.Header.Set(k, val)
+		if strings.EqualFold(k, "X-Accept-Response-Streaming") && strings.EqualFold(strings.TrimSpace(val), "true") {
+			timeout = 3 * time.Second
+		}
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HTTPResponse{Err: err}

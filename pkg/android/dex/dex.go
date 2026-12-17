@@ -58,6 +58,7 @@ type CatchHandler struct {
 }
 
 type CodeItem struct {
+	CodeOff       uint32
 	RegistersSize uint16
 	InsSize       uint16
 	OutsSize      uint16
@@ -79,6 +80,11 @@ type EncodedField struct {
 }
 
 type TypeRef string
+
+type EnumRef struct {
+	Type string
+	Name string
+}
 
 type EncodedMethod struct {
 	ID                MethodID
@@ -106,15 +112,16 @@ type ClassDef struct {
 }
 
 type File struct {
-	Name    string
-	Data    []byte
+	Name         string
+	Data         []byte
+	LiveBacking  []byte // Optional live guest-memory backing slice for in-place code_item decryption
 	Strings      []string
 	StringsUTF16 map[uint32][]uint16
-	Types   []string
-	Protos  []Proto
-	Fields  []FieldID
-	Methods []MethodID
-	Classes []*ClassDef
+	Types        []string
+	Protos       []Proto
+	Fields       []FieldID
+	Methods      []MethodID
+	Classes      []*ClassDef
 }
 
 func u32(b []byte, off uint32) uint32 {
@@ -566,6 +573,7 @@ func (f *File) parseCodeItem(off uint32) *CodeItem {
 	insnsSize := u32(d, off+12)
 
 	ci := &CodeItem{
+		CodeOff:       off,
 		RegistersSize: regs,
 		InsSize:       ins,
 		OutsSize:      outs,
@@ -614,6 +622,46 @@ func (f *File) parseCodeItem(off uint32) *CodeItem {
 		}
 	}
 	return ci
+}
+
+// RefreshCodeItem reloads a method's bytecode from LiveBacking when native code
+// (such as an Android code-extracting packer) decrypts or patches code_item.insns in place.
+func (f *File) RefreshCodeItem(ci *CodeItem) {
+	if f == nil || len(f.LiveBacking) == 0 || ci == nil || ci.CodeOff == 0 {
+		return
+	}
+	d := f.LiveBacking
+	off := ci.CodeOff
+	if int(off+16) > len(d) {
+		return
+	}
+	insnsSize := u32(d, off+12)
+	insnStart := off + 16
+	if insnsSize == 0 || int(insnStart+insnsSize*2) > len(d) {
+		return
+	}
+	// Fast path: check first and second code units before reloading
+	if len(ci.Insns) == int(insnsSize) {
+		same := u16(d, insnStart) == ci.Insns[0]
+		if same && insnsSize > 1 {
+			same = u16(d, insnStart+2) == ci.Insns[1]
+		}
+		if same && insnsSize > 4 {
+			same = u16(d, insnStart+(insnsSize-1)*2) == ci.Insns[insnsSize-1]
+		}
+		if same {
+			return
+		}
+	}
+	ci.RegistersSize = u16(d, off)
+	ci.InsSize = u16(d, off+2)
+	ci.OutsSize = u16(d, off+4)
+	if len(ci.Insns) != int(insnsSize) {
+		ci.Insns = make([]uint16, insnsSize)
+	}
+	for i := uint32(0); i < insnsSize; i++ {
+		ci.Insns[i] = u16(d, insnStart+i*2)
+	}
 }
 
 func (f *File) parseEncodedArray(off uint32) []any {
@@ -689,8 +737,15 @@ func (f *File) parseEncodedValue(pos uint32) (any, uint32) {
 	case 0x18: // TYPE
 		idx, p := readUnsignedVal(d, pos, varg+1)
 		return TypeRef(f.Types[idx]), p
-	case 0x19, 0x1a, 0x1b: // FIELD, METHOD, ENUM
+	case 0x19, 0x1a: // FIELD, METHOD
 		_, p := readUnsignedVal(d, pos, varg+1)
+		return nil, p
+	case 0x1b: // ENUM
+		idx, p := readUnsignedVal(d, pos, varg+1)
+		if int(idx) < len(f.Fields) {
+			fld := f.Fields[idx]
+			return EnumRef{Type: fld.Class, Name: fld.Name}, p
+		}
 		return nil, p
 	case 0x1c: // ARRAY
 		cnt, p := readULEB128(d, pos)

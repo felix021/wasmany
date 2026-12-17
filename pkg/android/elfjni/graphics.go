@@ -314,31 +314,31 @@ func (r *Runtime) BootNativeActivity(libName string) error {
 func (r *Runtime) registerDLAndLibM() {
 	r.regSym("atoi", func(cpu *arm64.CPU) error {
 		s := strings.TrimSpace(r.Mem.ReadCString(cpu.X[0]))
-		v, _ := strconv.ParseInt(strings.Fields(s+" 0")[0], 10, 32)
+		v, _ := strconv.ParseInt(strings.Fields(s + " 0")[0], 10, 32)
 		cpu.X[0] = uint64(int64(int32(v)))
 		return nil
 	})
 	r.regSym("atol", func(cpu *arm64.CPU) error {
 		s := strings.TrimSpace(r.Mem.ReadCString(cpu.X[0]))
-		v, _ := strconv.ParseInt(strings.Fields(s+" 0")[0], 10, 64)
+		v, _ := strconv.ParseInt(strings.Fields(s + " 0")[0], 10, 64)
 		cpu.X[0] = uint64(v)
 		return nil
 	})
 	r.regSym("atoll", func(cpu *arm64.CPU) error {
 		s := strings.TrimSpace(r.Mem.ReadCString(cpu.X[0]))
-		v, _ := strconv.ParseInt(strings.Fields(s+" 0")[0], 10, 64)
+		v, _ := strconv.ParseInt(strings.Fields(s + " 0")[0], 10, 64)
 		cpu.X[0] = uint64(v)
 		return nil
 	})
 	r.regSym("atof", func(cpu *arm64.CPU) error {
 		s := strings.TrimSpace(r.Mem.ReadCString(cpu.X[0]))
-		v, _ := strconv.ParseFloat(strings.Fields(s+" 0")[0], 64)
+		v, _ := strconv.ParseFloat(strings.Fields(s + " 0")[0], 64)
 		cpu.SetD(0, v)
 		return nil
 	})
 	r.regSym("strtof", func(cpu *arm64.CPU) error {
 		s := strings.TrimSpace(r.Mem.ReadCString(cpu.X[0]))
-		v, _ := strconv.ParseFloat(strings.Fields(s+" 0")[0], 32)
+		v, _ := strconv.ParseFloat(strings.Fields(s + " 0")[0], 32)
 		if cpu.X[1] != 0 {
 			r.Mem.Write64(cpu.X[1], cpu.X[0]+uint64(len(s)))
 		}
@@ -375,7 +375,7 @@ func (r *Runtime) registerDLAndLibM() {
 		}
 		base = strings.TrimPrefix(base, "lib")
 		base = strings.TrimSuffix(base, ".so")
-		if err := r.LoadFromAPK(base); err == nil {
+		if err := r.loadFromAPKWithCPU(base, cpu); err == nil {
 			r.gfx.mu.Lock()
 			h := r.gfx.nextDlHandle
 			r.gfx.nextDlHandle++
@@ -396,7 +396,10 @@ func (r *Runtime) registerDLAndLibM() {
 		r.regSym(name, func(cpu *arm64.CPU) error { cpu.SetD(0, fn(cpu.GetD(0))); return nil })
 	}
 	regF2 := func(name string, fn func(float64, float64) float64) {
-		r.regSym(name+"f", func(cpu *arm64.CPU) error { cpu.SetS(0, float32(fn(float64(cpu.GetS(0)), float64(cpu.GetS(1))))); return nil })
+		r.regSym(name+"f", func(cpu *arm64.CPU) error {
+			cpu.SetS(0, float32(fn(float64(cpu.GetS(0)), float64(cpu.GetS(1)))))
+			return nil
+		})
 		r.regSym(name, func(cpu *arm64.CPU) error { cpu.SetD(0, fn(cpu.GetD(0), cpu.GetD(1))); return nil })
 	}
 	regF1("sin", math.Sin)
@@ -650,8 +653,14 @@ func (r *Runtime) registerGLES() {
 	g := r.gfx
 
 	// State
-	r.regSym("glViewport", func(c *arm64.CPU) error { gl.Viewport(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3)); return nil })
-	r.regSym("glScissor", func(c *arm64.CPU) error { gl.Scissor(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3)); return nil })
+	r.regSym("glViewport", func(c *arm64.CPU) error {
+		gl.Viewport(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3))
+		return nil
+	})
+	r.regSym("glScissor", func(c *arm64.CPU) error {
+		gl.Scissor(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3))
+		return nil
+	})
 	r.regSym("glClearColor", func(c *arm64.CPU) error { gl.ClearColor(c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); return nil })
 	r.regSym("glClearDepthf", func(c *arm64.CPU) error { gl.ClearDepthf(c.GetS(0)); return nil })
 	r.regSym("glClearStencil", func(c *arm64.CPU) error { gl.ClearStencil(r.argI32(c, 0)); return nil })
@@ -659,22 +668,34 @@ func (r *Runtime) registerGLES() {
 	r.regSym("glEnable", func(c *arm64.CPU) error { gl.Enable(r.argU32(c, 0)); return nil })
 	r.regSym("glDisable", func(c *arm64.CPU) error { gl.Disable(r.argU32(c, 0)); return nil })
 	r.regSym("glBlendFunc", func(c *arm64.CPU) error { gl.BlendFunc(r.argU32(c, 0), r.argU32(c, 1)); return nil })
-	r.regSym("glBlendFuncSeparate", func(c *arm64.CPU) error { gl.BlendFuncSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3)); return nil })
+	r.regSym("glBlendFuncSeparate", func(c *arm64.CPU) error {
+		gl.BlendFuncSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3))
+		return nil
+	})
 	r.regSym("glBlendEquation", func(c *arm64.CPU) error { gl.BlendEquation(r.argU32(c, 0)); return nil })
 	r.regSym("glBlendEquationSeparate", func(c *arm64.CPU) error { gl.BlendEquationSeparate(r.argU32(c, 0), r.argU32(c, 1)); return nil })
 	r.regSym("glBlendColor", func(c *arm64.CPU) error { gl.BlendColor(c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); return nil })
 	r.regSym("glDepthFunc", func(c *arm64.CPU) error { gl.DepthFunc(r.argU32(c, 0)); return nil })
 	r.regSym("glDepthMask", func(c *arm64.CPU) error { gl.DepthMask(r.argU32(c, 0) != 0); return nil })
 	r.regSym("glDepthRangef", func(c *arm64.CPU) error { gl.DepthRangef(c.GetS(0), c.GetS(1)); return nil })
-	r.regSym("glColorMask", func(c *arm64.CPU) error { gl.ColorMask(r.argU32(c, 0) != 0, r.argU32(c, 1) != 0, r.argU32(c, 2) != 0, r.argU32(c, 3) != 0); return nil })
+	r.regSym("glColorMask", func(c *arm64.CPU) error {
+		gl.ColorMask(r.argU32(c, 0) != 0, r.argU32(c, 1) != 0, r.argU32(c, 2) != 0, r.argU32(c, 3) != 0)
+		return nil
+	})
 	r.regSym("glCullFace", func(c *arm64.CPU) error { gl.CullFace(r.argU32(c, 0)); return nil })
 	r.regSym("glFrontFace", func(c *arm64.CPU) error { gl.FrontFace(r.argU32(c, 0)); return nil })
 	r.regSym("glLineWidth", func(c *arm64.CPU) error { gl.LineWidth(c.GetS(0)); return nil })
 	r.regSym("glPolygonOffset", func(c *arm64.CPU) error { gl.PolygonOffset(c.GetS(0), c.GetS(1)); return nil })
 	r.regSym("glStencilFunc", func(c *arm64.CPU) error { gl.StencilFunc(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2)); return nil })
-	r.regSym("glStencilFuncSeparate", func(c *arm64.CPU) error { gl.StencilFuncSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2), r.argU32(c, 3)); return nil })
+	r.regSym("glStencilFuncSeparate", func(c *arm64.CPU) error {
+		gl.StencilFuncSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2), r.argU32(c, 3))
+		return nil
+	})
 	r.regSym("glStencilOp", func(c *arm64.CPU) error { gl.StencilOp(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2)); return nil })
-	r.regSym("glStencilOpSeparate", func(c *arm64.CPU) error { gl.StencilOpSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3)); return nil })
+	r.regSym("glStencilOpSeparate", func(c *arm64.CPU) error {
+		gl.StencilOpSeparate(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3))
+		return nil
+	})
 	r.regSym("glStencilMask", func(c *arm64.CPU) error { gl.StencilMask(r.argU32(c, 0)); return nil })
 	r.regSym("glStencilMaskSeparate", func(c *arm64.CPU) error { gl.StencilMaskSeparate(r.argU32(c, 0), r.argU32(c, 1)); return nil })
 	r.regSym("glPixelStorei", func(c *arm64.CPU) error { gl.PixelStorei(r.argU32(c, 0), r.argI32(c, 1)); return nil })
@@ -724,9 +745,18 @@ func (r *Runtime) registerGLES() {
 		}
 		return nil
 	})
-	r.regSym("glBindBufferBase", func(c *arm64.CPU) error { gl.BindBufferBase(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2)); return nil })
-	r.regSym("glBindBufferRange", func(c *arm64.CPU) error { gl.BindBufferRange(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), int(c.X[3]), int(c.X[4])); return nil })
-	r.regSym("glCopyBufferSubData", func(c *arm64.CPU) error { gl.CopyBufferSubData(r.argU32(c, 0), r.argU32(c, 1), int(c.X[2]), int(c.X[3]), int(c.X[4])); return nil })
+	r.regSym("glBindBufferBase", func(c *arm64.CPU) error {
+		gl.BindBufferBase(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2))
+		return nil
+	})
+	r.regSym("glBindBufferRange", func(c *arm64.CPU) error {
+		gl.BindBufferRange(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), int(c.X[3]), int(c.X[4]))
+		return nil
+	})
+	r.regSym("glCopyBufferSubData", func(c *arm64.CPU) error {
+		gl.CopyBufferSubData(r.argU32(c, 0), r.argU32(c, 1), int(c.X[2]), int(c.X[3]), int(c.X[4]))
+		return nil
+	})
 	r.regSym("glMapBufferRange", func(c *arm64.CPU) error {
 		target := r.argU32(c, 0)
 		offset := int64(c.X[1])
@@ -866,13 +896,22 @@ func (r *Runtime) registerGLES() {
 	// Uniforms
 	r.regSym("glUniform1i", func(c *arm64.CPU) error { gl.Uniform1i(r.argI32(c, 0), r.argI32(c, 1)); return nil })
 	r.regSym("glUniform2i", func(c *arm64.CPU) error { gl.Uniform2i(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2)); return nil })
-	r.regSym("glUniform3i", func(c *arm64.CPU) error { gl.Uniform3i(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3)); return nil })
-	r.regSym("glUniform4i", func(c *arm64.CPU) error { gl.Uniform4i(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3), r.argI32(c, 4)); return nil })
+	r.regSym("glUniform3i", func(c *arm64.CPU) error {
+		gl.Uniform3i(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3))
+		return nil
+	})
+	r.regSym("glUniform4i", func(c *arm64.CPU) error {
+		gl.Uniform4i(r.argI32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3), r.argI32(c, 4))
+		return nil
+	})
 	r.regSym("glUniform1ui", func(c *arm64.CPU) error { gl.Uniform1ui(r.argI32(c, 0), r.argU32(c, 1)); return nil })
 	r.regSym("glUniform1f", func(c *arm64.CPU) error { gl.Uniform1f(r.argI32(c, 0), c.GetS(0)); return nil })
 	r.regSym("glUniform2f", func(c *arm64.CPU) error { gl.Uniform2f(r.argI32(c, 0), c.GetS(0), c.GetS(1)); return nil })
 	r.regSym("glUniform3f", func(c *arm64.CPU) error { gl.Uniform3f(r.argI32(c, 0), c.GetS(0), c.GetS(1), c.GetS(2)); return nil })
-	r.regSym("glUniform4f", func(c *arm64.CPU) error { gl.Uniform4f(r.argI32(c, 0), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); return nil })
+	r.regSym("glUniform4f", func(c *arm64.CPU) error {
+		gl.Uniform4f(r.argI32(c, 0), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3))
+		return nil
+	})
 	regUV := func(name string, op uint16, comps int) {
 		r.regSym(name, func(c *arm64.CPU) error {
 			cnt := int(r.argI32(c, 1))
@@ -919,13 +958,28 @@ func (r *Runtime) registerGLES() {
 		return nil
 	})
 	r.regSym("glVertexAttribDivisor", func(c *arm64.CPU) error { gl.VertexAttribDivisor(r.argU32(c, 0), r.argU32(c, 1)); return nil })
-	r.regSym("glVertexAttrib4f", func(c *arm64.CPU) error { gl.VertexAttrib4f(r.argU32(c, 0), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); return nil })
+	r.regSym("glVertexAttrib4f", func(c *arm64.CPU) error {
+		gl.VertexAttrib4f(r.argU32(c, 0), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3))
+		return nil
+	})
 
 	// Draw Calls
-	r.regSym("glDrawArrays", func(c *arm64.CPU) error { gl.DrawArrays(r.argU32(c, 0), r.argI32(c, 1), r.argI32(c, 2), gm); return nil })
-	r.regSym("glDrawElements", func(c *arm64.CPU) error { gl.DrawElements(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), c.X[3], gm); return nil })
-	r.regSym("glDrawArraysInstanced", func(c *arm64.CPU) error { gl.DrawArraysInstanced(r.argU32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3), gm); return nil })
-	r.regSym("glDrawElementsInstanced", func(c *arm64.CPU) error { gl.DrawElementsInstanced(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), c.X[3], r.argI32(c, 4), gm); return nil })
+	r.regSym("glDrawArrays", func(c *arm64.CPU) error {
+		gl.DrawArrays(r.argU32(c, 0), r.argI32(c, 1), r.argI32(c, 2), gm)
+		return nil
+	})
+	r.regSym("glDrawElements", func(c *arm64.CPU) error {
+		gl.DrawElements(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), c.X[3], gm)
+		return nil
+	})
+	r.regSym("glDrawArraysInstanced", func(c *arm64.CPU) error {
+		gl.DrawArraysInstanced(r.argU32(c, 0), r.argI32(c, 1), r.argI32(c, 2), r.argI32(c, 3), gm)
+		return nil
+	})
+	r.regSym("glDrawElementsInstanced", func(c *arm64.CPU) error {
+		gl.DrawElementsInstanced(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), c.X[3], r.argI32(c, 4), gm)
+		return nil
+	})
 
 	// Textures & Samplers
 	r.regSym("glGenTextures", func(c *arm64.CPU) error { writeIDs(c.X[1], gl.GenTextures(int(r.argI32(c, 0)))); return nil })
@@ -935,7 +989,10 @@ func (r *Runtime) registerGLES() {
 	r.regSym("glTexParameteri", func(c *arm64.CPU) error { gl.TexParameteri(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2)); return nil })
 	r.regSym("glTexParameterf", func(c *arm64.CPU) error { gl.TexParameterf(r.argU32(c, 0), r.argU32(c, 1), c.GetS(0)); return nil })
 	r.regSym("glGenerateMipmap", func(c *arm64.CPU) error { gl.GenerateMipmap(r.argU32(c, 0)); return nil })
-	r.regSym("glTexStorage2D", func(c *arm64.CPU) error { gl.TexStorage2D(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), r.argI32(c, 3), r.argI32(c, 4)); return nil })
+	r.regSym("glTexStorage2D", func(c *arm64.CPU) error {
+		gl.TexStorage2D(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), r.argI32(c, 3), r.argI32(c, 4))
+		return nil
+	})
 	r.regSym("glTexImage2D", func(c *arm64.CPU) error {
 		target := r.argU32(c, 0)
 		level := r.argI32(c, 1)
@@ -983,21 +1040,36 @@ func (r *Runtime) registerGLES() {
 	r.regSym("glGenSamplers", func(c *arm64.CPU) error { writeIDs(c.X[1], gl.GenSamplers(int(r.argI32(c, 0)))); return nil })
 	r.regSym("glDeleteSamplers", func(c *arm64.CPU) error { gl.DeleteSamplers(readIDs(int(r.argI32(c, 0)), c.X[1])); return nil })
 	r.regSym("glBindSampler", func(c *arm64.CPU) error { gl.BindSampler(r.argU32(c, 0), r.argU32(c, 1)); return nil })
-	r.regSym("glSamplerParameteri", func(c *arm64.CPU) error { gl.SamplerParameteri(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2)); return nil })
+	r.regSym("glSamplerParameteri", func(c *arm64.CPU) error {
+		gl.SamplerParameteri(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2))
+		return nil
+	})
 	r.regSym("glSamplerParameterf", func(c *arm64.CPU) error { gl.SamplerParameterf(r.argU32(c, 0), r.argU32(c, 1), c.GetS(0)); return nil })
 
 	// Framebuffers & Renderbuffers
 	r.regSym("glGenFramebuffers", func(c *arm64.CPU) error { writeIDs(c.X[1], gl.GenFramebuffers(int(r.argI32(c, 0)))); return nil })
 	r.regSym("glDeleteFramebuffers", func(c *arm64.CPU) error { gl.DeleteFramebuffers(readIDs(int(r.argI32(c, 0)), c.X[1])); return nil })
 	r.regSym("glBindFramebuffer", func(c *arm64.CPU) error { gl.BindFramebuffer(r.argU32(c, 0), r.argU32(c, 1)); return nil })
-	r.regSym("glFramebufferTexture2D", func(c *arm64.CPU) error { gl.FramebufferTexture2D(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3), r.argI32(c, 4)); return nil })
-	r.regSym("glFramebufferRenderbuffer", func(c *arm64.CPU) error { gl.FramebufferRenderbuffer(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3)); return nil })
+	r.regSym("glFramebufferTexture2D", func(c *arm64.CPU) error {
+		gl.FramebufferTexture2D(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3), r.argI32(c, 4))
+		return nil
+	})
+	r.regSym("glFramebufferRenderbuffer", func(c *arm64.CPU) error {
+		gl.FramebufferRenderbuffer(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argU32(c, 3))
+		return nil
+	})
 	r.regSym("glCheckFramebufferStatus", func(c *arm64.CPU) error { c.X[0] = uint64(gl.CheckFramebufferStatus(r.argU32(c, 0))); return nil })
 	r.regSym("glGenRenderbuffers", func(c *arm64.CPU) error { writeIDs(c.X[1], gl.GenRenderbuffers(int(r.argI32(c, 0)))); return nil })
 	r.regSym("glDeleteRenderbuffers", func(c *arm64.CPU) error { gl.DeleteRenderbuffers(readIDs(int(r.argI32(c, 0)), c.X[1])); return nil })
 	r.regSym("glBindRenderbuffer", func(c *arm64.CPU) error { gl.BindRenderbuffer(r.argU32(c, 0), r.argU32(c, 1)); return nil })
-	r.regSym("glRenderbufferStorage", func(c *arm64.CPU) error { gl.RenderbufferStorage(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2), r.argI32(c, 3)); return nil })
-	r.regSym("glRenderbufferStorageMultisample", func(c *arm64.CPU) error { gl.RenderbufferStorageMultisample(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), r.argI32(c, 3), r.argI32(c, 4)); return nil })
+	r.regSym("glRenderbufferStorage", func(c *arm64.CPU) error {
+		gl.RenderbufferStorage(r.argU32(c, 0), r.argU32(c, 1), r.argI32(c, 2), r.argI32(c, 3))
+		return nil
+	})
+	r.regSym("glRenderbufferStorageMultisample", func(c *arm64.CPU) error {
+		gl.RenderbufferStorageMultisample(r.argU32(c, 0), r.argI32(c, 1), r.argU32(c, 2), r.argI32(c, 3), r.argI32(c, 4))
+		return nil
+	})
 	r.regSym("glDrawBuffers", func(c *arm64.CPU) error { gl.DrawBuffers(readIDs(int(r.argI32(c, 0)), c.X[1])); return nil })
 	r.regSym("glReadBuffer", func(c *arm64.CPU) error { gl.ReadBuffer(r.argU32(c, 0)); return nil })
 	r.regSym("glBlitFramebuffer", func(c *arm64.CPU) error {
@@ -1012,10 +1084,89 @@ func (r *Runtime) registerGLES() {
 		return nil
 	})
 
+	// GLES 3.0 / 3.1 extras (Skia GrContext & Flutter engine initialization)
+	r.regSym("glDrawRangeElements", func(c *arm64.CPU) error {
+		gl.DrawRangeElements(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2), r.argI32(c, 3), r.argU32(c, 4), c.X[5], gm)
+		return nil
+	})
+	r.regSym("glSamplerParameteriv", func(c *arm64.CPU) error {
+		cnt := int(r.argI32(c, 2))
+		if cnt < 0 {
+			cnt = 0
+		}
+		if cnt > 16 {
+			cnt = 16
+		}
+		params := make([]int32, cnt)
+		for i := 0; i < cnt; i++ {
+			params[i] = int32(r.Mem.Read32(c.X[3] + uint64(i)*4))
+		}
+		gl.SamplerParameteriv(r.argU32(c, 0), r.argU32(c, 1), params)
+		return nil
+	})
+	r.regSym("glFenceSync", func(c *arm64.CPU) error {
+		c.X[0] = uint64(gl.FenceSync(r.argU32(c, 0), r.argU32(c, 1)))
+		return nil
+	})
+	r.regSym("glDeleteSync", func(c *arm64.CPU) error { gl.DeleteSync(r.argU32(c, 0)); return nil })
+	r.regSym("glIsSync", func(c *arm64.CPU) error { c.X[0] = boolU64(gl.IsSync(r.argU32(c, 0))); return nil })
+	r.regSym("glClientWaitSync", func(c *arm64.CPU) error {
+		c.X[0] = uint64(gl.ClientWaitSync(r.argU32(c, 0), r.argU32(c, 1), c.X[2]))
+		return nil
+	})
+	r.regSym("glWaitSync", func(c *arm64.CPU) error { gl.WaitSync(r.argU32(c, 0), r.argU32(c, 1), c.X[2]); return nil })
+	r.regSym("glGetInternalformativ", func(c *arm64.CPU) error {
+		vals := gl.GetInternalformativ(r.argU32(c, 0), r.argU32(c, 1), r.argU32(c, 2))
+		bufSize := int(r.argI32(c, 3))
+		if c.X[4] != 0 && bufSize > 0 {
+			for i, v := range vals {
+				if i >= bufSize {
+					break
+				}
+				r.Mem.Write32(c.X[4]+uint64(i)*4, uint32(v))
+			}
+		}
+		return nil
+	})
+	r.regSym("glGetProgramBinary", func(c *arm64.CPU) error {
+		// Program binaries are not supported; report zero length.
+		if c.X[3] != 0 {
+			r.Mem.Write32(c.X[3], 0)
+		}
+		if c.X[4] != 0 {
+			r.Mem.Write32(c.X[4], 0)
+		}
+		return nil
+	})
+	r.regSym("glProgramBinary", func(c *arm64.CPU) error { return nil })
+	r.regSym("glProgramParameteri", func(c *arm64.CPU) error { return nil })
+	r.regSym("glInvalidateFramebuffer", func(c *arm64.CPU) error {
+		gl.InvalidateFramebuffer(r.argU32(c, 0), readIDs(int(r.argI32(c, 1)), c.X[2]))
+		return nil
+	})
+	r.regSym("glInvalidateSubFramebuffer", func(c *arm64.CPU) error {
+		gl.InvalidateSubFramebuffer(r.argU32(c, 0), readIDs(int(r.argI32(c, 1)), c.X[2]), r.argI32(c, 3), r.argI32(c, 4), r.argI32(c, 5), r.argI32(c, 6))
+		return nil
+	})
+
+	r.regSym("glGetShaderPrecisionFormat", func(c *arm64.CPU) error {
+		// void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint *range, GLint *precision)
+		if c.X[2] != 0 {
+			r.Mem.Write32(c.X[2], 0x7FFF)
+			r.Mem.Write32(c.X[2]+4, 0x7FFF)
+		}
+		if c.X[3] != 0 {
+			r.Mem.Write32(c.X[3], 23)
+		}
+		return nil
+	})
 	// Queries
 	r.regSym("glGetError", func(c *arm64.CPU) error { c.X[0] = uint64(gl.GetError()); return nil })
 	r.regSym("glGetString", func(c *arm64.CPU) error { c.X[0] = r.allocCStringCached(gl.GetString(r.argU32(c, 0))); return nil })
-	r.regSym("glGetStringi", func(c *arm64.CPU) error { c.X[0] = r.allocCStringCached(gl.GetStringi(r.argU32(c, 0), r.argU32(c, 1))); return nil })
+	r.regSym("glGetStringi", func(c *arm64.CPU) error {
+		c.X[0] = r.allocCStringCached(gl.GetStringi(r.argU32(c, 0), r.argU32(c, 1)))
+		return nil
+	})
 	r.regSym("glGetIntegerv", func(c *arm64.CPU) error {
 		vals := gl.GetIntegerv(r.argU32(c, 0))
 		if c.X[1] != 0 {

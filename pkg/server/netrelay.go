@@ -163,7 +163,7 @@ func (ws *wsConn) Close() {
 // UDP frames carry: [u16 hostLen][host UTF-8][u16 port][datagram payload].
 // All destinations are validated against NetPolicy (loopback, metadata, private LAN blocked by default),
 // and when OAuth/OIDC auth is enabled, callers must present a whitelisted Bearer token.
-func handleNetRelay(policy *NetPolicy, auth *AuthManager, tsMgr *TailscaleManager) http.HandlerFunc {
+func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *TailscaleManager, audit *AuditLog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if auth != nil {
 			if _, status, msg := auth.AuthorizeRelay(r); status != 0 {
@@ -174,11 +174,13 @@ func handleNetRelay(policy *NetPolicy, auth *AuthManager, tsMgr *TailscaleManage
 				return
 			}
 		}
+		policy := getPolicy()
 		proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
 		if proto == "" {
 			proto = "tcp"
 		}
 		if err := policy.CheckProtocol(proto); err != nil {
+			audit.Record(proto, r.URL.Query().Get("host")+":"+r.URL.Query().Get("port"), false, err.Error())
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
@@ -195,21 +197,26 @@ func handleNetRelay(policy *NetPolicy, auth *AuthManager, tsMgr *TailscaleManage
 				target = net.JoinHostPort(host, strconv.Itoa(port))
 				tcpConn, err = tsMgr.DialContext(r.Context(), "tcp", target)
 				if err != nil {
+					audit.Record("tcp", target, false, err.Error())
 					http.Error(w, "tailscale tcp dial failed: "+err.Error(), http.StatusBadGateway)
 					return
 				}
+				audit.Record("tcp", target, true, "tailscale")
 			} else {
 				ip, perr := policy.ResolveAndValidate(r.Context(), "tcp", host, port)
 				if perr != nil {
+					audit.Record("tcp", net.JoinHostPort(host, strconv.Itoa(port)), false, perr.Error())
 					http.Error(w, perr.Error(), http.StatusForbidden)
 					return
 				}
 				target = net.JoinHostPort(ip.String(), strconv.Itoa(port))
 				tcpConn, err = net.DialTimeout("tcp", target, 10*time.Second)
 				if err != nil {
+					audit.Record("tcp", target, false, err.Error())
 					http.Error(w, "tcp dial failed: "+err.Error(), http.StatusBadGateway)
 					return
 				}
+				audit.Record("tcp", net.JoinHostPort(host, strconv.Itoa(port)), true, "connected")
 			}
 			ws, err := upgradeWebSocket(w, r)
 			if err != nil {
@@ -316,8 +323,9 @@ func handleNetRelay(policy *NetPolicy, auth *AuthManager, tsMgr *TailscaleManage
 					host := string(payload[2 : 2+hlen])
 					port := int(binary.BigEndian.Uint16(payload[2+hlen : 4+hlen]))
 					dgram := payload[4+hlen:]
-					ip, err := policy.ResolveAndValidate(context.Background(), "udp", host, port)
+					ip, err := getPolicy().ResolveAndValidate(context.Background(), "udp", host, port)
 					if err != nil {
+						audit.Record("udp", net.JoinHostPort(host, strconv.Itoa(port)), false, err.Error())
 						continue
 					}
 					_, _ = udpConn.WriteToUDP(dgram, &net.UDPAddr{IP: ip, Port: port})

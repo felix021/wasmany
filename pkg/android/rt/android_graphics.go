@@ -23,6 +23,7 @@ type nioTypedBuf struct {
 	cap     int    // element capacity
 	elemSz  int    // 1, 2, or 4 bytes per element
 	little  bool
+	direct  bool       // true for direct / JNI-backed buffers
 	byteArr *vm.Object // optional Java [B backing array
 }
 
@@ -52,8 +53,8 @@ func extractNIOBytes(o *vm.Object) []byte {
 		return tb.remainingBytes()
 	}
 	// Fallback: check byte array field/accessor on ByteBuffer created in jdk_util_io.go
-	if arr := o.GetField("_arr").Ref; arr != nil && len(arr.ArrByte) > 0 {
-		return arr.ArrByte
+	if arr := o.GetField("_arr").Ref; arr != nil && len(arr.Bytes()) > 0 {
+		return arr.Bytes()
 	}
 	return nil
 }
@@ -179,11 +180,14 @@ func (e *Env) TickVSync(tsMs float64) {
 		e.NativeVSyncHook(tsMs)
 	}
 
-	// 2. Fire queued Java Choreographer.FrameCallback instances
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
+
+	// 2. Fire queued Java Choreographer.FrameCallback instances (use System.nanoTime() epoch!)
 	if len(e.ChoreographerCbs) > 0 {
 		cbs := append([]*vm.Object(nil), e.ChoreographerCbs...)
 		e.ChoreographerCbs = e.ChoreographerCbs[:0]
-		nanos := int64(tsMs * 1e6)
+		nanos := time.Now().UnixNano()
 		for _, cb := range cbs {
 			_, _ = e.VM.CallVirtual(cb, "doFrame", "(J)V", vm.LongVal(nanos))
 		}
@@ -218,6 +222,8 @@ func (e *Env) DispatchTouch(action, pointerID int32, x, y float32) {
 	if e.NativeTouchHook != nil {
 		e.NativeTouchHook(action, pointerID, x, y)
 	}
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	me := e.VM.NewObjectWithData("Landroid/view/MotionEvent;", &motionEventData{
 		Action:    action,
 		PointerID: pointerID,
@@ -280,25 +286,65 @@ func (e *Env) registerNIOGameBuffers() {
 	v.RegisterHostClass("Ljava/nio/FloatBuffer;", "Ljava/nio/Buffer;")
 	v.RegisterHostClass("Ljava/nio/ShortBuffer;", "Ljava/nio/Buffer;")
 	v.RegisterHostClass("Ljava/nio/IntBuffer;", "Ljava/nio/Buffer;")
+	v.RegisterHostClass("Ljava/nio/LongBuffer;", "Ljava/nio/Buffer;")
+	v.RegisterHostClass("Ljava/nio/DoubleBuffer;", "Ljava/nio/Buffer;")
 
 	newDirect := func(n int) *vm.Object {
 		if n < 0 {
 			n = 0
 		}
-		raw := make([]byte, n)
-		return v.NewObjectWithData("Ljava/nio/ByteBuffer;", &nioTypedBuf{raw: raw, lim: n, cap: n, elemSz: 1, little: false})
+		var addr uint64
+		var raw []byte
+		if e.AllocGuestMem != nil {
+			addr, raw = e.AllocGuestMem(n)
+		} else {
+			raw = make([]byte, n)
+		}
+		tb := &nioTypedBuf{raw: raw, lim: len(raw), cap: len(raw), elemSz: 1, little: false, direct: true}
+		if len(raw) < n {
+			tb.lim = len(raw)
+			tb.cap = len(raw)
+		} else if len(raw) > n {
+			tb.raw = raw[:n]
+			tb.lim = n
+			tb.cap = n
+		}
+		obj := v.NewObjectWithData("Ljava/nio/DirectByteBuffer;", tb)
+		obj.SetField("_addr", vm.LongVal(int64(addr)))
+		obj.SetField("_cap", vm.LongVal(int64(tb.cap)))
+		return obj
+	}
+	// bindDirectArray wraps a JNI NewDirectByteBuffer Data slice ([]byte) into a
+	// nioTypedBuf so all standard ByteBuffer/Buffer natives work on it.
+	bindDirectArray := func(o *vm.Object) *nioTypedBuf {
+		if o == nil {
+			return nil
+		}
+		if tb, ok := o.Data.(*nioTypedBuf); ok && tb != nil {
+			return tb
+		}
+		if raw, ok := o.Data.([]byte); ok && raw != nil {
+			limit := len(raw)
+			if capField := int(o.GetField("_cap").Long()); capField > 0 && capField <= len(raw) {
+				limit = capField
+			}
+			tb := &nioTypedBuf{raw: raw, lim: limit, cap: len(raw), elemSz: 1, direct: true}
+			o.Data = tb
+			return tb
+		}
+		return nil
 	}
 	getBufRaw := func(o *vm.Object) (raw []byte, pos, lim, capN *int, little bool) {
 		if o == nil {
 			return nil, nil, nil, nil, false
 		}
-		if tb, ok := o.Data.(*nioTypedBuf); ok && tb != nil {
+		if tb := bindDirectArray(o); tb != nil {
 			return tb.raw, &tb.pos, &tb.lim, &tb.cap, tb.little
 		}
 		if bb, ok := o.Data.(*byteBuf); ok && bb != nil {
 			var b []byte
 			if bb.arr != nil {
-				b = bb.arr.ArrByte
+				b = bb.arr.Bytes()
 			}
 			isLit := false
 			if bb.order != nil {
@@ -321,12 +367,47 @@ func (e *Env) registerNIOGameBuffers() {
 				isLit = true
 			}
 		}
-		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
+		if tb := bindDirectArray(self); tb != nil {
 			tb.little = isLit
 		} else if bb, ok := self.Data.(*byteBuf); ok && bb != nil {
 			bb.order = args[0].Ref
 		}
 		return vm.RefVal(self), nil
+	})
+	isDirectBuf := func(o *vm.Object) bool {
+		if o == nil {
+			return false
+		}
+		if o.Class != nil && strings.Contains(o.Class.Descriptor, "DirectByteBuffer") {
+			return true
+		}
+		if tb := bindDirectArray(o); tb != nil {
+			return tb.direct
+		}
+		if o.Class != nil && strings.Contains(o.Class.Descriptor, "MappedByteBuffer") {
+			return true
+		}
+		return false
+	}
+	regIsDirect := func(cls string) {
+		v.RegisterNative(cls, "isDirect", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(isDirectBuf(self)), nil
+		})
+	}
+	regIsDirect("Ljava/nio/Buffer;")
+	regIsDirect("Ljava/nio/ByteBuffer;")
+	regIsDirect("Ljava/nio/MappedByteBuffer;")
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "hasArray", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if bb, ok := self.Data.(*byteBuf); ok && bb != nil {
+			return vm.BoolVal(bb.arr != nil), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "array", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if bb, ok := self.Data.(*byteBuf); ok && bb != nil {
+			return vm.RefVal(bb.arr), nil
+		}
+		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "order", "()Ljava/nio/ByteOrder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		_, _, _, _, lit := getBufRaw(self)
@@ -458,11 +539,11 @@ func (e *Env) registerNIOGameBuffers() {
 		arr := args[0].Ref
 		n := 0
 		if arr != nil {
-			n = arr.ArrLen
+			n = arr.Len()
 		}
 		raw := make([]byte, n*4)
 		for i := 0; i < n; i++ {
-			binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(arr.ArrInt[i]))
+			binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(arr.Ints()[i]))
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/FloatBuffer;", &nioTypedBuf{raw: raw, lim: n, cap: n, elemSz: 4, little: true})), nil
 	})
@@ -470,8 +551,8 @@ func (e *Env) registerNIOGameBuffers() {
 		tb, _ := self.Data.(*nioTypedBuf)
 		arr := args[0].Ref
 		if tb != nil && arr != nil {
-			for i := 0; i < arr.ArrLen && tb.pos < tb.lim; i++ {
-				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(arr.ArrInt[i]))
+			for i := 0; i < arr.Len() && tb.pos < tb.lim; i++ {
+				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(arr.Ints()[i]))
 				tb.pos++
 			}
 		}
@@ -497,14 +578,91 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(self), nil
 	})
+	v.RegisterNative("Ljava/nio/FloatBuffer;", "get", "([F)Ljava/nio/FloatBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		if tb != nil && arr != nil {
+			for i := 0; i < arr.Len() && tb.pos < tb.lim && (tb.pos+1)*4 <= len(tb.raw); i++ {
+				var u uint32
+				if tb.little {
+					u = binary.LittleEndian.Uint32(tb.raw[tb.pos*4:])
+				} else {
+					u = binary.BigEndian.Uint32(tb.raw[tb.pos*4:])
+				}
+				arr.Ints()[i] = int64(int32(u))
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	// LongBuffer
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "asLongBuffer", "()Ljava/nio/LongBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw == nil {
+			raw = make([]byte, 0)
+		}
+		sub := raw
+		if pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		cnt := len(sub) / 8
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/LongBuffer;", &nioTypedBuf{raw: sub, lim: cnt, cap: cnt, elemSz: 8, little: lit})), nil
+	})
+	v.RegisterNative("Ljava/nio/LongBuffer;", "get", "([J)Ljava/nio/LongBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		if tb != nil && arr != nil {
+			for i := 0; i < arr.Len() && tb.pos < tb.lim && (tb.pos+1)*8 <= len(tb.raw); i++ {
+				var u uint64
+				if tb.little {
+					u = binary.LittleEndian.Uint64(tb.raw[tb.pos*8:])
+				} else {
+					u = binary.BigEndian.Uint64(tb.raw[tb.pos*8:])
+				}
+				arr.Ints()[i] = int64(u)
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
+	// DoubleBuffer
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "asDoubleBuffer", "()Ljava/nio/DoubleBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw == nil {
+			raw = make([]byte, 0)
+		}
+		sub := raw
+		if pos != nil && lim != nil && *pos >= 0 && *lim <= len(raw) && *pos <= *lim {
+			sub = raw[*pos:*lim]
+		}
+		cnt := len(sub) / 8
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/DoubleBuffer;", &nioTypedBuf{raw: sub, lim: cnt, cap: cnt, elemSz: 8, little: lit})), nil
+	})
+	v.RegisterNative("Ljava/nio/DoubleBuffer;", "get", "([D)Ljava/nio/DoubleBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		if tb != nil && arr != nil {
+			for i := 0; i < arr.Len() && tb.pos < tb.lim && (tb.pos+1)*8 <= len(tb.raw); i++ {
+				var u uint64
+				if tb.little {
+					u = binary.LittleEndian.Uint64(tb.raw[tb.pos*8:])
+				} else {
+					u = binary.BigEndian.Uint64(tb.raw[tb.pos*8:])
+				}
+				arr.Ints()[i] = int64(u)
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 
 	// ShortBuffer
 	v.RegisterNative("Ljava/nio/ShortBuffer;", "put", "([S)Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		tb, _ := self.Data.(*nioTypedBuf)
 		arr := args[0].Ref
 		if tb != nil && arr != nil {
-			for i := 0; i < arr.ArrLen && tb.pos < tb.lim; i++ {
-				binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(arr.ArrInt[i]))
+			for i := 0; i < arr.Len() && tb.pos < tb.lim; i++ {
+				binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(arr.Ints()[i]))
 				tb.pos++
 			}
 		}
@@ -516,8 +674,8 @@ func (e *Env) registerNIOGameBuffers() {
 		off := int(args[1].Int())
 		n := int(args[2].Int())
 		if tb != nil && arr != nil && off >= 0 {
-			for i := 0; i < n && off+i < arr.ArrLen && tb.pos < tb.lim; i++ {
-				binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(arr.ArrInt[off+i]))
+			for i := 0; i < n && off+i < arr.Len() && tb.pos < tb.lim; i++ {
+				binary.LittleEndian.PutUint16(tb.raw[tb.pos*2:tb.pos*2+2], uint16(arr.Ints()[off+i]))
 				tb.pos++
 			}
 		}
@@ -544,6 +702,23 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.IntVal(0), nil
 	})
+	v.RegisterNative("Ljava/nio/ShortBuffer;", "get", "([S)Ljava/nio/ShortBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		if tb != nil && arr != nil {
+			for i := 0; i < arr.Len() && tb.pos < tb.lim && (tb.pos+1)*2 <= len(tb.raw); i++ {
+				var u uint16
+				if tb.little {
+					u = binary.LittleEndian.Uint16(tb.raw[tb.pos*2:])
+				} else {
+					u = binary.BigEndian.Uint16(tb.raw[tb.pos*2:])
+				}
+				arr.Ints()[i] = int64(int16(u))
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 	v.RegisterNative("Ljava/nio/ShortBuffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
 			tb.pos = int(args[0].Int())
@@ -569,8 +744,8 @@ func (e *Env) registerNIOGameBuffers() {
 		tb, _ := self.Data.(*nioTypedBuf)
 		arr := args[0].Ref
 		if tb != nil && arr != nil {
-			for i := 0; i < arr.ArrLen && tb.pos < tb.lim; i++ {
-				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(arr.ArrInt[i]))
+			for i := 0; i < arr.Len() && tb.pos < tb.lim; i++ {
+				binary.LittleEndian.PutUint32(tb.raw[tb.pos*4:tb.pos*4+4], uint32(arr.Ints()[i]))
 				tb.pos++
 			}
 		}
@@ -625,6 +800,23 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.IntVal(0), nil
 	})
+	v.RegisterNative("Ljava/nio/IntBuffer;", "get", "([I)Ljava/nio/IntBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		tb, _ := self.Data.(*nioTypedBuf)
+		arr := args[0].Ref
+		if tb != nil && arr != nil {
+			for i := 0; i < arr.Len() && tb.pos < tb.lim && (tb.pos+1)*4 <= len(tb.raw); i++ {
+				var u uint32
+				if tb.little {
+					u = binary.LittleEndian.Uint32(tb.raw[tb.pos*4:])
+				} else {
+					u = binary.BigEndian.Uint32(tb.raw[tb.pos*4:])
+				}
+				arr.Ints()[i] = int64(int32(u))
+				tb.pos++
+			}
+		}
+		return vm.RefVal(self), nil
+	})
 	v.RegisterNative("Ljava/nio/IntBuffer;", "position", "(I)Ljava/nio/Buffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if tb, ok := self.Data.(*nioTypedBuf); ok && tb != nil {
 			tb.pos = int(args[0].Int())
@@ -665,7 +857,7 @@ func (e *Env) registerNIOGameBuffers() {
 		raw, pos, lim, _, _ := getBufRaw(self)
 		dst := args[0].Ref
 		if raw != nil && dst != nil && pos != nil && lim != nil && *pos <= *lim && *lim <= len(raw) {
-			n := copy(dst.ArrByte, raw[*pos:*lim])
+			n := copy(dst.Bytes(), raw[*pos:*lim])
 			*pos += n
 		}
 		return vm.RefVal(self), nil
@@ -674,9 +866,61 @@ func (e *Env) registerNIOGameBuffers() {
 		raw, pos, lim, _, _ := getBufRaw(self)
 		dst := args[0].Ref
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		if raw != nil && dst != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(dst.ArrByte) && *pos+ln <= *lim && *pos+ln <= len(raw) {
-			copy(dst.ArrByte[off:off+ln], raw[*pos:*pos+ln])
+		if raw != nil && dst != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(dst.Bytes()) && *pos+ln <= *lim && *pos+ln <= len(raw) {
+			copy(dst.Bytes()[off:off+ln], raw[*pos:*pos+ln])
 			*pos += ln
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getChar", "()C", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+2 <= *lim && *pos+2 <= len(raw) {
+			var u uint16
+			if lit {
+				u = binary.LittleEndian.Uint16(raw[*pos:])
+			} else {
+				u = binary.BigEndian.Uint16(raw[*pos:])
+			}
+			*pos += 2
+			return vm.IntVal(int32(u)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "getChar", "(I)C", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+2 <= len(raw) {
+			var u uint16
+			if lit {
+				u = binary.LittleEndian.Uint16(raw[idx:])
+			} else {
+				u = binary.BigEndian.Uint16(raw[idx:])
+			}
+			return vm.IntVal(int32(u)), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putChar", "(C)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, pos, lim, _, lit := getBufRaw(self)
+		if raw != nil && pos != nil && lim != nil && *pos+2 <= *lim && *pos+2 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint16(raw[*pos:], uint16(args[0].Int()))
+			} else {
+				binary.BigEndian.PutUint16(raw[*pos:], uint16(args[0].Int()))
+			}
+			*pos += 2
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "putChar", "(IC)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _, _, _, lit := getBufRaw(self)
+		idx := int(args[0].Int())
+		if raw != nil && idx >= 0 && idx+2 <= len(raw) {
+			if lit {
+				binary.LittleEndian.PutUint16(raw[idx:], uint16(args[1].Int()))
+			} else {
+				binary.BigEndian.PutUint16(raw[idx:], uint16(args[1].Int()))
+			}
 		}
 		return vm.RefVal(self), nil
 	})
@@ -839,7 +1083,7 @@ func (e *Env) registerNIOGameBuffers() {
 	v.RegisterNative("Ljava/nio/ByteBuffer;", "put", "([B)Ljava/nio/ByteBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, pos, lim, _, _ := getBufRaw(self)
 		if raw != nil && pos != nil && lim != nil && args[0].Ref != nil && *pos <= *lim && *lim <= len(raw) {
-			n := copy(raw[*pos:*lim], args[0].Ref.ArrByte)
+			n := copy(raw[*pos:*lim], args[0].Ref.Bytes())
 			*pos += n
 		}
 		return vm.RefVal(self), nil
@@ -848,8 +1092,8 @@ func (e *Env) registerNIOGameBuffers() {
 		raw, pos, lim, _, _ := getBufRaw(self)
 		src := args[0].Ref
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		if raw != nil && src != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(src.ArrByte) && *pos+ln <= *lim && *pos+ln <= len(raw) {
-			copy(raw[*pos:*pos+ln], src.ArrByte[off:off+ln])
+		if raw != nil && src != nil && pos != nil && lim != nil && off >= 0 && ln >= 0 && off+ln <= len(src.Bytes()) && *pos+ln <= *lim && *pos+ln <= len(raw) {
+			copy(raw[*pos:*pos+ln], src.Bytes()[off:off+ln])
 			*pos += ln
 		}
 		return vm.RefVal(self), nil
@@ -1203,8 +1447,8 @@ func (e *Env) registerJavaGLES() {
 		val := glIntParam(a[0].Int())
 		if arr := a[1].Ref; arr != nil {
 			off := int(a[2].Int())
-			if off >= 0 && off < len(arr.ArrInt) {
-				arr.ArrInt[off] = int64(val)
+			if off >= 0 && off < len(arr.Ints()) {
+				arr.Ints()[off] = int64(val)
 			}
 		}
 		return vm.NullVal(), nil
@@ -1230,8 +1474,8 @@ func (e *Env) registerJavaGLES() {
 	})
 	regGL("glGetShaderiv", "(II[II)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		res := e.GLES.GetShaderiv(uint32(a[0].Int()), uint32(a[1].Int()))
-		if arr := a[2].Ref; arr != nil && int(a[3].Int()) < len(arr.ArrInt) {
-			arr.ArrInt[a[3].Int()] = int64(res)
+		if arr := a[2].Ref; arr != nil && int(a[3].Int()) < len(arr.Ints()) {
+			arr.Ints()[a[3].Int()] = int64(res)
 		}
 		return vm.NullVal(), nil
 	})
@@ -1264,8 +1508,8 @@ func (e *Env) registerJavaGLES() {
 	})
 	regGL("glGetProgramiv", "(II[II)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		res := e.GLES.GetProgramiv(uint32(a[0].Int()), uint32(a[1].Int()))
-		if arr := a[2].Ref; arr != nil && int(a[3].Int()) < len(arr.ArrInt) {
-			arr.ArrInt[a[3].Int()] = int64(res)
+		if arr := a[2].Ref; arr != nil && int(a[3].Int()) < len(arr.Ints()) {
+			arr.Ints()[a[3].Int()] = int64(res)
 		}
 		return vm.NullVal(), nil
 	})
@@ -1293,14 +1537,14 @@ func (e *Env) registerJavaGLES() {
 		return vm.IntVal(e.GLES.GetUniformLocation(uint32(a[0].Int()), v.GoString(a[1].Ref))), nil
 	})
 	regGL("glGetActiveAttrib", "(III[II[II[II[BI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.ArrInt) {
-			a[3].Ref.ArrInt[a[4].Int()] = 0
+		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.Ints()) {
+			a[3].Ref.Ints()[a[4].Int()] = 0
 		}
 		return vm.NullVal(), nil
 	})
 	regGL("glGetActiveUniform", "(III[II[II[II[BI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.ArrInt) {
-			a[3].Ref.ArrInt[a[4].Int()] = 0
+		if a[3].Ref != nil && int(a[4].Int()) < len(a[3].Ref.Ints()) {
+			a[3].Ref.Ints()[a[4].Int()] = 0
 		}
 		return vm.NullVal(), nil
 	})
@@ -1325,12 +1569,12 @@ func (e *Env) registerJavaGLES() {
 		return vm.NullVal(), nil
 	})
 	floatArrBytes := func(arr *vm.Object, off, count int) []byte {
-		if arr == nil || off < 0 || off+count > len(arr.ArrInt) {
+		if arr == nil || off < 0 || off+count > len(arr.Ints()) {
 			return nil
 		}
 		raw := make([]byte, count*4)
 		for i := 0; i < count; i++ {
-			binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(arr.ArrInt[off+i]))
+			binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(arr.Ints()[off+i]))
 		}
 		return raw
 	}
@@ -1351,8 +1595,8 @@ func (e *Env) registerJavaGLES() {
 		ids := e.GLES.GenBuffers(n)
 		if arr := a[1].Ref; arr != nil {
 			off := int(a[2].Int())
-			for i := 0; i < n && off+i < len(arr.ArrInt); i++ {
-				arr.ArrInt[off+i] = int64(ids[i])
+			for i := 0; i < n && off+i < len(arr.Ints()); i++ {
+				arr.Ints()[off+i] = int64(ids[i])
 			}
 		}
 		return vm.NullVal(), nil
@@ -1409,8 +1653,8 @@ func (e *Env) registerJavaGLES() {
 		ids := e.GLES.GenTextures(n)
 		if arr := a[1].Ref; arr != nil {
 			off := int(a[2].Int())
-			for i := 0; i < n && off+i < len(arr.ArrInt); i++ {
-				arr.ArrInt[off+i] = int64(ids[i])
+			for i := 0; i < n && off+i < len(arr.Ints()); i++ {
+				arr.Ints()[off+i] = int64(ids[i])
 			}
 		}
 		return vm.NullVal(), nil
@@ -1454,14 +1698,14 @@ func (e *Env) registerJavaGLES() {
 
 	// android.opengl.Matrix helpers (setIdentityM, perspectiveM, frustumM, setLookAtM, multiplyMM, rotateM, translateM, scaleM)
 	getF := func(arr *vm.Object, idx int) float32 {
-		if arr == nil || idx < 0 || idx >= len(arr.ArrInt) {
+		if arr == nil || idx < 0 || idx >= len(arr.Ints()) {
 			return 0
 		}
-		return math.Float32frombits(uint32(arr.ArrInt[idx]))
+		return math.Float32frombits(uint32(arr.Ints()[idx]))
 	}
 	setF := func(arr *vm.Object, idx int, val float32) {
-		if arr != nil && idx >= 0 && idx < len(arr.ArrInt) {
-			arr.ArrInt[idx] = int64(int32(math.Float32bits(val)))
+		if arr != nil && idx >= 0 && idx < len(arr.Ints()) {
+			arr.Ints()[idx] = int64(int32(math.Float32bits(val)))
 		}
 	}
 	v.RegisterNative("Landroid/opengl/Matrix;", "setIdentityM", "([FI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -1657,6 +1901,7 @@ func (e *Env) registerCanvas2DAndViews() {
 
 	// Paint & Style & Align
 	v.RegisterHostClass("Landroid/graphics/Paint;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/text/TextPaint;", "Landroid/graphics/Paint;")
 	v.RegisterHostClass("Landroid/graphics/Paint$Style;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/graphics/Paint$Align;", "Ljava/lang/Object;")
 	v.RegisterStaticField("Landroid/graphics/Paint$Style;", "FILL", "Landroid/graphics/Paint$Style;", vm.RefVal(v.NewObjectWithData("Landroid/graphics/Paint$Style;", int32(0))))
@@ -1709,6 +1954,9 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/Paint;", "setTextSize", "(F)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		getPaint(s).TextSize = a[0].Float()
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getTextSize", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.FloatVal(getPaint(s).TextSize), nil
 	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setTextAlign", "(Landroid/graphics/Paint$Align;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if a[0].Ref != nil {
@@ -1837,8 +2085,8 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/BitmapFactory;", "decodeByteArray", "([BII)Landroid/graphics/Bitmap;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		arr := a[0].Ref
 		off, ln := int(a[1].Int()), int(a[2].Int())
-		if arr != nil && off >= 0 && off+ln <= len(arr.ArrByte) {
-			return vm.RefVal(decodeImageToBitmap(arr.ArrByte[off : off+ln])), nil
+		if arr != nil && off >= 0 && off+ln <= len(arr.Bytes()) {
+			return vm.RefVal(decodeImageToBitmap(arr.Bytes()[off : off+ln])), nil
 		}
 		return vm.NullVal(), nil
 	})
@@ -1967,9 +2215,15 @@ func (e *Env) registerCanvas2DAndViews() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getWidth", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if r, l := s.GetField("_r").Int(), s.GetField("_l").Int(); r > l {
+			return vm.IntVal(r - l), nil
+		}
 		return vm.IntVal(e.SurfaceWidth), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getHeight", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if b, t := s.GetField("_b").Int(), s.GetField("_t").Int(); b > t {
+			return vm.IntVal(b - t), nil
+		}
 		return vm.IntVal(e.SurfaceHeight), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "setOnTouchListener", "(Landroid/view/View$OnTouchListener;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -2264,7 +2518,7 @@ func (e *Env) registerInputAndAudio() {
 	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([SII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		arr := a[0].Ref
 		off, cnt := int(a[1].Int()), int(a[2].Int())
-		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.ArrInt) {
+		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.Ints()) {
 			return vm.IntVal(0), nil
 		}
 		cfg, _ := s.Data.(*audioTrackCfg)
@@ -2275,7 +2529,7 @@ func (e *Env) registerInputAndAudio() {
 		}
 		pcm := make([]int16, cnt)
 		for i := 0; i < cnt; i++ {
-			pcm[i] = int16(arr.ArrInt[off+i])
+			pcm[i] = int16(arr.Ints()[off+i])
 		}
 		e.Audio.WritePCM16(sr, ch, pcm)
 		return vm.IntVal(int32(cnt)), nil
@@ -2283,7 +2537,7 @@ func (e *Env) registerInputAndAudio() {
 	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([FIII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		arr := a[0].Ref
 		off, cnt := int(a[1].Int()), int(a[2].Int())
-		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.ArrInt) {
+		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.Ints()) {
 			return vm.IntVal(0), nil
 		}
 		cfg, _ := s.Data.(*audioTrackCfg)
@@ -2295,7 +2549,7 @@ func (e *Env) registerInputAndAudio() {
 		pcm := make([]int16, cnt)
 		var peak float32
 		for i := 0; i < cnt; i++ {
-			f := math.Float32frombits(uint32(arr.ArrInt[off+i]))
+			f := math.Float32frombits(uint32(arr.Ints()[off+i]))
 			if f > 1 {
 				f = 1
 			} else if f < -1 {
@@ -2336,34 +2590,34 @@ func (e *Env) registerInputAndAudio() {
 		return vm.RefVal(eglDispObj), nil
 	})
 	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglInitialize", "(Ljavax/microedition/khronos/egl/EGLDisplay;[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if len(a) >= 2 && a[1].Ref != nil && len(a[1].Ref.ArrInt) >= 2 {
-			a[1].Ref.ArrInt[0] = 1
-			a[1].Ref.ArrInt[1] = 4
+		if len(a) >= 2 && a[1].Ref != nil && len(a[1].Ref.Ints()) >= 2 {
+			a[1].Ref.Ints()[0] = 1
+			a[1].Ref.Ints()[1] = 4
 		}
 		return vm.BoolVal(true), nil
 	})
 	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglChooseConfig", "(Ljavax/microedition/khronos/egl/EGLDisplay;[I[Ljavax/microedition/khronos/egl/EGLConfig;I[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if len(a) >= 3 && a[2].Ref != nil && len(a[2].Ref.ArrRef) > 0 {
-			a[2].Ref.ArrRef[0] = eglCfgObj
+		if len(a) >= 3 && a[2].Ref != nil && len(a[2].Ref.Refs()) > 0 {
+			a[2].Ref.Refs()[0] = eglCfgObj
 		}
-		if len(a) >= 5 && a[4].Ref != nil && len(a[4].Ref.ArrInt) > 0 {
-			a[4].Ref.ArrInt[0] = 1
+		if len(a) >= 5 && a[4].Ref != nil && len(a[4].Ref.Ints()) > 0 {
+			a[4].Ref.Ints()[0] = 1
 		}
 		return vm.BoolVal(true), nil
 	})
 	v.RegisterNative("Ljavax/microedition/khronos/egl/WasmAnyEGL10;", "eglGetConfigAttrib", "(Ljavax/microedition/khronos/egl/EGLDisplay;Ljavax/microedition/khronos/egl/EGLConfig;I[I)Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if len(a) >= 4 && a[3].Ref != nil && len(a[3].Ref.ArrInt) > 0 {
+		if len(a) >= 4 && a[3].Ref != nil && len(a[3].Ref.Ints()) > 0 {
 			switch a[2].Int() {
 			case 0x3024, 0x3023, 0x3022, 0x3021: // R, G, B, A size
-				a[3].Ref.ArrInt[0] = 8
+				a[3].Ref.Ints()[0] = 8
 			case 0x3025: // DEPTH_SIZE
-				a[3].Ref.ArrInt[0] = 24
+				a[3].Ref.Ints()[0] = 24
 			case 0x3026: // STENCIL_SIZE
-				a[3].Ref.ArrInt[0] = 8
+				a[3].Ref.Ints()[0] = 8
 			case 0x3040: // RENDERABLE_TYPE
-				a[3].Ref.ArrInt[0] = 4 // EGL_OPENGL_ES2_BIT
+				a[3].Ref.Ints()[0] = 4 // EGL_OPENGL_ES2_BIT
 			default:
-				a[3].Ref.ArrInt[0] = 0
+				a[3].Ref.Ints()[0] = 0
 			}
 		}
 		return vm.BoolVal(true), nil

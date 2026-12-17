@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/felix021/wasmany/pkg/cpu/arm64cpp"
@@ -15,18 +16,18 @@ import (
 type TrapHandler func(cpu *CPU, pc uint64) error
 
 type CPU struct {
-	X        [31]uint64 // X0..X30
-	SP       uint64
-	PC       uint64
-	V        [32][2]uint64 // V0..V31 (low 64, high 64)
-	N, Z, C, O bool        // NZCV flags (O = V overflow)
-	Mem      *mem.Memory
-	TLSAddr  uint64
-	ThreadID uint64
-	OnTrap   TrapHandler
-	OnSVC    func(cpu *CPU, imm16 uint32) error
-	Steps    uint64
-	MaxSteps uint64
+	X          [31]uint64 // X0..X30
+	SP         uint64
+	PC         uint64
+	V          [32][2]uint64 // V0..V31 (low 64, high 64)
+	N, Z, C, O bool          // NZCV flags (O = V overflow)
+	Mem        *mem.Memory
+	TLSAddr    uint64
+	ThreadID   uint64
+	OnTrap     TrapHandler
+	OnSVC      func(cpu *CPU, imm16 uint32) error
+	Steps      uint64
+	MaxSteps   uint64
 
 	// Per-CPU exclusive monitor for LL/SC (LDXR/STXR)
 	exclValid bool
@@ -101,6 +102,7 @@ func (c *CPU) Call(targetPC uint64, args ...uint64) (uint64, error) {
 	savedPC := c.PC
 	savedV := c.V
 	savedN, savedZ, savedC, savedO := c.N, c.Z, c.C, c.O
+	savedExclValid, savedExclAddr, savedExclVal, savedExclVal2 := c.ExclState()
 
 	// Align stack to 16 bytes
 	c.SP = (c.SP - 16) &^ 15
@@ -119,7 +121,18 @@ func (c *CPU) Call(targetPC uint64, args ...uint64) (uint64, error) {
 	c.PC = savedPC
 	c.V = savedV
 	c.N, c.Z, c.C, c.O = savedN, savedZ, savedC, savedO
+	c.SetExclState(savedExclValid, savedExclAddr, savedExclVal, savedExclVal2)
 	return ret, err
+}
+
+// ExclState returns the per-CPU LL/SC exclusive monitor state.
+func (c *CPU) ExclState() (bool, uint64, uint64, uint64) {
+	return c.exclValid, c.exclAddr, c.exclVal, c.exclVal2
+}
+
+// SetExclState restores a previously saved LL/SC exclusive monitor state.
+func (c *CPU) SetExclState(valid bool, addr, val, val2 uint64) {
+	c.exclValid, c.exclAddr, c.exclVal, c.exclVal2 = valid, addr, val, val2
 }
 
 func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
@@ -178,6 +191,25 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 	c.exclAddr = st.ExclAddr
 	c.exclVal = st.ExclVal
 	c.exclVal2 = st.ExclVal2
+}
+
+func (c *CPU) btChain() string {
+	fp := c.X[29]
+	parts := make([]string, 0, 16)
+	seen := map[uint64]bool{}
+	for i := 0; i < 20 && fp != 0 && !seen[fp]; i++ {
+		seen[fp] = true
+		next := c.Mem.Read64(fp)
+		lr := c.Mem.Read64(fp + 8)
+		if lr != 0 {
+			parts = append(parts, fmt.Sprintf("0x%x", lr))
+		}
+		if next <= fp {
+			break
+		}
+		fp = next
+	}
+	return strings.Join(parts, ",")
 }
 
 func (c *CPU) runUntilCpp(stopPC uint64) error {
@@ -257,7 +289,9 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 				yieldNow()
 			}
 		case arm64cpp.ExitFault:
-			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x)", c.PC, c.X[30])
+			savedLR := c.Mem.Read64(c.X[29] + 8)
+			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x FP=0x%x savedLR=0x%x BT=[%s] X0=0x%x X1=0x%x X8=0x%x X19=0x%x [X19]=0x%x X20=0x%x)",
+				c.PC, c.X[30], c.X[29], savedLR, c.btChain(), c.X[0], c.X[1], c.X[8], c.X[19], c.Mem.Read64(c.X[19]), c.X[20])
 		default:
 			return fmt.Errorf("C++ engine exited with reason=%d at PC=0x%x ins=0x%08x", reason, c.PC, ctx.State.LastIns)
 		}
@@ -317,7 +351,8 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			ins = c.Mem.Read32(c.PC)
 		}
 		if ins == 0 {
-			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x)", c.PC, c.X[30])
+			savedLR := c.Mem.Read64(c.X[29] + 8)
+			return fmt.Errorf("executed zero instruction at PC=0x%x (LR=0x%x FP=0x%x savedLR=0x%x BT=[%s] X0=0x%x X1=0x%x)", c.PC, c.X[30], c.X[29], savedLR, c.btChain(), c.X[0], c.X[1])
 		}
 
 		// Inline fast paths for the hottest ARM64 scalar instructions (avoids nested Go/Wasm call frames)
@@ -959,7 +994,7 @@ func (c *CPU) execDPImm(ins uint32) error {
 			switch opc {
 			case 0: // SBFM
 				top := sh + bw
-				if ((src >> (bw - 1)) & 1) != 0 && top < 64 {
+				if ((src>>(bw-1))&1) != 0 && top < 64 {
 					val |= ^((uint64(1) << top) - 1)
 				}
 				res = val & maskAll
@@ -1078,6 +1113,10 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 	}
 	// System instructions (NOP, HINT, barriers, MRS/MSR)
 	if (ins & 0xffc00000) == 0xd5000000 {
+		if ins == 0xd5033f5f { // CLREX
+			c.exclValid = false
+			return nil
+		}
 		// MRS (L=1)
 		if (ins & 0xfff00000) == 0xd5300000 {
 			rt := ins & 31
@@ -1238,7 +1277,7 @@ func (c *CPU) execLoadStore(ins uint32) error {
 				scale = 4 // 128-bit Q
 			}
 			addr = base + (imm12 << scale)
-		} else if ((ins >> 21) & 1) == 1 && ((ins >> 10) & 3) == 2 {
+		} else if ((ins>>21)&1) == 1 && ((ins>>10)&3) == 2 {
 			// Register offset
 			rm := (ins >> 16) & 31
 			opt := (ins >> 13) & 7
@@ -1298,7 +1337,7 @@ func (c *CPU) execLoadStore(ins uint32) error {
 	}
 
 	// 5. Advanced SIMD load/store single/multiple structures (LD1/ST1 etc.)
-	if (ins & 0xbf000000) == 0x0c000000 || (ins & 0xbf000000) == 0x0d000000 {
+	if (ins&0xbf000000) == 0x0c000000 || (ins&0xbf000000) == 0x0d000000 {
 		return c.execSIMDLoadStore(ins)
 	}
 
@@ -1638,7 +1677,7 @@ func (c *CPU) execSIMDLoadStore(ins uint32) error {
 		opcode := (ins >> 13) & 7
 		sBit := (ins >> 12) & 1
 		size := (ins >> 10) & 3
-		selem := int(((opcode & 1) << 1) | rBit) + 1
+		selem := int(((opcode&1)<<1)|rBit) + 1
 		if opcode == 6 || opcode == 7 { // LD1R..LD4R (load & replicate)
 			if !isLoad {
 				return fmt.Errorf("unhandled SIMD load/store 0x%08x", ins)
@@ -2145,7 +2184,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		opcode := (ins >> 16) & 7
 
 		// Floating-point data-processing (1-source): bit 21=1, bit 14..10=10000 (0x10)
-		if ((ins >> 21) & 1) == 1 && (ins&0x00007c00) == 0x00004000 && ((ins>>31)&1) == 0 {
+		if ((ins>>21)&1) == 1 && (ins&0x00007c00) == 0x00004000 && ((ins>>31)&1) == 0 {
 			opc := (ins >> 15) & 0x3f
 			if ftype == 1 { // double
 				v := c.GetD(rn)
@@ -2597,7 +2636,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 	// Advanced SIMD shift by immediate (SHL/SSHR/USHR/SRI/SLI/SSHLL/USHLL/SHRN): immh != 0
-	if (ins & 0x9f800400) == 0x0f000400 && ((ins>>19)&0xf) != 0 {
+	if (ins&0x9f800400) == 0x0f000400 && ((ins>>19)&0xf) != 0 {
 		q := (ins >> 30) & 1
 		u := (ins >> 29) & 1
 		immh := (ins >> 19) & 0xf
@@ -3357,7 +3396,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			case u == 1 && op == 0x0b: // NEG
 				return uint64(-sa) & mask, true
 			case u == 1 && op == 0x04: // CLZ
-				return uint64(bits.LeadingZeros64(a<<(64-esize))), true
+				return uint64(bits.LeadingZeros64(a << (64 - esize))), true
 			}
 			return 0, false
 		}
@@ -4701,6 +4740,10 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				return nil
 			}
 		}
+	}
+
+	if c.execCrypto(ins) {
+		return nil
 	}
 
 	return fmt.Errorf("unhandled FPSIMD ins=0x%08x", ins)

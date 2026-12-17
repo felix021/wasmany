@@ -11,11 +11,11 @@ import (
 )
 
 type iosMotionState struct {
-	accelActive  bool
-	gyroActive   bool
-	motionActive bool
-	accelHandler uint64
-	gyroHandler  uint64
+	accelActive   bool
+	gyroActive    bool
+	motionActive  bool
+	accelHandler  uint64
+	gyroHandler   uint64
 	motionHandler uint64
 }
 

@@ -88,9 +88,17 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterHostClass("Ljavax/net/ssl/SSLSocketFactory;", "Ljavax/net/SocketFactory;")
 	v.RegisterHostClass("Ljavax/net/ssl/TrustManager;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljavax/net/ssl/X509TrustManager;", "Ljava/lang/Object;", "Ljavax/net/ssl/TrustManager;")
-	v.RegisterNative("Ljavax/net/ssl/X509TrustManager;", "getAcceptedIssuers", "()[Ljava/security/cert/X509Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewArray("[Ljava/security/cert/X509Certificate;", 0)), nil
-	})
+	v.RegisterHostClass("Ljavax/net/ssl/X509ExtendedTrustManager;", "Ljava/lang/Object;", "Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/TrustManager;")
+	for _, tmCls := range []string{"Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/X509ExtendedTrustManager;"} {
+		v.RegisterNative(tmCls, "getAcceptedIssuers", "()[Ljava/security/cert/X509Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(v.NewArray("[Ljava/security/cert/X509Certificate;", 0)), nil
+		})
+		for _, m := range []string{"checkClientTrusted", "checkServerTrusted"} {
+			v.RegisterNative(tmCls, m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				return vm.NullVal(), nil
+			})
+		}
+	}
 	v.RegisterHostClass("Ljava/util/logging/Logger;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/util/logging/Logger;", "getLogger", "(Ljava/lang/String;)Ljava/util/logging/Logger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljava/util/logging/Logger;")), nil
@@ -112,7 +120,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljavax/net/ssl/TrustManagerFactory;", "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljavax/net/ssl/TrustManager;", 1)
-		arr.ArrRef[0] = v.NewObject("Ljavax/net/ssl/X509TrustManager;")
+		arr.Refs()[0] = v.NewObject("Ljavax/net/ssl/X509ExtendedTrustManager;")
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterHostClass("Ljavax/net/ssl/SSLContext;", "Ljava/lang/Object;")
@@ -145,7 +153,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljava/security/Security;", "getProviders", "()[Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := v.NewArray("[Ljava/security/Provider;", len(secProviders))
-		copy(arr.ArrRef, secProviders)
+		copy(arr.Refs(), secProviders)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljava/security/Security;", "getProvider", "(Ljava/lang/String;)Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -239,6 +247,9 @@ func (e *Env) registerNetAndOkHttp() {
 			return nil
 		}
 		cs.fetched = true
+		if (cs.method == "" || cs.method == "GET") && (cs.doOutput || cs.reqBody.Len() > 0) {
+			cs.method = "POST"
+		}
 		v.Log("[net] %s %s", cs.method, cs.url)
 		v.YieldGIL(func() {
 			cs.resp = e.HTTPFetch(cs.method, cs.url, cs.headers, cs.reqBody.Bytes())
@@ -307,6 +318,7 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljava/net/URLConnection;", "getOutputStream", "()Ljava/io/OutputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if cs, ok := self.Data.(*connState); ok {
+			cs.doOutput = true
 			return vm.RefVal(v.NewObjectWithData("Ljava/io/OutputStream;", &cs.reqBody)), nil
 		}
 		return vm.RefVal(v.NewObject("Ljava/io/ByteArrayOutputStream;")), nil
@@ -322,6 +334,11 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	for _, m := range []string{"setReadTimeout", "setConnectTimeout", "setDoInput", "setUseCaches", "setAllowUserInteraction"} {
 		v.RegisterNative("Ljava/net/URLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	for _, m := range []string{"setFixedLengthStreamingMode", "setChunkedStreamingMode"} {
+		v.RegisterNative("Ljava/net/HttpURLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			return vm.NullVal(), nil
 		})
 	}
@@ -384,6 +401,12 @@ func (e *Env) registerNetAndOkHttp() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljavax/net/ssl/HttpsURLConnection;", "setSSLSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljavax/net/ssl/HttpsURLConnection;", "setDefaultSSLSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljavax/net/ssl/HttpsURLConnection;", "setDefaultHostnameVerifier", "(Ljavax/net/ssl/HostnameVerifier;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/net/URL;", "getPort", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -490,6 +513,17 @@ func (e *Env) registerNetAndOkHttp() {
 		}
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getHeaderFields", "()Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		jm := &javaMap{}
+		if cs, ok := self.Data.(*connState); ok {
+			_ = ensureFetched(cs)
+			for k, val := range cs.resp.Headers {
+				lst := v.NewObjectWithData("Ljava/util/ArrayList;", &javaList{items: []*vm.Object{v.NewString(val)}})
+				jm.entries = append(jm.entries, javaMapEntry{key: v.NewString(k), val: lst})
+			}
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/HashMap;", jm)), nil
+	})
 	for _, m := range []string{"setConnectTimeout", "setReadTimeout", "setDoInput", "setDoOutput", "setUseCaches", "setInstanceFollowRedirects", "disconnect", "setSSLSocketFactory", "setHostnameVerifier"} {
 		v.RegisterNative("Ljava/net/URLConnection;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			return vm.NullVal(), nil
@@ -515,6 +549,12 @@ func (e *Env) registerNetAndOkHttp() {
 			return vm.RefVal(self), nil
 		})
 	}
+	v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", "interceptors", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(e.NewJavaList(nil)), nil
+	})
+	v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", "networkInterceptors", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(e.NewJavaList(nil)), nil
+	})
 	v.RegisterNative("Lokhttp3/OkHttpClient$Builder;", "build", "()Lokhttp3/OkHttpClient;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Lokhttp3/OkHttpClient;")), nil
 	})
@@ -1136,6 +1176,13 @@ func (e *Env) registerOrgJSON() {
 		b, _ := json.MarshalIndent(asMap(self), "", indent)
 		return vm.RefVal(v.NewString(string(b))), nil
 	})
+	v.RegisterNative("Lorg/json/JSONObject;", "quote", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.RefVal(v.NewString("null")), nil
+		}
+		b, _ := json.Marshal(v.GoString(args[0].Ref))
+		return vm.RefVal(v.NewString(string(b))), nil
+	})
 
 	// JSONArray
 	v.RegisterNative("Lorg/json/JSONArray;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1221,6 +1268,90 @@ func (e *Env) registerOrgJSON() {
 		b, _ := json.Marshal(*asSlice(self))
 		return vm.RefVal(v.NewString(string(b))), nil
 	})
+
+	// org.json.JSONTokener (used by Flutter JSONMessageCodec / JSONMethodCodec)
+	type jsonTokState struct {
+		src string
+		pos int
+	}
+	v.RegisterHostClass("Lorg/json/JSONTokener;", "Ljava/lang/Object;")
+	v.RegisterNative("Lorg/json/JSONTokener;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := ""
+		if args[0].Ref != nil {
+			s = v.GoString(args[0].Ref)
+		}
+		self.Data = &jsonTokState{src: s}
+		return vm.NullVal(), nil
+	})
+	getTok := func(self *vm.Object) *jsonTokState {
+		if st, ok := self.Data.(*jsonTokState); ok && st != nil {
+			return st
+		}
+		st := &jsonTokState{}
+		self.Data = st
+		return st
+	}
+	v.RegisterNative("Lorg/json/JSONTokener;", "nextValue", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		i := st.pos
+		for i < len(st.src) && (st.src[i] == ' ' || st.src[i] == '\t' || st.src[i] == '\r' || st.src[i] == '\n') {
+			i++
+		}
+		if i >= len(st.src) {
+			st.pos = i
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "End of input")
+		}
+		dec := json.NewDecoder(strings.NewReader(st.src[i:]))
+		dec.UseNumber()
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			st.pos = i
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", err.Error())
+		}
+		st.pos = i + int(dec.InputOffset())
+		val = normalizeJSONNumbers(val)
+		return vm.RefVal(goToJSONVal(val)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "more", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		i := st.pos
+		for i < len(st.src) && (st.src[i] == ' ' || st.src[i] == '\t' || st.src[i] == '\r' || st.src[i] == '\n') {
+			i++
+		}
+		return vm.BoolVal(i < len(st.src)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "back", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		if st.pos > 0 {
+			st.pos--
+		}
+		return vm.NullVal(), nil
+	})
+}
+
+func normalizeJSONNumbers(val any) any {
+	switch x := val.(type) {
+	case json.Number:
+		if iv, err := x.Int64(); err == nil {
+			return iv
+		}
+		if fv, err := x.Float64(); err == nil {
+			return fv
+		}
+		return x.String()
+	case []any:
+		for i := range x {
+			x[i] = normalizeJSONNumbers(x[i])
+		}
+		return x
+	case map[string]any:
+		for k, v := range x {
+			x[k] = normalizeJSONNumbers(v)
+		}
+		return x
+	default:
+		return val
+	}
 }
 
 // org.xmlpull.v1.XmlPullParser + android.util.Xml
@@ -1418,7 +1549,7 @@ func (e *Env) registerXMLPull() {
 					break
 				}
 				for i := 0; i < int(n.Int()); i++ {
-					sb.WriteRune(rune(buf.ArrInt[i]))
+					sb.WriteRune(rune(buf.Ints()[i]))
 				}
 			}
 			raw = sb.String()
@@ -1432,10 +1563,13 @@ func (e *Env) registerXMLPull() {
 		return vm.NullVal(), nil
 	})
 	jrPeekVal := func(st *jrState) (any, bool, bool) {
-		if st == nil || !st.ready {
+		if st == nil {
 			return nil, false, false
 		}
 		if len(st.stack) == 0 {
+			if !st.ready {
+				return nil, false, false
+			}
 			return st.root, false, true
 		}
 		top := st.stack[len(st.stack)-1]

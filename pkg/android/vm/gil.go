@@ -57,6 +57,7 @@ func (v *VM) LockGIL() {
 		v.gilDepth++
 		return
 	}
+	v.multiThreaded.Store(true)
 	atomic.AddInt32(&v.gilWaiters, 1)
 	v.gilMu.Lock()
 	atomic.AddInt32(&v.gilWaiters, -1)
@@ -102,6 +103,7 @@ func (v *VM) YieldGIL(fn func()) {
 	if isBg {
 		atomic.AddInt32(&v.runnableBg, -1)
 	}
+	v.multiThreaded.Store(true)
 	v.gilDepth = 0
 	atomic.StoreInt64(&v.gilOwner, 0)
 	v.gilMu.Unlock()
@@ -134,6 +136,7 @@ func (v *VM) SpawnThread(fn func()) bool {
 		return false
 	default:
 	}
+	v.multiThreaded.Store(true)
 	atomic.AddInt32(&v.activeBg, 1)
 	atomic.AddInt32(&v.runnableBg, 1)
 	go func() {
@@ -141,6 +144,7 @@ func (v *VM) SpawnThread(fn func()) bool {
 		v.bgGids.Store(gid, struct{}{})
 		v.LockGIL()
 		defer func() {
+			v.ReleaseMonitorsFor(gid)
 			v.bgGids.Delete(gid)
 			atomic.AddInt32(&v.runnableBg, -1)
 			atomic.AddInt32(&v.activeBg, -1)
@@ -193,7 +197,7 @@ func (v *VM) MonitorEnter(obj *Object) {
 	if gid == 0 {
 		return
 	}
-	m := v.getMonitor(obj.ID)
+	m := v.getMonitor(uint64(obj.ID))
 	for {
 		m.mu.Lock()
 		if m.owner == 0 || m.owner == gid {
@@ -229,7 +233,7 @@ func (v *VM) MonitorExit(obj *Object) {
 		return
 	}
 	v.monMu.Lock()
-	m := v.monitors[obj.ID]
+	m := v.monitors[uint64(obj.ID)]
 	v.monMu.Unlock()
 	if m == nil {
 		return
@@ -253,14 +257,41 @@ func (v *VM) MonitorExit(obj *Object) {
 	m.mu.Unlock()
 }
 
-// WaitMonitor blocks the current Java thread on obj's monitor while releasing both obj's monitor and the VM GIL.
+// ReleaseMonitorsFor releases any Java object monitors still owned by gid (e.g. on thread exit).
+func (v *VM) ReleaseMonitorsFor(gid int64) {
+	if v == nil || gid == 0 {
+		return
+	}
+	v.monMu.Lock()
+	mons := make([]*objMonitor, 0, len(v.monitors))
+	for _, m := range v.monitors {
+		mons = append(mons, m)
+	}
+	v.monMu.Unlock()
+	for _, m := range mons {
+		m.mu.Lock()
+		if m.owner == gid {
+			m.depth = 0
+			m.owner = 0
+			if len(m.lockWaiters) > 0 {
+				w := m.lockWaiters[0]
+				m.lockWaiters = m.lockWaiters[1:]
+				select {
+				case w <- struct{}{}:
+				default:
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
+}
 // Returns true if woken because the VM was closed.
 func (v *VM) WaitMonitor(obj *Object, timeoutMs int64) bool {
 	if v == nil || obj == nil {
 		return false
 	}
 	gid := atomic.LoadInt64(&v.gilOwner)
-	m := v.getMonitor(obj.ID)
+	m := v.getMonitor(uint64(obj.ID))
 	ch := make(chan struct{}, 1)
 	var savedDepth int32
 	m.mu.Lock()
@@ -323,7 +354,7 @@ func (v *VM) NotifyMonitor(obj *Object, all bool) {
 		return
 	}
 	v.monMu.Lock()
-	m := v.monitors[obj.ID]
+	m := v.monitors[uint64(obj.ID)]
 	v.monMu.Unlock()
 	if m == nil {
 		return

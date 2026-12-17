@@ -782,7 +782,7 @@ func IsSensitiveRootOrEmulatorPath(p string) bool {
 	for _, needle := range []string{
 		"/su", "superuser", "magisk", "busybox", "xposed", "edxposed", "lsposed",
 		"frida", "substrate", "cydia", "sileo", "zebra", "substitute", "ellekit",
-		"qemu_pipe", "qemu-props", "goldfish", "ranchu", "vbox", "genymotion", "nox", "bluestacks",
+		"qemu_pipe", "qemu-props", "goldfish", "ranchu", "genymotion", "nox", "bluestacks",
 		"/etc/apt", "/private/var/lib/apt", "/usr/sbin/sshd", "/bin/bash",
 		"/system/app/superuser", "/sbin/.magisk", "/data/adb/magisk", "/data/adb/ksu",
 	} {
@@ -837,24 +837,43 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 		}
 		pkg := s.appPkg
 		s.mu.RUnlock()
+		b.WriteString("200000000-2f0000000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n")
+		b.WriteString("300000000-302000000 rw-p 00000000 00:00 0 [stack]\n")
 		if pkg != "" {
 			fmt.Fprintf(&b, "7000000000-7000100000 r--p 00000000 fc:00 %d /data/app/%s/base.apk\n", nextInode, pkg)
 		}
 		b.WriteString("7f80000000-7f80100000 r-xp 00000000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
 		b.WriteString("7f80100000-7f80120000 rw-p 00100000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
-		b.WriteString("7f80200000-7f80280000 r-xp 00000000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80200000-7f80240000 r-xp 00000000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80240000-7f80280000 rw-p 00040000 fc:00 1003 /system/lib64/libart.so\n")
+		b.WriteString("7f80300000-7f80303000 r-xp 00000000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
+		b.WriteString("7f80303000-7f80304000 rw-p 00003000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
 		return []byte(b.String()), true
 	case "/proc/self/cmdline":
 		return []byte(s.AppPackage() + "\x00"), true
 	case "/proc/self/mountinfo":
+		pkg := s.AppPackage()
+		if pkg == "" {
+			pkg = "com.android.shell"
+		}
+		// Android Zygote creates a slave mount namespace (MS_SLAVE|MS_REC) before forking
+		// every app process, so app /proc/self/mountinfo entries carry master:N propagation tags.
 		return []byte(
-			"19 1 0:4 / /proc rw,relatime shared:1 - proc proc rw,gid=3009,hidepid=2\n" +
-				"20 1 0:20 / /sys rw,seclabel,relatime shared:2 - sysfs sysfs rw\n" +
-				"21 1 0:5 / /dev rw,seclabel,nosuid,relatime shared:3 - tmpfs tmpfs rw,mode=755\n" +
-				"22 1 253:0 / / ro,seclabel,relatime shared:4 - ext4 /dev/block/dm-0 ro\n" +
-				"23 22 253:1 / /vendor ro,seclabel,relatime shared:5 - ext4 /dev/block/dm-1 ro\n" +
-				"24 22 253:2 / /data rw,seclabel,nosuid,nodev,noatime shared:6 - f2fs /dev/block/sda18 rw\n" +
-				"25 22 0:65 / /storage/emulated rw,nosuid,nodev,noexec,noatime shared:7 - fuse /dev/fuse rw,user_id=0,group_id=0\n",
+			"19 1 0:4 / /proc rw,relatime master:1 - proc proc rw,gid=3009,hidepid=2\n" +
+				"20 1 0:20 / /sys rw,seclabel,relatime master:2 - sysfs sysfs rw\n" +
+				"21 1 0:5 / /dev rw,seclabel,nosuid,relatime master:3 - tmpfs tmpfs rw,mode=755\n" +
+				"22 1 253:0 / / ro,seclabel,relatime master:4 - ext4 /dev/block/dm-0 ro\n" +
+				"23 22 253:1 / /system ro,seclabel,relatime master:5 - erofs /dev/block/dm-1 ro\n" +
+				"24 22 253:2 / /system_ext ro,seclabel,relatime master:6 - erofs /dev/block/dm-2 ro\n" +
+				"25 22 253:3 / /product ro,seclabel,relatime master:7 - erofs /dev/block/dm-3 ro\n" +
+				"26 22 253:4 / /vendor ro,seclabel,relatime master:8 - erofs /dev/block/dm-4 ro\n" +
+				"27 22 0:30 / /apex rw,nosuid,nodev,noexec,relatime master:9 - tmpfs tmpfs rw,mode=755\n" +
+				"28 22 253:5 / /data rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"29 28 0:31 / /data/data rw,nosuid,nodev,noexec,relatime master:11 - tmpfs tmpfs rw,seclabel,mode=751\n" +
+				"30 29 253:5 /data/" + pkg + " /data/data/" + pkg + " rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"31 28 0:32 / /data/user/0 rw,nosuid,nodev,noexec,relatime master:12 - tmpfs tmpfs rw,seclabel,mode=751\n" +
+				"32 31 253:5 /user/0/" + pkg + " /data/user/0/" + pkg + " rw,seclabel,nosuid,nodev,noatime master:10 - f2fs /dev/block/sda18 rw\n" +
+				"33 22 0:65 / /storage/emulated rw,nosuid,nodev,noexec,noatime master:13 - fuse /dev/fuse rw,user_id=0,group_id=0\n",
 		), true
 	case "/proc/mounts":
 		return []byte(

@@ -115,6 +115,9 @@ func parseStringPool(data []byte, chunkStart uint32) []string {
 
 func ParseAXML(data []byte) (*XMLNode, error) {
 	if len(data) < 8 || binary.LittleEndian.Uint16(data[0:]) != resXMLType {
+		if IsLikelyProtoXML(data) {
+			return ParseProtoXML(data)
+		}
 		return nil, fmt.Errorf("invalid AXML header")
 	}
 	pos := uint32(8)
@@ -206,6 +209,30 @@ type ResourceTable struct {
 	GlobalStr []string
 }
 
+// MergeFrom merges resource entries from a split APK's resources.arsc into this table.
+// Non-empty string/file values from config splits (locale/DPI) enrich or override missing base values.
+func (rt *ResourceTable) MergeFrom(other *ResourceTable) {
+	if rt == nil || other == nil {
+		return
+	}
+	if rt.ByID == nil {
+		rt.ByID = make(map[uint32]ResEntry)
+	}
+	if rt.ByName == nil {
+		rt.ByName = make(map[string]uint32)
+	}
+	for id, ent := range other.ByID {
+		if prev, exists := rt.ByID[id]; !exists || (prev.StrVal == "" && ent.StrVal != "") || (len(prev.Array) == 0 && len(ent.Array) > 0) {
+			rt.ByID[id] = ent
+		}
+	}
+	for k, id := range other.ByName {
+		if _, exists := rt.ByName[k]; !exists {
+			rt.ByName[k] = id
+		}
+	}
+}
+
 type ResEntry struct {
 	ID       uint32
 	TypeName string
@@ -213,10 +240,14 @@ type ResEntry struct {
 	DataType uint8
 	Data     uint32
 	StrVal   string
+	Array    []ResEntry // elements for complex array resources (array/string-array/integer-array)
 }
 
 func ParseARSC(data []byte) (*ResourceTable, error) {
 	if len(data) < 12 || binary.LittleEndian.Uint16(data[0:]) != resTableType {
+		if rt, err := ParseProtoARSC(data); err == nil {
+			return rt, nil
+		}
 		return nil, fmt.Errorf("invalid ARSC header")
 	}
 	rt := &ResourceTable{
@@ -259,6 +290,7 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 				}
 				if st == resTableTypeType {
 					typeID := uint32(data[sub+8])
+					typeFlags := data[sub+9]
 					entryCount := binary.LittleEndian.Uint32(data[sub+12:])
 					entriesStart := binary.LittleEndian.Uint32(data[sub+16:])
 					offsetsStart := sub + uint32(sh)
@@ -266,14 +298,45 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 					if typeID >= 1 && int(typeID-1) < len(typePool) {
 						tName = typePool[typeID-1]
 					}
-					for eIdx := uint32(0); eIdx < entryCount; eIdx++ {
-						if int(offsetsStart+eIdx*4+4) > len(data) {
-							break
+					type entryRef struct{ idx, off uint32 }
+					var refs []entryRef
+					if typeFlags&0x01 != 0 { // FLAG_SPARSE: (idx uint16, offset16 uint16)*
+						for i := uint32(0); i < entryCount; i++ {
+							if int(offsetsStart+i*4+4) > len(data) {
+								break
+							}
+							idx := uint32(binary.LittleEndian.Uint16(data[offsetsStart+i*4:]))
+							o16 := binary.LittleEndian.Uint16(data[offsetsStart+i*4+2:])
+							if o16 == 0xFFFF {
+								continue
+							}
+							refs = append(refs, entryRef{idx, uint32(o16) * 4})
 						}
-						eOff := binary.LittleEndian.Uint32(data[offsetsStart+eIdx*4:])
-						if eOff == 0xFFFFFFFF {
-							continue
+					} else if typeFlags&0x02 != 0 { // FLAG_OFFSET16
+						for eIdx := uint32(0); eIdx < entryCount; eIdx++ {
+							if int(offsetsStart+eIdx*2+2) > len(data) {
+								break
+							}
+							o16 := binary.LittleEndian.Uint16(data[offsetsStart+eIdx*2:])
+							if o16 == 0xFFFF {
+								continue
+							}
+							refs = append(refs, entryRef{eIdx, uint32(o16) * 4})
 						}
+					} else {
+						for eIdx := uint32(0); eIdx < entryCount; eIdx++ {
+							if int(offsetsStart+eIdx*4+4) > len(data) {
+								break
+							}
+							eOff := binary.LittleEndian.Uint32(data[offsetsStart+eIdx*4:])
+							if eOff == 0xFFFFFFFF {
+								continue
+							}
+							refs = append(refs, entryRef{eIdx, eOff})
+						}
+					}
+					for _, er := range refs {
+						eIdx, eOff := er.idx, er.off
 						ep := sub + entriesStart + eOff
 						if int(ep+8) > len(data) {
 							continue
@@ -291,7 +354,29 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 							TypeName: tName,
 							Name:     kName,
 						}
-						if (eFlags&0x0001) == 0 && int(ep+uint32(eSize)+8) <= len(data) {
+						if (eFlags & 0x0001) != 0 {
+							// ResTable_map_entry: parent(uint32) at ep+8, count(uint32) at ep+12, maps at ep+16 (12 bytes each).
+							if int(ep+16) <= len(data) {
+								count := binary.LittleEndian.Uint32(data[ep+12:])
+								if count > 4096 {
+									count = 4096
+								}
+								mp := ep + 16
+								for mi := uint32(0); mi < count; mi++ {
+									if int(mp+12) > len(data) {
+										break
+									}
+									mdt := data[mp+7]
+									mdata := binary.LittleEndian.Uint32(data[mp+8:])
+									item := ResEntry{DataType: mdt, Data: mdata}
+									if mdt == 0x03 && int(mdata) < len(rt.GlobalStr) {
+										item.StrVal = rt.GlobalStr[mdata]
+									}
+									entry.Array = append(entry.Array, item)
+									mp += 12
+								}
+							}
+						} else if int(ep+uint32(eSize)+8) <= len(data) {
 							vp := ep + uint32(eSize)
 							entry.DataType = data[vp+3]
 							entry.Data = binary.LittleEndian.Uint32(data[vp+4:])
@@ -299,8 +384,8 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 								entry.StrVal = rt.GlobalStr[entry.Data]
 							}
 						}
-						// Prefer first (default config) or fill if missing StrVal
-						if prev, exists := rt.ByID[resID]; !exists || (prev.StrVal == "" && entry.StrVal != "") {
+						// Prefer first (default config) or fill if missing StrVal/Array
+						if prev, exists := rt.ByID[resID]; !exists || (prev.StrVal == "" && entry.StrVal != "") || (len(prev.Array) == 0 && len(entry.Array) > 0) {
 							rt.ByID[resID] = entry
 						}
 						if tName != "" && kName != "" {

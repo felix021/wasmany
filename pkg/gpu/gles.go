@@ -19,21 +19,21 @@ type GuestMemReader interface {
 
 // Capabilities reported by the host WebGL2 GPU (or headless defaults).
 type Caps struct {
-	MaxTextureSize       int32    `json:"maxTextureSize"`
-	MaxCubeMapSize       int32    `json:"maxCubeMapSize"`
-	MaxRenderbufferSize  int32    `json:"maxRenderbufferSize"`
-	MaxVertexAttribs     int32    `json:"maxVertexAttribs"`
-	MaxTexImageUnits     int32    `json:"maxTexImageUnits"`
-	MaxCombinedTexUnits  int32    `json:"maxCombinedTexUnits"`
-	MaxDrawBuffers       int32    `json:"maxDrawBuffers"`
-	MaxSamples           int32    `json:"maxSamples"`
-	HasETC               bool     `json:"hasETC"`
-	HasASTC              bool     `json:"hasASTC"`
-	HasS3TC              bool     `json:"hasS3TC"`
-	Renderer             string   `json:"renderer"`
-	Vendor               string   `json:"vendor"`
-	Extensions           []string `json:"extensions"`
-	Offscreen            bool     `json:"offscreen"`
+	MaxTextureSize      int32    `json:"maxTextureSize"`
+	MaxCubeMapSize      int32    `json:"maxCubeMapSize"`
+	MaxRenderbufferSize int32    `json:"maxRenderbufferSize"`
+	MaxVertexAttribs    int32    `json:"maxVertexAttribs"`
+	MaxTexImageUnits    int32    `json:"maxTexImageUnits"`
+	MaxCombinedTexUnits int32    `json:"maxCombinedTexUnits"`
+	MaxDrawBuffers      int32    `json:"maxDrawBuffers"`
+	MaxSamples          int32    `json:"maxSamples"`
+	HasETC              bool     `json:"hasETC"`
+	HasASTC             bool     `json:"hasASTC"`
+	HasS3TC             bool     `json:"hasS3TC"`
+	Renderer            string   `json:"renderer"`
+	Vendor              string   `json:"vendor"`
+	Extensions          []string `json:"extensions"`
+	Offscreen           bool     `json:"offscreen"`
 }
 
 func defaultCaps() Caps {
@@ -126,6 +126,7 @@ type GLESContext struct {
 	// Buffer sizes (for glMapBufferRange / bounds checking)
 	bufSizes map[uint32]int64
 	mapped   map[uint32]*mappedBuffer // target -> mappedBuffer
+	syncs    map[uint32]bool          // GLsync handles
 
 	// Shader/Program caches (avoid round-trips inside 60 FPS loops!)
 	uniformCache map[uint32]map[string]int32
@@ -165,6 +166,7 @@ func NewGLESContext(sink Sink, width, height int32) *GLESContext {
 		vaos:         map[uint32]*vaoState{0: {}},
 		bufSizes:     make(map[uint32]int64),
 		mapped:       make(map[uint32]*mappedBuffer),
+		syncs:        make(map[uint32]bool),
 		uniformCache: make(map[uint32]map[string]int32),
 		attribCache:  make(map[uint32]map[string]int32),
 		uboIdxCache:  make(map[uint32]map[string]int32),
@@ -1334,6 +1336,64 @@ func (c *GLESContext) DrawElementsInstanced(mode uint32, count int32, typ uint32
 	c.drawElementsCommon(mode, count, typ, indicesPtr, instances, true, mem)
 }
 
+func (c *GLESContext) DrawRangeElements(mode, start, end uint32, count int32, typ uint32, indicesPtr uint64, mem GuestMemReader) {
+	if count <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	vao := c.curVAO()
+	offset := uint32(indicesPtr)
+	restoredEBO := false
+	maxVert := int(end) + 1
+	if maxVert <= 0 {
+		maxVert = int(count)
+	}
+	if vao.eboID == 0 && indicesPtr != 0 && mem != nil {
+		idxSize := glTypeByteSize(typ)
+		byteLen := int(count) * idxSize
+		if data, err := mem.ReadBytes(indicesPtr, byteLen); err == nil {
+			if v := maxIndexFromSlice(data, typ, int(count)) + 1; v > maxVert {
+				maxVert = v
+			}
+			if !c.streamIBOInit {
+				c.streamIBOInit = true
+				c.w.Op(OpCreateBuffer)
+				c.w.U32(streamIBO)
+			}
+			c.w.Op(OpBindBuffer)
+			c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
+			c.w.U32(streamIBO)
+			c.w.Op(OpBufferData)
+			c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
+			c.w.U32(uint32(len(data)))
+			c.w.U32(GL_STREAM_DRAW)
+			c.w.U8(1)
+			c.w.Bytes(data)
+			offset = 0
+			restoredEBO = true
+		}
+	}
+	c.uploadClientAttribsLocked(maxVert, mem)
+	c.w.Op(OpDrawRangeElements)
+	c.w.U32(mode)
+	c.w.U32(start)
+	c.w.U32(end)
+	c.w.I32(count)
+	c.w.U32(typ)
+	c.w.U32(offset)
+	if restoredEBO {
+		c.w.Op(OpBindBuffer)
+		c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
+		c.w.U32(0)
+	}
+	c.frameDraws++
+	c.TotalDrawCalls++
+	tris := countTriangles(mode, count, 1)
+	c.frameTris += tris
+	c.TotalTriangles += tris
+}
+
 func (c *GLESContext) drawElementsCommon(mode uint32, count int32, typ uint32, indicesPtr uint64, instances int32, instanced bool, mem GuestMemReader) {
 	if count <= 0 || (instanced && instances <= 0) {
 		return
@@ -1596,6 +1656,81 @@ func (c *GLESContext) SamplerParameterf(id, pname uint32, param float32) {
 	c.w.U32(id)
 	c.w.U32(pname)
 	c.w.F32(param)
+}
+
+func (c *GLESContext) SamplerParameteriv(id, pname uint32, params []int32) {
+	if len(params) == 0 {
+		return
+	}
+	c.SamplerParameteri(id, pname, params[0])
+}
+
+// ==================== Sync & Format Queries ====================
+
+const (
+	GL_ALREADY_SIGNALED = 0x911A
+	GL_WAIT_FAILED      = 0x911D
+)
+
+func (c *GLESContext) FenceSync(condition, flags uint32) uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.allocID()
+	if c.syncs == nil {
+		c.syncs = make(map[uint32]bool)
+	}
+	c.syncs[id] = true
+	return id
+}
+
+func (c *GLESContext) DeleteSync(sync uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.syncs, sync)
+}
+
+func (c *GLESContext) IsSync(sync uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return sync != 0 && c.syncs[sync]
+}
+
+func (c *GLESContext) ClientWaitSync(sync uint32, flags uint32, timeout uint64) uint32 {
+	c.mu.Lock()
+	ok := sync != 0 && c.syncs[sync]
+	c.mu.Unlock()
+	if !ok {
+		return GL_WAIT_FAILED
+	}
+	return GL_ALREADY_SIGNALED
+}
+
+func (c *GLESContext) WaitSync(sync uint32, flags uint32, timeout uint64) {}
+
+func (c *GLESContext) GetInternalformativ(target, internalformat, pname uint32) []int32 {
+	switch pname {
+	case 0x9380: // GL_NUM_SAMPLE_COUNTS
+		return []int32{1}
+	case 0x80A9, GL_MAX_SAMPLES: // GL_SAMPLES / GL_MAX_SAMPLES
+		return []int32{c.caps.MaxSamples}
+	default:
+		return []int32{0}
+	}
+}
+
+func (c *GLESContext) InvalidateFramebuffer(target uint32, attachments []uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.w.Op(OpInvalidateFramebuffer)
+	c.w.U32(target)
+	c.w.U32(uint32(len(attachments)))
+	for _, a := range attachments {
+		c.w.U32(a)
+	}
+}
+
+func (c *GLESContext) InvalidateSubFramebuffer(target uint32, attachments []uint32, x, y, w, h int32) {
+	c.InvalidateFramebuffer(target, attachments)
 }
 
 // ==================== Framebuffers & Renderbuffers ====================

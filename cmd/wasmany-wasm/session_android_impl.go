@@ -89,8 +89,18 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	env.OnUIUpdate = s.emitUI
 	env.OnOpenURL = s.emitOpenURL
 	env.OnEvalJS = s.emitEvalJS
-	if err := env.MountAPK(pkgBytes); err != nil {
-		return fmt.Errorf("mount apk: %w", err)
+	if len(bopts.splits) > 0 {
+		splits := make([]androidrt.SplitAPK, 0, len(bopts.splits))
+		for _, sp := range bopts.splits {
+			splits = append(splits, androidrt.SplitAPK{Name: sp.Name, Bytes: sp.Bytes})
+		}
+		if err := env.MountAPKWithSplits(pkgBytes, splits); err != nil {
+			return fmt.Errorf("mount split apk: %w", err)
+		}
+	} else {
+		if err := env.MountAPK(pkgBytes); err != nil {
+			return fmt.Errorf("mount apk: %w", err)
+		}
 	}
 	s.bundleID = env.PkgName
 	s.appName = env.MainActivityClass
@@ -108,6 +118,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 			time.Sleep(40 * time.Millisecond)
 			natRT.PumpALooper()
 			v.DrainQueues(200)
+			env.LayoutIfNeeded()
 			if env.ActiveWebHTML != "" || env.GLES.FrameCount > 0 || env.Canvas2D.FrameCount > 0 {
 				break
 			}
@@ -122,6 +133,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 				case <-tk.C:
 					natRT.PumpALooper()
 					v.DrainQueues(200)
+					env.LayoutIfNeeded()
 				case <-s.stopCh:
 					return
 				}
@@ -142,6 +154,12 @@ func (s *appSession) exportAndroidUI() any {
 func (s *appSession) tapViewAndroid(id uint64) {
 	if s.android.env != nil {
 		s.android.env.TapView(id)
+	}
+}
+
+func (s *appSession) setViewTextAndroid(id uint64, text string) {
+	if s.android.env != nil {
+		s.android.env.SetViewText(id, text)
 	}
 }
 
@@ -175,6 +193,10 @@ func (s *appSession) tickTimersAndroid() {
 	}
 	if s.android.vm != nil {
 		s.android.vm.DrainQueues(500)
+	}
+	if s.android.env != nil {
+		s.android.env.LayoutIfNeeded()
+		s.android.env.TickVSync(float64(time.Now().UnixNano()) / 1e6)
 	}
 }
 

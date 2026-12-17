@@ -835,6 +835,7 @@
       trayBtn.innerHTML = `<span class="auth-dot ${dotCls}"></span><span>${tt('trayLabel')}${esc(ipText)}</span>`;
       trayBtn.title = `Tailscale: ${tt('state_' + st)}${status.selfIp ? ' (' + status.selfIp + ')' : ''}`;
     }
+    try { window.dispatchEvent(new CustomEvent('wasmany-tailscale-status', { detail: Object.assign({}, status) })); } catch (_) {}
   }
 
   function buildPayloadConfig() {
@@ -1296,7 +1297,7 @@
           </div>
         </div>
 
-        ${status.authUrl ? `
+        ${status.authUrl && !isConn ? `
           <div class="ts-banner info">
             <div style="flex:1;min-width:0;">
               <div style="font-weight:700;margin-bottom:3px;">${esc(tt('loginBannerTitle'))}</div>

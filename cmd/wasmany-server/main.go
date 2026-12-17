@@ -21,6 +21,7 @@ func main() {
 	webDir := flag.String("web", "./web", "Directory containing WasmAny web frontend assets")
 	catalogPath := flag.String("catalog", "", "Optional JSON catalog file defining preloaded apps")
 	authConfigPath := flag.String("auth-config", "", "Optional JSON OAuth2/OIDC & relay whitelist config file (see docs/auth-config.example.json)")
+	playVaultPath := flag.String("play-accounts", "", "Optional encrypted vault path for multi-account Google Play sessions")
 	netPolicyPath := flag.String("net-policy", "", "Optional JSON network security policy file (see docs/net-policy.example.json)")
 	allowPrivate := flag.Bool("allow-private", false, "Allow HTTP/TCP/UDP relay to reach RFC1918 private LAN (still blocks loopback & cloud metadata)")
 	allowLoopback := flag.Bool("allow-loopback", false, "Allow HTTP/TCP/UDP relay to reach server loopback (NOT recommended; browser handles loopback locally)")
@@ -29,7 +30,14 @@ func main() {
 	disableUDP := flag.Bool("disable-udp", false, "Disable /api/net?proto=udp relay")
 	allowPortsCSV := flag.String("allow-port", "", "Comma-separated allowed destination ports (empty = all non-denied ports)")
 	denyPortsCSV := flag.String("deny-port", "", "Comma-separated denied destination ports")
-	maxProxyMB := flag.Int64("max-proxy-mb", 64, "Maximum response size (MB) for /api/fetch relay")
+	maxProxyMB := flag.Int64("max-proxy-mb", 512, "Maximum response size (MB) for /api/fetch relay")
+	adminEnabled := flag.Bool("admin", false, "Enable dedicated HTTP(S) admin control panel server (default 127.0.0.1:8089)")
+	adminAddr := flag.String("admin-addr", "127.0.0.1:8089", "Admin control panel listen address (non-loopback enforces HTTPS + Basic Auth)")
+	adminTLSCert := flag.String("admin-tls-cert", "", "Optional TLS certificate PEM file for admin control panel")
+	adminTLSKey := flag.String("admin-tls-key", "", "Optional TLS private key PEM file for admin control panel")
+	adminSelfSigned := flag.Bool("admin-self-signed", false, "Enable HTTPS with an auto-generated self-signed TLS certificate on the admin panel")
+	adminUser := flag.String("admin-user", "admin", "HTTP Basic Auth username for the admin control panel")
+	adminPass := flag.String("admin-pass", "", "HTTP Basic Auth password for the admin control panel (or WASMANY_ADMIN_PASS env)")
 	var mounts, allowCIDRs, denyCIDRs, allowHosts, denyHosts mountList
 	flag.Var(&mounts, "mount", "Extra static directory mount in /prefix=/path/on/disk form (repeatable)")
 	flag.Var(&allowCIDRs, "allow-cidr", "Explicitly allow IP/CIDR for relay (repeatable, e.g. 10.20.0.5/32)")
@@ -106,6 +114,13 @@ func main() {
 		}
 	}
 
+	adminOn := *adminEnabled
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "admin-addr" || f.Name == "admin-tls-cert" || f.Name == "admin-tls-key" || f.Name == "admin-self-signed" || f.Name == "admin-pass" {
+			adminOn = true
+		}
+	})
+
 	if err := server.ListenAndServe(server.Options{
 		Addr:        *addr,
 		WebDir:      *webDir,
@@ -113,7 +128,18 @@ func main() {
 		MaxProxyMB:  *maxProxyMB,
 		Mounts:      mountMap,
 		Policy:      netPolicy,
+		PolicyPath:  *netPolicyPath,
 		Auth:        authMgr,
+		PlayVault:   *playVaultPath,
+		Admin: server.AdminOptions{
+			Enabled:       adminOn,
+			Addr:          *adminAddr,
+			TLSCertFile:   *adminTLSCert,
+			TLSKeyFile:    *adminTLSKey,
+			SelfSignedTLS: *adminSelfSigned,
+			Username:      *adminUser,
+			Password:      *adminPass,
+		},
 	}); err != nil {
 		log.Fatal(err)
 	}

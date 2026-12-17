@@ -16,6 +16,7 @@ import (
 	"hash/adler32"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
@@ -207,6 +208,59 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v := e.VM
 
 	// ---- java.nio.channels.FileChannel & FileLock ----
+	type fileLockEntry struct {
+		path   string
+		ch     *vm.Object
+		pos    int64
+		size   int64
+		shared bool
+		valid  bool
+	}
+	var fileLockMu sync.Mutex
+	fileLocksByPath := map[string][]*fileLockEntry{}
+	releaseChannelLocks := func(ch *vm.Object) {
+		fileLockMu.Lock()
+		defer fileLockMu.Unlock()
+		for p, lks := range fileLocksByPath {
+			kept := lks[:0]
+			for _, lk := range lks {
+				if lk.ch == ch {
+					lk.valid = false
+					continue
+				}
+				kept = append(kept, lk)
+			}
+			if len(kept) == 0 {
+				delete(fileLocksByPath, p)
+			} else {
+				fileLocksByPath[p] = kept
+			}
+		}
+	}
+	acquireFileLock := func(ch *vm.Object, pos, size int64, shared bool) *fileLockEntry {
+		r, _ := ch.Data.(*rafState)
+		p := ""
+		if r != nil {
+			p = r.path
+		}
+		fileLockMu.Lock()
+		defer fileLockMu.Unlock()
+		if p != "" {
+			for _, existing := range fileLocksByPath[p] {
+				if !existing.valid || existing.ch == ch {
+					continue
+				}
+				if !shared || !existing.shared {
+					return nil
+				}
+			}
+		}
+		ent := &fileLockEntry{path: p, ch: ch, pos: pos, size: size, shared: shared, valid: true}
+		if p != "" {
+			fileLocksByPath[p] = append(fileLocksByPath[p], ent)
+		}
+		return ent
+	}
 	v.RegisterHostClass("Ljava/nio/channels/Channel;", "Ljava/lang/Object;", "Ljava/io/Closeable;", "Ljava/lang/AutoCloseable;")
 	v.RegisterHostClass("Ljava/nio/channels/ReadableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/Channel;")
 	v.RegisterHostClass("Ljava/nio/channels/WritableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/Channel;")
@@ -215,12 +269,53 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v.RegisterHostClass("Ljava/nio/channels/FileChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/SeekableByteChannel;", "Ljava/nio/channels/ByteChannel;", "Ljava/io/Closeable;")
 	v.RegisterHostClass("Ljava/nio/channels/FileLock;", "Ljava/lang/Object;", "Ljava/lang/AutoCloseable;")
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "isValid", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			fileLockMu.Lock()
+			valid := lk.valid
+			fileLockMu.Unlock()
+			return vm.BoolVal(valid), nil
+		}
 		return vm.BoolVal(true), nil
 	})
+	v.RegisterNative("Ljava/nio/channels/FileLock;", "isShared", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			return vm.BoolVal(lk.shared), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	releaseOneLock := func(self *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil {
+			fileLockMu.Lock()
+			lk.valid = false
+			if lk.path != "" {
+				lks := fileLocksByPath[lk.path]
+				kept := lks[:0]
+				for _, x := range lks {
+					if x != lk {
+						kept = append(kept, x)
+					}
+				}
+				if len(kept) == 0 {
+					delete(fileLocksByPath, lk.path)
+				} else {
+					fileLocksByPath[lk.path] = kept
+				}
+			}
+			fileLockMu.Unlock()
+		}
+	}
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "release", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		releaseOneLock(self)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		releaseOneLock(self)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/nio/channels/FileLock;", "channel", "()Ljava/nio/channels/FileChannel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if lk, ok := self.Data.(*fileLockEntry); ok && lk != nil && lk.ch != nil {
+			return vm.RefVal(lk.ch), nil
+		}
 		return vm.NullVal(), nil
 	})
 
@@ -232,7 +327,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 			return -1
 		}
 		if bb, ok := bbObj.Data.(*byteBuf); ok && bb != nil && bb.arr != nil {
-			n := copy(bb.arr.ArrByte[bb.pos:bb.lim], r.buf[atPos:])
+			n := copy(bb.arr.Bytes()[bb.pos:bb.lim], r.buf[atPos:])
 			bb.pos += n
 			if advance {
 				r.pos += int64(n)
@@ -255,7 +350,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		}
 		var src []byte
 		if bb, ok := bbObj.Data.(*byteBuf); ok && bb != nil && bb.arr != nil {
-			src = bb.arr.ArrByte[bb.pos:bb.lim]
+			src = bb.arr.Bytes()[bb.pos:bb.lim]
 			bb.pos = bb.lim
 		} else if tb, ok := bbObj.Data.(*nioTypedBuf); ok && tb != nil {
 			src = tb.raw[tb.pos:tb.lim]
@@ -339,16 +434,35 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_closed", vm.BoolVal(true))
+		releaseChannelLocks(self)
 		if r, ok := self.Data.(*rafState); ok && r != nil {
 			r.syncToVFS(e)
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "tryLock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/nio/channels/FileLock;")), nil
+		var pos, sz int64
+		shared := false
+		if len(args) >= 3 {
+			pos, sz, shared = args[0].Long(), args[1].Long(), args[2].Bool()
+		}
+		ent := acquireFileLock(self, pos, sz, shared)
+		if ent == nil {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileLock;", ent)), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "lock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/nio/channels/FileLock;")), nil
+		var pos, sz int64
+		shared := false
+		if len(args) >= 3 {
+			pos, sz, shared = args[0].Long(), args[1].Long(), args[2].Bool()
+		}
+		ent := acquireFileLock(self, pos, sz, shared)
+		if ent == nil {
+			ent = &fileLockEntry{ch: self, pos: pos, size: sz, shared: shared, valid: true}
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/nio/channels/FileLock;", ent)), nil
 	})
 	v.RegisterHostClass("Ljava/nio/MappedByteBuffer;", "Ljava/nio/ByteBuffer;")
 	v.RegisterHostClass("Ljava/nio/channels/FileChannel$MapMode;", "Ljava/lang/Object;")
@@ -362,7 +476,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		}
 		arr := v.NewArray("[B", sz)
 		if r, ok := self.Data.(*rafState); ok && r != nil && pos >= 0 && pos < len(r.buf) {
-			copy(arr.ArrByte, r.buf[pos:])
+			copy(arr.Bytes(), r.buf[pos:])
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/MappedByteBuffer;", &byteBuf{arr: arr, pos: 0, lim: sz, cap: sz})), nil
 	})
@@ -394,14 +508,14 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	}
 	v.RegisterNative("Ljava/util/zip/Inflater;", "setInput", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
-			getInf(self).setInput(args[0].Ref.ArrByte)
+			getInf(self).setInput(args[0].Ref.Bytes())
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/zip/Inflater;", "setInput", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
 			off, ln := int(args[1].Int()), int(args[2].Int())
-			b := args[0].Ref.ArrByte
+			b := args[0].Ref.Bytes()
 			if off >= 0 && off+ln <= len(b) {
 				getInf(self).setInput(b[off : off+ln])
 			}
@@ -412,7 +526,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		if args[0].Ref == nil {
 			return vm.IntVal(0), nil
 		}
-		n, err := getInf(self).inflate(args[0].Ref.ArrByte)
+		n, err := getInf(self).inflate(args[0].Ref.Bytes())
 		if err != nil {
 			return vm.IntVal(0), v.NewThrowable("Ljava/util/zip/DataFormatException;", err.Error())
 		}
@@ -423,7 +537,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 			return vm.IntVal(0), nil
 		}
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		b := args[0].Ref.ArrByte
+		b := args[0].Ref.Bytes()
 		if off < 0 || ln <= 0 || off+ln > len(b) {
 			return vm.IntVal(0), nil
 		}
@@ -491,14 +605,14 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v.RegisterNative("Ljava/util/zip/Deflater;", "setInput", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
 			ds := getDef(self)
-			ds.inBuf = append(ds.inBuf, args[0].Ref.ArrByte...)
+			ds.inBuf = append(ds.inBuf, args[0].Ref.Bytes()...)
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/zip/Deflater;", "setInput", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
 			off, ln := int(args[1].Int()), int(args[2].Int())
-			b := args[0].Ref.ArrByte
+			b := args[0].Ref.Bytes()
 			if off >= 0 && off+ln <= len(b) {
 				ds := getDef(self)
 				ds.inBuf = append(ds.inBuf, b[off:off+ln]...)
@@ -548,14 +662,14 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		if args[0].Ref == nil {
 			return vm.IntVal(0), nil
 		}
-		return vm.IntVal(int32(deflateInto(getDef(self), args[0].Ref.ArrByte))), nil
+		return vm.IntVal(int32(deflateInto(getDef(self), args[0].Ref.Bytes()))), nil
 	})
 	v.RegisterNative("Ljava/util/zip/Deflater;", "deflate", "([BII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref == nil {
 			return vm.IntVal(0), nil
 		}
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		b := args[0].Ref.ArrByte
+		b := args[0].Ref.Bytes()
 		if off < 0 || ln <= 0 || off+ln > len(b) {
 			return vm.IntVal(0), nil
 		}
@@ -566,7 +680,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 			return vm.IntVal(0), nil
 		}
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		b := args[0].Ref.ArrByte
+		b := args[0].Ref.Bytes()
 		if off < 0 || ln <= 0 || off+ln > len(b) {
 			return vm.IntVal(0), nil
 		}
@@ -619,15 +733,15 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/util/zip/Adler32;", "update", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if h, ok := self.Data.(hash.Hash32); ok && args[0].Ref != nil {
-			_, _ = h.Write(args[0].Ref.ArrByte)
+			_, _ = h.Write(args[0].Ref.Bytes())
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/zip/Adler32;", "update", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if h, ok := self.Data.(hash.Hash32); ok && args[0].Ref != nil {
 			off, ln := int(args[1].Int()), int(args[2].Int())
-			if off >= 0 && off+ln <= len(args[0].Ref.ArrByte) {
-				_, _ = h.Write(args[0].Ref.ArrByte[off : off+ln])
+			if off >= 0 && off+ln <= len(args[0].Ref.Bytes()) {
+				_, _ = h.Write(args[0].Ref.Bytes()[off : off+ln])
 			}
 		}
 		return vm.NullVal(), nil
@@ -672,7 +786,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 
 	v.RegisterHostClass("Ljava/util/zip/ZipFile;", "Ljava/lang/Object;", "Ljava/io/Closeable;")
 	openZip := func(p string) (*zip.Reader, error) {
-		b, ok := e.VFS.ReadFile(p)
+		b, ok := e.VFS.ReadFileView(p)
 		if !ok {
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -738,6 +852,60 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		return vm.NullVal(), nil
 	})
 
+	// java.util.jar.JarFile / JarEntry (subclass of ZipFile / ZipEntry)
+	v.RegisterHostClass("Ljava/util/jar/JarEntry;", "Ljava/util/zip/ZipEntry;")
+	v.RegisterNative("Ljava/util/jar/JarEntry;", "getCertificates", "()[Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Ljava/util/jar/JarFile;", "Ljava/util/zip/ZipFile;")
+	initJarFile := func(v *vm.VM, self *vm.Object, path string) (vm.Val, *vm.Object) {
+		zr, err := openZip(path)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/io/IOException;", err.Error())
+		}
+		self.Data = zr
+		return vm.NullVal(), nil
+	}
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return initJarFile(v, self, v.GoString(args[0].Ref))
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/lang/String;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return initJarFile(v, self, v.GoString(args[0].Ref))
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "<init>", "(Ljava/io/File;ZI)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := ""
+		if args[0].Ref != nil {
+			p, _ = args[0].Ref.Data.(string)
+		}
+		return initJarFile(v, self, p)
+	})
+	v.RegisterNative("Ljava/util/jar/JarFile;", "getJarEntry", "(Ljava/lang/String;)Ljava/util/jar/JarEntry;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		zr, _ := self.Data.(*zip.Reader)
+		want := v.GoString(args[0].Ref)
+		if zr != nil {
+			for _, f := range zr.File {
+				if f.Name == want {
+					return vm.RefVal(v.NewObjectWithData("Ljava/util/jar/JarEntry;", f)), nil
+				}
+			}
+		}
+		return vm.NullVal(), nil
+	})
+
 	type zisState struct {
 		zr  *zip.Reader
 		idx int
@@ -780,7 +948,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 			return vm.IntVal(-1), nil
 		}
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		n, err := zs.cur.Read(args[0].Ref.ArrByte[off : off+ln])
+		n, err := zs.cur.Read(args[0].Ref.Bytes()[off : off+ln])
 		if n == 0 && err != nil {
 			return vm.IntVal(-1), nil
 		}
@@ -826,15 +994,15 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljavax/crypto/Mac;", "update", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if ms, ok := self.Data.(*macState); ok && ms != nil && ms.h != nil && args[0].Ref != nil {
-			_, _ = ms.h.Write(args[0].Ref.ArrByte)
+			_, _ = ms.h.Write(args[0].Ref.Bytes())
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Mac;", "update", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if ms, ok := self.Data.(*macState); ok && ms != nil && ms.h != nil && args[0].Ref != nil {
 			off, ln := int(args[1].Int()), int(args[2].Int())
-			if off >= 0 && off+ln <= len(args[0].Ref.ArrByte) {
-				_, _ = ms.h.Write(args[0].Ref.ArrByte[off : off+ln])
+			if off >= 0 && off+ln <= len(args[0].Ref.Bytes()) {
+				_, _ = ms.h.Write(args[0].Ref.Bytes()[off : off+ln])
 			}
 		}
 		return vm.NullVal(), nil
@@ -850,7 +1018,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v.RegisterNative("Ljavax/crypto/Mac;", "doFinal", "([B)[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if ms, ok := self.Data.(*macState); ok && ms != nil && ms.h != nil {
 			if args[0].Ref != nil {
-				_, _ = ms.h.Write(args[0].Ref.ArrByte)
+				_, _ = ms.h.Write(args[0].Ref.Bytes())
 			}
 			sum := ms.h.Sum(nil)
 			ms.h.Reset()
@@ -866,7 +1034,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/security/SecureRandom;", "nextBytes", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
-			_, _ = rand.Read(args[0].Ref.ArrByte)
+			_, _ = rand.Read(args[0].Ref.Bytes())
 		}
 		return vm.NullVal(), nil
 	})

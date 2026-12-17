@@ -6,7 +6,8 @@ The Android engine (`pkg/android/`) executes both pure Java/Kotlin `.apk` packag
 
 1. **APK Unpack & Auto-Discovery (`rt/env.go`, `dex/axml.go`)**:
    - Extracts all `classes*.dex` files in order (`classes.dex`, `classes2.dex`, ...), assets (`assets/**`), and native shared libraries (`lib/arm64-v8a/*.so`).
-   - Decodes `resources.arsc` (`dex.ParseARSC`) for string, color, drawable, attribute, ID, and layout resource lookup.
+   - Decodes `resources.arsc` (`dex.ParseARSC`) for string, color, drawable, attribute, ID, and layout resource lookup, including complex array resources (`ResTable_map_entry`) and sparse / offset16 type chunks. AAB packages convert protobuf `resources.pb` via `dex.ParseProtoResources`.
+   - Host framework class hierarchy (`pkg/android/vm/android_framework_hierarchy.go`) restores superclass links (`TextPaint` → `Paint`, `ShapeDrawable` → `Drawable`, etc.) for host stubs so inherited native overrides resolve correctly.
    - Parses `AndroidManifest.xml` (`dex.ParseAXML`) to auto-discover `package`, custom `Application` (`android:name`), and the `MAIN` + `LAUNCHER` `Activity`.
 
 2. **Dalvik Register VM (`vm/`)**:
@@ -17,6 +18,8 @@ The Android engine (`pkg/android/`) executes both pure Java/Kotlin `.apk` packag
 
 3. **JDK & Android Framework Bridges (`rt/`)**:
    - **JDK Core & Crypto**: `Object`, `Class` + reflection, `String` / `StringBuilder`, `sun.misc.Unsafe` (including typed array/float/double access for Protobuf), collections (`ArrayList`, `HashMap`, `ConcurrentHashMap`, `AbstractList` DEX-subclass delegation), `java.io` / `java.nio` backed by in-memory VFS, `javax.crypto.Cipher` (`AES/GCM`, `AES/ECB`, `AES/CTR`, `AES/CBC` — sufficient for Google Tink `EncryptedSharedPreferences`), `org.json`, and `XmlPullParser`.
+   - **v0.6.0 compatibility layer (`rt/android_v06_compat.go`)**: `Resources` arrays / integers / `ColorStateList` / `getLayout` XML parser, `AssetManager.openFd` / `AssetFileDescriptor`, Drawable hierarchy (`mutate`, `setTint`, `ShapeDrawable.getPaint`, `GradientDrawable`), `Paint` common methods, `View` / `ViewGroup` / `ViewConfiguration` / `TextView` missing APIs, `AlertDialog.Builder` resource-id overloads, `PendingIntent`, `NotificationChannel`, `ContentObserver`, `System.getenv`, `Character.UnicodeScript`, and SQLite / ActivityManager helpers.
+   - **Dalvik VM performance (`vm/arena.go`, `fast_interp.go`)**: lock-free 48 B (64-bit) / 32 B (`wasm32`) `vm.Object` slab arena, direct primitive/reference field slot quickening, Tier-2 hot-loop execution (`runTier2Hot`), 2-level zero-copy argument substitution inlining, speculative type-guard hoisting, and zero-allocation `java.lang.String` fast paths.
    - **SQLite (`SQLiteOpenHelper` / `SQLiteDatabase` / `Cursor`)**: backed by `sql.js` in the browser Worker (and native `sqlite3` in CLI).
    - **UI, AppCompat & Interactive WebView**: `LayoutInflater` inflates binary `AXML` layouts (including `<include>` expansion), `Window` manages a `DecorView` with `android.R.id.content`, `TypedArray` resolves real resource attribute names for `AppCompatActivity`, and `WebView` supports bidirectional IPC (`@JavascriptInterface` with sync getter snapshotting, `shouldInterceptRequest`, `evaluateJavascript`, `loadUrl("javascript:...")`) hosted in a same-origin browser `<iframe>` (`web/webview-frame.html`).
 

@@ -70,6 +70,10 @@ func TestCoreJDKAndAndroidPrimitives(t *testing.T) {
 	if exc != nil || inoVal.Ref == nil || inoVal.Ref.GetField("value").Long() != 1 {
 		t.Fatalf("Files.getAttribute(/sys, unix:ino) = %v, want 1", inoVal.Ref)
 	}
+	fkVal, exc := v.CallStatic("Ljava/nio/file/Files;", "getAttribute", "(Ljava/nio/file/Path;Ljava/lang/String;[Ljava/nio/file/LinkOption;)Ljava/lang/Object;", sysPathVal, vm.RefVal(v.NewString("fileKey")), vm.NullVal())
+	if exc != nil || v.GoString(fkVal.Ref) != "(dev=14,ino=1)" {
+		t.Fatalf("Files.getAttribute(/sys, fileKey) = %q (exc=%v), want (dev=14,ino=1)", v.GoString(fkVal.Ref), exc)
+	}
 
 	// 5. android.hardware.fingerprint.FingerprintManager
 	fp := v.NewObject("Landroid/hardware/fingerprint/FingerprintManager;")

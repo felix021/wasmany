@@ -86,9 +86,9 @@ func (r *Runtime) evalSeccomp(cpu *arm64.CPU) uint32 {
 	r.sigMu.RUnlock()
 
 	var data [64]byte
-	binary.LittleEndian.PutUint32(data[0:4], uint32(cpu.X[8]))     // nr
-	binary.LittleEndian.PutUint32(data[4:8], auditArchAArch64)     // arch
-	binary.LittleEndian.PutUint64(data[8:16], cpu.PC)              // instruction_pointer
+	binary.LittleEndian.PutUint32(data[0:4], uint32(cpu.X[8])) // nr
+	binary.LittleEndian.PutUint32(data[4:8], auditArchAArch64) // arch
+	binary.LittleEndian.PutUint64(data[8:16], cpu.PC)          // instruction_pointer
 	for i := 0; i < 6; i++ {
 		binary.LittleEndian.PutUint64(data[16+i*8:24+i*8], cpu.X[i])
 	}
@@ -294,22 +294,22 @@ func (r *Runtime) deliverSeccompSIGSYS(cpu *arm64.CPU, retData uint16) bool {
 	ucontextPtr := frameBase + siginfoSize
 
 	// Populate Linux AArch64 siginfo_t for SYS_SECCOMP.
-	r.Mem.Write32(siginfoPtr+0, sigSYS)              // si_signo
-	r.Mem.Write32(siginfoPtr+4, uint32(retData))     // si_errno
-	r.Mem.Write32(siginfoPtr+8, sysSeccomp)          // si_code = SYS_SECCOMP (1)
-	r.Mem.Write64(siginfoPtr+16, cpu.PC)             // _sifields._sigsys._call_addr
-	r.Mem.Write32(siginfoPtr+24, uint32(cpu.X[8]))   // _sifields._sigsys._syscall
-	r.Mem.Write32(siginfoPtr+28, auditArchAArch64)   // _sifields._sigsys._arch
+	r.Mem.Write32(siginfoPtr+0, sigSYS)            // si_signo
+	r.Mem.Write32(siginfoPtr+4, uint32(retData))   // si_errno
+	r.Mem.Write32(siginfoPtr+8, sysSeccomp)        // si_code = SYS_SECCOMP (1)
+	r.Mem.Write64(siginfoPtr+16, cpu.PC)           // _sifields._sigsys._call_addr
+	r.Mem.Write32(siginfoPtr+24, uint32(cpu.X[8])) // _sifields._sigsys._syscall
+	r.Mem.Write32(siginfoPtr+28, auditArchAArch64) // _sifields._sigsys._arch
 
 	// Populate Linux AArch64 ucontext_t (uc_mcontext at +0xb0, regs[0..30] at +0xb8).
 	const mctxOff = 0xb0
-	const regsOff = mctxOff + 8 // 0xb8 = 184
+	const regsOff = mctxOff + 8           // 0xb8 = 184
 	r.Mem.Write64(ucontextPtr+mctxOff, 0) // fault_address
 	for i := 0; i < 31; i++ {
 		r.Mem.Write64(ucontextPtr+regsOff+uint64(i*8), cpu.X[i])
 	}
-	r.Mem.Write64(ucontextPtr+regsOff+31*8, cpu.SP)     // sp (+0x1b0)
-	r.Mem.Write64(ucontextPtr+regsOff+32*8, cpu.PC+4)   // pc (+0x1b8)
+	r.Mem.Write64(ucontextPtr+regsOff+31*8, cpu.SP)   // sp (+0x1b0)
+	r.Mem.Write64(ucontextPtr+regsOff+32*8, cpu.PC+4) // pc (+0x1b8)
 	var pstate uint64
 	if cpu.N {
 		pstate |= 1 << 31

@@ -156,38 +156,38 @@ func (e *Env) RegisterFoundation() {
 	rt.Mem.Write64(txUnk, ^uint64(0))
 
 	for sym, val := range map[string]string{
-		"_NSDefaultRunLoopMode":                   "kCFRunLoopDefaultMode",
-		"_NSRunLoopCommonModes":                   "kCFRunLoopCommonModes",
-		"_kCFRunLoopDefaultMode":                  "kCFRunLoopDefaultMode",
-		"_kCFRunLoopCommonModes":                  "kCFRunLoopCommonModes",
-		"_NSCalendarIdentifierGregorian":          "gregorian",
-		"_NSLocaleCountryCode":                    "kCFLocaleCountryCodeKey",
-		"_NSInternalInconsistencyException":       "NSInternalInconsistencyException",
-		"_NSCocoaErrorDomain":                     "NSCocoaErrorDomain",
-		"_NSPOSIXErrorDomain":                     "NSPOSIXErrorDomain",
-		"_NSURLErrorDomain":                       "NSURLErrorDomain",
-		"_NSLocalizedDescriptionKey":              "NSLocalizedDescription",
-		"_NSLocalizedFailureReasonErrorKey":       "NSLocalizedFailureReason",
-		"_NSLocalizedRecoverySuggestionErrorKey":  "NSLocalizedRecoverySuggestion",
-		"_NSUnderlyingErrorKey":                   "NSUnderlyingError",
-		"_NSURLErrorFailingURLErrorKey":           "NSErrorFailingURLKey",
-		"_NSURLErrorFailingURLStringErrorKey":     "NSErrorFailingURLStringKey",
-		"_NSURLAuthenticationMethodServerTrust":   "NSURLAuthenticationMethodServerTrust",
-		"_NSFileSize":                             "NSFileSize",
-		"_NSFileCreationDate":                     "NSFileCreationDate",
-		"_NSFileModificationDate":                 "NSFileModificationDate",
-		"_NSFilePosixPermissions":                 "NSFilePosixPermissions",
-		"_NSFileSystemFreeSize":                   "NSFileSystemFreeSize",
-		"_NSKeyValueChangeNewKey":                 "new",
-		"_NSURLContentModificationDateKey":        "NSURLContentModificationDateKey",
-		"_NSURLFileAllocatedSizeKey":              "NSURLFileAllocatedSizeKey",
-		"_NSURLIsDirectoryKey":                    "NSURLIsDirectoryKey",
-		"_NSURLIsExcludedFromBackupKey":           "NSURLIsExcludedFromBackupKey",
-		"_NSURLIsRegularFileKey":                  "NSURLIsRegularFileKey",
-		"_NSURLTotalFileAllocatedSizeKey":         "NSURLTotalFileAllocatedSizeKey",
-		"_kCFBundleIdentifierKey":                 "CFBundleIdentifier",
-		"_kCFBundleVersionKey":                    "CFBundleVersion",
-		"_kCFBundleExecutableKey":                 "CFBundleExecutable",
+		"_NSDefaultRunLoopMode":                     "kCFRunLoopDefaultMode",
+		"_NSRunLoopCommonModes":                     "kCFRunLoopCommonModes",
+		"_kCFRunLoopDefaultMode":                    "kCFRunLoopDefaultMode",
+		"_kCFRunLoopCommonModes":                    "kCFRunLoopCommonModes",
+		"_NSCalendarIdentifierGregorian":            "gregorian",
+		"_NSLocaleCountryCode":                      "kCFLocaleCountryCodeKey",
+		"_NSInternalInconsistencyException":         "NSInternalInconsistencyException",
+		"_NSCocoaErrorDomain":                       "NSCocoaErrorDomain",
+		"_NSPOSIXErrorDomain":                       "NSPOSIXErrorDomain",
+		"_NSURLErrorDomain":                         "NSURLErrorDomain",
+		"_NSLocalizedDescriptionKey":                "NSLocalizedDescription",
+		"_NSLocalizedFailureReasonErrorKey":         "NSLocalizedFailureReason",
+		"_NSLocalizedRecoverySuggestionErrorKey":    "NSLocalizedRecoverySuggestion",
+		"_NSUnderlyingErrorKey":                     "NSUnderlyingError",
+		"_NSURLErrorFailingURLErrorKey":             "NSErrorFailingURLKey",
+		"_NSURLErrorFailingURLStringErrorKey":       "NSErrorFailingURLStringKey",
+		"_NSURLAuthenticationMethodServerTrust":     "NSURLAuthenticationMethodServerTrust",
+		"_NSFileSize":                               "NSFileSize",
+		"_NSFileCreationDate":                       "NSFileCreationDate",
+		"_NSFileModificationDate":                   "NSFileModificationDate",
+		"_NSFilePosixPermissions":                   "NSFilePosixPermissions",
+		"_NSFileSystemFreeSize":                     "NSFileSystemFreeSize",
+		"_NSKeyValueChangeNewKey":                   "new",
+		"_NSURLContentModificationDateKey":          "NSURLContentModificationDateKey",
+		"_NSURLFileAllocatedSizeKey":                "NSURLFileAllocatedSizeKey",
+		"_NSURLIsDirectoryKey":                      "NSURLIsDirectoryKey",
+		"_NSURLIsExcludedFromBackupKey":             "NSURLIsExcludedFromBackupKey",
+		"_NSURLIsRegularFileKey":                    "NSURLIsRegularFileKey",
+		"_NSURLTotalFileAllocatedSizeKey":           "NSURLTotalFileAllocatedSizeKey",
+		"_kCFBundleIdentifierKey":                   "CFBundleIdentifier",
+		"_kCFBundleVersionKey":                      "CFBundleVersion",
+		"_kCFBundleExecutableKey":                   "CFBundleExecutable",
 		"_kCFStreamPropertyShouldCloseNativeSocket": "kCFStreamPropertyShouldCloseNativeSocket",
 	} {
 		setStrSym(sym, val)
@@ -436,6 +436,282 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString("kCFRunLoopDefaultMode")})
 	})
 	rt.RegisterSymbol("_CFRunLoopContainsTimer", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	type cfRunLoopObserver struct {
+		activities uint64
+		repeats    bool
+		order      int64
+		cb         uint64
+		info       uint64
+		valid      bool
+	}
+	var cfObservers []*cfRunLoopObserver
+	cfObserverByPtr := map[uint64]*cfRunLoopObserver{}
+	type cfRunLoopSource struct {
+		info    uint64
+		perform uint64
+		valid   bool
+	}
+	cfSources := map[uint64]*cfRunLoopSource{}
+	cfRunLoopStarted := false
+	cfWakePending := false
+	fireCFObservers := func(act uint64) {
+		// Sort observers by ascending order (matching Apple CFRunLoopObserver dispatch order)
+		list := make([]*cfRunLoopObserver, 0, len(cfObservers))
+		for _, obs := range cfObservers {
+			if obs.valid && obs.cb != 0 && (obs.activities&act) != 0 {
+				list = append(list, obs)
+			}
+		}
+		for i := 1; i < len(list); i++ {
+			for j := i; j > 0 && list[j].order < list[j-1].order; j-- {
+				list[j], list[j-1] = list[j-1], list[j]
+			}
+		}
+		for _, obs := range list {
+			if obs.valid && obs.cb != 0 {
+				_, _ = rt.CPU.Call(obs.cb, 0, act, obs.info)
+				if !obs.repeats {
+					obs.valid = false
+				}
+			}
+		}
+	}
+	e.RunLoopReady = func() {
+		if cfRunLoopStarted {
+			return
+		}
+		cfRunLoopStarted = true
+		// Transition from initial active launch pass into Waiting (kCFRunLoopBeforeWaiting = 0x20)
+		fireCFObservers(0x20)
+	}
+	rt.RegisterSymbol("_CFRunLoopObserverCreate", func(rt *objc.Runtime) {
+		// CFRunLoopObserverCreate(alloc=X0, activities=X1, repeats=X2, order=X3, callout=X4, context=X5)
+		obsPtr := rt.Mem.Calloc(1, 32)
+		var info uint64
+		if ctxPtr := rt.CPU.X[5]; ctxPtr != 0 {
+			info = rt.Mem.Read64(ctxPtr + 0x08)
+		}
+		obs := &cfRunLoopObserver{
+			activities: rt.CPU.X[1],
+			repeats:    rt.CPU.X[2] != 0,
+			order:      int64(rt.CPU.X[3]),
+			cb:         rt.CPU.X[4],
+			info:       info,
+			valid:      true,
+		}
+		cfObserverByPtr[obsPtr] = obs
+		rt.CPU.X[0] = obsPtr
+	})
+	rt.RegisterSymbol("_CFRunLoopAddObserver", func(rt *objc.Runtime) {
+		if obs, ok := cfObserverByPtr[rt.CPU.X[1]]; ok {
+			for _, existing := range cfObservers {
+				if existing == obs {
+					return
+				}
+			}
+			cfObservers = append(cfObservers, obs)
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopObserverInvalidate", func(rt *objc.Runtime) {
+		if obs, ok := cfObserverByPtr[rt.CPU.X[0]]; ok {
+			obs.valid = false
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopWakeUp", func(rt *objc.Runtime) {
+		if !cfRunLoopStarted || cfWakePending || len(cfObservers) == 0 {
+			return
+		}
+		cfWakePending = true
+		rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+			Fn: func() {
+				cfWakePending = false
+				// Standard Apple CFRunLoop wake cycle: AfterWaiting (0x40) -> BeforeWaiting (0x20)
+				fireCFObservers(0x40)
+				fireCFObservers(0x20)
+			},
+		})
+	})
+	rt.RegisterSymbol("_CFRunLoopSourceCreate", func(rt *objc.Runtime) {
+		// CFRunLoopSourceCreate(allocator=X0, order=X1, context=X2)
+		srcPtr := rt.Mem.Calloc(1, 32)
+		ctxPtr := rt.CPU.X[2]
+		if ctxPtr != 0 {
+			info := rt.Mem.Read64(ctxPtr + 0x08)
+			perform := rt.Mem.Read64(ctxPtr + 0x48)
+			cfSources[srcPtr] = &cfRunLoopSource{info: info, perform: perform, valid: true}
+		}
+		rt.CPU.X[0] = srcPtr
+	})
+	rt.RegisterSymbol("_CFRunLoopSourceSignal", func(rt *objc.Runtime) {
+		srcPtr := rt.CPU.X[0]
+		if src, ok := cfSources[srcPtr]; ok && src.valid && src.perform != 0 {
+			fn, info := src.perform, src.info
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+				Fn: func() {
+					_, _ = rt.CPU.Call(fn, info)
+				},
+			})
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopSourceInvalidate", func(rt *objc.Runtime) {
+		if src, ok := cfSources[rt.CPU.X[0]]; ok {
+			src.valid = false
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopTimerCreate", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
+	})
+	for _, sym := range []string{
+		"_CFRunLoopRemoveObserver",
+		"_CFRunLoopAddSource", "_CFRunLoopRemoveSource", "_CFRunLoopStop",
+		"_CFRunLoopAddTimer", "_CFRunLoopRemoveTimer", "_CFRunLoopTimerSetNextFireDate", "_CFRunLoopTimerInvalidate",
+	} {
+		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
+	}
+	rt.RegisterSymbol("_CFRunLoopRunInMode", func(rt *objc.Runtime) { rt.CPU.X[0] = 2 }) // kCFRunLoopRunStopped
+	cfCreateBytes := func(rt *objc.Runtime) {
+		ptr, n := rt.CPU.X[1], rt.CPU.X[2]
+		if ptr == 0 || n == 0 || n > 1<<20 {
+			rt.CPU.X[0] = rt.MakeNSString("")
+			return
+		}
+		rt.CPU.X[0] = rt.MakeNSString(string(rt.Mem.ReadBytes(ptr, n)))
+	}
+	rt.RegisterSymbol("_CFStringCreateWithBytes", cfCreateBytes)
+	rt.RegisterSymbol("_CFStringCreateWithBytesNoCopy", cfCreateBytes)
+	cfCreateCStr := func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.MakeNSString(rt.Mem.ReadCString(rt.CPU.X[1]))
+	}
+	rt.RegisterSymbol("_CFStringCreateWithCString", cfCreateCStr)
+	rt.RegisterSymbol("_CFStringCreateWithCStringNoCopy", cfCreateCStr)
+	rt.RegisterSymbol("_CFStringGetLength", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = uint64(len(rt.GoString(rt.CPU.X[0])))
+	})
+	rt.RegisterSymbol("_CFStringGetCStringPtr", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.Mem.AllocCString(rt.GoString(rt.CPU.X[0]))
+	})
+	rt.RegisterSymbol("_CFStringGetCString", func(rt *objc.Runtime) {
+		s := rt.GoString(rt.CPU.X[0])
+		buf, maxLen := rt.CPU.X[1], rt.CPU.X[2]
+		if buf == 0 || maxLen == 0 || uint64(len(s)+1) > maxLen {
+			rt.CPU.X[0] = 0
+			return
+		}
+		_ = rt.Mem.WriteBytes(buf, append([]byte(s), 0))
+		rt.CPU.X[0] = 1
+	})
+	rt.AllocDataSymbol("_kCFTypeDictionaryKeyCallBacks", 64)
+	rt.AllocDataSymbol("_kCFTypeDictionaryValueCallBacks", 64)
+	rt.AllocDataSymbol("_kCFTypeArrayCallBacks", 64)
+	rt.RegisterSymbol("_CFDictionaryCreate", func(rt *objc.Runtime) {
+		keysPtr, valsPtr, num := rt.CPU.X[1], rt.CPU.X[2], int(int64(rt.CPU.X[3]))
+		m := map[string]uint64{}
+		if num > 0 && num < 4096 && keysPtr != 0 && valsPtr != 0 {
+			for i := 0; i < num; i++ {
+				k := rt.Mem.Read64(keysPtr + uint64(i)*8)
+				v := rt.Mem.Read64(valsPtr + uint64(i)*8)
+				ks := rt.GoString(k)
+				if ks == "" {
+					ks = fmt.Sprintf("ptr:0x%x", k)
+				}
+				m[ks] = v
+			}
+		}
+		rt.CPU.X[0] = e.MakeNSDictionary(m)
+	})
+	rt.RegisterSymbol("_CFDictionaryCreateMutable", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = e.MakeNSDictionary(map[string]uint64{})
+	})
+	rt.RegisterSymbol("_CFDictionarySetValue", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if m, ok := ho.Data.(map[string]uint64); ok {
+				ks := rt.GoString(rt.CPU.X[1])
+				if ks == "" {
+					ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
+				}
+				m[ks] = rt.CPU.X[2]
+			}
+		}
+	})
+	rt.RegisterSymbol("_CFDictionaryGetValue", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if m, ok := ho.Data.(map[string]uint64); ok {
+				ks := rt.GoString(rt.CPU.X[1])
+				if ks == "" {
+					ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
+				}
+				rt.CPU.X[0] = m[ks]
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_CFDictionaryGetCount", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if m, ok := ho.Data.(map[string]uint64); ok {
+				rt.CPU.X[0] = uint64(len(m))
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_CFArrayCreate", func(rt *objc.Runtime) {
+		valsPtr, num := rt.CPU.X[1], int(int64(rt.CPU.X[2]))
+		var items []uint64
+		if num > 0 && num < 4096 && valsPtr != 0 {
+			for i := 0; i < num; i++ {
+				items = append(items, rt.Mem.Read64(valsPtr+uint64(i)*8))
+			}
+		}
+		rt.CPU.X[0] = e.MakeNSArray(items)
+	})
+	rt.RegisterSymbol("_CFArrayGetCount", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if arr, ok := ho.Data.(*[]uint64); ok {
+				rt.CPU.X[0] = uint64(len(*arr))
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_CFArrayGetValueAtIndex", func(rt *objc.Runtime) {
+		idx := int(int64(rt.CPU.X[1]))
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if arr, ok := ho.Data.(*[]uint64); ok && idx >= 0 && idx < len(*arr) {
+				rt.CPU.X[0] = (*arr)[idx]
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_CFDataCreate", func(rt *objc.Runtime) {
+		ptr, n := rt.CPU.X[1], rt.CPU.X[2]
+		if ptr == 0 || n == 0 || n > 64<<20 {
+			rt.CPU.X[0] = e.MakeNSData(nil)
+			return
+		}
+		rt.CPU.X[0] = e.MakeNSData(rt.Mem.ReadBytes(ptr, n))
+	})
+	rt.RegisterSymbol("_CFDataGetBytePtr", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if b, ok := ho.Data.([]byte); ok && len(b) > 0 {
+				p := rt.Mem.Calloc(1, uint64(len(b)))
+				_ = rt.Mem.WriteBytes(p, b)
+				rt.CPU.X[0] = p
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_CFDataGetLength", func(rt *objc.Runtime) {
+		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+			if b, ok := ho.Data.([]byte); ok {
+				rt.CPU.X[0] = uint64(len(b))
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
 	rt.RegisterSymbol("_CFStringConvertIANACharSetNameToEncoding", func(rt *objc.Runtime) { rt.CPU.X[0] = 0x08000100 })
 	rt.RegisterSymbol("_CFStringConvertEncodingToNSStringEncoding", func(rt *objc.Runtime) { rt.CPU.X[0] = 4 }) // NSUTF8StringEncoding
 	rt.RegisterSymbol("_CFStringTransform", func(rt *objc.Runtime) { rt.CPU.X[0] = 1 })
@@ -2146,6 +2422,12 @@ func (e *Env) registerNSDataAndJSON() {
 		rt.EnsureHostObj(self).Data = &nsDataBuf{Bytes: rt.Mem.ReadBytes(rt.CPU.X[2], rt.CPU.X[3])}
 		rt.CPU.X[0] = self
 	})
+	for _, s := range []string{"initWithBytesNoCopy:length:", "initWithBytesNoCopy:length:freeWhenDone:", "initWithBytesNoCopy:length:deallocator:"} {
+		rt.AddMethod("NSData", s, func(rt *objc.Runtime, self uint64, sel string) {
+			rt.EnsureHostObj(self).Data = &nsDataBuf{Bytes: rt.Mem.ReadBytes(rt.CPU.X[2], rt.CPU.X[3])}
+			rt.CPU.X[0] = self
+		})
+	}
 	rt.AddMethod("NSData", "initWithBase64EncodedString:options:", func(rt *objc.Runtime, self uint64, sel string) {
 		s := strings.TrimSpace(rt.GoString(rt.CPU.X[2]))
 		s = strings.ReplaceAll(s, "\n", "")
@@ -3063,6 +3345,12 @@ func (e *Env) registerURLDateMisc() {
 	rt.AddClassMethod("NSBundle", "mainBundle", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = mainBundle
 	})
+	rt.AddClassMethod("NSBundle", "bundleWithIdentifier:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = mainBundle
+	})
+	rt.AddMethod("NSBundle", "unload", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 1
+	})
 	rt.AddClassMethod("NSBundle", "bundleForClass:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = mainBundle
 	})
@@ -3501,6 +3789,21 @@ func (e *Env) registerURLDateMisc() {
 		rt.CPU.X[0] = 17
 		rt.CPU.X[1] = 0
 		rt.CPU.X[2] = 0
+	})
+	rt.AddMethod("NSProcessInfo", "operatingSystemVersion", func(rt *objc.Runtime, self uint64, sel string) {
+		// NSOperatingSystemVersion { NSInteger major, minor, patch } = 24 bytes (returned via X8 indirect or X0..X2).
+		maj, min, patch := uint64(17), uint64(5), uint64(1)
+		if rt.CPU.X[8] != 0 {
+			rt.Mem.Write64(rt.CPU.X[8], maj)
+			rt.Mem.Write64(rt.CPU.X[8]+8, min)
+			rt.Mem.Write64(rt.CPU.X[8]+16, patch)
+		}
+		rt.CPU.X[0] = maj
+		rt.CPU.X[1] = min
+		rt.CPU.X[2] = patch
+	})
+	rt.AddMethod("NSProcessInfo", "isOperatingSystemAtLeastVersion:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 1
 	})
 	rt.AddMethod("NSProcessInfo", "operatingSystemVersionString", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.MakeNSString("Version 17.0 (Build 21A329)")
