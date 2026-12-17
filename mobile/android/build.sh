@@ -55,6 +55,7 @@ cp web/runtime/wasm_exec.js web/runtime/sql-wasm.js web/runtime/sqlite-bridge.js
    web/runtime/arm64-engine.js web/runtime/gpu-webgl2.js web/runtime/gpu-canvas2d.js \
    web/runtime/audio-bridge.js web/runtime/hw-panel.js web/runtime/os-wm.js web/runtime/os-fs.js \
    web/runtime/os-tailscale.js web/runtime/os-browser.js web/runtime/os-terminal.js web/runtime/os-help.js \
+   web/runtime/os-agent.js web/runtime/harmony-webapp.js web/runtime/os-multiplatform.js web/runtime/os-playstore.js \
    web/runtime/sql-wasm.wasm.gz web/runtime/arm64_core.wasm.gz web/runtime/wasmany-android.wasm.gz \
    web/runtime/wasmany-ios.wasm.gz "$WORK/assets/web/runtime/"
 if [ -f web/runtime/dalvik-engine.js ]; then cp web/runtime/dalvik-engine.js "$WORK/assets/web/runtime/"; fi
