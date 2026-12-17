@@ -88,6 +88,8 @@ build-site: build-wasm
 	rm -rf _site
 	mkdir -p _site/studio
 	cp -R web/* _site/
+	@# Cloudflare Pages caps individual files at 25 MiB; ship gzipped wasm runtimes only (worker loads .wasm.gz first).
+	rm -f _site/runtime/wasmany.wasm _site/runtime/wasmany-android.wasm _site/runtime/wasmany-ios.wasm
 	@printf '%s\n' \
 		'<!DOCTYPE html>' \
 		'<html lang="en">' \
