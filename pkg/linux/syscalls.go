@@ -206,6 +206,38 @@ func (r *Runtime) sysI386(nr, a0, a1, a2, a3, a4, a5 uint64) (uint64, error) {
 		return 0, nil
 	case 355: // getrandom
 		return r.posixGetrandom(a0, a1), nil
+	case 102: // socketcall(call, args)
+		return r.posixSocketcall32(int(a0), a1), nil
+	case 168: // poll
+		return r.posixPoll(a0, int(a1), int(int32(a2))), nil
+	case 359: // socket
+		return r.posixSocket(int(int32(a0)), int(int32(a1)), int(int32(a2))), nil
+	case 361: // bind
+		return r.posixBind(int(int32(a0)), a1, uint32(a2)), nil
+	case 362: // connect
+		return r.posixConnect(int(int32(a0)), a1, uint32(a2)), nil
+	case 363: // listen
+		return r.posixListen(int(int32(a0))), nil
+	case 364: // accept4
+		return r.posixAccept(int(int32(a0)), a1, a2, int(a3)), nil
+	case 365: // getsockopt
+		return r.posixGetsockopt(int(int32(a0)), int(int32(a1)), int(int32(a2)), a3, a4), nil
+	case 366: // setsockopt
+		return 0, nil
+	case 367: // getsockname
+		return r.posixGetsockname(int(int32(a0)), a1, a2, false), nil
+	case 368: // getpeername
+		return r.posixGetsockname(int(int32(a0)), a1, a2, true), nil
+	case 369: // sendto
+		return r.posixSendto(int(int32(a0)), a1, a2, a4, uint32(a5)), nil
+	case 371: // recvfrom
+		return r.posixRecvfrom(int(int32(a0)), a1, a2, a4, a5), nil
+	case 373: // shutdown
+		if _, sk := r.getSocket(int(int32(a0))); sk != nil {
+			sk.Close()
+			return 0, nil
+		}
+		return negErrno32(linuxEBADF), nil
 	case 384: // arch_prctl
 		return r.posixArchPrctl(a0, a1), nil
 	}
@@ -227,7 +259,7 @@ func (r *Runtime) sysAMD64(nr, a0, a1, a2, a3, a4, a5 uint64) (uint64, error) {
 	case 5: // fstat
 		return r.posixFstat64(int(int32(a0)), a1), nil
 	case 7, 271: // poll, ppoll
-		return 0, nil
+		return r.posixPoll(a0, int(a1), int(int32(a2))), nil
 	case 8: // lseek
 		return r.posixLseek(int(int32(a0)), int64(a1), int(a2)), nil
 	case 9: // mmap
@@ -276,6 +308,36 @@ func (r *Runtime) sysAMD64(nr, a0, a1, a2, a3, a4, a5 uint64) (uint64, error) {
 		return 0, nil
 	case 39, 186: // getpid, gettid
 		return 1000, nil
+	case 41: // socket
+		return r.posixSocket(int(int32(a0)), int(int32(a1)), int(int32(a2))), nil
+	case 42: // connect
+		return r.posixConnect(int(int32(a0)), a1, uint32(a2)), nil
+	case 43: // accept
+		return r.posixAccept(int(int32(a0)), a1, a2, 0), nil
+	case 288: // accept4
+		return r.posixAccept(int(int32(a0)), a1, a2, int(a3)), nil
+	case 44: // sendto
+		return r.posixSendto(int(int32(a0)), a1, a2, a4, uint32(a5)), nil
+	case 45: // recvfrom
+		return r.posixRecvfrom(int(int32(a0)), a1, a2, a4, a5), nil
+	case 48: // shutdown
+		if _, sk := r.getSocket(int(int32(a0))); sk != nil {
+			sk.Close()
+			return 0, nil
+		}
+		return negErrno(linuxEBADF), nil
+	case 49: // bind
+		return r.posixBind(int(int32(a0)), a1, uint32(a2)), nil
+	case 50: // listen
+		return r.posixListen(int(int32(a0))), nil
+	case 51: // getsockname
+		return r.posixGetsockname(int(int32(a0)), a1, a2, false), nil
+	case 52: // getpeername
+		return r.posixGetsockname(int(int32(a0)), a1, a2, true), nil
+	case 54: // setsockopt
+		return 0, nil
+	case 55: // getsockopt
+		return r.posixGetsockopt(int(int32(a0)), int(int32(a1)), int(int32(a2)), a3, a4), nil
 	case 60, 231: // exit, exit_group
 		r.CPU.ExitCode = int(int32(a0))
 		return 0, x86.ErrProcessExited
@@ -528,12 +590,17 @@ func (r *Runtime) posixOpen(rawPath string, flags int) uint64 {
 
 func (r *Runtime) posixClose(fd int) uint64 {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.fds[fd]; !ok {
-		return negErrno(linuxEBADF)
+	ofd, ok := r.fds[fd]
+	if !ok {
+		r.mu.Unlock()
+		return r.sysErr(linuxEBADF)
 	}
 	if fd >= 3 {
 		delete(r.fds, fd)
+	}
+	r.mu.Unlock()
+	if ofd != nil && ofd.sock != nil {
+		ofd.sock.Close()
 	}
 	return 0
 }
@@ -617,6 +684,13 @@ func (r *Runtime) posixRead(fd int, bufAddr, count uint64) uint64 {
 		chunk = make([]byte, end-ofd.pos)
 		copy(chunk, fdata[ofd.pos:end])
 		ofd.pos = end
+	case fdSocket:
+		sk := ofd.sock
+		r.mu.Unlock()
+		if sk == nil {
+			return r.sysErr(linuxEBADF)
+		}
+		return r.socketRecvBytes(ofd, sk, bufAddr, count, 0, 0)
 	case fdDir:
 		r.mu.Unlock()
 		return negErrno(linuxEISDIR)
@@ -680,6 +754,13 @@ func (r *Runtime) posixWrite(fd int, bufAddr, count uint64) uint64 {
 	case fdStderr:
 		r.stderrBuf.Write(data)
 		notifyUI = true
+	case fdSocket:
+		sk := ofd.sock
+		r.mu.Unlock()
+		if sk == nil {
+			return r.sysErr(linuxEBADF)
+		}
+		return r.socketSendBytes(ofd, sk, data, "", 0)
 	case fdDevNull:
 	case fdPipeW:
 		if ofd.pipeBuf != nil {

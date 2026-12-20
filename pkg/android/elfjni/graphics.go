@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/felix021/wasmany/internal/arm64math"
 	"github.com/felix021/wasmany/pkg/gpu"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
 	"github.com/felix021/wasmany/pkg/ios/mem"
@@ -36,12 +37,13 @@ type ndkAssetDir struct {
 }
 
 type ndkInputEvent struct {
-	typ       int32 // 1=KEY, 2=MOTION
-	action    int32
-	pointerID int32
-	keyCode   int32
-	x, y      float32
-	eventTime int64
+	typ                    int32 // 1=KEY, 2=MOTION
+	action                 int32
+	pointerID              int32
+	keyCode                int32
+	metaState, repeatCount int32
+	x, y                   float32
+	eventTime              int64
 }
 
 type choreoCallback struct {
@@ -72,7 +74,6 @@ type ndkGfxState struct {
 	eventAddrs   map[uint64]*ndkInputEvent
 	choreoCbs    []choreoCallback
 	vsyncCh      chan struct{}
-	vsyncEnabled bool
 	nativeActPtr uint64
 	nativeCbsPtr uint64
 	dlHandles    map[uint64]string
@@ -81,11 +82,7 @@ type ndkGfxState struct {
 
 // EnableVSyncPacing turns on browser requestAnimationFrame pacing inside eglSwapBuffers.
 func (r *Runtime) EnableVSyncPacing(enabled bool) {
-	if r.gfx != nil {
-		r.gfx.mu.Lock()
-		r.gfx.vsyncEnabled = enabled
-		r.gfx.mu.Unlock()
-	}
+	r.vsyncPacing.Store(enabled)
 }
 
 func (r *Runtime) initGraphicsAndGameNDK() {
@@ -123,12 +120,6 @@ func (r *Runtime) initGraphicsAndGameNDK() {
 
 	r.gfx = g
 
-	// Wire Env hooks so browser VSync & Touch/Key events reach NDK apps directly!
-	r.Env.OnBootNativeActivity = r.BootNativeActivity
-	r.Env.NativeVSyncHook = r.onNativeVSync
-	r.Env.NativeTouchHook = r.pushNativeTouch
-	r.Env.NativeKeyHook = r.pushNativeKey
-
 	r.registerDLAndLibM()
 	r.registerEGL()
 	r.registerGLES()
@@ -163,10 +154,10 @@ func (r *Runtime) argI32(cpu *arm64.CPU, idx int) int32 {
 }
 
 func (r *Runtime) onNativeVSync(tsMs float64) {
-	g := r.gfx
-	if g == nil {
+	if !r.Initialized() || r.isClosed() {
 		return
 	}
+	g := r.gfx
 	// Wake any background render thread blocked in eglSwapBuffers
 	select {
 	case g.vsyncCh <- struct{}{}:
@@ -191,6 +182,9 @@ func (r *Runtime) onNativeVSync(tsMs float64) {
 }
 
 func (r *Runtime) pushNativeTouch(action, pointerID int32, x, y float32) {
+	if !r.Initialized() || r.isClosed() {
+		return
+	}
 	r.pushInputEvent(&ndkInputEvent{
 		typ:       2, // AINPUT_EVENT_TYPE_MOTION
 		action:    action,
@@ -202,11 +196,20 @@ func (r *Runtime) pushNativeTouch(action, pointerID int32, x, y float32) {
 }
 
 func (r *Runtime) pushNativeKey(action, keyCode int32) {
+	r.pushNativeKeyWithMeta(action, keyCode, 0, 0)
+}
+
+func (r *Runtime) pushNativeKeyWithMeta(action, keyCode, metaState, repeatCount int32) {
+	if !r.Initialized() || r.isClosed() {
+		return
+	}
 	r.pushInputEvent(&ndkInputEvent{
-		typ:       1, // AINPUT_EVENT_TYPE_KEY
-		action:    action,
-		keyCode:   keyCode,
-		eventTime: time.Since(r.Env.StartTime).Nanoseconds(),
+		typ:         1, // AINPUT_EVENT_TYPE_KEY
+		action:      action,
+		keyCode:     keyCode,
+		metaState:   metaState,
+		repeatCount: repeatCount,
+		eventTime:   time.Since(r.Env.StartTime).Nanoseconds(),
 	})
 }
 
@@ -390,57 +393,12 @@ func (r *Runtime) registerDLAndLibM() {
 	r.regSym("dlclose", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	r.regSym("dlerror", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 
-	// Complete single- & double-precision libm math functions for game engines
-	regF1 := func(name string, fn func(float64) float64) {
-		r.regSym(name+"f", func(cpu *arm64.CPU) error { cpu.SetS(0, float32(fn(float64(cpu.GetS(0))))); return nil })
-		r.regSym(name, func(cpu *arm64.CPU) error { cpu.SetD(0, fn(cpu.GetD(0))); return nil })
-	}
-	regF2 := func(name string, fn func(float64, float64) float64) {
-		r.regSym(name+"f", func(cpu *arm64.CPU) error {
-			cpu.SetS(0, float32(fn(float64(cpu.GetS(0)), float64(cpu.GetS(1)))))
+	arm64math.Register(func(name string, fn func(*arm64.CPU)) {
+		r.regLeaf(name, func(cpu *arm64.CPU) error {
+			fn(cpu)
 			return nil
 		})
-		r.regSym(name, func(cpu *arm64.CPU) error { cpu.SetD(0, fn(cpu.GetD(0), cpu.GetD(1))); return nil })
-	}
-	regF1("sin", math.Sin)
-	regF1("cos", math.Cos)
-	regF1("tan", math.Tan)
-	regF1("asin", math.Asin)
-	regF1("acos", math.Acos)
-	regF1("atan", math.Atan)
-	regF1("sinh", math.Sinh)
-	regF1("cosh", math.Cosh)
-	regF1("tanh", math.Tanh)
-	regF1("sqrt", math.Sqrt)
-	regF1("cbrt", math.Cbrt)
-	regF1("exp", math.Exp)
-	regF1("exp2", math.Exp2)
-	regF1("expm1", math.Expm1)
-	regF1("log", math.Log)
-	regF1("log2", math.Log2)
-	regF1("log10", math.Log10)
-	regF1("log1p", math.Log1p)
-	regF1("floor", math.Floor)
-	regF1("ceil", math.Ceil)
-	regF1("round", math.Round)
-	regF1("trunc", math.Trunc)
-	regF1("rint", math.RoundToEven)
-	regF1("nearbyint", math.RoundToEven)
-	regF1("fabs", math.Abs)
-	regF1("erf", math.Erf)
-	regF1("erfc", math.Erfc)
-	regF1("tgamma", math.Gamma)
-	regF1("asinh", math.Asinh)
-	regF1("acosh", math.Acosh)
-	regF1("atanh", math.Atanh)
-	regF2("atan2", math.Atan2)
-	regF2("pow", math.Pow)
-	regF2("fmod", math.Mod)
-	regF2("remainder", math.Remainder)
-	regF2("hypot", math.Hypot)
-	regF2("fmin", math.Min)
-	regF2("fmax", math.Max)
-	regF2("copysign", math.Copysign)
+	}, -math.MaxInt32, math.MaxInt32)
 
 	r.regSym("sincosf", func(cpu *arm64.CPU) error {
 		x := float64(cpu.GetS(0))
@@ -463,30 +421,7 @@ func (r *Runtime) registerDLAndLibM() {
 		}
 		return nil
 	})
-	r.regSym("ldexp", func(cpu *arm64.CPU) error {
-		cpu.SetD(0, math.Ldexp(cpu.GetD(0), int(int32(cpu.X[0]))))
-		return nil
-	})
-	r.regSym("ldexpf", func(cpu *arm64.CPU) error {
-		cpu.SetS(0, float32(math.Ldexp(float64(cpu.GetS(0)), int(int32(cpu.X[0])))))
-		return nil
-	})
-	r.regSym("frexp", func(cpu *arm64.CPU) error {
-		f, exp := math.Frexp(cpu.GetD(0))
-		if cpu.X[0] != 0 {
-			r.Mem.Write32(cpu.X[0], uint32(int32(exp)))
-		}
-		cpu.SetD(0, f)
-		return nil
-	})
-	r.regSym("modf", func(cpu *arm64.CPU) error {
-		ip, fp := math.Modf(cpu.GetD(0))
-		if cpu.X[0] != 0 {
-			r.Mem.Write64(cpu.X[0], math.Float64bits(ip))
-		}
-		cpu.SetD(0, fp)
-		return nil
-	})
+
 }
 
 // ==================== libEGL.so ====================
@@ -609,10 +544,7 @@ func (r *Runtime) registerEGL() {
 	r.regSym("eglSwapBuffers", func(cpu *arm64.CPU) error {
 		r.Env.GLES.SwapBuffers()
 		// Pace background game render threads cleanly to browser requestAnimationFrame VSync!
-		g.mu.Lock()
-		pace := g.vsyncEnabled && cpu.ThreadID != 1000
-		g.mu.Unlock()
-		if pace {
+		if r.vsyncPacing.Load() && cpu.ThreadID != 1000 {
 			if r.Env.OnNeedVSync != nil {
 				r.Env.OnNeedVSync()
 			}
@@ -1536,7 +1468,18 @@ func (r *Runtime) registerAndroidNDK() {
 		}
 		return nil
 	})
-	r.regSym("AInputEvent_getSource", func(c *arm64.CPU) error { c.X[0] = 0x1002; return nil }) // AINPUT_SOURCE_TOUCHSCREEN
+	r.regLeaf("AInputEvent_getSource", func(c *arm64.CPU) error {
+		ev := getEv(c.X[0])
+		c.X[0] = 0
+		if ev != nil {
+			if ev.typ == 1 {
+				c.X[0] = 0x101 // AINPUT_SOURCE_KEYBOARD
+			} else {
+				c.X[0] = 0x1002 // AINPUT_SOURCE_TOUCHSCREEN
+			}
+		}
+		return nil
+	})
 	r.regSym("AMotionEvent_getAction", func(c *arm64.CPU) error {
 		if ev := getEv(c.X[0]); ev != nil {
 			c.X[0] = uint64(ev.action)
@@ -1580,19 +1523,21 @@ func (r *Runtime) registerAndroidNDK() {
 		}
 		return nil
 	})
-	r.regSym("AKeyEvent_getAction", func(c *arm64.CPU) error {
-		if ev := getEv(c.X[0]); ev != nil {
-			c.X[0] = uint64(ev.action)
-		}
-		return nil
-	})
-	r.regSym("AKeyEvent_getKeyCode", func(c *arm64.CPU) error {
-		if ev := getEv(c.X[0]); ev != nil {
-			c.X[0] = uint64(ev.keyCode)
-		}
-		return nil
-	})
-	r.regSym("AKeyEvent_getRepeatCount", func(c *arm64.CPU) error { c.X[0] = 0; return nil })
+	keyValue := func(name string, read func(*ndkInputEvent) uint64) {
+		r.regLeaf(name, func(c *arm64.CPU) error {
+			ev := getEv(c.X[0])
+			c.X[0] = 0
+			if ev != nil && ev.typ == 1 {
+				c.X[0] = read(ev)
+			}
+			return nil
+		})
+	}
+	keyValue("AKeyEvent_getAction", func(ev *ndkInputEvent) uint64 { return uint64(ev.action) })
+	keyValue("AKeyEvent_getKeyCode", func(ev *ndkInputEvent) uint64 { return uint64(ev.keyCode) })
+	keyValue("AKeyEvent_getMetaState", func(ev *ndkInputEvent) uint64 { return uint64(ev.metaState) })
+	keyValue("AKeyEvent_getRepeatCount", func(ev *ndkInputEvent) uint64 { return uint64(ev.repeatCount) })
+	keyValue("AKeyEvent_getEventTime", func(ev *ndkInputEvent) uint64 { return uint64(ev.eventTime) })
 
 	// AChoreographer
 	r.regSym("AChoreographer_getInstance", func(c *arm64.CPU) error { c.X[0] = 0x54000010; return nil })

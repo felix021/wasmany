@@ -278,12 +278,54 @@ struct AtomicGuard {
 struct AtomicGuard {};
 #endif
 
-// Memory lookup across fast 3 regions + extra regions.
-static inline uint8_t* resolve_mem_slow(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
-    uint64_t off;
-    off = addr - m->heap.base;
+constexpr uint64_t heap_segment_size = 1ULL << WASMANY_HEAP_SEGMENT_SHIFT;
+
+static inline uint8_t* resolve_heap(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
+    uint64_t off = addr - m->heap.base;
     if (off <= m->heap.len && size <= m->heap.len - off) return ptr_from_u64(m->heap.ptr) + off;
-    off = addr - m->stack.base;
+    uint64_t index = (off >> WASMANY_HEAP_SEGMENT_SHIFT) - 1;
+    if (index >= WASMANY_HEAP_EXTRA_SEGMENTS) return nullptr;
+    const WasmAnyMemRegion& r = m->heap_segments[index];
+    uint64_t segment_off = off & (heap_segment_size - 1);
+    if (segment_off <= r.len && size <= r.len - segment_off) return ptr_from_u64(r.ptr) + segment_off;
+    return nullptr;
+}
+
+// Resolve both parts before reading or writing so a missing second segment
+// never produces a partial access. Only the heap has segmented backing.
+static inline bool split_heap(const WasmAnyMemMap* m, uint64_t addr, uint64_t size,
+                              uint8_t*& first, uint8_t*& second, uint64_t& first_size) {
+    uint64_t off = addr - m->heap.base;
+    if (off >= heap_segment_size * (WASMANY_HEAP_EXTRA_SEGMENTS + 1)) return false;
+    first_size = heap_segment_size - (off & (heap_segment_size - 1));
+    if (first_size >= size) return false;
+    first = resolve_heap(m, addr, first_size);
+    second = resolve_heap(m, addr + first_size, size - first_size);
+    return first && second;
+}
+
+static inline uint64_t read_split_heap(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
+    uint8_t *first, *second;
+    uint64_t n;
+    if (!split_heap(m, addr, size, first, second, n)) return 0;
+    uint64_t value = 0;
+    for (uint64_t i = 0; i < n; ++i) value |= static_cast<uint64_t>(first[i]) << (8 * i);
+    for (uint64_t i = n; i < size; ++i) value |= static_cast<uint64_t>(second[i - n]) << (8 * i);
+    return value;
+}
+
+static inline void write_split_heap(const WasmAnyMemMap* m, uint64_t addr, uint64_t size, uint64_t v) {
+    uint8_t *first, *second;
+    uint64_t n;
+    if (!split_heap(m, addr, size, first, second, n)) return;
+    for (uint64_t i = 0; i < n; ++i) first[i] = static_cast<uint8_t>(v >> (8 * i));
+    for (uint64_t i = n; i < size; ++i) second[i - n] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+// Memory lookup after the cached heap, stack, and image checks.
+static inline uint8_t* resolve_mem_slow(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
+    if (uint8_t* p = resolve_heap(m, addr, size)) return p;
+    uint64_t off = addr - m->stack.base;
     if (off <= m->stack.len && size <= m->stack.len - off) return ptr_from_u64(m->stack.ptr) + off;
     off = addr - m->img.base;
     if (off <= m->img.len && size <= m->img.len - off) return ptr_from_u64(m->img.ptr) + off;
@@ -299,10 +341,8 @@ static inline uint8_t* resolve_mem_slow(const WasmAnyMemMap* m, uint64_t addr, u
 }
 
 static inline uint8_t* resolve_mem_write_slow(const WasmAnyMemMap* m, uint64_t addr, uint64_t size) {
-    uint64_t off;
-    off = addr - m->heap.base;
-    if (off <= m->heap.len && size <= m->heap.len - off) return ptr_from_u64(m->heap.ptr) + off;
-    off = addr - m->stack.base;
+    if (uint8_t* p = resolve_heap(m, addr, size)) return p;
+    uint64_t off = addr - m->stack.base;
     if (off <= m->stack.len && size <= m->stack.len - off) return ptr_from_u64(m->stack.ptr) + off;
     off = addr - m->img.base;
     if (off <= m->img.len && size <= m->img.len - off) {
@@ -453,15 +493,15 @@ struct Interp {
     }
     inline uint16_t read16(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 2);
-        return p ? ld16_le(p) : 0;
+        return p ? ld16_le(p) : static_cast<uint16_t>(read_split_heap(mem, addr, 2));
     }
     inline uint32_t read32(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 4);
-        return p ? ld32_le(p) : 0;
+        return p ? ld32_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 4));
     }
     inline uint64_t read64(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 8);
-        return p ? ld64_le(p) : 0;
+        return p ? ld64_le(p) : read_split_heap(mem, addr, 8);
     }
     inline void write8(uint64_t addr, uint8_t v) const {
         uint8_t* p = resolveWriteFast(addr, 1);
@@ -470,14 +510,17 @@ struct Interp {
     inline void write16(uint64_t addr, uint16_t v) const {
         uint8_t* p = resolveWriteFast(addr, 2);
         if (p) st16_le(p, v);
+        else write_split_heap(mem, addr, 2, v);
     }
     inline void write32(uint64_t addr, uint32_t v) const {
         uint8_t* p = resolveWriteFast(addr, 4);
         if (p) st32_le(p, v);
+        else write_split_heap(mem, addr, 4, v);
     }
     inline void write64(uint64_t addr, uint64_t v) const {
         uint8_t* p = resolveWriteFast(addr, 8);
         if (p) st64_le(p, v);
+        else write_split_heap(mem, addr, 8, v);
     }
 
     inline uint64_t readSized(uint64_t addr, uint32_t size) const {
@@ -735,17 +778,34 @@ struct Interp {
             return WASMANY_EXIT_UNHANDLED_INS;
         }
         if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / HINT / barriers)
+            if (ins == 0xd5033f5fu) { // CLREX
+                cpu->excl_valid = 0;
+                return 0;
+            }
             if ((ins & 0xfff00000u) == 0xd5300000u) { // MRS
                 uint32_t rt = ins & 31u;
                 uint32_t sysreg = (ins >> 5) & 0x7fffu;
                 if (sysreg == 0x5e83u || sysreg == 0x5e82u) {
                     setX(cpu, rt, cpu->tpidr);
+                } else if (sysreg == 0x5a10u) {
+                    setX(cpu, rt, static_cast<uint64_t>(nzcv & 0xf0000000u));
                 } else {
                     setX(cpu, rt, 0);
                 }
                 return 0;
             }
-            return 0; // NOP / HINT / barrier / MSR
+            if ((ins & 0xfff00000u) == 0xd5100000u) { // MSR (register)
+                uint32_t rt = ins & 31u;
+                uint32_t sysreg = (ins >> 5) & 0x7fffu;
+                uint64_t val = getX(cpu, rt);
+                if (sysreg == 0x5a10u) {
+                    nzcv = static_cast<uint32_t>(val) & 0xf0000000u;
+                } else if (sysreg == 0x5e82u) {
+                    cpu->tpidr = val;
+                }
+                return 0;
+            }
+            return 0; // NOP / HINT / barrier / other MSR
         }
         if (ins == 0xd5033f5fu) { // CLREX
             cpu->excl_valid = 0;
@@ -2686,15 +2746,15 @@ uint32_t wasmany_mem_r8(const WasmAnyMemMap* mem, uint64_t addr) {
 }
 uint32_t wasmany_mem_r16(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 2);
-    return p ? static_cast<uint32_t>(ld16_le(p)) : 0u;
+    return p ? ld16_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 2));
 }
 uint32_t wasmany_mem_r32(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 4);
-    return p ? ld32_le(p) : 0u;
+    return p ? ld32_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 4));
 }
 uint64_t wasmany_mem_r64(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 8);
-    return p ? ld64_le(p) : 0ULL;
+    return p ? ld64_le(p) : read_split_heap(mem, addr, 8);
 }
 void wasmany_mem_w8(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 1);
@@ -2703,14 +2763,17 @@ void wasmany_mem_w8(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
 void wasmany_mem_w16(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 2);
     if (p) st16_le(p, static_cast<uint16_t>(val));
+    else write_split_heap(mem, addr, 2, val);
 }
 void wasmany_mem_w32(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 4);
     if (p) st32_le(p, val);
+    else write_split_heap(mem, addr, 4, val);
 }
 void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 8);
     if (p) st64_le(p, val);
+    else write_split_heap(mem, addr, 8, val);
 }
 
 uint32_t wasmany_arm64_run(
@@ -2860,30 +2923,10 @@ uint32_t wasmany_arm64_run(
             uint32_t rt = ins & 31u;
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
             uint64_t addr = base + (static_cast<uint64_t>((ins >> 10) & 0xfffu) << size);
-            uint64_t bytes = 1ULL << size;
             if (opc == 0u) {
-                uint8_t* p = I.resolveWriteFast(addr, bytes);
-                if (p) {
-                    uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
-                    switch (size) {
-                        case 0: *p = static_cast<uint8_t>(v); break;
-                        case 1: st16_le(p, static_cast<uint16_t>(v)); break;
-                        case 2: st32_le(p, static_cast<uint32_t>(v)); break;
-                        case 3: st64_le(p, v); break;
-                    }
-                }
+                I.writeSized(addr, size, Interp::getX(cpu, rt));
             } else {
-                uint8_t* p = I.resolveFast(addr, bytes);
-                uint64_t v = 0;
-                if (p) {
-                    switch (size) {
-                        case 0: v = *p; break;
-                        case 1: v = ld16_le(p); break;
-                        case 2: v = ld32_le(p); break;
-                        case 3: v = ld64_le(p); break;
-                    }
-                }
-                if (rt < 31u) cpu->x[rt] = v;
+                Interp::setX(cpu, rt, I.readSized(addr, size));
             }
             pc += 4;
             continue;
@@ -2898,30 +2941,10 @@ uint32_t wasmany_arm64_run(
             uint64_t idx = (rm < 31u) ? cpu->x[rm] : 0ULL;
             if ((ins >> 12) & 1u) idx <<= size;
             uint64_t addr = base + idx;
-            uint64_t bytes = 1ULL << size;
             if (opc == 0u) {
-                uint8_t* p = I.resolveWriteFast(addr, bytes);
-                if (p) {
-                    uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
-                    switch (size) {
-                        case 0: *p = static_cast<uint8_t>(v); break;
-                        case 1: st16_le(p, static_cast<uint16_t>(v)); break;
-                        case 2: st32_le(p, static_cast<uint32_t>(v)); break;
-                        case 3: st64_le(p, v); break;
-                    }
-                }
+                I.writeSized(addr, size, Interp::getX(cpu, rt));
             } else {
-                uint8_t* p = I.resolveFast(addr, bytes);
-                uint64_t v = 0;
-                if (p) {
-                    switch (size) {
-                        case 0: v = *p; break;
-                        case 1: v = ld16_le(p); break;
-                        case 2: v = ld32_le(p); break;
-                        case 3: v = ld64_le(p); break;
-                    }
-                }
-                if (rt < 31u) cpu->x[rt] = v;
+                Interp::setX(cpu, rt, I.readSized(addr, size));
             }
             pc += 4;
             continue;
@@ -2933,30 +2956,10 @@ uint32_t wasmany_arm64_run(
             uint32_t rt = ins & 31u;
             int64_t simm9 = sext((ins >> 12) & 0x1ffu, 9);
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
-            uint64_t bytes = 1ULL << size;
             if (opc == 0u) {
-                uint8_t* p = I.resolveWriteFast(base, bytes);
-                if (p) {
-                    uint64_t v = (rt < 31u) ? cpu->x[rt] : 0ULL;
-                    switch (size) {
-                        case 0: *p = static_cast<uint8_t>(v); break;
-                        case 1: st16_le(p, static_cast<uint16_t>(v)); break;
-                        case 2: st32_le(p, static_cast<uint32_t>(v)); break;
-                        case 3: st64_le(p, v); break;
-                    }
-                }
+                I.writeSized(base, size, Interp::getX(cpu, rt));
             } else {
-                uint8_t* p = I.resolveFast(base, bytes);
-                uint64_t v = 0;
-                if (p) {
-                    switch (size) {
-                        case 0: v = *p; break;
-                        case 1: v = ld16_le(p); break;
-                        case 2: v = ld32_le(p); break;
-                        case 3: v = ld64_le(p); break;
-                    }
-                }
-                if (rt < 31u) cpu->x[rt] = v;
+                Interp::setX(cpu, rt, I.readSized(base, size));
             }
             uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + simm9);
             if (rn == 31u) cpu->sp = wb;

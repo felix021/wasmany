@@ -8,25 +8,47 @@ import (
 )
 
 type wasmSQLiteDB struct {
-	handle int
+	bridge    js.Value
+	handle    int
+	onCommit  *js.Func
+	commitErr error
 }
-
-var wasmOpenedPaths = map[string]int{}
 
 func (e *Env) openSQLiteBackend(guestPath string) (sqlDBHandle, bool, error) {
 	bridge := js.Global().Get("__wasmanySQLite")
-	isNew := true
-	if h, ok := wasmOpenedPaths[guestPath]; ok {
-		return &wasmSQLiteDB{handle: h}, false, nil
+	if bridge.Type() != js.TypeObject || bridge.Get("open").Type() != js.TypeFunction {
+		return nil, false, fmt.Errorf("sql.js bridge unavailable")
 	}
-	res := bridge.Call("open", guestPath)
-	rc := res.Get("rc").Int()
-	if rc != 0 {
+	db := &wasmSQLiteDB{bridge: bridge}
+	initial, callback := js.Null(), js.Null()
+	if guestPath != sqliteMemoryPath {
+		array := js.Global().Get("Uint8Array")
+		if data, ok := e.VFS.ReadFileView(guestPath); ok && len(data) != 0 {
+			initial = array.New(len(data))
+			js.CopyBytesToJS(initial, data)
+		}
+		fn := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			if len(args) != 1 || args[0].Type() != js.TypeObject || !args[0].InstanceOf(array) {
+				db.commitErr = fmt.Errorf("sqlite commit did not supply a database image")
+				return nil
+			}
+			data := make([]byte, args[0].Get("byteLength").Int())
+			js.CopyBytesToGo(data, args[0])
+			db.commitErr = e.VFS.WriteFile(guestPath, data)
+			return nil
+		})
+		db.onCommit = &fn
+		callback = fn.Value
+	}
+	res := bridge.Call("open", guestPath, initial, callback)
+	if rc := res.Get("rc").Int(); rc != 0 {
+		if db.onCommit != nil {
+			db.onCommit.Release()
+		}
 		return nil, false, fmt.Errorf("sql.js open failed rc=%d", rc)
 	}
-	h := res.Get("handle").Int()
-	wasmOpenedPaths[guestPath] = h
-	return &wasmSQLiteDB{handle: h}, isNew, nil
+	db.handle = res.Get("handle").Int()
+	return db, res.Get("isNew").Truthy(), nil
 }
 
 func bindWasmArgs(bridge js.Value, stmt int, args []any) {
@@ -56,17 +78,31 @@ func bindWasmArgs(bridge js.Value, stmt int, args []any) {
 }
 
 func (w *wasmSQLiteDB) Exec(sqlStr string, args []any) (int64, int64, error) {
-	bridge := js.Global().Get("__wasmanySQLite")
+	if w.handle == 0 {
+		return 0, -1, errSQLiteClosed
+	}
+	bridge := w.bridge
+	w.commitErr = nil
 	res := bridge.Call("prepare", w.handle, sqlStr)
 	if res.Get("rc").Int() != 0 {
 		return 0, -1, fmt.Errorf("sqlite prepare: %s", bridge.Call("errmsg", w.handle).String())
 	}
 	stmt := res.Get("stmt").Int()
-	defer bridge.Call("finalize", stmt)
 	bindWasmArgs(bridge, stmt, args)
 	rc := bridge.Call("step", stmt).Int()
-	if rc != 101 && rc != 100 {
-		return 0, -1, fmt.Errorf("sqlite step rc=%d: %s", rc, bridge.Call("errmsg", w.handle).String())
+	for rc == 100 {
+		rc = bridge.Call("step", stmt).Int()
+	}
+	if rc != 101 {
+		err := fmt.Errorf("sqlite step rc=%d: %s", rc, bridge.Call("errmsg", w.handle).String())
+		bridge.Call("finalize", stmt)
+		return 0, -1, err
+	}
+	if rc := bridge.Call("finalize", stmt).Int(); rc != 0 {
+		return 0, -1, fmt.Errorf("sqlite finalize rc=%d: %s", rc, bridge.Call("errmsg", w.handle).String())
+	}
+	if w.commitErr != nil {
+		return 0, -1, fmt.Errorf("persist SQLite commit: %w", w.commitErr)
 	}
 	ch := int64(bridge.Call("changes", w.handle).Int())
 	rid := int64(bridge.Call("lastInsertRowid", w.handle).Float())
@@ -74,7 +110,10 @@ func (w *wasmSQLiteDB) Exec(sqlStr string, args []any) (int64, int64, error) {
 }
 
 func (w *wasmSQLiteDB) Query(sqlStr string, args []any) (*sqlQueryResult, error) {
-	bridge := js.Global().Get("__wasmanySQLite")
+	if w.handle == 0 {
+		return nil, errSQLiteClosed
+	}
+	bridge := w.bridge
 	res := bridge.Call("prepare", w.handle, sqlStr)
 	if res.Get("rc").Int() != 0 {
 		return nil, fmt.Errorf("sqlite prepare: %s", bridge.Call("errmsg", w.handle).String())
@@ -136,4 +175,17 @@ func (w *wasmSQLiteDB) Query(sqlStr string, args []any) (*sqlQueryResult, error)
 	return &sqlQueryResult{Columns: cols, Rows: rows}, nil
 }
 
-func (w *wasmSQLiteDB) Close() error { return nil }
+func (w *wasmSQLiteDB) Close() error {
+	if w.handle == 0 {
+		return nil
+	}
+	if rc := w.bridge.Call("close", w.handle).Int(); rc != 0 {
+		return fmt.Errorf("close sql.js database rc=%d: %s", rc, w.bridge.Call("errmsg", w.handle).String())
+	}
+	w.handle = 0
+	if w.onCommit != nil {
+		w.onCommit.Release()
+		w.onCommit = nil
+	}
+	return nil
+}

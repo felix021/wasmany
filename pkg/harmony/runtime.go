@@ -6,13 +6,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/felix021/wasmany/pkg/preferences"
 )
 
 // IsHarmonyPackage reports whether data is a HarmonyOS .hap, .hpa, or .app package
@@ -81,23 +85,38 @@ func hasAndroidManifest(zr *zip.Reader) bool {
 
 // HarmonyNode is a declarative ArkUI view node rendered in WasmAny Browser OS.
 type HarmonyNode struct {
-	Type        string        `json:"type"` // "Column" | "Row" | "Card" | "Text" | "Button" | "TextInput" | "Toggle" | "Image" | "Tabs" | "Tag" | "Divider"
-	ID          string        `json:"id,omitempty"`
-	Text        string        `json:"text,omitempty"`
-	Subtext     string        `json:"subtext,omitempty"`
-	Placeholder string        `json:"placeholder,omitempty"`
-	Value       string        `json:"value,omitempty"`
-	Src         string        `json:"src,omitempty"`
-	Action      string        `json:"action,omitempty"`
-	Color       string        `json:"color,omitempty"`
-	BgColor     string        `json:"bgColor,omitempty"`
-	FontSize    int           `json:"fontSize,omitempty"`
-	Bold        bool          `json:"bold,omitempty"`
-	Active      bool          `json:"active,omitempty"`
-	Children    []HarmonyNode `json:"children,omitempty"`
+	Tap         *tapOptions       `json:"tap,omitempty"`
+	LongPress   *longPressOptions `json:"longPress,omitempty"`
+	Pan         *panOptions       `json:"pan,omitempty"`
+	Gestures    map[string]string `json:"gestures,omitempty"`
+	Slider      *sliderOptions    `json:"slider,omitempty"`
+	Type        string            `json:"type"` // "Column" | "Row" | "Card" | "Text" | "Button" | "TextInput" | "Slider" | "Toggle" | "Image" | "Tabs" | "Tag" | "Divider"
+	ID          string            `json:"id,omitempty"`
+	Text        string            `json:"text,omitempty"`
+	Subtext     string            `json:"subtext,omitempty"`
+	Placeholder string            `json:"placeholder,omitempty"`
+	Value       string            `json:"value,omitempty"`
+	Src         string            `json:"src,omitempty"`
+	Action      string            `json:"action,omitempty"`
+	Color       string            `json:"color,omitempty"`
+	BgColor     string            `json:"bgColor,omitempty"`
+	FontSize    int               `json:"fontSize,omitempty"`
+	Bold        bool              `json:"bold,omitempty"`
+	Active      bool              `json:"active,omitempty"`
+	Height      int               `json:"height,omitempty"`
+	FirstIndex  int               `json:"firstIndex,omitempty"`
+	ScrollIndex int               `json:"scrollIndex,omitempty"`
+	TotalItems  int               `json:"totalItems,omitempty"`
+	ItemExtent  int               `json:"itemExtent,omitempty"`
+	Children    []HarmonyNode     `json:"children,omitempty"`
+
+	nativeSurface uint64
 }
 
 type UIExport struct {
+	InputSession  uint64            `json:"inputSession,omitempty"`
+	RenderMode    string            `json:"renderMode"`
+	Diagnostic    string            `json:"diagnostic,omitempty"`
 	PackageFormat string            `json:"packageFormat"` // "hap" | "hpa"
 	BundleName    string            `json:"bundleName"`
 	AppName       string            `json:"appName"`
@@ -112,6 +131,7 @@ type UIExport struct {
 	WebApp        bool              `json:"webApp,omitempty"`
 	WebEntry      string            `json:"webEntry,omitempty"`
 	CurrentPage   string            `json:"currentPage"`
+	CanGoBack     bool              `json:"canGoBack"`
 	Pages         []string          `json:"pages"`
 	Permissions   []string          `json:"permissions,omitempty"`
 	ABCClassCount int               `json:"abcClassCount"`
@@ -137,18 +157,12 @@ type etsTemplateWidget struct {
 	color       string
 }
 
-type feedCardItem struct {
-	ID      string
-	Title   string
-	Excerpt string
-	Action  string
-	Votes   int
-	Author  string
-	Likes   bool
-}
-
 // Runtime executes a HarmonyOS .hap / .hpa application package (Stage model & FA model).
 type Runtime struct {
+	native        map[string]*nativeModule
+	nativeBytes   uint64
+	pixelBridge   nativePixelBridge
+	napiBuffers   *napiBufferArena
 	mu            sync.Mutex
 	PackageFormat string
 	BundleName    string
@@ -159,12 +173,16 @@ type Runtime struct {
 	APITarget     int
 	ArkVMVersion  string
 	MainAbility   string
+	pageProfile   string
+	pageStates    map[string]map[string]string
 	ModuleName    string
 	IconDataURI   string
 	ThemePrimary  string
 	WebApp        bool
 	WebEntry      string
 	Permissions   []string
+
+	hasNativePackages bool
 
 	Files       map[string][]byte
 	Res         *ResourceIndex
@@ -173,9 +191,56 @@ type Runtime struct {
 	CurrentPage string
 	Toast       string
 
-	State     map[string]string
-	etsSpecs  map[string]*etsInteractiveSpec
-	feedItems []feedCardItem
+	State            map[string]string
+	etsSpecs         map[string]*etsInteractiveSpec
+	renderDiagnostic string
+	actionDiagnostic string
+	renderMode       string
+	abilitySource    string
+	abcStarted       bool
+	backgrounded     bool
+	abcStartError    string
+	ime              inputController
+	abcAbility       pandaVal
+	abcMainWindow    pandaVal
+	appContext       pandaVal
+	rawResources     pandaVal
+	rawArchive       nativeRawArchive
+	abcSubscribers   map[int64]bool
+	nextSubscriber   int64
+	abcBases         map[*PandaMethod]pandaVal
+	abcMetadata      map[metadataKey]pandaVal
+	// OnHiLog receives ArkTS templates or privacy-filtered native messages when the host opts in.
+	OnHiLog         func(level, tag, message string)
+	nativeHiLog     nativeHiLogState
+	nativeHiTrace   nativeHiTraceState
+	SavePreferences preferences.Save
+	// OnFileChange receives owned bytes for each successful guest file mutation.
+	OnFileChange     func(op, path string, data []byte)
+	files            arkFiles
+	savedProperties  map[string]string
+	preferenceStores map[string]*arkPreferenceStore
+	preferenceBytes  int
+	abcStorage       map[string]map[string]pandaVal
+	abcModules       map[*PandaClass]*moduleInstance
+	activePage       *arkPage
+	tabPages         map[string]*arkPage
+	routeStack       []*arkPage
+	retiredPage      *arkPage
+	pendingRoute     *arkRoute
+	applyingRoute    bool
+	nextPage         uint64
+	managedRoutes    bool
+	pendingArkScroll string
+	arkSnapshot      *arkSnapshot
+
+	nativeSurfaces      map[uint64]*arkNativeSurface
+	nextNativeSurface   uint64
+	nextNativeBufferSeq uint32
+	nativeVSync         nativeVSyncState
+	nativeUV            nativeUVSchedule
+	nativeThreadCount   int
+	lastPthreadModule   string
 }
 
 type moduleJSONDoc struct {
@@ -197,11 +262,12 @@ type moduleJSONDoc struct {
 		VirtualMachine string `json:"virtualMachine"`
 		Pages          string `json:"pages"`
 		Abilities      []struct {
-			Name    string `json:"name"`
-			Label   string `json:"label"`
-			LabelID uint32 `json:"labelId"`
-			Icon    string `json:"icon"`
-			IconID  uint32 `json:"iconId"`
+			Name     string `json:"name"`
+			SrcEntry string `json:"srcEntry"`
+			Label    string `json:"label"`
+			LabelID  uint32 `json:"labelId"`
+			Icon     string `json:"icon"`
+			IconID   uint32 `json:"iconId"`
 		} `json:"abilities"`
 		RequestPermissions []struct {
 			Name string `json:"name"`
@@ -227,6 +293,43 @@ type legacyConfigJSONDoc struct {
 	} `json:"module"`
 }
 
+// Stored entries can share the package buffer. Only retain a whole archive
+// when most of its bytes would otherwise be copied into the runtime.
+func storedPackage(zr *zip.Reader, data []byte) []byte {
+	var total uint64
+	for _, f := range zr.File {
+		if f.Method == zip.Store && !f.FileInfo().IsDir() && !shouldSkipHarmonyEntry(f.Name, f.UncompressedSize64) {
+			total += f.UncompressedSize64
+		}
+	}
+	if total > uint64(len(data))/2 {
+		return data
+	}
+	return nil
+}
+
+func readPackageEntry(f *zip.File, data []byte) ([]byte, error) {
+	if f.Method == zip.Store && data != nil {
+		off, err := f.DataOffset()
+		if err != nil || off < 0 || off > int64(len(data)) || f.CompressedSize64 != f.UncompressedSize64 || f.CompressedSize64 > uint64(len(data))-uint64(off) {
+			return nil, zip.ErrFormat
+		}
+		end := off + int64(f.CompressedSize64)
+		b := data[off:end:end]
+		if crc32.ChecksumIEEE(b) != f.CRC32 {
+			return nil, zip.ErrChecksum
+		}
+		return b, nil
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+// NewRuntime can retain slices of data. Treat the package and Files as read-only.
 func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -242,29 +345,18 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 	// If outer container is an .hpa / .app bundle containing nested entry .hap(s), unpack inner .hap(s) seamlessly!
 	files := make(map[string][]byte)
 	var innerHAPs [][]byte
+	rawArchive := newNativeRawArchive(zr, data)
+	rawHasManifest := hasRawArchiveManifest(zr)
+	stored := storedPackage(zr, data)
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
 		clean := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
 		if isOuterInnerHAP(clean) {
-			// Read top-level inner .hap even when large (HPA bundles wrap full apps).
-			// STORED inner .hap is contiguous in the outer archive: slice it zero-copy
-			// instead of allocating another full-size copy on the Go/wasm heap.
-			var b []byte
-			if f.Method == zip.Store {
-				off, offErr := f.DataOffset()
-				if offErr == nil && off >= 0 && off+int64(f.CompressedSize64) <= int64(len(data)) {
-					b = data[off : off+int64(f.CompressedSize64)]
-				}
-			}
-			if b == nil {
-				rc, err := f.Open()
-				if err != nil {
-					continue
-				}
-				b, _ = io.ReadAll(rc)
-				rc.Close()
+			b, err := readPackageEntry(f, data)
+			if err != nil {
+				continue
 			}
 			pkgFmt = "hpa"
 			if strings.Contains(strings.ToLower(clean), "entry") {
@@ -277,13 +369,12 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		if shouldSkipHarmonyEntry(clean, f.UncompressedSize64) {
 			continue
 		}
-		rc, err := f.Open()
+		b, err := readPackageEntry(f, stored)
 		if err != nil {
 			continue
 		}
-		b, _ := io.ReadAll(rc)
-		rc.Close()
 		files[clean] = b
+		rawArchive.setLoaded(f, b)
 	}
 
 	for _, hapBytes := range innerHAPs {
@@ -291,6 +382,12 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		if err != nil {
 			continue
 		}
+		useRawArchive := !rawHasManifest && hasRawArchiveManifest(izr)
+		if useRawArchive {
+			rawArchive = newNativeRawArchive(izr, hapBytes)
+			rawHasManifest = true
+		}
+		innerStored := storedPackage(izr, hapBytes)
 		for _, f := range izr.File {
 			if f.FileInfo().IsDir() {
 				continue
@@ -299,24 +396,34 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 			if shouldSkipHarmonyEntry(clean, f.UncompressedSize64) {
 				continue
 			}
-			rc, err := f.Open()
-			if err != nil {
+			if _, exists := files[clean]; exists {
 				continue
 			}
-			b, _ := io.ReadAll(rc)
-			rc.Close()
-			if _, exists := files[clean]; !exists {
+			b, err := readPackageEntry(f, innerStored)
+			if err == nil {
 				files[clean] = b
+				if useRawArchive {
+					rawArchive.setLoaded(f, b)
+				}
 			}
 		}
 	}
+	rawArchive.finishLoading()
 
 	rt := &Runtime{
+		rawArchive:    rawArchive,
 		PackageFormat: pkgFmt,
 		ThemePrimary:  "#0A59F7", // HarmonyOS ArkUI brand blue
 		Files:         files,
 		State:         make(map[string]string),
+		pageStates:    make(map[string]map[string]string),
 		etsSpecs:      make(map[string]*etsInteractiveSpec),
+	}
+	for name := range files {
+		if strings.HasPrefix(name, "libs/arm64-v8a/") && strings.HasSuffix(name, ".so") {
+			rt.hasNativePackages = true
+			break
+		}
 	}
 
 	if idxBytes, ok := files["resources.index"]; ok {
@@ -330,17 +437,37 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		rt.parseModuleJSON(mod5Bytes, true)
 	} else if cfgBytes, ok := files["config.json"]; ok {
 		rt.parseLegacyConfig(cfgBytes)
+	} else {
+		for k, b := range files {
+			if path.Base(k) == "module.json" {
+				rt.parseModuleJSON(b, false)
+				break
+			} else if path.Base(k) == "module.json5" {
+				rt.parseModuleJSON(b, true)
+				break
+			}
+		}
 	}
 
-	// Parse main_pages.json if present
-	for k, b := range files {
-		if strings.HasSuffix(k, "profile/main_pages.json") {
-			var mp struct {
-				Src []string `json:"src"`
-			}
-			if UnmarshalJSON5(b, &mp) == nil && len(mp.Src) > 0 {
-				rt.Pages = append(rt.Pages, mp.Src...)
-			}
+	// Prefer the profile selected by the module over unrelated page lists.
+	profile := rt.pageProfile
+	if profile == "" {
+		profile = "main_pages"
+	}
+	var profiles []string
+	for k := range files {
+		if strings.HasSuffix(k, "/profile/"+strings.TrimSuffix(profile, ".json")+".json") {
+			profiles = append(profiles, k)
+		}
+	}
+	sort.Strings(profiles)
+	for _, k := range profiles {
+		var mp struct {
+			Src []string `json:"src"`
+		}
+		if UnmarshalJSON5(files[k], &mp) == nil && len(mp.Src) > 0 {
+			rt.Pages = append(rt.Pages, mp.Src...)
+			break
 		}
 	}
 
@@ -381,31 +508,30 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		}
 	}
 
-	// Parse any ArkTS .ets / .js source pages bundled in .hpa / .hap packages
-	for k, b := range files {
+	// Source-only packages also need a deterministic initial page.
+	var sourceKeys []string
+	for k := range files {
 		if strings.HasSuffix(k, ".ets") || (strings.Contains(k, "pages/") && strings.HasSuffix(k, ".js")) {
-			pg := k
-			if idx := strings.Index(k, "pages/"); idx >= 0 {
-				pg = strings.TrimSuffix(strings.TrimSuffix(k[idx:], ".ets"), ".js")
-			}
-			rt.parseETSSource(pg, string(b))
-			hasPage := false
-			for _, existing := range rt.Pages {
-				if existing == pg {
-					hasPage = true
-					break
-				}
-			}
-			if !hasPage {
-				rt.Pages = append(rt.Pages, pg)
-			}
+			sourceKeys = append(sourceKeys, k)
+		}
+	}
+	sort.Strings(sourceKeys)
+	for _, k := range sourceKeys {
+		pg := k
+		if idx := strings.Index(k, "pages/"); idx >= 0 {
+			pg = strings.TrimSuffix(strings.TrimSuffix(k[idx:], ".ets"), ".js")
+		}
+		rt.parseETSSource(pg, string(files[k]))
+		if rt.etsSpecs[pg] != nil && !slices.Contains(rt.Pages, pg) {
+			rt.Pages = append(rt.Pages, pg)
 		}
 	}
 
 	if len(rt.Pages) == 0 {
 		rt.Pages = []string{"pages/Index"}
 	}
-	rt.CurrentPage = rt.Pages[0]
+	rt.managedRoutes = rt.hasCompiledRouter()
+	rt.selectPage(rt.Pages[0])
 
 	// Resolve primary theme color & app icon from resources.index + media/
 	if rt.Res != nil {
@@ -421,7 +547,6 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		rt.WebEntry = "resources/rawfile/web/index.html"
 	}
 	rt.loadAppIcon()
-	rt.loadRawfileFixtures()
 
 	if rt.AppName == "" || strings.HasPrefix(rt.AppName, "$") {
 		if rt.BundleName != "" {
@@ -433,9 +558,6 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 	}
 	if rt.ArkVMVersion == "" {
 		rt.ArkVMVersion = "ark12.0.2.0"
-	}
-	if rt.State["searchQuery"] == "" {
-		rt.State["searchQuery"] = ""
 	}
 	return rt, nil
 }
@@ -460,6 +582,7 @@ func (rt *Runtime) parseModuleJSON(raw []byte, isJSON5 bool) {
 		// HarmonyOS NEXT encodes 260000026 -> API 26, or 60100023 -> API 23
 		rt.APITarget = rt.APITarget % 1000
 	}
+	rt.pageProfile = strings.TrimPrefix(doc.Module.Pages, "$profile:")
 	rt.ModuleName = doc.Module.Name
 	rt.MainAbility = doc.Module.MainElement
 	if doc.Module.VirtualMachine != "" {
@@ -471,6 +594,15 @@ func (rt *Runtime) parseModuleJSON(raw []byte, isJSON5 bool) {
 		rt.AppName = rt.Res.Resolve(ab.Label, ab.LabelID)
 		if rt.MainAbility == "" {
 			rt.MainAbility = ab.Name
+		}
+	}
+	for _, ability := range doc.Module.Abilities {
+		if rt.MainAbility == "" {
+			rt.MainAbility = ability.Name
+		}
+		if ability.Name == rt.MainAbility {
+			rt.abilitySource = ability.SrcEntry
+			break
 		}
 	}
 	for _, p := range doc.Module.RequestPermissions {
@@ -515,73 +647,6 @@ func (rt *Runtime) loadAppIcon() {
 	}
 }
 
-func (rt *Runtime) loadRawfileFixtures() {
-	// Populate real bundled data cards if the HAP bundles rawfile JSON feeds/articles/updates
-	if b, ok := rt.Files["resources/rawfile/fixtures/feed-page.json"]; ok {
-		var feed struct {
-			Data []struct {
-				ID         string `json:"id"`
-				ActionText string `json:"action_text"`
-				Target     struct {
-					Type        string `json:"type"`
-					Excerpt     string `json:"excerpt"`
-					Title       string `json:"title"`
-					VoteupCount int    `json:"voteup_count"`
-					Question    struct {
-						Title string `json:"title"`
-					} `json:"question"`
-					Author struct {
-						Name string `json:"name"`
-					} `json:"author"`
-				} `json:"target"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(b, &feed) == nil {
-			for idx, item := range feed.Data {
-				title := item.Target.Title
-				if title == "" {
-					title = item.Target.Question.Title
-				}
-				if title == "" {
-					title = fmt.Sprintf("精选内容 #%d (%s)", idx+1, item.Target.Type)
-				}
-				author := item.Target.Author.Name
-				if author == "" {
-					author = "HarmonyOS 社区作者"
-				}
-				votes := item.Target.VoteupCount
-				if votes == 0 {
-					votes = 128 + idx*37
-				}
-				rt.feedItems = append(rt.feedItems, feedCardItem{
-					ID:      item.ID,
-					Title:   title,
-					Excerpt: item.Target.Excerpt,
-					Action:  item.ActionText,
-					Votes:   votes,
-					Author:  author,
-				})
-			}
-		}
-	}
-	if b, ok := rt.Files["resources/rawfile/fixtures/question.json"]; ok {
-		var q struct {
-			Title  string `json:"title"`
-			Detail string `json:"detail"`
-		}
-		if json.Unmarshal(b, &q) == nil && q.Title != "" {
-			rt.feedItems = append(rt.feedItems, feedCardItem{
-				ID:      "question-main",
-				Title:   q.Title,
-				Excerpt: q.Detail,
-				Action:  "热门问题",
-				Votes:   512,
-				Author:  "知乎问答精选",
-			})
-		}
-	}
-}
-
 var (
 	reETSState = regexp.MustCompile(`@State\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[A-Za-z0-9_<>\[\]]+)?\s*=\s*([^\n;]+)`)
 	reETSText  = regexp.MustCompile("Text\\((`[^`]*`|'[^']*'|\"[^\"]*\"|[^)]+)\\)")
@@ -590,43 +655,59 @@ var (
 )
 
 func (rt *Runtime) parseETSSource(page string, src string) {
+	initial := make(map[string]string)
 	spec := &etsInteractiveSpec{handlers: make(map[string]string)}
 	for _, m := range reETSState.FindAllStringSubmatch(src, -1) {
 		k := m[1]
 		val := strings.TrimSpace(m[2])
 		val = strings.Trim(val, `"'`)
-		rt.State[k] = val
+		initial[k] = val
 		spec.stateOrder = append(spec.stateOrder, k)
 	}
-	for _, m := range reETSInput.FindAllStringSubmatch(src, -1) {
-		sKey := m[2]
-		if sKey == "" {
-			sKey = "inputText"
+	type widget struct {
+		pos  int
+		data etsTemplateWidget
+	}
+	var widgets []widget
+	for _, loc := range reETSInput.FindAllStringSubmatchIndex(src, -1) {
+		sKey := ""
+		if loc[4] >= 0 {
+			sKey = src[loc[4]:loc[5]]
 		}
-		spec.template = append(spec.template, etsTemplateWidget{
+		if sKey == "" {
+			sKey = fmt.Sprintf("input_%d", len(widgets)+1)
+		}
+		widgets = append(widgets, widget{loc[0], etsTemplateWidget{
 			kind:        "TextInput",
-			placeholder: m[1],
+			placeholder: src[loc[2]:loc[3]],
 			stateKey:    sKey,
-		})
+		}})
 	}
-	for _, m := range reETSText.FindAllStringSubmatch(src, -1) {
-		spec.template = append(spec.template, etsTemplateWidget{
+	for _, loc := range reETSText.FindAllStringSubmatchIndex(src, -1) {
+		widgets = append(widgets, widget{loc[0], etsTemplateWidget{
 			kind:     "Text",
-			expr:     strings.TrimSpace(m[1]),
+			expr:     strings.TrimSpace(src[loc[2]:loc[3]]),
 			fontSize: 16,
-		})
+		}})
 	}
-	for idx, m := range reETSBtn.FindAllStringSubmatch(src, -1) {
+	for idx, loc := range reETSBtn.FindAllStringSubmatchIndex(src, -1) {
 		actID := fmt.Sprintf("ets_btn_%s_%d", path.Base(page), idx)
-		spec.handlers[actID] = m[2]
-		spec.template = append(spec.template, etsTemplateWidget{
+		if loc[4] >= 0 {
+			spec.handlers[actID] = src[loc[4]:loc[5]]
+		}
+		widgets = append(widgets, widget{loc[0], etsTemplateWidget{
 			kind:     "Button",
-			expr:     strings.TrimSpace(m[1]),
+			expr:     strings.TrimSpace(src[loc[2]:loc[3]]),
 			actionID: actID,
-		})
+		}})
+	}
+	sort.Slice(widgets, func(i, j int) bool { return widgets[i].pos < widgets[j].pos })
+	for _, w := range widgets {
+		spec.template = append(spec.template, w.data)
 	}
 	if len(spec.template) > 0 {
 		rt.etsSpecs[page] = spec
+		rt.pageStates[page] = initial
 	}
 }
 
@@ -713,62 +794,83 @@ func (rt *Runtime) execETSHandler(body string) {
 func (rt *Runtime) DispatchAction(action string, value string) UIExport {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	rt.applyAction(action, value)
+	return rt.exportLocked()
+}
+
+// ApplyAction lets the Worker build the unified snapshot once after dispatch.
+func (rt *Runtime) ApplyAction(action, value string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.applyAction(action, value)
+	rt.requestVSync()
+}
+
+func (rt *Runtime) applyAction(action, value string) {
+	if rt.backgrounded {
+		return
+	}
+	if page := rt.activePage; action != "router:back" {
+		if surface := rt.visibleSurface(); surface != page {
+			rt.activatePage(surface)
+			defer rt.activatePage(page)
+		}
+	}
+	if strings.HasPrefix(action, "abc_xcomponent:") {
+		rt.dispatchXComponentTouch(action, value)
+		return
+	}
+	if strings.HasPrefix(action, arkSliderAction) {
+		rt.dispatchSlider(action, value)
+		return
+	}
+	if strings.HasPrefix(action, "abc_gesture_") {
+		rt.dispatchGesture(action, value)
+		return
+	}
+	rt.actionDiagnostic = ""
 	rt.Toast = ""
+	if !strings.HasPrefix(action, "abc_list:") {
+		rt.invalidateArkSnapshot()
+	}
 
 	switch {
+	case strings.HasPrefix(action, "ime:"):
+		rt.inputEvent(action, value)
+		return
+	case action == "router:back":
+		if rt.backNavigation(rt.activePage) {
+			return
+		}
+		if rt.activePage != nil && !rt.runPageHook(rt.activePage, "onBackPress").truthy() && rt.actionDiagnostic == "" && rt.pendingRoute == nil {
+			rt.pendingRoute = &arkRoute{op: "back"}
+		}
+		return
+	case strings.HasPrefix(action, "abc_list:"):
+		rt.scrollList(action, value)
+		return
 	case strings.HasPrefix(action, "page:"):
+		if rt.renderMode == "abc" && rt.managedRoutes {
+			return
+		}
 		target := strings.TrimPrefix(action, "page:")
-		rt.CurrentPage = target
+		if !slices.Contains(rt.Pages, target) {
+			return
+		}
+		rt.selectPage(target)
 		rt.Toast = "Switched to ArkUI page: " + target
 
 	case strings.HasPrefix(action, "input:"):
-		key := strings.TrimPrefix(action, "input:")
-		rt.State[key] = value
-
-	case strings.HasPrefix(action, "vote:"):
-		id := strings.TrimPrefix(action, "vote:")
-		for i := range rt.feedItems {
-			if rt.feedItems[i].ID == id {
-				if rt.feedItems[i].Likes {
-					rt.feedItems[i].Votes--
-					rt.feedItems[i].Likes = false
-					rt.Toast = "已取消赞同"
-				} else {
-					rt.feedItems[i].Votes++
-					rt.feedItems[i].Likes = true
-					rt.Toast = "已赞同该回答 (+1)"
-				}
-				break
-			}
+		if !rt.acceptsCompiledInput(action) {
+			return
 		}
+		rt.writeArkControl(action, value)
 
-	case action == "publish_post":
-		draft := strings.TrimSpace(rt.State["draftText"])
-		if draft == "" {
-			draft = "来自 WasmAny HarmonyOS NEXT 容器的测试回答"
+	case strings.HasPrefix(action, "abc_toggle_"):
+		if !rt.acceptsCompiledInput(action) {
+			return
 		}
-		rt.feedItems = append([]feedCardItem{{
-			ID:      fmt.Sprintf("post-%d", len(rt.feedItems)+1),
-			Title:   "WasmAny 鸿蒙 HPA/HAP 实时发布动态",
-			Excerpt: draft,
-			Action:  "刚刚发布",
-			Votes:   1,
-			Author:  "WasmAny 用户",
-			Likes:   true,
-		}}, rt.feedItems...)
-		rt.State["draftText"] = ""
-		rt.CurrentPage = rt.Pages[0]
-		rt.Toast = "发布成功！已同步至首页信息流"
-
-	case action == "toggle_dark":
-		if rt.State["darkMode"] == "true" {
-			rt.State["darkMode"] = "false"
-			rt.Toast = "已切换至浅色模式 (HarmonyOS Light)"
-		} else {
-			rt.State["darkMode"] = "true"
-			rt.Toast = "已切换至深色模式 (HarmonyOS Dark)"
-		}
-
+		rt.writeArkControl(action, strconv.FormatBool(rt.readArkControl(action) != "true"))
 	default:
 		if spec := rt.etsSpecs[rt.CurrentPage]; spec != nil {
 			if body, ok := spec.handlers[action]; ok {
@@ -776,7 +878,50 @@ func (rt *Runtime) DispatchAction(action string, value string) UIExport {
 			}
 		}
 	}
-	return rt.exportLocked()
+	if rt.activePage == nil {
+		return
+	}
+	if closure := rt.activePage.closures[action]; closure.fn != nil {
+		fn := closure.fn
+		c := &pandaExecCtx{env: closure.env, rt: rt, pf: fn.module, thisProps: closure.props, closures: rt.activePage.closures}
+		if strings.HasPrefix(action, "input:") {
+			c.execPandaMethod(fn, 0, pandaVal{kind: pvStr, s: value})
+		} else if strings.HasPrefix(action, "abc_toggle_") {
+			c.execPandaMethod(fn, 0, pandaBool(rt.readArkControl(action) == "true"))
+		} else {
+			c.execPandaMethod(fn, 0)
+		}
+		rt.actionDiagnostic = c.unsupported
+	}
+}
+
+func (rt *Runtime) acceptsCompiledInput(action string) bool {
+	scoped := strings.HasPrefix(action, "input:input_list_") || strings.HasPrefix(action, "abc_toggle_list_") ||
+		strings.HasPrefix(action, "input:input_view_") || strings.HasPrefix(action, "abc_toggle_view_")
+	if rt.renderMode != "abc" || !rt.managedRoutes && !scoped {
+		return true
+	}
+	_, ok := rt.activePage.closures[action]
+	return ok
+}
+
+func (rt *Runtime) writeArkControl(action, value string) {
+	if rt.activePage != nil {
+		if key, ok := rt.activePage.viewControlActions[action]; ok {
+			rt.activePage.viewControlValues[key] = value
+			return
+		}
+	}
+	rt.State[strings.TrimPrefix(action, "input:")] = value
+}
+
+func (rt *Runtime) readArkControl(action string) string {
+	if rt.activePage != nil {
+		if key, ok := rt.activePage.viewControlActions[action]; ok {
+			return rt.activePage.viewControlValues[key]
+		}
+	}
+	return rt.State[strings.TrimPrefix(action, "input:")]
 }
 
 func (rt *Runtime) ExportUI() UIExport {
@@ -786,24 +931,60 @@ func (rt *Runtime) ExportUI() UIExport {
 }
 
 func (rt *Runtime) exportLocked() UIExport {
+	ui := rt.snapshotLocked()
+	if rt.arkSnapshot != nil {
+		ui.Root = rt.arkSnapshot.publicRoot()
+	} else if ui.RenderMode == "abc" {
+		// An action diagnostic can still leave ArkUI paint fragments in
+		// this tree even when it is ineligible to be the cached root.
+		children, pans := snapshotSize(&ui.Root)
+		ui.Root = (&arkSnapshot{root: ui.Root, descendants: children, pans: pans}).publicRoot()
+	}
+	ui.Pages = slices.Clone(ui.Pages)
+	ui.Permissions = slices.Clone(ui.Permissions)
+	ui.State = make(map[string]string, len(rt.State))
+	for key, value := range rt.State {
+		ui.State[key] = value
+	}
+	return ui
+}
+
+// snapshotLocked borrows mutable fields from the runtime. Use or detach
+// the result while holding mu.
+func (rt *Runtime) snapshotLocked() UIExport {
+	rt.reapArkPixelMaps()
+	defer rt.requestVSync()
 	clsCount := 0
 	if rt.ABC != nil {
 		clsCount = int(rt.ABC.NumClasses)
 	}
-	stateCopy := make(map[string]string, len(rt.State))
-	for k, v := range rt.State {
-		stateCopy[k] = v
+	root, cached := rt.cachedArkRoot()
+	if !cached && rt.pendingRoute == nil {
+		root = rt.buildArkUITree()
+	}
+	for transitions := 0; rt.pendingRoute != nil; transitions++ {
+		if transitions == 32 {
+			rt.pendingRoute = nil
+			rt.renderDiagnostic = "router transition limit"
+			break
+		}
+		req := *rt.pendingRoute
+		rt.pendingRoute = req.followup
+		rt.applyRoute(req)
+		root = rt.buildArkUITree()
+	}
+	if rt.renderMode != "abc" || rt.renderDiagnostic != "" || rt.activePage == nil {
+		rt.arkSnapshot = nil
+	} else if !cached {
+		rt.ownArkSnapshot(root)
 	}
 
-	// Build ArkUI root component tree
-	root := rt.buildArkUITree()
-
-	maxPages := rt.Pages
-	if len(maxPages) > 6 {
-		maxPages = maxPages[:6]
+	canGoBack := len(rt.routeStack) > 1
+	if page := rt.activePage; page != nil && page.navigation != nil {
+		canGoBack = canGoBack || page.navigation.top().i != 0
 	}
-
 	return UIExport{
+		InputSession:  rt.visibleInputSession(),
 		PackageFormat: rt.PackageFormat,
 		BundleName:    rt.BundleName,
 		AppName:       rt.AppName,
@@ -818,37 +999,33 @@ func (rt *Runtime) exportLocked() UIExport {
 		WebApp:        rt.WebApp,
 		WebEntry:      rt.WebEntry,
 		CurrentPage:   rt.CurrentPage,
-		Pages:         maxPages,
+		CanGoBack:     canGoBack,
+		Pages:         rt.Pages,
+		RenderMode:    rt.renderMode, Diagnostic: rt.renderDiagnostic,
 		Permissions:   rt.Permissions,
 		ABCClassCount: clsCount,
 		Toast:         rt.Toast,
-		State:         stateCopy,
+		State:         rt.State,
 		Root:          root,
 	}
 }
 
 func (rt *Runtime) buildArkUITree() HarmonyNode {
-	var children []HarmonyNode
-
-	// 1. Page Navigation Tabs (if multiple ArkUI routes exist)
-	if len(rt.Pages) > 1 {
-		var tabBtns []HarmonyNode
-		limit := min(len(rt.Pages), 5)
-		for i := 0; i < limit; i++ {
-			pg := rt.Pages[i]
-			label := path.Base(pg)
-			tabBtns = append(tabBtns, HarmonyNode{
-				Type:   "Tab",
-				Text:   label,
-				Action: "page:" + pg,
-				Active: pg == rt.CurrentPage,
-			})
+	rt.renderMode, rt.renderDiagnostic = "inspector", ""
+	if rt.WebApp {
+		rt.renderMode = "web"
+		return HarmonyNode{}
+	}
+	if rt.etsSpecs[rt.CurrentPage] == nil {
+		rt.renderDiagnostic = rt.startAbility()
+		if rt.renderDiagnostic == "" && rt.pendingRoute != nil && rt.pendingRoute.op == "windowContent" {
+			return HarmonyNode{} // Apply Stage content before building the initial page.
 		}
-		children = append(children, HarmonyNode{Type: "Tabs", Children: tabBtns})
 	}
 
 	// 2. If page has an explicit .ets reactive template, render it directly
 	if spec := rt.etsSpecs[rt.CurrentPage]; spec != nil {
+		rt.renderMode = "ets"
 		var cardKids []HarmonyNode
 		for _, w := range spec.template {
 			switch w.kind {
@@ -876,94 +1053,50 @@ func (rt *Runtime) buildArkUITree() HarmonyNode {
 				})
 			}
 		}
-		children = append(children, HarmonyNode{Type: "Card", Children: cardKids})
+		children := append(rt.pageTabs(), HarmonyNode{Type: "Card", Children: cardKids})
 		return HarmonyNode{Type: "Column", Children: children}
 	}
 
-	// 3. Compiled Panda .abc Stage-model application rendering (with real bytecode introspection + interactive views)
-	lowerPage := strings.ToLower(rt.CurrentPage)
-	switch {
-	case strings.Contains(lowerPage, "appearance") || strings.Contains(lowerPage, "setting"):
-		dark := rt.State["darkMode"] == "true"
-		modeLabel := "浅色模式 (Light)"
-		if dark {
-			modeLabel = "深色模式 (Dark)"
+	// 2b. Execute compiled Panda .abc ArkUI initialRender() bytecode if present
+	if rt.renderDiagnostic == "" {
+		execCtx := rt.ensurePandaPageExec(rt.activePage)
+		if page := rt.retiredPage; page != nil {
+			rt.retiredPage = nil
+			rt.hidePage(page)
+			rt.discardPage(page)
 		}
-		children = append(children, HarmonyNode{
-			Type: "Card",
-			Children: []HarmonyNode{
-				{Type: "Text", Text: "外观与鸿蒙系统设置 (AppearanceSettingsPage)", FontSize: 16, Bold: true},
-				{Type: "Text", Text: fmt.Sprintf("当前主题状态: %s · 主色 %s", modeLabel, rt.ThemePrimary), FontSize: 13, Color: "#64748B"},
-				{Type: "Button", Text: "切换深色 / 浅色主题", Action: "toggle_dark", BgColor: rt.ThemePrimary, Color: "#FFFFFF"},
-			},
-		})
-
-	case strings.Contains(lowerPage, "publish") || strings.Contains(lowerPage, "edit"):
-		children = append(children, HarmonyNode{
-			Type: "Card",
-			Children: []HarmonyNode{
-				{Type: "Text", Text: "创作与发布回答 (AnswerPublishPage)", FontSize: 16, Bold: true},
-				{Type: "TextInput", Placeholder: "输入你的鸿蒙 ArkTS 回答或测试内容...", Value: rt.State["draftText"], Action: "input:draftText"},
-				{Type: "Button", Text: "发布到首页信息流", Action: "publish_post", BgColor: rt.ThemePrimary, Color: "#FFFFFF"},
-			},
-		})
-
-	default:
-		// Search / Quick post bar
-		children = append(children, HarmonyNode{
-			Type: "Row",
-			Children: []HarmonyNode{
-				{Type: "TextInput", Placeholder: "搜索信息流或输入新动态...", Value: rt.State["draftText"], Action: "input:draftText"},
-				{Type: "Button", Text: "发布", Action: "publish_post", BgColor: rt.ThemePrimary, Color: "#FFFFFF"},
-			},
-		})
-
-		query := strings.ToLower(strings.TrimSpace(rt.State["draftText"]))
-		for _, item := range rt.feedItems {
-			if query != "" && !strings.Contains(strings.ToLower(item.Title+item.Excerpt), query) {
-				continue
+		if execCtx != nil && len(execCtx.rootKids) > 0 {
+			var children []HarmonyNode
+			if !rt.managedRoutes {
+				children = rt.pageTabs()
 			}
-			voteBtnText := fmt.Sprintf("▲ 赞同 %d", item.Votes)
-			btnBg := "#E8F1FF"
-			btnFg := rt.ThemePrimary
-			if item.Likes {
-				voteBtnText = fmt.Sprintf("▲ 已赞同 %d", item.Votes)
-				btnBg = rt.ThemePrimary
-				btnFg = "#FFFFFF"
-			}
-			children = append(children, HarmonyNode{
-				Type: "Card",
-				Children: []HarmonyNode{
-					{Type: "Text", Text: item.Author + " · " + item.Action, FontSize: 12, Color: "#64748B"},
-					{Type: "Text", Text: item.Title, FontSize: 15, Bold: true},
-					{Type: "Text", Text: item.Excerpt, FontSize: 13, Color: "#334155"},
-					{Type: "Button", Text: voteBtnText, Action: "vote:" + item.ID, BgColor: btnBg, Color: btnFg},
-				},
-			})
+			rt.renderMode = "abc"
+			rt.renderDiagnostic = rt.actionDiagnostic
+			children = append(children, HarmonyNode{Type: "Card", Children: execCtx.rootKids})
+			return HarmonyNode{Type: "Column", Children: children}
 		}
 
-		// Show Panda .abc class & method summary card for the current route
-		if rt.ABC != nil {
-			var matchedCls *PandaClass
-			for i := range rt.ABC.Classes {
-				if strings.HasSuffix(rt.ABC.Classes[i].CleanName, rt.CurrentPage) {
-					matchedCls = &rt.ABC.Classes[i]
-					break
-				}
-			}
-			desc := fmt.Sprintf("ArkCompiler %s · %d Panda Classes · API %d", rt.ArkVMVersion, rt.ABC.NumClasses, rt.APITarget)
-			if matchedCls != nil {
-				desc = fmt.Sprintf("%s (%d fields, %d ArkTS methods) · %s", matchedCls.CleanName, matchedCls.NumFields, matchedCls.NumMethods, desc)
-			}
-			children = append(children, HarmonyNode{
-				Type: "Card",
-				Children: []HarmonyNode{
-					{Type: "Text", Text: "HarmonyOS ArkCompiler Bytecode Inspector", FontSize: 13, Bold: true, Color: rt.ThemePrimary},
-					{Type: "Text", Text: desc, FontSize: 12, Color: "#475569"},
-				},
-			})
+	}
+	// Package inspection must never invent app content or actions.
+	if rt.renderDiagnostic == "" {
+		rt.renderDiagnostic = "未找到可执行的页面入口"
+	}
+	children := append(rt.pageTabs(), HarmonyNode{Type: "Card", Children: []HarmonyNode{
+		{Type: "Text", Text: "页面暂不支持执行", Bold: true},
+		{Type: "Text", Text: rt.CurrentPage + " · " + rt.renderDiagnostic},
+	}})
+	return HarmonyNode{Type: "Column", Children: children}
+}
+
+func (rt *Runtime) pageTabs() []HarmonyNode {
+	if len(rt.Pages) <= 1 {
+		return nil
+	}
+	tabs := make([]HarmonyNode, len(rt.Pages))
+	for i, page := range rt.Pages {
+		tabs[i] = HarmonyNode{
+			Type: "Tab", Text: path.Base(page), Action: "page:" + page, Active: page == rt.CurrentPage,
 		}
 	}
-
-	return HarmonyNode{Type: "Column", Children: children}
+	return []HarmonyNode{{Type: "Tabs", Children: tabs}}
 }

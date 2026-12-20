@@ -11,7 +11,9 @@
   <a href="docs/self-host-backend.md">自建后端文档</a>
 </p>
 
-**WasmAny v0.6.0** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）、Android（`.apk` / `.aab`）、POSIX Linux x86 / x86_64 ELF、Win32 / Win64 DirectX 9–12 可执行文件以及 HarmonyOS NEXT（`.hap` / `.hpa`）应用**，支持在同一页面同时打开多个应用实例，不需要为应用运行下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
+**WasmAny v0.7.0** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）、Android（`.apk` / `.aab`）、POSIX Linux x86 / x86_64 ELF、Win32 / Win64 DirectX 9–12 可执行文件以及 HarmonyOS NEXT（`.hap` / `.hpa`）应用**，支持在同一页面同时打开多个应用实例，不需要为应用运行下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
+
+**本版更新**　Wabo 默认使用 DeepSeek，提供 21 个工具和 17 个服务商预设。Android 可在启动时响应弹窗，并能读取基础包和分包中的 Java 服务声明。iOS 增加 BSD 套接字、钥匙串和 Tauri 桥接支持，Linux 增加套接字接口，HarmonyOS 可解释执行部分 ABC 字节码。
 
 - **单一引擎约 ~4.0 MB（gzip）+ ~33 KB C++ ARM64 DBT 核心**，同时覆盖双端原生执行：
   - **iOS**：ARM64 Mach-O + Objective-C 运行时 + UIKit / WebKit / AVFoundation + **Metal（`MTKView` + MSL→GLSL ES 3.00）/ OpenGL ES / `CADisplayLink` / CoreGraphics**。
@@ -20,10 +22,10 @@
 - **真实 TCP + UDP 网络、浏览器内回环总线与可配置安全策略**：
   - 应用访问回环地址（`127.0.0.0/8`、`::1`、`localhost`）时**绝不经由后端代理**，直接在同一浏览器内通过内存管道或跨 Worker 的 `BroadcastChannel("wasmany-loopback-v1")` 互通。
   - 外部 HTTP(S)（`/api/fetch`）与原生 TCP / UDP（`/api/net?proto=tcp|udp`）通过零第三方依赖的 Go 后端（`cmd/wasmany-server`）转发，统一受防 DNS 重绑定的 `NetPolicy` 安全策略管控（默认禁止回环、云元数据与局域网私网段，支持按 CIDR、域名、端口、HTTP 方法按需放行或拦截）。
-- **WasmAny OS 桌面与多平台运行时（v0.6.0）**：
+- **WasmAny OS 桌面与多平台运行时（v0.7.0）**：
   - 浏览器桌面工作区：多窗口管理器、Dock / Launchpad、Control Center、内置 **Wabo** 智能体、持久化 IndexedDB 文件系统、共享目录、SMB / NFS 挂载，以及真彩色 WebAssembly Unix 终端（BusyBox / Bash / Zsh）。
   - Google Play 多账号（AES-256-GCM 加密保险库，支持直接安装 `.aab` / `.apks` / `.xapk`，纯 Go 解析 `resources.pb` → AXML / ARSC）；纯自研 x86 / x86_64 Linux 运行时；Win32 / Win64 PE 加载器与 DirectX 9 / DXGI / 11 / 12 软件光栅器；HarmonyOS NEXT HAP / HPA 运行时（JSON5 `module.json5`、`restool` `resources.index`、Panda `.abc` 字节码、ArkUI 渲染器与 WebApp 快速路径）。
-- **性能与虚拟机（v0.6.0）**：无锁 48 B（64 位）/ 32 B（`wasm32`）`vm.Object` 对象槽位池与 Tier-2 Dalvik 热循环引擎，对象/图基准提速约 10×，`String` 操作提速约 13× —— 详见 [docs/perf-vm-object-design.md](docs/perf-vm-object-design.md)。
+- **性能与虚拟机** 支持 Java 对象独立回收、紧凑的基本类型和引用字段存储，以及 Tier-2 Dalvik 热循环执行。详见[虚拟机设计演进](docs/perf-vm-object-design.md)。
 
 ---
 
@@ -53,7 +55,7 @@ wasmany-server（零第三方依赖 Go HTTP / WebSocket 服务）
   └── /api/catalog                  （可选外部 JSON 目录，挂载预置应用）
 ```
 
-### WasmAny OS 与多平台运行时（v0.6.0）
+### WasmAny OS 与多平台运行时（v0.7.0）
 
 WasmAny OS（`web/index.html` + `web/runtime/*.js`）把工作台扩展为浏览器桌面：
 
@@ -201,7 +203,7 @@ make build-ios
 
 ## 兼容性说明
 
-WasmAny 仍在持续完善，部分应用可能会遇到未实现的框架 API 或架构差异。v0.6.0 已知限制：
+WasmAny 仍在持续完善，部分应用可能会遇到未实现的框架 API 或架构差异。v0.7.0 已知限制：
 
 - 带 FairPlay DRM 加密的 App Store `.ipa` 会被拒绝，这是预期行为；开源 / 未加密 / 已解密 IPA 可运行。
 - 依赖系统 `libc++` / `libSystem` 符号的部分 iOS 游戏或二进制（如 PPSSPP、Delta）会在 `PC=0x0` 中止；简单 WebView / UIKit 应用（如 Oh My Term）可在浏览器中完整渲染。
@@ -216,7 +218,7 @@ WasmAny 仍在持续完善，部分应用可能会遇到未实现的框架 API �
 - [多平台运行时与 WasmAny OS](docs/multi-platform-runtime.md)
 - [iOS ARM64 运行时实现](docs/ios-runtime.md)
 - [Android Multi-DEX / Dalvik 与 ARM64 ELF/JNI 运行时实现](docs/android-runtime.md)
-- [vm.Object 对象池与 Tier-2 Dalvik 引擎性能](docs/perf-vm-object-design.md)
+- [vm.Object 对象存储与 Tier-2 Dalvik 引擎性能](docs/perf-vm-object-design.md)
 - [Web Worker 通信与 UI 快照协议](docs/worker-protocol.md)
 - [网络安全策略配置示例](docs/net-policy.example.json)
 - [OAuth2 / OIDC 鉴权与白名单配置示例](docs/auth-config.example.json)

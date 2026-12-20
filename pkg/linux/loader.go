@@ -21,6 +21,7 @@ import (
 	"github.com/felix021/wasmany/pkg/cpu/x86"
 	"github.com/felix021/wasmany/pkg/gpu"
 	"github.com/felix021/wasmany/pkg/ios/mem"
+	"github.com/felix021/wasmany/pkg/netbus"
 )
 
 // IsLinuxBinary reports whether data is an x86 (EM_386) or x86_64 (EM_X86_64) ELF binary,
@@ -160,6 +161,7 @@ const (
 	fdPipeR
 	fdPipeW
 	fdEvent
+	fdSocket
 )
 
 type openFD struct {
@@ -169,6 +171,7 @@ type openFD struct {
 	flags   int
 	dirRead bool
 	pipeBuf *bytes.Buffer
+	sock    *linuxSocket
 }
 
 type UIExport struct {
@@ -181,9 +184,10 @@ type UIExport struct {
 	Exited     bool     `json:"exited"`
 	ExitCode   int      `json:"exitCode"`
 	Steps      uint64   `json:"steps"`
-	HasFB      bool     `json:"hasFramebuffer"`
-	FBWidth    int32    `json:"fbWidth,omitempty"`
-	FBHeight   int32    `json:"fbHeight,omitempty"`
+	HasFB        bool     `json:"hasFramebuffer"`
+	FBWidth      int32    `json:"fbWidth,omitempty"`
+	FBHeight     int32    `json:"fbHeight,omitempty"`
+	FrameDataURI string   `json:"frameDataUri,omitempty"`
 }
 
 // Runtime executes standard 32-bit (i386) and 64-bit (x86_64) POSIX Linux ELF binaries.
@@ -234,6 +238,12 @@ type Runtime struct {
 	FBHeight int32
 	fbAddr   uint64
 	fbDirty  bool
+
+	NetDialer   netbus.Dialer
+	dnsHostIP   map[string]uint32
+	dnsIPHost   map[uint32]string
+	nextSynthIP uint32
+	rawPkgBytes []byte
 
 	StartTime  time.Time
 	LogFunc    func(msg string)
@@ -308,6 +318,7 @@ func NewRuntime(elfOrArchive []byte, execName string, args []string, envVars []s
 		FBHeight:    480,
 		Canvas2D:    gpu.NewCanvas2D(nil, 640, 480),
 		StartTime:   time.Now(),
+		rawPkgBytes: elfOrArchive,
 	}
 	if mode64 {
 		rt.mmapCur = 0x400000000
@@ -844,19 +855,34 @@ func encodeLinuxFBToPNG(pix []byte, w, h int32) string {
 func (r *Runtime) ExportUI() UIExport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var fbURI string
+	if r.fbAddr != 0 && r.FBWidth > 0 && r.FBHeight > 0 {
+		byteLen := uint64(r.FBWidth) * uint64(r.FBHeight) * 4
+		if sl, ok := r.Mem.Slice(r.fbAddr, byteLen); ok {
+			rgba := make([]byte, len(sl))
+			for i := 0; i+3 < len(sl); i += 4 {
+				rgba[i+0] = sl[i+2]
+				rgba[i+1] = sl[i+1]
+				rgba[i+2] = sl[i+0]
+				rgba[i+3] = 0xff
+			}
+			fbURI = encodeLinuxFBToPNG(rgba, r.FBWidth, r.FBHeight)
+		}
+	}
 	return UIExport{
-		Arch:     r.ArchName,
-		ExecPath: r.ExecName,
-		Args:     r.Args,
-		Cwd:      r.Cwd,
-		Stdout:   r.stdoutBuf.String(),
-		Stderr:   r.stderrBuf.String(),
-		Exited:   r.CPU.Exited || r.CPU.Halted,
-		ExitCode: r.CPU.ExitCode,
-		Steps:    r.CPU.Steps,
-		HasFB:    r.fbAddr != 0,
-		FBWidth:  r.FBWidth,
-		FBHeight: r.FBHeight,
+		Arch:         r.ArchName,
+		ExecPath:     r.ExecName,
+		Args:         r.Args,
+		Cwd:          r.Cwd,
+		Stdout:       r.stdoutBuf.String(),
+		Stderr:       r.stderrBuf.String(),
+		Exited:       r.CPU.Exited || r.CPU.Halted,
+		ExitCode:     r.CPU.ExitCode,
+		Steps:        r.CPU.Steps,
+		HasFB:        r.fbAddr != 0,
+		FBWidth:      r.FBWidth,
+		FBHeight:     r.FBHeight,
+		FrameDataURI: fbURI,
 	}
 }
 
@@ -894,4 +920,39 @@ func (r *Runtime) ListVFS(dir string) []map[string]any {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["name"].(string) < out[j]["name"].(string) })
 	return out
+}
+
+// RestartWithArgs re-initializes and runs the ELF binary cleanly with new CLI argv and optional initial stdin,
+// preserving any user-created files in VFS and the configured NetDialer.
+func (r *Runtime) RestartWithArgs(args []string, initialStdin string) (*Runtime, error) {
+	argv := args
+	if len(argv) == 0 {
+		argv = []string{r.ExecName}
+	} else if argv[0] != r.ExecName {
+		argv = append([]string{r.ExecName}, argv...)
+	}
+	fresh, err := NewRuntime(r.rawPkgBytes, r.ExecName, argv, r.EnvVars)
+	if err != nil {
+		return nil, err
+	}
+	fresh.NetDialer = r.NetDialer
+	fresh.LogFunc = r.LogFunc
+	fresh.OnUIUpdate = r.OnUIUpdate
+	fresh.OnVFSWrite = r.OnVFSWrite
+	fresh.Canvas2D = r.Canvas2D
+	r.mu.Lock()
+	for k, v := range r.Files {
+		if _, exists := fresh.Files[k]; !exists {
+			fresh.Files[k] = v
+		}
+	}
+	for d := range r.Dirs {
+		fresh.Dirs[d] = true
+	}
+	r.mu.Unlock()
+	if initialStdin != "" {
+		fresh.SendStdin(initialStdin)
+	}
+	_ = fresh.Run()
+	return fresh, nil
 }

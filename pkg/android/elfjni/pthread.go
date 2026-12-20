@@ -1,0 +1,451 @@
+package elfjni
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync/atomic"
+	"time"
+
+	"github.com/felix021/wasmany/pkg/ios/arm64"
+	"github.com/felix021/wasmany/pkg/ios/mem"
+)
+
+const (
+	defaultPthreadStack = 512 << 10
+	minPthreadStack     = 16 << 10
+	errESRCH            = 3
+	errEDEADLK          = 35
+)
+
+// Bionic LP64 pthread_attr_t has flags at 0, stack base at 8, size at
+// 16 and guard size at 24, followed by scheduling and reserved fields.
+func (r *Runtime) initPthreadAttrs() {
+	initAttr := func(ptr, base, size uint64, detached bool) bool {
+		buf, ok := r.Mem.Slice(ptr, 56)
+		if !ok {
+			return false
+		}
+		clear(buf)
+		if detached {
+			r.Mem.Write32(ptr, 1)
+		}
+		r.Mem.Write64(ptr+8, base)
+		r.Mem.Write64(ptr+16, size)
+		r.Mem.Write64(ptr+24, 4096)
+		return true
+	}
+	r.regSym("pthread_attr_init", func(c *arm64.CPU) error {
+		if initAttr(c.X[0], 0, defaultPthreadStack, false) {
+			c.X[0] = 0
+		} else {
+			c.X[0] = errEINVAL
+		}
+		return nil
+	})
+	r.regSym("pthread_attr_destroy", func(c *arm64.CPU) error { c.X[0] = 0; return nil })
+	r.regSym("pthread_getattr_np", func(c *arm64.CPU) error {
+		r.thMu.Lock()
+		defer r.thMu.Unlock()
+		ts := r.threads[c.X[0]]
+		if ts == nil {
+			c.X[0] = errESRCH
+		} else if !initAttr(c.X[1], ts.stackBase, ts.stackSize, ts.detached) {
+			c.X[0] = errEINVAL
+		} else {
+			c.X[0] = 0
+		}
+		return nil
+	})
+	r.regSym("pthread_attr_setdetachstate", func(c *arm64.CPU) error {
+		ptr, state := c.X[0], uint32(c.X[1])
+		if state > 1 {
+			c.X[0] = errEINVAL
+			return nil
+		}
+		r.Mem.Write32(ptr, r.Mem.Read32(ptr)&^1|state)
+		c.X[0] = 0
+		return nil
+	})
+	r.regSym("pthread_attr_getdetachstate", func(c *arm64.CPU) error {
+		r.Mem.Write32(c.X[1], r.Mem.Read32(c.X[0])&1)
+		c.X[0] = 0
+		return nil
+	})
+	r.regSym("pthread_attr_getstack", func(c *arm64.CPU) error {
+		r.Mem.Write64(c.X[1], r.Mem.Read64(c.X[0]+8))
+		r.Mem.Write64(c.X[2], r.Mem.Read64(c.X[0]+16))
+		c.X[0] = 0
+		return nil
+	})
+	r.regSym("pthread_attr_getstacksize", func(c *arm64.CPU) error {
+		r.Mem.Write64(c.X[1], r.Mem.Read64(c.X[0]+16))
+		c.X[0] = 0
+		return nil
+	})
+	r.regSym("pthread_attr_setstacksize", func(c *arm64.CPU) error {
+		if c.X[1] < minPthreadStack {
+			c.X[0] = errEINVAL
+			return nil
+		}
+		r.Mem.Write64(c.X[0]+16, c.X[1])
+		c.X[0] = 0
+		return nil
+	})
+	r.regSym("pthread_attr_setstack", func(c *arm64.CPU) error {
+		if c.X[1] == 0 || c.X[2] < minPthreadStack {
+			c.X[0] = errEINVAL
+			return nil
+		}
+		r.Mem.Write64(c.X[0]+8, c.X[1])
+		r.Mem.Write64(c.X[0]+16, c.X[2])
+		c.X[0] = 0
+		return nil
+	})
+}
+
+// Call with thMu held, after the last guest instruction and exactly once.
+func (r *Runtime) reapPthread(ts *threadState) {
+	delete(r.threads, ts.tid)
+	r.looperMu.Lock()
+	delete(r.looperWake, r.looperAddr+ts.tid*16)
+	r.looperMu.Unlock()
+	r.Mem.Free(ts.errnoAddr)
+	r.Mem.Free(ts.tlsBase)
+	if !ts.userStack {
+		r.Mem.FreeThreadStack(ts.stackBase, ts.stackSize)
+	}
+}
+
+func (r *Runtime) pthreadDetach(c *arm64.CPU) error {
+	r.thMu.Lock()
+	defer r.thMu.Unlock()
+	ts := r.threads[c.X[0]]
+	switch {
+	case ts == nil:
+		c.X[0] = errESRCH
+	case ts.detached || ts.joining:
+		c.X[0] = errEINVAL
+	default:
+		ts.detached = true
+		select {
+		case <-ts.doneCh:
+			r.reapPthread(ts)
+		default:
+		}
+		c.X[0] = 0
+	}
+	return nil
+}
+
+func (r *Runtime) pthreadJoin(c *arm64.CPU) error {
+	tid, out := c.X[0], c.X[1]
+	r.thMu.Lock()
+	ts := r.threads[tid]
+	switch {
+	case ts == nil:
+		c.X[0] = errESRCH
+	case tid == c.ThreadID:
+		c.X[0] = errEDEADLK
+	case ts.detached || ts.joining:
+		c.X[0] = errEINVAL
+	default:
+		ts.joining = true
+		r.thMu.Unlock()
+		var timeout <-chan time.Time
+		if !r.booted.Load() {
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case <-ts.doneCh:
+			if out != 0 {
+				r.Mem.Write64(out, ts.retVal)
+			}
+			r.thMu.Lock()
+			r.reapPthread(ts)
+			r.thMu.Unlock()
+			c.X[0] = 0
+			return nil
+		case <-timeout:
+			c.X[0] = errETIMEDOUT
+		case <-r.closedCh:
+			c.X[0] = errEINTR
+		}
+		r.thMu.Lock()
+		ts.joining = false
+	}
+	r.thMu.Unlock()
+	return nil
+}
+
+func (r *Runtime) pthreadCreate(cpu *arm64.CPU) error {
+	tidPtr, attr, startFn, arg := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
+	size, base := uint64(defaultPthreadStack), uint64(0)
+	detached := false
+	if attr != 0 {
+		size = r.Mem.Read64(attr + 16)
+		base = r.Mem.Read64(attr + 8)
+		detached = r.Mem.Read32(attr)&1 != 0
+	}
+	if size < minPthreadStack || startFn == 0 {
+		cpu.X[0] = errEINVAL
+		return nil
+	}
+	userStack := base != 0
+	if userStack {
+		if _, ok := r.Mem.Slice(base, size); !ok {
+			cpu.X[0] = errEINVAL
+			return nil
+		}
+	} else {
+		base = r.Mem.AllocThreadStack(size)
+		if base == 0 {
+			cpu.X[0] = errEAGAIN
+			return nil
+		}
+	}
+	tlsBase := r.Mem.Calloc(1, 4096)
+	thCPU := arm64.New(r.Mem, r.onTrap)
+	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.SP = (base + size - 64) &^ 15
+	thCPU.TLSAddr = tlsBase + 0x100
+	thCPU.MaxSteps = 0
+	ts := &threadState{
+		cpu: thCPU, tlsBase: tlsBase, errnoAddr: r.Mem.Calloc(1, 16),
+		stackBase: base, stackSize: size, userStack: userStack,
+		detached: detached, doneCh: make(chan struct{}), pthread: true,
+		pthKeys: make(map[uint32]uint64),
+	}
+	r.thMu.Lock()
+	tid := r.nextTid
+	r.nextTid++
+	ts.tid = tid
+	thCPU.ThreadID = tid
+	r.threads[tid] = ts
+	r.thMu.Unlock()
+	if tidPtr != 0 {
+		r.Mem.Write64(tidPtr, tid)
+	}
+	r.log("[elf] pthread_create(fn=0x%x, arg=0x%x) -> tid=%d", startFn, arg, tid)
+	go func() {
+		defer func() {
+			r.takePthreadExit(ts)
+			atomic.AddUint64(&r.totalSteps, thCPU.Steps)
+			r.thMu.Lock()
+			if ts.detached {
+				r.reapPthread(ts)
+			}
+			close(ts.doneCh)
+			r.thMu.Unlock()
+		}()
+		ret, err := thCPU.Call(startFn, arg)
+		exit := r.takePthreadExit(ts)
+		if exit != nil {
+			ret, err = exit.value, nil
+		}
+		ts.retVal = ret
+		if err == nil && !r.isClosed() && (exit == nil || exit.cleanup) {
+			if err = r.runPthreadCleanup(ts); err == nil {
+				err = r.runThreadDestructors(ts)
+			}
+			if err == errPthreadExit && r.takePthreadExit(ts) != nil {
+				err = nil
+			}
+		}
+		if err != nil {
+			select {
+			case <-r.closedCh:
+			default:
+				_, regs := r.Mem.SnapshotRegions()
+				x0 := thCPU.X[0]
+				x8 := thCPU.X[8]
+				x19 := thCPU.X[19]
+				vptr := r.Mem.Read64(x0)
+				vptr19 := r.Mem.Read64(x19)
+				r.log("[elf-thread %d] exit err: %v (regions=%d X0=0x%x [X0]=0x%x X8=0x%x X19=0x%x [X19]=0x%x X20=0x%x X29=0x%x)",
+					tid, err, len(regs), x0, vptr, x8, x19, vptr19, thCPU.X[20], thCPU.X[29])
+			}
+		}
+	}()
+	runtime.Gosched()
+	cpu.X[0] = 0
+	return nil
+}
+
+type threadDestructor struct{ fn, arg uint64 }
+
+var errPthreadExit = errors.New("native pthread exited")
+
+type pthreadExit struct {
+	value   uint64
+	cleanup bool
+}
+
+type pthreadCleanup struct {
+	frame uint64
+	threadDestructor
+}
+
+func (r *Runtime) requestPthreadExit(c *arm64.CPU, value uint64, cleanup bool) error {
+	r.thMu.Lock()
+	defer r.thMu.Unlock()
+	ts := r.threads[c.ThreadID]
+	if ts == nil || !ts.pthread {
+		if cleanup {
+			c.X[30] = mem.SentinelRet
+			return nil
+		}
+		return fmt.Errorf("guest syscall exit(%d)", int32(c.X[0]))
+	}
+	if ts.exit == nil {
+		ts.exit = &pthreadExit{value: value, cleanup: cleanup}
+		r.pendingPthreadExits.Add(1)
+	}
+	return errPthreadExit
+}
+
+func (r *Runtime) hasPendingPthreadExit(c *arm64.CPU) bool {
+	if r.pendingPthreadExits.Load() == 0 {
+		return false
+	}
+	r.thMu.Lock()
+	defer r.thMu.Unlock()
+	ts := r.threads[c.ThreadID]
+	return ts != nil && ts.exit != nil
+}
+
+func (r *Runtime) takePthreadExit(ts *threadState) *pthreadExit {
+	r.thMu.Lock()
+	defer r.thMu.Unlock()
+	exit := ts.exit
+	if exit != nil {
+		ts.exit = nil
+		r.pendingPthreadExits.Add(-1)
+	}
+	return exit
+}
+
+func (r *Runtime) registerPthreadCleanup() {
+	r.regSym("__pthread_cleanup_push", func(c *arm64.CPU) error {
+		frame, fn, arg := c.X[0], c.X[1], c.X[2]
+		ts := r.threadOf(c)
+		var previous uint64
+		if n := len(ts.cleanup); n > 0 {
+			previous = ts.cleanup[n-1].frame
+		}
+		r.Mem.Write64(frame, previous)
+		r.Mem.Write64(frame+8, fn)
+		r.Mem.Write64(frame+16, arg)
+		ts.cleanup = append(ts.cleanup, pthreadCleanup{frame, threadDestructor{fn, arg}})
+		return nil
+	})
+	r.regSym("__pthread_cleanup_pop", func(c *arm64.CPU) error {
+		ts := r.threadOf(c)
+		n := len(ts.cleanup)
+		if n == 0 || ts.cleanup[n-1].frame != c.X[0] {
+			return fmt.Errorf("unbalanced pthread cleanup handler")
+		}
+		handler := ts.cleanup[n-1]
+		ts.cleanup = ts.cleanup[:n-1]
+		if c.X[1] != 0 {
+			_, err := c.Call(handler.fn, handler.arg)
+			return err
+		}
+		return nil
+	})
+}
+
+func (r *Runtime) runPthreadCleanup(ts *threadState) error {
+	for len(ts.cleanup) > 0 {
+		i := len(ts.cleanup) - 1
+		handler := ts.cleanup[i]
+		ts.cleanup = ts.cleanup[:i]
+		if _, err := ts.cpu.Call(handler.fn, handler.arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) pthreadOnce(c *arm64.CPU) error {
+	const onceComplete = 2
+	ptr, init := c.X[0], c.X[1]
+	for {
+		r.pthOnceMu.Lock()
+		if r.Mem.Read32(ptr) == onceComplete {
+			r.pthOnceMu.Unlock()
+			c.X[0] = 0
+			return nil
+		}
+		ch := r.pthOnce[ptr]
+		if ch != nil {
+			r.pthOnceMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-r.closedCh:
+				return errRuntimeClosed
+			}
+		}
+		ch = make(chan struct{})
+		r.pthOnce[ptr] = ch
+		r.pthOnceMu.Unlock()
+
+		_, err := c.Call(init)
+		r.pthOnceMu.Lock()
+		if err == nil {
+			r.Mem.Write32(ptr, onceComplete)
+		}
+		delete(r.pthOnce, ptr)
+		close(ch)
+		r.pthOnceMu.Unlock()
+		c.X[0] = 0
+		return err
+	}
+}
+
+func (r *Runtime) runThreadDestructors(ts *threadState) error {
+	// C++ thread_local objects are destroyed in reverse registration order.
+	for len(ts.exitFns) > 0 {
+		n := len(ts.exitFns) - 1
+		d := ts.exitFns[n]
+		ts.exitFns = ts.exitFns[:n]
+		if _, err := ts.cpu.Call(d.fn, d.arg); err != nil {
+			return err
+		}
+	}
+	// POSIX allows a destructor to set a key again. Clear both representations
+	// before each callback and don't hold thMu while guest code is running.
+	var keys []uint32
+	for pass := 0; pass < 4; pass++ {
+		r.thMu.Lock()
+		keys = keys[:0]
+		for k, v := range ts.pthKeys {
+			if v != 0 && r.pthDestructors[k] != 0 {
+				keys = append(keys, k)
+			}
+		}
+		r.thMu.Unlock()
+		if len(keys) == 0 {
+			break
+		}
+		for _, k := range keys {
+			r.thMu.Lock()
+			fn, val := r.pthDestructors[k], ts.pthKeys[k]
+			delete(ts.pthKeys, k)
+			r.thMu.Unlock()
+			if fn == 0 || val == 0 {
+				continue
+			}
+			if k < 120 {
+				r.Mem.Write64(ts.cpu.TLSAddr+uint64(k+8)*8, 0)
+			}
+			if _, err := ts.cpu.Call(fn, val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

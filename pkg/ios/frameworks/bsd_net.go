@@ -1,0 +1,2221 @@
+package frameworks
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"net"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/felix021/wasmany/pkg/ios/objc"
+	"github.com/felix021/wasmany/pkg/netbus"
+)
+
+const (
+	darwinAFUnspec = 0
+	darwinAFUnix   = 1
+	darwinAFInet   = 2
+	darwinAFInet6  = 30
+
+	darwinSockStream = 1
+	darwinSockDgram  = 2
+
+	darwinONonBlock = 0x0004
+
+	darwinENOENT       = 2
+	darwinEINTR        = 4
+	darwinEBADF        = 9
+	darwinEACCES       = 13
+	darwinEEXIST       = 17
+	darwinEINVAL       = 22
+	darwinEPIPE        = 32
+	darwinEAGAIN       = 35
+	darwinEINPROGRESS  = 36
+	darwinEALREADY     = 37
+	darwinENOTSOCK     = 38
+	darwinEAFNOSUPPORT = 47
+	darwinEADDRINUSE   = 48
+	darwinENETUNREACH  = 51
+	darwinECONNRESET   = 54
+	darwinEISCONN      = 56
+	darwinENOTCONN     = 57
+	darwinETIMEDOUT    = 60
+	darwinECONNREFUSED = 61
+
+	darwinSOLSocket = 0xffff
+	darwinSOError   = 0x1007
+	darwinSOType    = 0x1008
+	darwinFIONBIO   = 0x8004667e
+	darwinFIONREAD  = 0x4004667f
+
+	darwinEvfiltRead  = -1
+	darwinEvfiltWrite = -2
+	darwinEvfiltVnode = -4
+	darwinEvfiltProc  = -5
+	darwinEvfiltSig   = -6
+	darwinEvfiltTimer = -7
+	darwinEvfiltUser  = -10
+
+	darwinEvAdd     = 0x0001
+	darwinEvDelete  = 0x0002
+	darwinEvEnable  = 0x0004
+	darwinEvDisable = 0x0008
+	darwinEvOneshot = 0x0010
+	darwinEvClear   = 0x0020
+	darwinEvReceipt = 0x0040
+	darwinEvError   = 0x4000
+	darwinEvEOF     = 0x8000
+
+	darwinNoteTrigger  = 0x01000000
+	darwinNoteSeconds  = 0x00000001
+	darwinNoteUSeconds = 0x00000002
+	darwinNoteNSeconds = 0x00000004
+	darwinNoteAbsolute = 0x00000008
+)
+
+type darwinPipe struct {
+	mu     sync.Mutex
+	buf    []byte
+	closed bool
+}
+
+type darwinFD struct {
+	kind     string // "stdin", "stdout", "stderr", "pipe-r", "pipe-w", "file", "dir", "socket", "kqueue"
+	pipe     *darwinPipe
+	path     string
+	unlinked *[]byte
+	pos      int64
+	flags    int32
+	sock     *darwinSocket
+	kq       *darwinKqueue
+}
+
+type darwinAccepted struct {
+	conn netbus.NetConn
+	host string
+	port int
+}
+
+type darwinSocket struct {
+	mu         sync.Mutex
+	domain     int
+	sockType   int
+	nonBlock   bool
+	connecting bool
+	connected  bool
+	listening  bool
+	connectErr int32
+	peerHost   string
+	peerPort   int
+	peerIP     uint32
+	localPort  int
+	closed     bool
+	eof        bool
+
+	readGen  uint64
+	writeGen uint64
+
+	tcpConn     netbus.NetConn
+	rxBuf       []byte
+	tcpListener netbus.TCPListener
+	acceptQueue []darwinAccepted
+
+	udpConn  netbus.UDPConn
+	rxDgrams []netbus.UDPPacket
+}
+
+func (s *darwinSocket) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.readGen++
+	s.writeGen++
+	tc := s.tcpConn
+	tl := s.tcpListener
+	uc := s.udpConn
+	s.mu.Unlock()
+	if tc != nil {
+		_ = tc.Close()
+	}
+	if tl != nil {
+		_ = tl.Close()
+	}
+	if uc != nil {
+		_ = uc.Close()
+	}
+}
+
+type kqKey struct {
+	ident  uint64
+	filter int16
+}
+
+type kqReg struct {
+	ident     uint64
+	filter    int16
+	flags     uint16
+	fflags    uint32
+	data      int64
+	udata     uint64
+	disabled  bool
+	oneshot   bool
+	clear     bool
+	triggered bool
+	lastGen   uint64
+	nextFire  time.Time
+	period    time.Duration
+}
+
+type darwinKqueue struct {
+	mu   sync.Mutex
+	regs map[kqKey]*kqReg
+}
+
+func (e *Env) initPosixState() {
+	e.posixMu.Lock()
+	defer e.posixMu.Unlock()
+	if e.posixFDs == nil {
+		e.posixFDs = map[int32]*darwinFD{
+			0: {kind: "stdin"},
+			1: {kind: "stdout"},
+			2: {kind: "stderr"},
+		}
+		e.nextPosixFD = 3
+	}
+	if e.dnsHostIP == nil {
+		e.dnsHostIP = make(map[string]uint32)
+		e.dnsIPHost = make(map[uint32]string)
+		e.nextSynthIP = 0xC6120001 // 198.18.0.1/15 benchmark/synthetic range
+	}
+	if e.NetDialer == nil {
+		e.NetDialer = netbus.NewDefaultDialer("")
+	}
+}
+
+func (e *Env) allocPosixFDLocked(ent *darwinFD) int32 {
+	fd := e.nextPosixFD
+	e.nextPosixFD++
+	e.posixFDs[fd] = ent
+	return fd
+}
+
+func (e *Env) allocPosixFD(ent *darwinFD) int32 {
+	e.posixMu.Lock()
+	defer e.posixMu.Unlock()
+	return e.allocPosixFDLocked(ent)
+}
+
+func (e *Env) getPosixFD(fd int32) *darwinFD {
+	e.posixMu.Lock()
+	defer e.posixMu.Unlock()
+	return e.posixFDs[fd]
+}
+
+func (e *Env) setDarwinErrno(code uint32) {
+	if e.errnoAddr != 0 && e.RT != nil {
+		e.RT.Mem.Write32(e.errnoAddr, code)
+	}
+}
+
+func (e *Env) hostToIPv4(host string) uint32 {
+	h := strings.TrimSpace(host)
+	if h == "" || h == "localhost" {
+		return 0x7f000001
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return binary.BigEndian.Uint32(ip4)
+		}
+		if ip.IsLoopback() {
+			return 0x7f000001
+		}
+	}
+	e.dnsMu.Lock()
+	defer e.dnsMu.Unlock()
+	if ip, ok := e.dnsHostIP[h]; ok {
+		return ip
+	}
+	ip := e.nextSynthIP
+	e.nextSynthIP++
+	e.dnsHostIP[h] = ip
+	e.dnsIPHost[ip] = h
+	return ip
+}
+
+func (e *Env) ipv4ToHost(ip uint32) string {
+	if ip == 0 || (ip>>24) == 127 {
+		return "127.0.0.1"
+	}
+	e.dnsMu.Lock()
+	h, ok := e.dnsIPHost[ip]
+	e.dnsMu.Unlock()
+	if ok {
+		return h
+	}
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], ip)
+	return net.IP(b[:]).String()
+}
+
+func (e *Env) parseDarwinSockaddr(addrPtr uint64, addrLen uint32) (host string, port int, ip4 uint32, ok bool) {
+	if addrPtr == 0 || addrLen < 4 {
+		return "", 0, 0, false
+	}
+	m := e.RT.Mem
+	// Darwin sockaddr: uint8 sa_len @ 0, uint8 sa_family @ 1 (or uint16 sa_family if caller omitted sa_len)
+	fam := int(m.Read8(addrPtr + 1))
+	if fam == 0 {
+		fam = int(m.Read8(addrPtr))
+	}
+	switch fam {
+	case darwinAFInet:
+		if addrLen < 8 {
+			return "", 0, 0, false
+		}
+		b := m.ReadBytes(addrPtr+2, 6)
+		port = int(binary.BigEndian.Uint16(b[0:2]))
+		ip4 = binary.BigEndian.Uint32(b[2:6])
+		host = e.ipv4ToHost(ip4)
+		return host, port, ip4, true
+	case darwinAFInet6:
+		if addrLen < 24 {
+			return "", 0, 0, false
+		}
+		pb := m.ReadBytes(addrPtr+2, 2)
+		port = int(binary.BigEndian.Uint16(pb))
+		ip6 := net.IP(m.ReadBytes(addrPtr+8, 16))
+		if ip6.IsLoopback() || ip6.IsUnspecified() {
+			return "127.0.0.1", port, 0x7f000001, true
+		}
+		if v4 := ip6.To4(); v4 != nil {
+			ip4 = binary.BigEndian.Uint32(v4)
+			return e.ipv4ToHost(ip4), port, ip4, true
+		}
+		return ip6.String(), port, 0, true
+	}
+	return "", 0, 0, false
+}
+
+func (e *Env) writeDarwinSockaddrIn(addrPtr, lenPtr uint64, ip4 uint32, port int) {
+	if addrPtr == 0 {
+		return
+	}
+	maxLen := uint32(16)
+	if lenPtr != 0 {
+		maxLen = e.RT.Mem.Read32(lenPtr)
+		e.RT.Mem.Write32(lenPtr, 16)
+	}
+	var raw [16]byte
+	raw[0] = 16 // sin_len
+	raw[1] = darwinAFInet
+	binary.BigEndian.PutUint16(raw[2:4], uint16(port))
+	binary.BigEndian.PutUint32(raw[4:8], ip4)
+	n := int(maxLen)
+	if n > 16 {
+		n = 16
+	}
+	if n > 0 {
+		_ = e.RT.Mem.WriteBytes(addrPtr, raw[:n])
+	}
+}
+
+func (e *Env) startTCPRxPump(s *darwinSocket, c netbus.NetConn) {
+	atomic.AddInt32(&e.activeNetOps, 1)
+	go func() {
+		defer atomic.AddInt32(&e.activeNetOps, -1)
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				chunk := append([]byte(nil), buf[:n]...)
+				s.mu.Lock()
+				s.rxBuf = append(s.rxBuf, chunk...)
+				s.readGen++
+				s.mu.Unlock()
+				if e.WakeWorkers != nil {
+					e.WakeWorkers(1, true)
+				}
+			}
+			if err != nil {
+				s.mu.Lock()
+				s.eof = true
+				s.readGen++
+				s.writeGen++
+				s.mu.Unlock()
+				if e.WakeWorkers != nil {
+					e.WakeWorkers(1, true)
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (e *Env) startUDPRxPump(s *darwinSocket, uc netbus.UDPConn) {
+	atomic.AddInt32(&e.activeNetOps, 1)
+	go func() {
+		defer atomic.AddInt32(&e.activeNetOps, -1)
+		for {
+			pkt, err := uc.RecvFrom()
+			if err != nil {
+				s.mu.Lock()
+				s.eof = true
+				s.readGen++
+				s.mu.Unlock()
+				if e.WakeWorkers != nil {
+					e.WakeWorkers(1, true)
+				}
+				return
+			}
+			s.mu.Lock()
+			if len(s.rxDgrams) < 512 {
+				s.rxDgrams = append(s.rxDgrams, pkt)
+				s.readGen++
+			}
+			s.mu.Unlock()
+			if e.WakeWorkers != nil {
+				e.WakeWorkers(1, true)
+			}
+		}
+	}()
+}
+
+func (e *Env) socketRead(s *darwinSocket, maxCount int, nonBlockFD bool) (data []byte, fromHost string, fromPort int, errno uint32, eof bool) {
+	s.mu.Lock()
+	nb := s.nonBlock || nonBlockFD
+	if s.sockType == darwinSockDgram {
+		if len(s.rxDgrams) > 0 {
+			pkt := s.rxDgrams[0]
+			s.rxDgrams = s.rxDgrams[1:]
+			n := len(pkt.Data)
+			if n > maxCount {
+				n = maxCount
+			}
+			out := append([]byte(nil), pkt.Data[:n]...)
+			s.mu.Unlock()
+			return out, pkt.Host, pkt.Port, 0, false
+		}
+		closed := s.closed || s.eof
+		s.mu.Unlock()
+		if closed {
+			return nil, "", 0, 0, true
+		}
+		if nb {
+			return nil, "", 0, darwinEAGAIN, false
+		}
+		// Short cooperative wait so WebSocket UDP messages can arrive
+		for i := 0; i < 20; i++ {
+			time.Sleep(2 * time.Millisecond)
+			s.mu.Lock()
+			if len(s.rxDgrams) > 0 {
+				pkt := s.rxDgrams[0]
+				s.rxDgrams = s.rxDgrams[1:]
+				n := len(pkt.Data)
+				if n > maxCount {
+					n = maxCount
+				}
+				out := append([]byte(nil), pkt.Data[:n]...)
+				s.mu.Unlock()
+				return out, pkt.Host, pkt.Port, 0, false
+			}
+			s.mu.Unlock()
+		}
+		return nil, "", 0, darwinEAGAIN, false
+	}
+
+	// Stream TCP
+	takeTCP := func() ([]byte, uint32, bool, bool) {
+		if len(s.rxBuf) > 0 {
+			n := len(s.rxBuf)
+			if n > maxCount {
+				n = maxCount
+			}
+			out := append([]byte(nil), s.rxBuf[:n]...)
+			s.rxBuf = s.rxBuf[n:]
+			return out, 0, false, true
+		}
+		if s.connectErr != 0 {
+			return nil, uint32(s.connectErr), false, true
+		}
+		if s.eof || s.closed {
+			return nil, 0, true, true
+		}
+		if !s.connected && !s.connecting {
+			return nil, darwinENOTCONN, false, true
+		}
+		return nil, 0, false, false
+	}
+
+	if out, errCode, isEOF, done := takeTCP(); done {
+		ph, pp := s.peerHost, s.peerPort
+		s.mu.Unlock()
+		return out, ph, pp, errCode, isEOF
+	}
+	s.mu.Unlock()
+	if nb {
+		return nil, "", 0, darwinEAGAIN, false
+	}
+	for i := 0; i < 200; i++ {
+		time.Sleep(2 * time.Millisecond)
+		s.mu.Lock()
+		if out, errCode, isEOF, done := takeTCP(); done {
+			ph, pp := s.peerHost, s.peerPort
+			s.mu.Unlock()
+			return out, ph, pp, errCode, isEOF
+		}
+		s.mu.Unlock()
+	}
+	return nil, "", 0, darwinEAGAIN, false
+}
+
+func (e *Env) socketWrite(s *darwinSocket, payload []byte, dstHost string, dstPort int) (int, uint32) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, darwinEPIPE
+	}
+	if s.sockType == darwinSockDgram {
+		if dstHost == "" {
+			dstHost = s.peerHost
+			dstPort = s.peerPort
+		}
+		uc := s.udpConn
+		localPort := s.localPort
+		s.mu.Unlock()
+		if dstHost == "" || dstPort <= 0 {
+			return 0, darwinENOTCONN
+		}
+		if uc == nil {
+			var err error
+			uc, err = e.NetDialer.OpenUDP(localPort)
+			if err != nil {
+				return 0, darwinENETUNREACH
+			}
+			s.mu.Lock()
+			if s.udpConn == nil {
+				s.udpConn = uc
+				e.startUDPRxPump(s, uc)
+			} else {
+				_ = uc.Close()
+				uc = s.udpConn
+			}
+			s.mu.Unlock()
+		}
+		n, err := uc.SendTo(payload, dstHost, dstPort)
+		if err != nil {
+			return 0, darwinENETUNREACH
+		}
+		return n, 0
+	}
+
+	if s.connectErr != 0 {
+		ce := uint32(s.connectErr)
+		s.mu.Unlock()
+		return 0, ce
+	}
+	if s.connecting {
+		nb := s.nonBlock
+		s.mu.Unlock()
+		if nb {
+			return 0, darwinEAGAIN
+		}
+		for i := 0; i < 200; i++ {
+			time.Sleep(2 * time.Millisecond)
+			s.mu.Lock()
+			done := !s.connecting
+			s.mu.Unlock()
+			if done {
+				break
+			}
+		}
+		s.mu.Lock()
+	}
+	if !s.connected || s.tcpConn == nil {
+		s.mu.Unlock()
+		return 0, darwinENOTCONN
+	}
+	tc := s.tcpConn
+	s.mu.Unlock()
+	n, err := tc.Write(payload)
+	if err != nil {
+		return 0, darwinEPIPE
+	}
+	s.mu.Lock()
+	s.writeGen++
+	s.mu.Unlock()
+	return n, 0
+}
+
+// RegisterBSDNetworking registers full Darwin ARM64 BSD sockets, DNS, kqueue/kevent,
+// poll/select, Network.framework path monitors, persistent Security Keychain constants,
+// and missing libc/POSIX functions required by Rust/Tokio/mio/rustls/Tauri iOS apps.
+func (e *Env) RegisterBSDNetworking(homeDir string) {
+	e.initPosixState()
+	rt := e.RT
+
+	// -------------------------------------------------------------------------
+	// 1. Security.framework Keychain string constants + VFS persistence
+	// -------------------------------------------------------------------------
+	setNSStrConst := func(sym, val string) {
+		p := rt.AllocDataSymbol(sym, 8)
+		rt.Mem.Write64(p, rt.MakeNSString(val))
+	}
+	secConsts := map[string]string{
+		"_kSecClass":                "class",
+		"_kSecClassGenericPassword": "genp",
+		"_kSecAttrService":          "svce",
+		"_kSecAttrAccount":          "acct",
+		"_kSecAttrAccessible":       "pdmn",
+		"_kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly": "cku",
+		"_kSecReturnData":                     "r_Data",
+		"_kSecValueData":                      "v_Data",
+		"_NSURLFileSizeKey":                   "NSURLFileSizeKey",
+		"_UIApplicationOpenSettingsURLString": "app-settings:",
+		"_UIImagePickerControllerMediaURL":    "UIImagePickerControllerMediaURL",
+		"_AVMediaTypeVideo":                   "vide",
+		"_kCGImagePropertyOrientation":        "Orientation",
+		"_kCGImagePropertyPixelWidth":         "PixelWidth",
+		"_kCGImagePropertyPixelHeight":        "PixelHeight",
+	}
+	for sym, val := range secConsts {
+		setNSStrConst(sym, val)
+	}
+	for _, camSym := range []string{
+		"_AVCaptureDeviceTypeBuiltInDualCamera",
+		"_AVCaptureDeviceTypeBuiltInDualWideCamera",
+		"_AVCaptureDeviceTypeBuiltInTelephotoCamera",
+		"_AVCaptureDeviceTypeBuiltInTripleCamera",
+		"_AVCaptureDeviceTypeBuiltInTrueDepthCamera",
+		"_AVCaptureDeviceTypeBuiltInUltraWideCamera",
+		"_AVCaptureDeviceTypeBuiltInWideAngleCamera",
+		"_AVMetadataObjectTypeAztecCode",
+		"_AVMetadataObjectTypeCode128Code",
+		"_AVMetadataObjectTypeCode39Code",
+		"_AVMetadataObjectTypeCode93Code",
+		"_AVMetadataObjectTypeDataMatrixCode",
+		"_AVMetadataObjectTypeEAN13Code",
+		"_AVMetadataObjectTypeEAN8Code",
+		"_AVMetadataObjectTypeGS1DataBarCode",
+		"_AVMetadataObjectTypeGS1DataBarExpandedCode",
+		"_AVMetadataObjectTypeGS1DataBarLimitedCode",
+		"_AVMetadataObjectTypeInterleaved2of5Code",
+		"_AVMetadataObjectTypePDF417Code",
+		"_AVMetadataObjectTypeQRCode",
+		"_AVMetadataObjectTypeUPCECode",
+	} {
+		setNSStrConst(camSym, strings.TrimPrefix(camSym, "_"))
+	}
+	rt.AllocDataSymbol("_OBJC_EHTYPE_id", 32)
+
+	// Persistent VFS Keychain overriding in-memory-only SecItem*
+	keychainPath := homeDir + "/Library/.wasmany_keychain.json"
+	kcMu := sync.Mutex{}
+	kcMap := map[string][]byte{}
+	if e.VFS != nil {
+		if raw, ok := e.VFS.ReadFile(keychainPath); ok && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &kcMap)
+		}
+	}
+	saveKC := func() {
+		if e.VFS == nil {
+			return
+		}
+		if raw, err := json.Marshal(kcMap); err == nil {
+			e.VFS.MkdirAll(homeDir + "/Library")
+			e.VFS.WriteFile(keychainPath, raw)
+		}
+	}
+	dictLookup := func(dictPtr uint64, key string) uint64 {
+		if dictPtr == 0 {
+			return 0
+		}
+		if ho := rt.GetHostObj(dictPtr); ho != nil {
+			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
+				if v, ok2 := d.Vals[key]; ok2 {
+					return v
+				}
+			}
+		}
+		return 0
+	}
+	kcKey := func(qPtr uint64) string {
+		svc := rt.GoString(dictLookup(qPtr, "svce"))
+		acct := rt.GoString(dictLookup(qPtr, "acct"))
+		if svc == "" && acct == "" {
+			svc = "default"
+		}
+		return svc + "::" + acct
+	}
+	rt.RegisterSymbol("_SecItemAdd", func(rt *objc.Runtime) {
+		q := rt.CPU.X[0]
+		outPtr := rt.CPU.X[1]
+		k := kcKey(q)
+		vPtr := dictLookup(q, "v_Data")
+		kcMu.Lock()
+		if vPtr != 0 {
+			data := append([]byte(nil), e.ReadNSData(vPtr)...)
+			kcMap[k] = data
+			saveKC()
+			if outPtr != 0 && dictLookup(q, "r_Data") != 0 {
+				rt.Mem.Write64(outPtr, e.MakeNSData(data))
+			}
+		}
+		kcMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_SecItemUpdate", func(rt *objc.Runtime) {
+		k := kcKey(rt.CPU.X[0])
+		vPtr := dictLookup(rt.CPU.X[1], "v_Data")
+		kcMu.Lock()
+		if vPtr != 0 {
+			kcMap[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
+			saveKC()
+		}
+		kcMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_SecItemCopyMatching", func(rt *objc.Runtime) {
+		k := kcKey(rt.CPU.X[0])
+		outPtr := rt.CPU.X[1]
+		kcMu.Lock()
+		data, ok := kcMap[k]
+		kcMu.Unlock()
+		if ok {
+			if outPtr != 0 {
+				rt.Mem.Write64(outPtr, e.MakeNSData(data))
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = ^uint64(25299) // errSecItemNotFound (-25300)
+	})
+	rt.RegisterSymbol("_SecItemDelete", func(rt *objc.Runtime) {
+		k := kcKey(rt.CPU.X[0])
+		kcMu.Lock()
+		delete(kcMap, k)
+		saveKC()
+		kcMu.Unlock()
+		rt.CPU.X[0] = 0
+	})
+
+	// CoreFoundation TypeID checks (used by Rust core-foundation / security-framework!)
+	const cfDataTypeID uint64 = 0xCF0010
+	rt.RegisterSymbol("_CFDataGetTypeID", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = cfDataTypeID
+	})
+	rt.RegisterSymbol("_CFGetTypeID", func(rt *objc.Runtime) {
+		ptr := rt.CPU.X[0]
+		if ho := rt.GetHostObj(ptr); ho != nil && ho.Class != nil {
+			switch ho.Class.Name {
+			case "NSData", "NSMutableData":
+				rt.CPU.X[0] = cfDataTypeID
+				return
+			case "NSString", "NSMutableString":
+				rt.CPU.X[0] = 0xCF0011
+				return
+			case "NSDictionary", "NSMutableDictionary":
+				rt.CPU.X[0] = 0xCF0012
+				return
+			case "NSArray", "NSMutableArray":
+				rt.CPU.X[0] = 0xCF0013
+				return
+			case "NSNumber":
+				rt.CPU.X[0] = 0xCF0014
+				return
+			}
+		}
+		rt.CPU.X[0] = 0xCF0099
+	})
+	rt.RegisterSymbol("_CFAbsoluteTimeGetCurrent", func(rt *objc.Runtime) {
+		// Seconds since Jan 1 2001 00:00:00 GMT
+		rt.CPU.SetD(0, float64(time.Now().UnixNano())/1e9-978307200.0)
+	})
+
+	// -------------------------------------------------------------------------
+	// 2. Core libc / Rust std / Darwin runtime helpers
+	// -------------------------------------------------------------------------
+	stderrPtrSym := rt.AllocDataSymbol("___stderrp", 8)
+	stderrFILE := rt.Mem.Calloc(1, 128)
+	rt.Mem.Write64(stderrPtrSym, stderrFILE)
+
+	envArr := rt.Mem.Calloc(4, 8)
+	rt.Mem.Write64(envArr+0, rt.Mem.AllocCString("HOME="+homeDir))
+	rt.Mem.Write64(envArr+8, rt.Mem.AllocCString("TMPDIR="+homeDir+"/tmp"))
+	rt.Mem.Write64(envArr+16, rt.Mem.AllocCString("RUST_LOG=info"))
+	rt.Mem.Write64(envArr+24, 0)
+	envPtrHolder := rt.Mem.Calloc(1, 8)
+	rt.Mem.Write64(envPtrHolder, envArr)
+	rt.RegisterSymbol("__NSGetEnviron", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = envPtrHolder
+	})
+	rt.RegisterSymbol("___isPlatformVersionAtLeast", func(rt *objc.Runtime) {
+		x := &rt.CPU.X
+		platform := uint32(x[0])
+		x[0] = 0
+		if platform == 2 && e.iosAtLeast(iosVersion{int64(uint32(x[1])), int64(uint32(x[2])), int64(uint32(x[3]))}) {
+			x[0] = 1
+		}
+	})
+	rt.RegisterSymbol("___memcpy_chk", func(rt *objc.Runtime) {
+		dst, src, n := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
+		if n > 0 {
+			if b := rt.Mem.ReadBytes(src, n); b != nil {
+				_ = rt.Mem.WriteBytes(dst, b)
+			}
+		}
+		rt.CPU.X[0] = dst
+	})
+	rt.RegisterSymbol("___memset_chk", func(rt *objc.Runtime) {
+		dst, ch, n := rt.CPU.X[0], byte(rt.CPU.X[1]), rt.CPU.X[2]
+		if sl, ok := rt.Mem.Slice(dst, n); ok {
+			for i := range sl {
+				sl[i] = ch
+			}
+		}
+		rt.CPU.X[0] = dst
+	})
+	rt.RegisterSymbol("_memchr", func(rt *objc.Runtime) {
+		ptr, ch, n := rt.CPU.X[0], byte(rt.CPU.X[1]), rt.CPU.X[2]
+		if n == 0 || ptr == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		b := rt.Mem.ReadBytes(ptr, n)
+		for i, c := range b {
+			if c == ch {
+				rt.CPU.X[0] = ptr + uint64(i)
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_strncmp", func(rt *objc.Runtime) {
+		p1, p2, n := rt.CPU.X[0], rt.CPU.X[1], int(rt.CPU.X[2])
+		for i := 0; i < n; i++ {
+			c1 := rt.Mem.Read8(p1 + uint64(i))
+			c2 := rt.Mem.Read8(p2 + uint64(i))
+			if c1 != c2 {
+				rt.CPU.X[0] = uint64(int64(int(c1) - int(c2)))
+				return
+			}
+			if c1 == 0 {
+				break
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_bsearch", func(rt *objc.Runtime) {
+		key, base, nel, width, cmpFn := rt.CPU.X[0], rt.CPU.X[1], int(rt.CPU.X[2]), rt.CPU.X[3], rt.CPU.X[4]
+		if nel <= 0 || width == 0 || cmpFn == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		lo, hi := 0, nel-1
+		for lo <= hi {
+			mid := int(uint(lo+hi) >> 1)
+			elem := base + uint64(mid)*width
+			res, err := rt.CPU.Call(cmpFn, key, elem)
+			if err != nil {
+				rt.CPU.X[0] = 0
+				return
+			}
+			c := int32(res)
+			if c == 0 {
+				rt.CPU.X[0] = elem
+				return
+			}
+			if c < 0 {
+				hi = mid - 1
+			} else {
+				lo = mid + 1
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_vsnprintf", func(rt *objc.Runtime) {
+		dst, size, fmtPtr := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
+		out := rt.Mem.ReadCString(fmtPtr)
+		if size > 0 && dst != 0 {
+			n := uint64(len(out))
+			if n >= size {
+				n = size - 1
+			}
+			_ = rt.Mem.WriteBytes(dst, append([]byte(out[:n]), 0))
+		}
+		rt.CPU.X[0] = uint64(len(out))
+	})
+	rt.RegisterSymbol("_fprintf", func(rt *objc.Runtime) {
+		fmtStr := rt.Mem.ReadCString(rt.CPU.X[1])
+		out := rt.FormatObjCString(fmtStr, rt.CPU.SP)
+		if s := strings.TrimSpace(out); s != "" {
+			rt.Log("[fprintf] %s", s)
+		}
+		rt.CPU.X[0] = uint64(len(out))
+	})
+	rt.RegisterSymbol("_getpid", func(rt *objc.Runtime) { rt.CPU.X[0] = 1000 })
+	rt.RegisterSymbol("_sched_yield", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_dispatch_retain", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_dispatch_release", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_class_isMetaClass", func(rt *objc.Runtime) {
+		clsAddr := rt.CPU.X[0]
+		for _, meta := range rt.MetaByClass {
+			if meta != nil && meta.Addr == clsAddr {
+				rt.CPU.X[0] = 1
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("__dyld_get_image_name", func(rt *objc.Runtime) {
+		p := "/var/containers/Bundle/Application/WASMANY/" + e.ExecutableName
+		if e.VFS != nil && e.VFS.BundleDir != "" {
+			p = e.VFS.BundleDir + "/" + e.ExecutableName
+		}
+		rt.CPU.X[0] = rt.Mem.AllocCString(p)
+	})
+	rt.RegisterSymbol("_dlopen", func(rt *objc.Runtime) { rt.CPU.X[0] = 0x70000001 })
+	rt.RegisterSymbol("_dlclose", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_dlerror", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+
+	onceDone := map[uint64]bool{}
+	var onceMu sync.Mutex
+	rt.RegisterSymbol("_pthread_once", func(rt *objc.Runtime) {
+		oncePtr, fn := rt.CPU.X[0], rt.CPU.X[1]
+		if oncePtr == 0 || fn == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		onceMu.Lock()
+		already := onceDone[oncePtr]
+		if !already {
+			onceDone[oncePtr] = true
+		}
+		onceMu.Unlock()
+		if !already {
+			_, _ = rt.CPU.Call(fn)
+		}
+		rt.CPU.X[0] = 0
+	})
+	nextTLSKey := uint64(0x100)
+	var tlsKeyMu sync.Mutex
+	rt.RegisterSymbol("_pthread_key_create", func(rt *objc.Runtime) {
+		keyPtr := rt.CPU.X[0]
+		tlsKeyMu.Lock()
+		k := nextTLSKey
+		nextTLSKey++
+		tlsKeyMu.Unlock()
+		if keyPtr != 0 {
+			rt.Mem.Write64(keyPtr, k)
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_confstr", func(rt *objc.Runtime) {
+		buf, size := rt.CPU.X[1], rt.CPU.X[2]
+		val := homeDir + "/tmp"
+		need := uint64(len(val) + 1)
+		if buf != 0 && size > 0 {
+			n := uint64(len(val))
+			if n >= size {
+				n = size - 1
+			}
+			_ = rt.Mem.WriteBytes(buf, append([]byte(val[:n]), 0))
+		}
+		rt.CPU.X[0] = need
+	})
+	rt.RegisterSymbol("_chdir", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_readlink", func(rt *objc.Runtime) {
+		e.setDarwinErrno(darwinENOENT)
+		rt.CPU.X[0] = ^uint64(0)
+	})
+	rt.RegisterSymbol("_mmap", func(rt *objc.Runtime) {
+		length := rt.CPU.X[1]
+		fd := int32(rt.CPU.X[4])
+		offset := int64(rt.CPU.X[5])
+		files := darwinFileIO{env: e}
+		if length == 0 || fd >= 0 && (offset < 0 || length > uint64(math.MaxInt64-offset)) {
+			files.result(rt, 0, darwinEINVAL)
+			return
+		}
+		var data []byte
+		if fd >= 0 {
+			e.posixMu.Lock()
+			ent := e.posixFDs[fd]
+			var err error
+			if ent != nil && ent.kind == "file" {
+				data, err = files.readAt(ent, offset, int64(length))
+			}
+			e.posixMu.Unlock()
+			if err != nil {
+				files.result(rt, 0, darwinFileError(err))
+				return
+			}
+		}
+		ptr := rt.Mem.Calloc(1, length)
+		if ptr == 0 {
+			files.result(rt, 0, darwinENOMEM)
+			return
+		}
+		if len(data) != 0 {
+			_ = rt.Mem.WriteBytes(ptr, data)
+		}
+		rt.CPU.X[0] = ptr
+	})
+	rt.RegisterSymbol("_munmap", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+
+	resolveAt := func(dirfd int32, raw string) string {
+		if strings.HasPrefix(raw, "/") {
+			return raw
+		}
+		if dirfd >= 0 {
+			if ent := e.getPosixFD(dirfd); ent != nil && ent.path != "" {
+				return path.Join(ent.path, raw)
+			}
+		}
+		return path.Join(homeDir, raw)
+	}
+	rt.RegisterSymbol("_openat", func(rt *objc.Runtime) {
+		p := resolveAt(int32(rt.CPU.X[0]), rt.Mem.ReadCString(rt.CPU.X[1]))
+		e.posixMu.Lock()
+		defer e.posixMu.Unlock()
+		files := darwinFileIO{env: e}
+		files.open(rt, p, int32(rt.CPU.X[2]))
+	})
+	rt.RegisterSymbol("_unlinkat", func(rt *objc.Runtime) {
+		p := resolveAt(int32(rt.CPU.X[0]), rt.Mem.ReadCString(rt.CPU.X[1]))
+		e.posixMu.Lock()
+		defer e.posixMu.Unlock()
+		files := darwinFileIO{env: e}
+		files.result(rt, 0, darwinFileError(files.unlink(p)))
+	})
+	rt.RegisterSymbol("_linkat", func(rt *objc.Runtime) {
+		oldP := resolveAt(int32(rt.CPU.X[0]), rt.Mem.ReadCString(rt.CPU.X[1]))
+		newP := resolveAt(int32(rt.CPU.X[2]), rt.Mem.ReadCString(rt.CPU.X[3]))
+		if e.VFS != nil {
+			if b, ok := e.VFS.ReadFile(oldP); ok {
+				e.VFS.WriteFile(newP, b)
+				rt.CPU.X[0] = 0
+				return
+			}
+		}
+		e.setDarwinErrno(darwinENOENT)
+		rt.CPU.X[0] = ^uint64(0)
+	})
+	rt.RegisterSymbol("_fstatat", func(rt *objc.Runtime) {
+		p := resolveAt(int32(rt.CPU.X[0]), rt.Mem.ReadCString(rt.CPU.X[1]))
+		bufPtr := rt.CPU.X[2]
+		if e.VFS == nil || bufPtr == 0 {
+			e.setDarwinErrno(darwinENOENT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		ex, isDir := e.VFS.Exists(p)
+		if !ex {
+			e.setDarwinErrno(darwinENOENT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		size := int64(0)
+		if !isDir {
+			if b, ok := e.VFS.ReadFile(p); ok {
+				size = int64(len(b))
+			}
+		}
+		if sl, ok := rt.Mem.Slice(bufPtr, 144); ok {
+			clear(sl)
+		}
+		mode := uint16(0100644)
+		if isDir {
+			mode = 0040755
+		}
+		rt.Mem.Write16(bufPtr+4, mode)
+		rt.Mem.Write16(bufPtr+6, 1)
+		rt.Mem.Write64(bufPtr+96, uint64(size))
+		rt.CPU.X[0] = 0
+	})
+
+	// Stubs for unprivileged process/unwind symbols imported by Rust std::process / libunwind
+	for _, noProcSym := range []string{
+		"_fork", "_execvp", "_posix_spawnp", "_waitpid", "_chroot",
+		"_setuid", "_setgid", "_setgroups", "_setpgid", "_setsid",
+	} {
+		rt.RegisterSymbol(noProcSym, func(rt *objc.Runtime) {
+			e.setDarwinErrno(darwinEACCES)
+			rt.CPU.X[0] = ^uint64(0)
+		})
+	}
+	for _, zeroSym := range []string{
+		"_posix_spawn_file_actions_init", "_posix_spawn_file_actions_adddup2", "_posix_spawn_file_actions_destroy",
+		"_posix_spawnattr_init", "_posix_spawnattr_setflags", "_posix_spawnattr_setpgroup",
+		"_posix_spawnattr_setsigdefault", "_posix_spawnattr_destroy",
+		"_sigemptyset", "_sigaddset",
+		"__Unwind_Backtrace", "__Unwind_DeleteException", "__Unwind_GetCFA", "__Unwind_GetDataRelBase",
+		"__Unwind_GetIP", "__Unwind_GetIPInfo", "__Unwind_GetLanguageSpecificData", "__Unwind_GetRegionStart",
+		"__Unwind_GetTextRelBase", "__Unwind_RaiseException", "__Unwind_Resume", "__Unwind_SetGR", "__Unwind_SetIP",
+		"___objc_personality_v0",
+	} {
+		rt.RegisterSymbol(zeroSym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	}
+
+	// -------------------------------------------------------------------------
+	// 3. Apple Network.framework (nw_path_monitor_*)
+	// -------------------------------------------------------------------------
+	type nwMonitorData struct {
+		queue   uint64
+		handler uint64
+	}
+	nwIfaceObj := rt.AllocHostObj("OS_nw_interface", "en0")
+	nwPathObj := rt.AllocHostObj("OS_nw_path", "satisfied")
+	rt.RegisterSymbol("_nw_path_monitor_create", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = rt.AllocHostObj("OS_nw_path_monitor", &nwMonitorData{})
+	})
+	rt.RegisterSymbol("_nw_path_monitor_set_queue", func(rt *objc.Runtime) {
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			if md, ok := ho.Data.(*nwMonitorData); ok {
+				md.queue = rt.CPU.X[1]
+			}
+		}
+	})
+	rt.RegisterSymbol("_nw_path_monitor_set_update_handler", func(rt *objc.Runtime) {
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			if md, ok := ho.Data.(*nwMonitorData); ok {
+				md.handler = rt.CopyBlock(rt.CPU.X[1])
+			}
+		}
+	})
+	rt.RegisterSymbol("_nw_path_monitor_start", func(rt *objc.Runtime) {
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			if md, ok := ho.Data.(*nwMonitorData); ok && md.handler != 0 {
+				blk := md.handler
+				rt.AsyncQueue = append(rt.AsyncQueue, objc.DispatchTask{Fn: func() {
+					rt.InvokeBlock(blk, nwPathObj)
+				}})
+			}
+		}
+	})
+	rt.RegisterSymbol("_nw_path_monitor_cancel", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_nw_release", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_nw_path_get_status", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 1 // nw_path_status_satisfied
+	})
+	rt.RegisterSymbol("_nw_path_enumerate_interfaces", func(rt *objc.Runtime) {
+		blk := rt.CPU.X[1]
+		if blk != 0 {
+			rt.InvokeBlock(blk, nwIfaceObj)
+		}
+	})
+	rt.RegisterSymbol("_nw_path_enumerate_gateways", func(rt *objc.Runtime) {})
+	en0CStr := rt.Mem.AllocCString("en0")
+	rt.RegisterSymbol("_nw_interface_get_name", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = en0CStr
+	})
+	gwSockaddr := rt.Mem.Calloc(1, 16)
+	e.writeDarwinSockaddrIn(gwSockaddr, 0, 0xC0A80101, 0) // 192.168.1.1
+	rt.RegisterSymbol("_nw_endpoint_get_address", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = gwSockaddr
+	})
+
+	// -------------------------------------------------------------------------
+	// 4. BSD Sockets, DNS, poll, and kqueue / kevent
+	// -------------------------------------------------------------------------
+	rt.RegisterSymbol("_if_nametoindex", func(rt *objc.Runtime) {
+		switch rt.Mem.ReadCString(rt.CPU.X[0]) {
+		case "lo0":
+			rt.CPU.X[0] = 1
+		case "en0":
+			rt.CPU.X[0] = 2
+		case "utun0", "utun1", "utun2":
+			rt.CPU.X[0] = 3
+		default:
+			rt.CPU.X[0] = 2
+		}
+	})
+
+	gaiOkStr := rt.Mem.AllocCString("success")
+	rt.RegisterSymbol("_gai_strerror", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = gaiOkStr
+	})
+	rt.RegisterSymbol("_getaddrinfo", func(rt *objc.Runtime) {
+		nodePtr, servPtr, hintsPtr, resPtr := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2], rt.CPU.X[3]
+		if resPtr == 0 {
+			rt.CPU.X[0] = 4 // EAI_FAIL
+			return
+		}
+		node := ""
+		if nodePtr != 0 {
+			node = rt.Mem.ReadCString(nodePtr)
+		}
+		port := 0
+		if servPtr != 0 {
+			serv := rt.Mem.ReadCString(servPtr)
+			switch serv {
+			case "http":
+				port = 80
+			case "https":
+				port = 443
+			default:
+				port, _ = strconv.Atoi(serv)
+			}
+		}
+		sockType := int32(darwinSockStream)
+		proto := int32(6)
+		if hintsPtr != 0 {
+			st := int32(rt.Mem.Read32(hintsPtr + 8))
+			pr := int32(rt.Mem.Read32(hintsPtr + 12))
+			if st != 0 {
+				sockType = st
+			}
+			if pr != 0 {
+				proto = pr
+			} else if sockType == darwinSockDgram {
+				proto = 17
+			}
+		}
+		ip4 := e.hostToIPv4(node)
+		sa := rt.Mem.Calloc(1, 16)
+		e.writeDarwinSockaddrIn(sa, 0, ip4, port)
+
+		// Darwin ARM64 struct addrinfo (48 bytes):
+		// 0: ai_flags(i32), 4: ai_family(i32), 8: ai_socktype(i32), 12: ai_protocol(i32),
+		// 16: ai_addrlen(u32), 24: ai_canonname(*char), 32: ai_addr(*sockaddr), 40: ai_next(*addrinfo)
+		ai := rt.Mem.Calloc(1, 48)
+		rt.Mem.Write32(ai+0, 0)
+		rt.Mem.Write32(ai+4, darwinAFInet)
+		rt.Mem.Write32(ai+8, uint32(sockType))
+		rt.Mem.Write32(ai+12, uint32(proto))
+		rt.Mem.Write32(ai+16, 16)
+		rt.Mem.Write64(ai+24, 0)
+		rt.Mem.Write64(ai+32, sa)
+		rt.Mem.Write64(ai+40, 0)
+
+		rt.Mem.Write64(resPtr, ai)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_freeaddrinfo", func(rt *objc.Runtime) {
+		cur := rt.CPU.X[0]
+		for i := 0; i < 16 && cur != 0; i++ {
+			next := rt.Mem.Read64(cur + 40)
+			sa := rt.Mem.Read64(cur + 32)
+			if sa != 0 {
+				rt.Mem.Free(sa)
+			}
+			rt.Mem.Free(cur)
+			cur = next
+		}
+	})
+
+	rt.RegisterSymbol("_socket", func(rt *objc.Runtime) {
+		domain := int(int32(rt.CPU.X[0]))
+		rawType := int(int32(rt.CPU.X[1]))
+		sockType := rawType & 0x0f
+		if domain != darwinAFInet && domain != darwinAFInet6 && domain != darwinAFUnix {
+			e.setDarwinErrno(darwinEAFNOSUPPORT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if sockType != darwinSockStream && sockType != darwinSockDgram {
+			sockType = darwinSockStream
+		}
+		s := &darwinSocket{
+			domain:   domain,
+			sockType: sockType,
+			writeGen: 1,
+		}
+		fd := e.allocPosixFD(&darwinFD{kind: "socket", sock: s})
+		rt.CPU.X[0] = uint64(int64(fd))
+	})
+
+	rt.RegisterSymbol("_connect", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		addrPtr := rt.CPU.X[1]
+		addrLen := uint32(rt.CPU.X[2])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s := ent.sock
+		host, port, ip4, ok := e.parseDarwinSockaddr(addrPtr, addrLen)
+		if !ok {
+			e.setDarwinErrno(darwinEINVAL)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s.mu.Lock()
+		s.peerHost = host
+		s.peerPort = port
+		s.peerIP = ip4
+		if s.sockType == darwinSockDgram {
+			s.connected = true
+			s.writeGen++
+			uc := s.udpConn
+			lp := s.localPort
+			s.mu.Unlock()
+			if uc == nil {
+				if nuc, err := e.NetDialer.OpenUDP(lp); err == nil {
+					s.mu.Lock()
+					if s.udpConn == nil {
+						s.udpConn = nuc
+						e.startUDPRxPump(s, nuc)
+					} else {
+						_ = nuc.Close()
+					}
+					s.mu.Unlock()
+				}
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		if s.connected {
+			s.mu.Unlock()
+			e.setDarwinErrno(darwinEISCONN)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if s.connecting {
+			s.mu.Unlock()
+			e.setDarwinErrno(darwinEALREADY)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		nb := s.nonBlock || (ent.flags&darwinONonBlock) != 0
+		if nb {
+			s.connecting = true
+			s.connectErr = 0
+			s.mu.Unlock()
+			atomic.AddInt32(&e.activeNetOps, 1)
+			go func() {
+				defer atomic.AddInt32(&e.activeNetOps, -1)
+				conn, err := e.NetDialer.DialTCP(host, port)
+				s.mu.Lock()
+				s.connecting = false
+				if err != nil || s.closed {
+					if conn != nil {
+						_ = conn.Close()
+					}
+					s.connectErr = darwinECONNREFUSED
+					s.readGen++
+					s.writeGen++
+					s.mu.Unlock()
+				} else {
+					s.tcpConn = conn
+					s.connected = true
+					s.connectErr = 0
+					s.writeGen++
+					s.mu.Unlock()
+					e.startTCPRxPump(s, conn)
+				}
+				if e.WakeWorkers != nil {
+					e.WakeWorkers(1, true)
+				}
+			}()
+			e.setDarwinErrno(darwinEINPROGRESS)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s.mu.Unlock()
+		conn, err := e.NetDialer.DialTCP(host, port)
+		if err != nil {
+			s.mu.Lock()
+			s.connectErr = darwinECONNREFUSED
+			s.mu.Unlock()
+			e.setDarwinErrno(darwinECONNREFUSED)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s.mu.Lock()
+		s.tcpConn = conn
+		s.connected = true
+		s.connectErr = 0
+		s.writeGen++
+		s.mu.Unlock()
+		e.startTCPRxPump(s, conn)
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_bind", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		_, port, _, ok := e.parseDarwinSockaddr(rt.CPU.X[1], uint32(rt.CPU.X[2]))
+		if !ok {
+			e.setDarwinErrno(darwinEINVAL)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s := ent.sock
+		s.mu.Lock()
+		s.localPort = port
+		isUDP := s.sockType == darwinSockDgram
+		hasUDP := s.udpConn != nil
+		s.mu.Unlock()
+		if isUDP && !hasUDP {
+			uc, err := e.NetDialer.OpenUDP(port)
+			if err != nil {
+				e.setDarwinErrno(darwinEADDRINUSE)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			s.mu.Lock()
+			s.udpConn = uc
+			s.mu.Unlock()
+			e.startUDPRxPump(s, uc)
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_listen", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s := ent.sock
+		s.mu.Lock()
+		lp := s.localPort
+		already := s.listening
+		s.mu.Unlock()
+		if already {
+			rt.CPU.X[0] = 0
+			return
+		}
+		ln, err := e.NetDialer.ListenTCP(lp)
+		if err != nil {
+			e.setDarwinErrno(darwinEADDRINUSE)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s.mu.Lock()
+		s.tcpListener = ln
+		s.localPort = ln.Port()
+		s.listening = true
+		s.mu.Unlock()
+		go func() {
+			for {
+				conn, host, port, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				s.mu.Lock()
+				if s.closed {
+					s.mu.Unlock()
+					_ = conn.Close()
+					return
+				}
+				s.acceptQueue = append(s.acceptQueue, darwinAccepted{conn: conn, host: host, port: port})
+				s.readGen++
+				s.mu.Unlock()
+				if e.WakeWorkers != nil {
+					e.WakeWorkers(1, true)
+				}
+			}
+		}()
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_accept", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		addrPtr, lenPtr := rt.CPU.X[1], rt.CPU.X[2]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s := ent.sock
+		s.mu.Lock()
+		if len(s.acceptQueue) == 0 {
+			s.mu.Unlock()
+			e.setDarwinErrno(darwinEAGAIN)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		ac := s.acceptQueue[0]
+		s.acceptQueue = s.acceptQueue[1:]
+		nb := s.nonBlock
+		s.mu.Unlock()
+
+		peerIP := e.hostToIPv4(ac.host)
+		cs := &darwinSocket{
+			domain:    darwinAFInet,
+			sockType:  darwinSockStream,
+			nonBlock:  nb,
+			connected: true,
+			peerHost:  ac.host,
+			peerPort:  ac.port,
+			peerIP:    peerIP,
+			tcpConn:   ac.conn,
+			writeGen:  1,
+		}
+		e.startTCPRxPump(cs, ac.conn)
+		if addrPtr != 0 {
+			e.writeDarwinSockaddrIn(addrPtr, lenPtr, peerIP, ac.port)
+		}
+		nfd := e.allocPosixFD(&darwinFD{kind: "socket", sock: cs})
+		rt.CPU.X[0] = uint64(int64(nfd))
+	})
+
+	rt.RegisterSymbol("_send", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, length := rt.CPU.X[1], rt.CPU.X[2]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if length == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		payload := rt.Mem.ReadBytes(bufPtr, length)
+		n, errno := e.socketWrite(ent.sock, payload, "", 0)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		rt.CPU.X[0] = uint64(n)
+	})
+
+	rt.RegisterSymbol("_sendto", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, length := rt.CPU.X[1], rt.CPU.X[2]
+		addrPtr, addrLen := rt.CPU.X[4], uint32(rt.CPU.X[5])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		dstHost, dstPort := "", 0
+		if addrPtr != 0 {
+			if h, p, _, ok := e.parseDarwinSockaddr(addrPtr, addrLen); ok {
+				dstHost, dstPort = h, p
+			}
+		}
+		payload := rt.Mem.ReadBytes(bufPtr, length)
+		n, errno := e.socketWrite(ent.sock, payload, dstHost, dstPort)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		rt.CPU.X[0] = uint64(n)
+	})
+
+	rt.RegisterSymbol("_recv", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, length := rt.CPU.X[1], int(rt.CPU.X[2])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if length <= 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		data, _, _, errno, eof := e.socketRead(ent.sock, length, (ent.flags&darwinONonBlock) != 0)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if eof && len(data) == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		_ = rt.Mem.WriteBytes(bufPtr, data)
+		rt.CPU.X[0] = uint64(len(data))
+	})
+
+	rt.RegisterSymbol("_recvfrom", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		bufPtr, length := rt.CPU.X[1], int(rt.CPU.X[2])
+		addrPtr, lenPtr := rt.CPU.X[4], rt.CPU.X[5]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		data, host, port, errno, eof := e.socketRead(ent.sock, length, (ent.flags&darwinONonBlock) != 0)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if eof && len(data) == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		_ = rt.Mem.WriteBytes(bufPtr, data)
+		if addrPtr != 0 && host != "" {
+			e.writeDarwinSockaddrIn(addrPtr, lenPtr, e.hostToIPv4(host), port)
+		}
+		rt.CPU.X[0] = uint64(len(data))
+	})
+
+	rt.RegisterSymbol("_recvmsg", func(rt *objc.Runtime) {
+		// Darwin struct msghdr (48 bytes on ARM64):
+		// 0: msg_name(u64), 8: msg_namelen(u32), 16: msg_iov(u64), 24: msg_iovlen(i32),
+		// 32: msg_control(u64), 40: msg_controllen(u32), 44: msg_flags(i32)
+		fd := int32(rt.CPU.X[0])
+		msgPtr := rt.CPU.X[1]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil || msgPtr == 0 {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		namePtr := rt.Mem.Read64(msgPtr + 0)
+		iovPtr := rt.Mem.Read64(msgPtr + 16)
+		iovLen := int(int32(rt.Mem.Read32(msgPtr + 24)))
+		totalCap := 0
+		for i := 0; i < iovLen; i++ {
+			totalCap += int(rt.Mem.Read64(iovPtr + uint64(i)*16 + 8))
+		}
+		if totalCap <= 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		data, host, port, errno, eof := e.socketRead(ent.sock, totalCap, (ent.flags&darwinONonBlock) != 0)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if eof && len(data) == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		rem := data
+		for i := 0; i < iovLen && len(rem) > 0; i++ {
+			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
+			ln := int(rt.Mem.Read64(iovPtr + uint64(i)*16 + 8))
+			if ln > len(rem) {
+				ln = len(rem)
+			}
+			if base != 0 && ln > 0 {
+				_ = rt.Mem.WriteBytes(base, rem[:ln])
+				rem = rem[ln:]
+			}
+		}
+		if namePtr != 0 && host != "" {
+			e.writeDarwinSockaddrIn(namePtr, msgPtr+8, e.hostToIPv4(host), port)
+		}
+		rt.Mem.Write32(msgPtr+40, 0) // msg_controllen = 0
+		rt.Mem.Write32(msgPtr+44, 0) // msg_flags = 0
+		rt.CPU.X[0] = uint64(len(data))
+	})
+
+	rt.RegisterSymbol("_writev", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		iovPtr := rt.CPU.X[1]
+		iovCnt := int(int32(rt.CPU.X[2]))
+		var combined []byte
+		for i := 0; i < iovCnt; i++ {
+			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
+			ln := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
+			if base != 0 && ln > 0 && ln <= 4<<20 {
+				combined = append(combined, rt.Mem.ReadBytes(base, ln)...)
+			}
+		}
+		if len(combined) == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		ent := e.getPosixFD(fd)
+		if ent != nil && ent.sock != nil {
+			n, errno := e.socketWrite(ent.sock, combined, "", 0)
+			if errno != 0 {
+				e.setDarwinErrno(errno)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			rt.CPU.X[0] = uint64(n)
+			return
+		}
+		if ent != nil && ent.pipe != nil {
+			ent.pipe.mu.Lock()
+			ent.pipe.buf = append(ent.pipe.buf, combined...)
+			ent.pipe.mu.Unlock()
+			if e.WakeWorkers != nil {
+				e.WakeWorkers(1, true)
+			}
+			rt.CPU.X[0] = uint64(len(combined))
+			return
+		}
+		if ent != nil && ent.kind == "file" {
+			e.posixMu.Lock()
+			defer e.posixMu.Unlock()
+			files := darwinFileIO{env: e}
+			files.writeAt(rt, ent, combined, ent.pos, false)
+			return
+		}
+		if fd == 1 || fd == 2 {
+			if s := strings.TrimRight(string(combined), "\r\n"); s != "" {
+				rt.Log("[stdio/%d] %s", fd, s)
+			}
+			rt.CPU.X[0] = uint64(len(combined))
+			return
+		}
+		e.setDarwinErrno(darwinEBADF)
+		rt.CPU.X[0] = ^uint64(0)
+	})
+
+	rt.RegisterSymbol("_shutdown", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		if ent := e.getPosixFD(fd); ent != nil && ent.sock != nil {
+			ent.sock.Close()
+			rt.CPU.X[0] = 0
+			return
+		}
+		e.setDarwinErrno(darwinEBADF)
+		rt.CPU.X[0] = ^uint64(0)
+	})
+
+	rt.RegisterSymbol("_setsockopt", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_getsockopt", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		level := int(uint32(rt.CPU.X[1]))
+		optname := int(int32(rt.CPU.X[2]))
+		valPtr, lenPtr := rt.CPU.X[3], rt.CPU.X[4]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		val := int32(0)
+		ent.sock.mu.Lock()
+		if level == darwinSOLSocket {
+			switch optname {
+			case darwinSOError:
+				val = ent.sock.connectErr
+				ent.sock.connectErr = 0
+			case darwinSOType:
+				val = int32(ent.sock.sockType)
+			}
+		}
+		ent.sock.mu.Unlock()
+		if valPtr != 0 {
+			rt.Mem.Write32(valPtr, uint32(val))
+		}
+		if lenPtr != 0 {
+			rt.Mem.Write32(lenPtr, 4)
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_getsockname", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		ent.sock.mu.Lock()
+		lp := ent.sock.localPort
+		if lp == 0 {
+			lp = 51000 + int(fd)
+		}
+		ent.sock.mu.Unlock()
+		e.writeDarwinSockaddrIn(rt.CPU.X[1], rt.CPU.X[2], 0x7f000001, lp)
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_getpeername", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		ent.sock.mu.Lock()
+		ok := ent.sock.connected
+		ip := ent.sock.peerIP
+		port := ent.sock.peerPort
+		ent.sock.mu.Unlock()
+		if !ok {
+			e.setDarwinErrno(darwinENOTCONN)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		e.writeDarwinSockaddrIn(rt.CPU.X[1], rt.CPU.X[2], ip, port)
+		rt.CPU.X[0] = 0
+	})
+
+	rt.RegisterSymbol("_ioctl", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		req := uint32(rt.CPU.X[1])
+		argPtr := rt.CPU.X[2]
+		ent := e.getPosixFD(fd)
+		if ent == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		switch req {
+		case darwinFIONBIO:
+			nb := argPtr != 0 && rt.Mem.Read32(argPtr) != 0
+			if nb {
+				ent.flags |= darwinONonBlock
+			} else {
+				ent.flags &^= darwinONonBlock
+			}
+			if ent.sock != nil {
+				ent.sock.mu.Lock()
+				ent.sock.nonBlock = nb
+				ent.sock.mu.Unlock()
+			}
+		case darwinFIONREAD:
+			avail := uint32(0)
+			if ent.sock != nil {
+				ent.sock.mu.Lock()
+				if ent.sock.sockType == darwinSockDgram && len(ent.sock.rxDgrams) > 0 {
+					avail = uint32(len(ent.sock.rxDgrams[0].Data))
+				} else {
+					avail = uint32(len(ent.sock.rxBuf))
+				}
+				ent.sock.mu.Unlock()
+			} else if ent.pipe != nil {
+				ent.pipe.mu.Lock()
+				avail = uint32(len(ent.pipe.buf))
+				ent.pipe.mu.Unlock()
+			}
+			if argPtr != 0 {
+				rt.Mem.Write32(argPtr, avail)
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+
+	// _poll(struct pollfd *fds, nfds_t nfds, int timeout)
+	rt.RegisterSymbol("_poll", func(rt *objc.Runtime) {
+		fdsPtr := rt.CPU.X[0]
+		nfds := int(rt.CPU.X[1])
+		timeoutMs := int(int32(rt.CPU.X[2]))
+		const (
+			pollIn   = 0x0001
+			pollOut  = 0x0004
+			pollErr  = 0x0008
+			pollHup  = 0x0010
+			pollNval = 0x0020
+		)
+		checkOnce := func() int {
+			ready := 0
+			for i := 0; i < nfds; i++ {
+				p := fdsPtr + uint64(i)*8
+				fd := int32(rt.Mem.Read32(p))
+				events := int16(rt.Mem.Read16(p + 4))
+				if fd < 0 {
+					rt.Mem.Write16(p+6, 0)
+					continue
+				}
+				ent := e.getPosixFD(fd)
+				if ent == nil {
+					rt.Mem.Write16(p+6, pollNval)
+					ready++
+					continue
+				}
+				var rev int16
+				if ent.sock != nil {
+					s := ent.sock
+					s.mu.Lock()
+					if s.connectErr != 0 {
+						rev |= pollErr
+					}
+					if s.eof || s.closed {
+						rev |= pollHup
+					}
+					if (events & pollIn) != 0 {
+						if s.sockType == darwinSockDgram {
+							if len(s.rxDgrams) > 0 || s.closed {
+								rev |= pollIn
+							}
+						} else if s.listening {
+							if len(s.acceptQueue) > 0 {
+								rev |= pollIn
+							}
+						} else if len(s.rxBuf) > 0 || s.eof || s.closed || s.connectErr != 0 {
+							rev |= pollIn
+						}
+					}
+					if (events & pollOut) != 0 {
+						if s.sockType == darwinSockDgram || s.connected || s.connectErr != 0 || s.closed {
+							rev |= pollOut
+						}
+					}
+					s.mu.Unlock()
+				} else if ent.pipe != nil {
+					ent.pipe.mu.Lock()
+					if (events&pollIn) != 0 && (len(ent.pipe.buf) > 0 || ent.pipe.closed) {
+						rev |= pollIn
+					}
+					if (events & pollOut) != 0 {
+						rev |= pollOut
+					}
+					ent.pipe.mu.Unlock()
+				} else {
+					rev = events & (pollIn | pollOut)
+				}
+				rt.Mem.Write16(p+6, uint16(rev))
+				if rev != 0 {
+					ready++
+				}
+			}
+			return ready
+		}
+		n := checkOnce()
+		if n == 0 && timeoutMs != 0 {
+			waitMs := timeoutMs
+			if waitMs < 0 || waitMs > 12 {
+				waitMs = 4
+			}
+			for elapsed := 0; elapsed < waitMs; elapsed += 2 {
+				time.Sleep(2 * time.Millisecond)
+				if n = checkOnce(); n > 0 {
+					break
+				}
+			}
+		}
+		rt.CPU.X[0] = uint64(n)
+	})
+
+	// Real _kqueue / _kevent / _kevent64 (supports mio/tokio EVFILT_READ, EVFILT_WRITE, EVFILT_TIMER, EVFILT_USER, EV_RECEIPT, EV_CLEAR)
+	rt.RegisterSymbol("_kqueue", func(rt *objc.Runtime) {
+		kq := &darwinKqueue{regs: make(map[kqKey]*kqReg)}
+		kfd := e.allocPosixFD(&darwinFD{kind: "kqueue", kq: kq})
+		rt.CPU.X[0] = uint64(int64(kfd))
+	})
+
+	runKevent := func(rt *objc.Runtime, is64 bool) {
+		kqFD := int32(rt.CPU.X[0])
+		changelist := rt.CPU.X[1]
+		nchanges := int(int32(rt.CPU.X[2]))
+		eventlist := rt.CPU.X[3]
+		nevents := int(int32(rt.CPU.X[4]))
+		timeoutPtr := rt.CPU.X[5]
+		stride := uint64(32)
+		if is64 {
+			stride = 48
+			timeoutPtr = rt.CPU.X[6]
+		}
+		ent := e.getPosixFD(kqFD)
+		if ent == nil || ent.kq == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		kq := ent.kq
+		writeEv := func(idx int, ident uint64, filter int16, flags uint16, fflags uint32, data int64, udata uint64) {
+			p := eventlist + uint64(idx)*stride
+			rt.Mem.Write64(p+0, ident)
+			rt.Mem.Write16(p+8, uint16(filter))
+			rt.Mem.Write16(p+10, flags)
+			rt.Mem.Write32(p+12, fflags)
+			rt.Mem.Write64(p+16, uint64(data))
+			rt.Mem.Write64(p+24, udata)
+			if is64 {
+				rt.Mem.Write64(p+32, 0)
+				rt.Mem.Write64(p+40, 0)
+			}
+		}
+
+		outCount := 0
+		usedReceipt := false
+		now := time.Now()
+		kq.mu.Lock()
+		for i := 0; i < nchanges; i++ {
+			cp := changelist + uint64(i)*stride
+			ident := rt.Mem.Read64(cp + 0)
+			filter := int16(rt.Mem.Read16(cp + 8))
+			flags := rt.Mem.Read16(cp + 10)
+			fflags := rt.Mem.Read32(cp + 12)
+			data := int64(rt.Mem.Read64(cp + 16))
+			udata := rt.Mem.Read64(cp + 24)
+
+			key := kqKey{ident: ident, filter: filter}
+			errCode := int64(0)
+
+			if (flags & darwinEvDelete) != 0 {
+				delete(kq.regs, key)
+			} else if (flags & darwinEvAdd) != 0 {
+				reg := kq.regs[key]
+				if reg == nil {
+					reg = &kqReg{ident: ident, filter: filter}
+					kq.regs[key] = reg
+				}
+				reg.flags = flags &^ (darwinEvAdd | darwinEvReceipt | darwinEvEnable | darwinEvDisable)
+				reg.fflags = fflags
+				reg.data = data
+				reg.udata = udata
+				reg.oneshot = (flags & darwinEvOneshot) != 0
+				reg.clear = (flags & darwinEvClear) != 0
+				reg.disabled = (flags & darwinEvDisable) != 0
+				reg.lastGen = 0 // arm edge-triggered delivery on EV_ADD
+				if filter == darwinEvfiltTimer {
+					unit := time.Millisecond
+					if (fflags & darwinNoteSeconds) != 0 {
+						unit = time.Second
+					} else if (fflags & darwinNoteUSeconds) != 0 {
+						unit = time.Microsecond
+					} else if (fflags & darwinNoteNSeconds) != 0 {
+						unit = time.Nanosecond
+					}
+					if (fflags & darwinNoteAbsolute) != 0 {
+						reg.nextFire = time.Unix(0, data*int64(unit))
+						reg.oneshot = true
+					} else {
+						d := time.Duration(data) * unit
+						if d <= 0 {
+							d = time.Millisecond
+						}
+						reg.period = d
+						reg.nextFire = now.Add(d)
+					}
+				}
+				if filter == darwinEvfiltUser && (fflags&darwinNoteTrigger) != 0 {
+					reg.triggered = true
+				}
+			} else {
+				reg := kq.regs[key]
+				if reg != nil {
+					if (flags & darwinEvEnable) != 0 {
+						reg.disabled = false
+					}
+					if (flags & darwinEvDisable) != 0 {
+						reg.disabled = true
+					}
+					if udata != 0 {
+						reg.udata = udata
+					}
+					if filter == darwinEvfiltUser && (fflags&darwinNoteTrigger) != 0 {
+						reg.triggered = true
+						if e.WakeWorkers != nil {
+							e.WakeWorkers(1, true)
+						}
+					}
+				} else if filter == darwinEvfiltUser && (fflags&darwinNoteTrigger) != 0 {
+					errCode = darwinENOENT
+				}
+			}
+
+			if (flags & darwinEvReceipt) != 0 {
+				usedReceipt = true
+				if eventlist != 0 && outCount < nevents {
+					writeEv(outCount, ident, filter, darwinEvError, 0, errCode, udata)
+					outCount++
+				}
+			}
+		}
+		kq.mu.Unlock()
+
+		if nevents <= 0 || eventlist == 0 || usedReceipt {
+			rt.CPU.X[0] = uint64(outCount)
+			return
+		}
+
+		pollKqueueOnce := func() int {
+			cnt := outCount
+			now := time.Now()
+			kq.mu.Lock()
+			defer kq.mu.Unlock()
+			var toDelete []kqKey
+			for key, reg := range kq.regs {
+				if cnt >= nevents {
+					break
+				}
+				if reg.disabled {
+					continue
+				}
+				switch reg.filter {
+				case darwinEvfiltUser:
+					if reg.triggered {
+						writeEv(cnt, reg.ident, reg.filter, reg.flags, 0, 0, reg.udata)
+						cnt++
+						if reg.clear {
+							reg.triggered = false
+						}
+						if reg.oneshot {
+							toDelete = append(toDelete, key)
+						}
+					}
+				case darwinEvfiltTimer:
+					if !now.Before(reg.nextFire) {
+						writeEv(cnt, reg.ident, reg.filter, reg.flags, 0, 1, reg.udata)
+						cnt++
+						if reg.oneshot {
+							toDelete = append(toDelete, key)
+						} else if reg.period > 0 {
+							reg.nextFire = now.Add(reg.period)
+						}
+					}
+				case darwinEvfiltRead:
+					fent := e.getPosixFD(int32(reg.ident))
+					if fent == nil {
+						continue
+					}
+					if fent.sock != nil {
+						s := fent.sock
+						s.mu.Lock()
+						evFlags := reg.flags
+						evFFlags := uint32(0)
+						avail := int64(0)
+						ready := false
+						if s.sockType == darwinSockDgram {
+							if len(s.rxDgrams) > 0 {
+								avail = int64(len(s.rxDgrams[0].Data))
+								ready = true
+							} else if s.closed || s.eof {
+								evFlags |= darwinEvEOF
+								ready = true
+							}
+						} else if s.listening {
+							if len(s.acceptQueue) > 0 {
+								avail = int64(len(s.acceptQueue))
+								ready = true
+							}
+						} else {
+							if len(s.rxBuf) > 0 {
+								avail = int64(len(s.rxBuf))
+								ready = true
+							}
+							if s.eof || s.closed || s.connectErr != 0 {
+								evFlags |= darwinEvEOF
+								evFFlags = uint32(s.connectErr)
+								ready = true
+							}
+						}
+						rgen := s.readGen
+						s.mu.Unlock()
+						if ready && (!reg.clear || avail > 0 || rgen != reg.lastGen) {
+							reg.lastGen = rgen
+							writeEv(cnt, reg.ident, reg.filter, evFlags, evFFlags, avail, reg.udata)
+							cnt++
+							if reg.oneshot {
+								toDelete = append(toDelete, key)
+							}
+						}
+					} else if fent.pipe != nil {
+						fent.pipe.mu.Lock()
+						avail := int64(len(fent.pipe.buf))
+						closed := fent.pipe.closed
+						fent.pipe.mu.Unlock()
+						if avail > 0 || closed {
+							evFlags := reg.flags
+							if closed {
+								evFlags |= darwinEvEOF
+							}
+							writeEv(cnt, reg.ident, reg.filter, evFlags, 0, avail, reg.udata)
+							cnt++
+							if reg.oneshot {
+								toDelete = append(toDelete, key)
+							}
+						}
+					}
+				case darwinEvfiltWrite:
+					fent := e.getPosixFD(int32(reg.ident))
+					if fent == nil {
+						continue
+					}
+					if fent.sock != nil {
+						s := fent.sock
+						s.mu.Lock()
+						evFlags := reg.flags
+						evFFlags := uint32(0)
+						ready := false
+						if s.sockType == darwinSockDgram {
+							ready = !s.closed
+						} else if s.connected {
+							ready = true
+						} else if s.connectErr != 0 || s.closed {
+							ready = true
+							evFlags |= darwinEvEOF
+							evFFlags = uint32(s.connectErr)
+						}
+						wgen := s.writeGen
+						s.mu.Unlock()
+						if ready && (!reg.clear || wgen != reg.lastGen) {
+							reg.lastGen = wgen
+							writeEv(cnt, reg.ident, reg.filter, evFlags, evFFlags, 32768, reg.udata)
+							cnt++
+							if reg.oneshot {
+								toDelete = append(toDelete, key)
+							}
+						}
+					} else if fent.pipe != nil {
+						if !reg.clear || reg.lastGen == 0 {
+							reg.lastGen = 1
+							writeEv(cnt, reg.ident, reg.filter, reg.flags, 0, 32768, reg.udata)
+							cnt++
+							if reg.oneshot {
+								toDelete = append(toDelete, key)
+							}
+						}
+					}
+				}
+			}
+			for _, k := range toDelete {
+				delete(kq.regs, k)
+			}
+			return cnt
+		}
+
+		n := pollKqueueOnce()
+		if n > 0 {
+			rt.CPU.X[0] = uint64(n)
+			return
+		}
+
+		// Non-blocking poll check (timeout == {0, 0})
+		maxWaitMs := 4
+		if timeoutPtr != 0 {
+			sec := int64(rt.Mem.Read64(timeoutPtr))
+			nsec := int64(rt.Mem.Read64(timeoutPtr + 8))
+			if sec == 0 && nsec == 0 {
+				rt.CPU.X[0] = 0
+				return
+			}
+			totMs := int(sec*1000 + nsec/1_000_000)
+			if totMs < maxWaitMs {
+				maxWaitMs = totMs
+			}
+		}
+		if atomic.LoadInt32(&e.activeNetOps) > 0 && maxWaitMs > 0 {
+			time.Sleep(2 * time.Millisecond)
+			if n = pollKqueueOnce(); n > 0 {
+				rt.CPU.X[0] = uint64(n)
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+		if e.ParkCurrentWorker != nil {
+			e.ParkCurrentWorker(1)
+		}
+	}
+
+	rt.RegisterSymbol("_kevent", func(rt *objc.Runtime) { runKevent(rt, false) })
+	rt.RegisterSymbol("_kevent64", func(rt *objc.Runtime) { runKevent(rt, true) })
+}

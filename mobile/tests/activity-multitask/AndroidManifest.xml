@@ -1,0 +1,18 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.example.multitask" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <application android:label="Activity tasks">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".Main$Lab" android:exported="false" android:taskAffinity="org.example.multitask.lab"/>
+        <activity android:name=".Main$Detail" android:exported="false"/>
+        <activity android:name=".Main$Local" android:exported="false"/>
+        <activity android:name=".Main$Single" android:exported="false"
+            android:taskAffinity="org.example.multitask.single" android:launchMode="singleTask"/>
+        <activity android:name=".Main$Unaffiliated" android:exported="false" android:taskAffinity=""/>
+    </application>
+</manifest>

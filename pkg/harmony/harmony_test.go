@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/binary"
-	"os"
 	"strings"
 	"testing"
 )
@@ -102,32 +101,141 @@ func TestHarmonyHPAJSON5AndReactiveArkUI(t *testing.T) {
 	}
 }
 
-func TestUpstreamRealHarmonyOSNextZhihuHAP(t *testing.T) {
-	hapPath := "/tmp/test_apps/harmony/zhihupp0.59.hap"
-	data, err := os.ReadFile(hapPath)
-	if err != nil {
-		t.Skipf("optional upstream HAP %s not present: %v", hapPath, err)
+func packageFiles(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for name, data := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = w.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !IsHarmonyPackage(data) {
-		t.Fatalf("expected zhihupp0.59.hap to be detected as HarmonyOS package")
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
 	}
-	rt, err := NewRuntime(data, "zhihupp0.59.hap")
+	return buf.Bytes()
+}
+
+func TestRouteProfileAndPageState(t *testing.T) {
+	data := packageFiles(t, map[string][]byte{
+		"module.json":                        []byte(`{"module":{"pages":"$profile:routes"}}`),
+		"resources/base/profile/routes.json": []byte(`{"src":["pages/Main","pages/Detail"]}`),
+		"ets/pages/Main.ets": []byte(`@State note: string = 'main';
+ Text('Title')
+ TextInput({ placeholder: 'Value', text: this.note })
+ Button('Clear').onClick(() => { this.note = ''; })`),
+		"ets/pages/Detail.ets": []byte(`@State note: string = 'detail';
+ Text(this.note)`),
+	})
+	rt, err := NewRuntime(data, "sample.hap")
 	if err != nil {
-		t.Fatalf("NewRuntime(zhihupp0.59.hap): %v", err)
+		t.Fatal(err)
 	}
 	ui := rt.ExportUI()
-	t.Logf("[Real HarmonyOS HAP] fmt=%s bundle=%s appName=%q version=%s(%d) api=%d vm=%s classes=%d pages=%v iconLen=%d",
-		ui.PackageFormat, ui.BundleName, ui.AppName, ui.VersionName, ui.VersionCode, ui.APITarget, ui.ArkVMVersion, ui.ABCClassCount, ui.Pages, len(ui.IconDataURI))
+	if ui.RenderMode != "ets" || ui.CurrentPage != "pages/Main" || ui.State["note"] != "main" {
+		t.Fatalf("wrong initial page %+v", ui)
+	}
+	kids := ui.Root.Children[1].Children
+	if kids[0].Type != "Text" || kids[1].Type != "TextInput" || kids[2].Type != "Button" {
+		t.Fatal("reordered form")
+	}
+	rt.ApplyAction(kids[1].Action, "edited")
+	if got := rt.DispatchAction("page:pages/Detail", "").State["note"]; got != "detail" {
+		t.Fatalf("state leaked: %q", got)
+	}
+	if got := rt.DispatchAction("page:pages/Main", "").State["note"]; got != "edited" {
+		t.Fatalf("edit lost: %q", got)
+	}
+	if got := rt.DispatchAction(kids[2].Action, "").State["note"]; got != "" {
+		t.Fatalf("clear failed: %q", got)
+	}
+}
 
-	if ui.BundleName != "com.github.zhuoyi233.zhplus" || ui.AppName != "知乎++鸿蒙版" {
-		t.Fatalf("expected RestoolV2 appName='知乎++鸿蒙版', got %q (bundle=%s)", ui.AppName, ui.BundleName)
+func TestUnsupportedPageReportsInspection(t *testing.T) {
+	rt, err := NewRuntime(packageFiles(t, map[string][]byte{"module.json": []byte("{}")}), "empty.hap")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if ui.ABCClassCount != 286 || len(ui.IconDataURI) < 1000 {
-		t.Fatalf("expected 286 Panda v13 classes and extracted app_icon.png, got classes=%d iconLen=%d", ui.ABCClassCount, len(ui.IconDataURI))
+	ui := rt.ExportUI()
+	if ui.RenderMode != "inspector" || ui.Diagnostic == "" || len(ui.Root.Children) != 1 || ui.Root.Children[0].Children[0].Type != "Text" {
+		t.Fatalf("unexpected inspector %+v", ui)
 	}
-	// Test interactive upvote action on real feed item
-	uiVoted := rt.DispatchAction("vote:feed-answer-001", "")
-	if !strings.Contains(uiVoted.Toast, "已赞同") {
-		t.Fatalf("expected interactive upvote toast, got %q", uiVoted.Toast)
+}
+
+func TestIndependentABCModules(t *testing.T) {
+	first := bytes.ReplaceAll(buildMinimalCompiledABC(), []byte("pages/Index"), []byte("pages/Other"))
+	second := buildMinimalCompiledABC()
+	data := packageFiles(t, map[string][]byte{"ets/a.abc": first, "ets/b.abc": second, "module.json": []byte("{}")})
+	rt, err := NewRuntime(data, "multi.hap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ui := rt.ExportUI()
+	if ui.RenderMode != "abc" || ui.State["count"] != "10" || ui.ABCClassCount != 2 {
+		t.Fatalf("incorrect module %+v", ui)
+	}
+	if got := rt.DispatchAction("abc_btn_1", "").State["count"]; got != "11" {
+		t.Fatalf("wrong closure %q", got)
+	}
+}
+
+func TestPandaInstructionBounds(t *testing.T) {
+	ctx := &pandaExecCtx{}
+	ctx.execPandaMethod(&PandaMethod{Code: []byte{0x60, 255, 0x4d, 0x80}}, 0)
+	ctx.execPandaMethod(&PandaMethod{Code: []byte{0xff, 0x62, 1, 0, 0, 0}}, 0)
+	if ctx.unsupported == "" {
+		t.Fatal("unknown opcode silently skipped")
+	}
+}
+
+func TestStoredPackageIntegrity(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	f, err := zw.CreateHeader(&zip.FileHeader{Name: "libs/arm64-v8a/libexample.so", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elf := make([]byte, 1024)
+	copy(elf, "\x7fELF\x02\x01")
+	elf[18] = 183
+	f.Write(elf)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := zr.File[0]
+	off, err := file.DataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := readPackageEntry(file, storedPackage(zr, data))
+	if err != nil || len(b) != len(elf) || &b[0] != &data[off] || cap(b) != len(b) {
+		t.Fatal("expected a bounded slice", err)
+	}
+	rt := Runtime{Files: map[string][]byte{file.Name: b}}
+	diagnose := func() string {
+		ctx := &pandaExecCtx{rt: &rt}
+		ctx.nativeExport(&moduleExport{native: "@app:example/entry/example", name: "default"})
+		return ctx.unsupported
+	}
+	if !strings.Contains(diagnose(), "native module libexample.so") {
+		t.Fatal(diagnose())
+	}
+	data[off]++
+	if _, err := readPackageEntry(file, data); err != zip.ErrChecksum {
+		t.Fatal("expected checksum error", err)
+	}
+	rt = Runtime{Files: make(map[string][]byte)}
+	rt.Files[file.Name] = []byte("version https://git-lfs.github.com/spec/v1\n")
+	if !strings.Contains(diagnose(), "Git LFS pointer") {
+		t.Fatal(diagnose())
 	}
 }

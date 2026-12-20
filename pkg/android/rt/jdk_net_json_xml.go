@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
 
@@ -133,21 +134,44 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Ljavax/net/ssl/SSLContext;", "getSocketFactory", "()Ljavax/net/ssl/SSLSocketFactory;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljavax/net/ssl/SSLSocketFactory;")), nil
 	})
-	v.RegisterHostClass("Ljava/security/Provider;", "Ljava/lang/Object;")
-	v.RegisterNative("Ljava/security/Provider;", "getName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString("AndroidOpenSSL")), nil
+	v.RegisterHostClass("Ljava/security/Provider;", "Ljava/util/Properties;")
+	v.RegisterNative("Ljava/security/Provider;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if _, ok := self.Data.(*javaMap); !ok || self.Data == nil {
+			self.Data = &javaMap{}
+		}
+		if len(args) > 0 && args[0].Ref != nil {
+			self.SetField("_providerName", args[0])
+		}
+		return vm.NullVal(), nil
 	})
+	newBuiltInProvider := func(name string) *vm.Object {
+		p := v.NewObjectWithData("Ljava/security/Provider;", &javaMap{})
+		p.SetField("_providerName", vm.RefVal(v.NewString(name)))
+		return p
+	}
 	v.RegisterHostClass("Ljava/security/Security;", "Ljava/lang/Object;")
 	secProviders := []*vm.Object{
-		v.NewObjectWithData("Ljava/security/Provider;", "AndroidOpenSSL"),
-		v.NewObjectWithData("Ljava/security/Provider;", "BC"),
-		v.NewObjectWithData("Ljava/security/Provider;", "AndroidKeyStore"),
-		v.NewObjectWithData("Ljava/security/Provider;", "SunJCE"),
-		v.NewObjectWithData("Ljava/security/Provider;", "SUN"),
+		newBuiltInProvider("AndroidOpenSSL"),
+		newBuiltInProvider("BC"),
+		newBuiltInProvider("AndroidKeyStore"),
+		newBuiltInProvider("SunJCE"),
+		newBuiltInProvider("SUN"),
+	}
+	providerNameOf := func(p *vm.Object) string {
+		if p == nil {
+			return ""
+		}
+		if nr := p.GetField("_providerName").Ref; nr != nil {
+			return v.GoString(nr)
+		}
+		if s, ok := p.Data.(string); ok {
+			return s
+		}
+		return ""
 	}
 	v.RegisterNative("Ljava/security/Provider;", "getName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if s, ok := self.Data.(string); ok && s != "" {
-			return vm.RefVal(v.NewString(s)), nil
+		if n := providerNameOf(self); n != "" {
+			return vm.RefVal(v.NewString(n)), nil
 		}
 		return vm.RefVal(v.NewString("AndroidOpenSSL")), nil
 	})
@@ -159,7 +183,7 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Ljava/security/Security;", "getProvider", "(Ljava/lang/String;)Ljava/security/Provider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		name := v.GoString(args[0].Ref)
 		for _, p := range secProviders {
-			if pn, _ := p.Data.(string); pn == name {
+			if providerNameOf(p) == name {
 				return vm.RefVal(p), nil
 			}
 		}
@@ -190,6 +214,19 @@ func (e *Env) registerNetAndOkHttp() {
 	})
 	v.RegisterNative("Ljava/net/URL;", "openConnection", "()Ljava/net/URLConnection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		s, _ := self.Data.(string)
+		if strings.HasPrefix(strings.ToLower(s), "jar:") {
+			// JAR lookups stay in the owning APK. Never relay a nested URL.
+			root := e.classResourceRoot()
+			if strings.HasPrefix(s, root) {
+				raw, _, _ := strings.Cut(s[len(root):], "#")
+				if name, err := url.PathUnescape(raw); err == nil && name != "" && e.classResourceName(nil, name) == name {
+					if data, ok := e.classResourceData(name); ok {
+						return vm.RefVal(v.NewObjectWithData("Ljava/net/URLConnection;", &connState{url: s, method: "GET", headers: map[string]string{}, fetched: true, resp: HTTPResponse{StatusCode: 200, Body: data}})), nil
+					}
+				}
+			}
+			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", "missing APK resource")
+		}
 		cls := "Ljava/net/HttpURLConnection;"
 		if strings.HasPrefix(strings.ToLower(s), "https://") {
 			cls = "Ljavax/net/ssl/HttpsURLConnection;"
@@ -206,6 +243,9 @@ func (e *Env) registerNetAndOkHttp() {
 	v.RegisterNative("Ljava/net/URL;", "getPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		s, _ := self.Data.(string)
 		if u, err := url.Parse(s); err == nil {
+			if u.Scheme == "jar" {
+				return vm.RefVal(v.NewString(u.Opaque)), nil
+			}
 			return vm.RefVal(v.NewString(u.Path)), nil
 		}
 		return vm.RefVal(v.NewString("")), nil
@@ -1356,6 +1396,8 @@ func normalizeJSONNumbers(val any) any {
 
 // org.xmlpull.v1.XmlPullParser + android.util.Xml
 type xmlEvent struct {
+	typed map[string]dex.XMLAttr
+	depth int32
 	kind  int32 // 0=START_DOC, 1=END_DOC, 2=START_TAG, 3=END_TAG, 4=TEXT
 	name  string
 	text  string
@@ -1747,4 +1789,31 @@ func (e *Env) registerXMLPull() {
 	v.RegisterNative("Landroid/util/JsonReader;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
+}
+
+// Xml.asAttributeSet is a live view of the pull parser. TypedArray takes
+// its own snapshot of the current tag when obtainStyledAttributes runs.
+func currentAttributes(o *vm.Object) map[string]dex.XMLAttr {
+	// Programmatic View constructors often pass a null AttributeSet.
+	if o == nil {
+		return nil
+	}
+	switch data := o.Data.(type) {
+	case map[string]dex.XMLAttr:
+		return data
+	case *xmlPullState:
+		if data == nil || data.pos < 0 || data.pos >= len(data.events) {
+			return nil
+		}
+		ev := data.events[data.pos]
+		if ev.typed != nil {
+			return ev.typed
+		}
+		attrs := make(map[string]dex.XMLAttr, len(ev.attrs))
+		for k, v := range ev.attrs {
+			attrs[k] = dex.XMLAttr{Name: k, RawValue: v, DataType: 3}
+		}
+		return attrs
+	}
+	return nil
 }

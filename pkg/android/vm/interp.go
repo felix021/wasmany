@@ -116,7 +116,18 @@ func (v *VM) execMethodArena(m *Method, self *Object, args []Val, fa *frameArena
 		clear(regs[curArg:])
 	}
 
+	// Recursive interpreter frames consume the host Go stack. Report
+	// guest overflow before the runtime reaches its fatal stack limit.
+	if fa.depth >= 1024 {
+		fa.popRegs(regs, savedTop, onHeap)
+		return NullVal(), v.NewThrowable("Ljava/lang/StackOverflowError;", m.Class.Descriptor+"."+m.Name)
+	}
+	fa.depth++
+	fa.methods = append(fa.methods, m)
 	res, exc := v.execDexFrame(m, regs, args, fa)
+	fa.depth--
+	fa.methods[fa.depth] = nil
+	fa.methods = fa.methods[:fa.depth]
 	fa.popRegs(regs, savedTop, onHeap)
 	return res, exc
 }
@@ -325,12 +336,12 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 		case 0x1a: // const-string
 			dst := (w0 >> 8) & 0xff
 			idx := uint32(insns[pc+1])
-			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx, fa))
+			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx))
 			pc += 2
 		case 0x1b: // const-string/jumbo
 			dst := (w0 >> 8) & 0xff
 			idx := uint32(insns[pc+1]) | (uint32(insns[pc+2]) << 16)
-			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx, fa))
+			regs[dst] = RefVal(v.resolveDexString(dFile, dc, idx))
 			pc += 3
 		case 0x1c: // const-class
 			dst := (w0 >> 8) & 0xff
@@ -408,7 +419,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 		case 0x22: // new-instance
 			dst := (w0 >> 8) & 0xff
 			cls := v.resolveDexType(dFile, dc, insns[pc+1])
-			if atomic.LoadInt32(&cls.InitState) == 0 {
+			if atomic.LoadInt32(&cls.InitState) != classInitialized {
 				if exc := v.EnsureInit(cls); exc != nil {
 					if handleExc(curPC, exc) {
 						continue
@@ -419,7 +430,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 					return NullVal(), exc
 				}
 			}
-			regs[dst] = RefVal(fa.alloc.allocObject(v, cls))
+			regs[dst] = RefVal(v.allocObject(cls))
 			pc += 2
 		case 0x23: // new-array
 			dst := (w0 >> 8) & 0xf
@@ -436,7 +447,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 				return NullVal(), exc
 			}
 			cls := v.resolveDexType(dFile, dc, insns[pc+1])
-			regs[dst] = RefVal(v.newArrayWithClass(cls, length, fa))
+			regs[dst] = RefVal(v.newArrayWithClass(cls, length))
 			pc += 2
 		case 0x24: // filled-new-array (35c)
 			cnt := int((w0 >> 12) & 0xf)
@@ -448,7 +459,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			argRegs[2] = (argW >> 8) & 0xf
 			argRegs[3] = (argW >> 12) & 0xf
 			argRegs[4] = (w0 >> 8) & 0xf
-			arr := v.newArrayWithClass(cls, cnt, fa)
+			arr := v.newArrayWithClass(cls, cnt)
 			switch cls.ElemType {
 			case "B":
 				bs := arr.Bytes()
@@ -472,7 +483,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			cnt := int((w0 >> 8) & 0xff)
 			cls := v.resolveDexType(dFile, dc, insns[pc+1])
 			first := int(insns[pc+2])
-			arr := v.newArrayWithClass(cls, cnt, fa)
+			arr := v.newArrayWithClass(cls, cnt)
 			switch cls.ElemType {
 			case "B":
 				bs := arr.Bytes()
@@ -966,7 +977,9 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 
 			var res Val
 			var exc *Object
-			if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 && !v.TraceMethods {
+			if target.threadTrace {
+				res = v.threadStack(target, nil, nil, fa.methods)
+			} else if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 && !v.TraceMethods {
 				res, exc = target.Native(v, receiver, callArgs)
 			} else {
 				res, exc = v.execMethodArena(target, receiver, callArgs, fa)
@@ -1093,22 +1106,25 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolvedMethod, kind byte, receiver *Object) (*Method, *Object) {
 	switch kind {
 	case 0x71: // static
+		gen := atomic.LoadUint32(&v.overrideGen)
+		target := rm.directTarget
+		if rm.overrideGen != gen || target == nil {
+			target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+			rm.directTarget = target
+			rm.overrideGen = gen
+		}
+		if target != nil {
+			if atomic.LoadInt32(&target.Class.InitState) != classInitialized {
+				if exc := v.EnsureInit(target.Class); exc != nil {
+					return nil, exc
+				}
+			}
+			return target, nil
+		}
 		if rm.declClass == nil {
 			rm.declClass = v.ResolveClass(mid.Class)
 		}
-		if atomic.LoadInt32(&rm.declClass.InitState) == 0 {
-			if exc := v.EnsureInit(rm.declClass); exc != nil {
-				return nil, exc
-			}
-		}
-		gen := atomic.LoadUint32(&v.overrideGen)
-		if rm.overrideGen == gen && rm.directTarget != nil {
-			return rm.directTarget, nil
-		}
-		target := v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
-		rm.directTarget = target
-		rm.overrideGen = gen
-		return target, nil
+		return nil, v.EnsureInit(rm.declClass)
 
 	case 0x70: // direct
 		if receiver == nil {
@@ -1127,10 +1143,9 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 		if receiver == nil {
 			return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "invoke-super "+mid.Name+" on null")
 		}
-		gen := atomic.LoadUint32(&v.overrideGen)
-		if rm.overrideGen == gen && rm.directTarget != nil {
-			return rm.directTarget, nil
-		}
+		// The method ID is shared by the entire DEX, but super lookup
+		// starts at the caller's superclass. LookupVirtual already caches
+		// by that class, so leave the method ID's direct cache untouched.
 		if rm.declClass == nil {
 			rm.declClass = v.ResolveClass(mid.Class)
 		}
@@ -1149,8 +1164,6 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 		if target == nil && midCls != nil {
 			target = v.LookupVirtual(midCls, mid.Name, mid.Descriptor)
 		}
-		rm.directTarget = target
-		rm.overrideGen = gen
 		return target, nil
 
 	default: // 0x6e virtual, 0x72 interface

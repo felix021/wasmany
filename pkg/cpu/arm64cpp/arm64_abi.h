@@ -27,6 +27,8 @@ enum WasmAnyProfileFlags {
 };
 
 #define WASMANY_MAX_EXTRA_REGIONS 256
+#define WASMANY_HEAP_SEGMENT_SHIFT 22
+#define WASMANY_HEAP_EXTRA_SEGMENTS 31
 #define WASMANY_PROFILE_SLOTS     2048
 #define WASMANY_PROFILE_MASK      (WASMANY_PROFILE_SLOTS - 1)
 #define WASMANY_HOT_THRESHOLD     32u
@@ -62,7 +64,7 @@ typedef struct WasmAnyMemRegion {
 } WasmAnyMemRegion;
 
 // Flat memory map passed on every Tier-1 / Tier-2 entry.
-// Fast paths check heap -> stack -> img, then fall back to extra[0..extra_count).
+// The first heap segment, stack, and image are cached by the fast paths.
 typedef struct WasmAnyMemMap {
     WasmAnyMemRegion img;    // offset 0x000: Primary executable image (ImageBase)
     WasmAnyMemRegion heap;   // offset 0x018: Guest heap (HeapBase)
@@ -73,6 +75,7 @@ typedef struct WasmAnyMemMap {
     WasmAnyMemRegion extra[WASMANY_MAX_EXTRA_REGIONS]; // offset 0x058: __DATA, TLS, ObjCCls, extra ELFs
     uint64_t img_ro_end;                               // Read-only prefix length in img (0 = writable)
     uint64_t extra_ro_end[WASMANY_MAX_EXTRA_REGIONS];  // Read-only prefix length in extra[i] (0 = writable)
+    WasmAnyMemRegion heap_segments[WASMANY_HEAP_EXTRA_SEGMENTS]; // Segments after the first 4 MiB
 } WasmAnyMemMap;
 
 // Open-addressed hotness profile table slot (16 bytes * 2048 = 32 KB).
@@ -95,6 +98,7 @@ static_assert(offsetof(WasmAnyMemMap, stack) == 48, "stack offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, tramp_base) == 72, "tramp_base offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, extra_count) == 80, "extra_count offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, extra) == 88, "extra offset mismatch");
+static_assert(offsetof(WasmAnyMemMap, heap_segments) == 8288, "heap_segments offset mismatch");
 static_assert(sizeof(WasmAnyProfileSlot) == 16, "WasmAnyProfileSlot size mismatch");
 #endif
 

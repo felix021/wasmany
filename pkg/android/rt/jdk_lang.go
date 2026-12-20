@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -84,7 +85,7 @@ func (e *Env) RegisterJDKLang() {
 			}
 			return vm.NullVal(), v.NewThrowable("Lwasmany/internal/ParkYield;", "cooperative monitor wait yield")
 		}
-		v.DrainQueues(0)
+		v.DrainBackgroundQueue()
 		return vm.NullVal(), nil
 	})
 
@@ -94,109 +95,19 @@ func (e *Env) RegisterJDKLang() {
 		self.Data = ""
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.Data = v.GoString(args[0].Ref)
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			self.Data = string(args[0].Ref.Bytes())
-		} else {
-			self.Data = ""
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([BLjava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			self.Data = string(args[0].Ref.Bytes())
-		} else {
-			self.Data = ""
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([BLjava/nio/charset/Charset;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			self.Data = string(args[0].Ref.Bytes())
-		} else {
-			self.Data = ""
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([BII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			off, ln := int(args[1].Int()), int(args[2].Int())
-			b := args[0].Ref.Bytes()
-			if off < 0 {
-				off = 0
+	for _, source := range []string{"String", "StringBuilder", "StringBuffer"} {
+		v.RegisterNative("Ljava/lang/String;", "<init>", "(Ljava/lang/"+source+";)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if args[0].Ref == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "null string source")
 			}
-			if off+ln > len(b) {
-				ln = len(b) - off
+			self.Data = v.GoString(args[0].Ref)
+			if source == "String" {
+				self.SetUTF16(args[0].Ref.GetUTF16())
 			}
-			if ln > 0 {
-				self.Data = string(b[off : off+ln])
-			} else {
-				self.Data = ""
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([BIILjava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			off, ln := int(args[1].Int()), int(args[2].Int())
-			b := args[0].Ref.Bytes()
-			if off >= 0 && off+ln <= len(b) {
-				self.Data = string(b[off : off+ln])
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([BIILjava/nio/charset/Charset;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			off, ln := int(args[1].Int()), int(args[2].Int())
-			b := args[0].Ref.Bytes()
-			if off >= 0 && off+ln <= len(b) {
-				self.Data = string(b[off : off+ln])
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([C)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			u := make([]uint16, args[0].Ref.Len())
-			hasSurr := false
-			for i := 0; i < args[0].Ref.Len(); i++ {
-				u[i] = uint16(args[0].Ref.Ints()[i])
-				if u[i] >= 0xD800 && u[i] <= 0xDFFF {
-					hasSurr = true
-				}
-			}
-			self.Data = string(utf16.Decode(u))
-			if hasSurr {
-				self.SetUTF16(u)
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "<init>", "([CII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			off, ln := int(args[1].Int()), int(args[2].Int())
-			if off >= 0 && off+ln <= args[0].Ref.Len() {
-				u := make([]uint16, ln)
-				hasSurr := false
-				for i := 0; i < ln; i++ {
-					u[i] = uint16(args[0].Ref.Ints()[off+i])
-					if u[i] >= 0xD800 && u[i] <= 0xDFFF {
-						hasSurr = true
-					}
-				}
-				self.Data = string(utf16.Decode(u))
-				if hasSurr {
-					self.SetUTF16(u)
-				}
-			}
-		}
-		return vm.NullVal(), nil
-	})
+			return vm.NullVal(), nil
+		})
+	}
+	registerStringArrays(v)
 
 	u16Of := func(s string) []uint16 { return utf16.Encode([]rune(s)) }
 	strOf := func(self *vm.Object) string {
@@ -353,16 +264,35 @@ func (e *Env) RegisterJDKLang() {
 		}
 		return vm.IntVal(int32(len(utf16.Decode(u[st:en])))), nil
 	})
-	v.RegisterNative("Ljava/lang/String;", "getChars", "(II[CI)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		u := u16OfObj(self)
-		sb, se, dst, db := int(args[0].Int()), int(args[1].Int()), args[2].Ref, int(args[3].Int())
-		if dst != nil && sb >= 0 && se <= len(u) && sb <= se {
-			for i := sb; i < se && db+(i-sb) < dst.Len(); i++ {
-				dst.Ints()[db+(i-sb)] = int64(u[i])
+	// Both range copies index UTF-16 code units. The deprecated getBytes
+	// discards the high byte of each unit, even for an unpaired surrogate.
+	for _, op := range []struct{ name, desc string }{{"getChars", "(II[CI)V"}, {"getBytes", "(II[BI)V"}} {
+		v.RegisterNative("Ljava/lang/String;", op.name, op.desc, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			begin, end, dst, offset := int(args[0].Int()), int(args[1].Int()), args[2].Ref, int(args[3].Int())
+			if begin < 0 || end < begin || end > u16Len(self) {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/StringIndexOutOfBoundsException;", "invalid source range")
 			}
-		}
-		return vm.NullVal(), nil
-	})
+			if dst == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "null destination")
+			}
+			if offset < 0 || offset > dst.Len()-(end-begin) {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", "invalid destination range")
+			}
+			src := u16OfObj(self)[begin:end]
+			if op.name == "getBytes" {
+				out := dst.Bytes()[offset:]
+				for i, c := range src {
+					out[i] = byte(c)
+				}
+			} else {
+				out := dst.Ints()[offset:]
+				for i, c := range src {
+					out[i] = int64(c)
+				}
+			}
+			return vm.NullVal(), nil
+		})
+	}
 	v.RegisterNative("Ljava/lang/String;", "toCharArray", "()[C", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		u := u16OfObj(self)
 		arr := v.NewArray("[C", len(u))
@@ -370,9 +300,6 @@ func (e *Env) RegisterJDKLang() {
 			arr.Ints()[i] = int64(c)
 		}
 		return vm.RefVal(arr), nil
-	})
-	v.RegisterNative("Ljava/lang/String;", "getBytes", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewByteArray([]byte(strOf(self)))), nil
 	})
 	v.RegisterNative("Ljava/lang/String;", "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		o := args[0].Ref
@@ -704,6 +631,21 @@ func (e *Env) RegisterJDKLang() {
 			self.Data = sb
 			return vm.NullVal(), nil
 		})
+		v.RegisterNative(cls, "reverse", "()"+cls, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			sb := getSB(self)
+			rest := sb.String()
+			if len(rest) > 1 {
+				// Reversing whole code points keeps Java surrogate pairs together.
+				sb.Reset()
+				sb.Grow(len(rest))
+				for len(rest) > 0 {
+					_, n := utf8.DecodeLastRuneInString(rest)
+					sb.WriteString(rest[len(rest)-n:])
+					rest = rest[:len(rest)-n]
+				}
+			}
+			return vm.RefVal(self), nil
+		})
 		v.RegisterNative(cls, "setCharAt", "(IC)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			idx := int(args[0].Int())
 			ch := rune(args[1].Int() & 0xffff)
@@ -716,6 +658,33 @@ func (e *Env) RegisterJDKLang() {
 			}
 			return vm.NullVal(), nil
 		})
+		for _, ret := range []string{cls, "Ljava/lang/Appendable;"} {
+			v.RegisterNative(cls, "append", "(Ljava/lang/CharSequence;II)"+ret, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				s := "null"
+				if args[0].Ref != nil {
+					s = v.GoString(args[0].Ref)
+				}
+				start, end := int(args[1].Int()), int(args[2].Int())
+				// Java indices count UTF-16 code units. Avoid allocating for ASCII.
+				allASCII := true
+				for i := 0; i < len(s); i++ {
+					if s[i] >= 128 {
+						allASCII = false
+						break
+					}
+				}
+				if allASCII && start >= 0 && end >= start && end <= len(s) {
+					getSB(self).WriteString(s[start:end])
+				} else {
+					u := u16Of(s)
+					if start < 0 || end < start || end > len(u) {
+						return vm.NullVal(), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "append range")
+					}
+					getSB(self).WriteString(string(utf16.Decode(u[start:end])))
+				}
+				return vm.RefVal(self), nil
+			})
+		}
 		v.RegisterNative(cls, "append", "(Ljava/lang/String;)"+cls, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if args[0].Ref == nil {
 				getSB(self).WriteString("null")
@@ -1321,9 +1290,9 @@ func (e *Env) RegisterJDKLang() {
 		th.SetField("_alive", vm.BoolVal(true))
 		runThread := func() {
 			prev := e.ActiveThread
-			e.ActiveThread = th
+			e.setActiveThread(th)
 			defer func() {
-				e.ActiveThread = prev
+				e.setActiveThread(prev)
 				th.SetField("_alive", vm.BoolVal(false))
 				v.NotifyMonitor(th, true)
 			}()
@@ -1384,8 +1353,8 @@ func (e *Env) RegisterJDKLang() {
 			}
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/InterruptedException;", "cooperative sleep yield")
 		}
-		// Short polling sleep (e.g. 300ms waiting for DAO init): drain pending queue tasks first!
-		v.DrainQueues(0)
+		// A sleeping Java main thread cannot dispatch its Looper.
+		v.DrainBackgroundQueue()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/lang/Thread;", "isAlive", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1429,14 +1398,7 @@ func (e *Env) RegisterJDKLang() {
 		return vm.RefVal(v.NewString("android.app.ActivityThread.main(ActivityThread.java:1)")), nil
 	})
 	v.RegisterNative("Ljava/lang/Thread;", "getStackTrace", "()[Ljava/lang/StackTraceElement;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		arr := v.NewArray("[Ljava/lang/StackTraceElement;", 1)
-		ste := v.NewObject("Ljava/lang/StackTraceElement;")
-		ste.SetField("declaringClass", vm.RefVal(v.NewString("android.app.ActivityThread")))
-		ste.SetField("methodName", vm.RefVal(v.NewString("main")))
-		ste.SetField("fileName", vm.RefVal(v.NewString("ActivityThread.java")))
-		ste.SetField("lineNumber", vm.IntVal(1))
-		arr.Refs()[0] = ste
-		return vm.RefVal(arr), nil
+		return vm.RefVal(v.NewArray("[Ljava/lang/StackTraceElement;", 0)), nil
 	})
 	v.RegisterNative("Ljava/lang/Thread;", "join", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if self == nil || !self.GetField("_alive").Bool() {
@@ -1949,6 +1911,9 @@ func (e *Env) RegisterJDKLang() {
 	v.RegisterNative("Ljava/lang/Enum;", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
 			if cls, ok := args[0].Ref.Data.(*vm.Class); ok {
+				if exc := v.EnsureInit(cls); exc != nil {
+					return vm.NullVal(), exc
+				}
 				return v.GetStaticField(cls.Descriptor, v.GoString(args[1].Ref)), nil
 			}
 		}
@@ -1958,13 +1923,9 @@ func (e *Env) RegisterJDKLang() {
 	// Reference / WeakReference / SoftReference / PhantomReference / ReferenceQueue
 	v.RegisterHostClass("Ljava/lang/ref/ReferenceQueue;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "poll", "()Ljava/lang/ref/Reference;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "remove", "()Ljava/lang/ref/Reference;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), v.NewThrowable("Lwasmany/internal/ParkYield;", "ReferenceQueue.remove")
-	})
-	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "remove", "(J)Ljava/lang/ref/Reference;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), nil
-	})
+	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "poll", "()Ljava/lang/ref/Reference;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return queueFor(self).poll(), nil })
+	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "remove", "()Ljava/lang/ref/Reference;", removeReference)
+	v.RegisterNative("Ljava/lang/ref/ReferenceQueue;", "remove", "(J)Ljava/lang/ref/Reference;", removeReference)
 	v.RegisterHostClass("Ljava/lang/ref/Reference;", "Ljava/lang/Object;")
 	for _, rcls := range []string{"Ljava/lang/ref/WeakReference;", "Ljava/lang/ref/SoftReference;", "Ljava/lang/ref/PhantomReference;"} {
 		v.RegisterHostClass(rcls, "Ljava/lang/ref/Reference;")
@@ -1972,6 +1933,9 @@ func (e *Env) RegisterJDKLang() {
 	for _, rcls := range []string{"Ljava/lang/ref/Reference;", "Ljava/lang/ref/WeakReference;", "Ljava/lang/ref/SoftReference;", "Ljava/lang/ref/PhantomReference;"} {
 		v.RegisterNative(rcls, "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if len(args) > 0 {
+				if len(args) > 1 {
+					self.SetField("_queue", args[1])
+				}
 				self.SetField("referent", args[0])
 			}
 			return vm.NullVal(), nil
@@ -1983,11 +1947,9 @@ func (e *Env) RegisterJDKLang() {
 			self.SetField("referent", vm.NullVal())
 			return vm.NullVal(), nil
 		})
-		v.RegisterNative(rcls, "enqueue", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.BoolVal(false), nil
-		})
+		v.RegisterNative(rcls, "enqueue", "()Z", enqueueReference)
 		v.RegisterNative(rcls, "isEnqueued", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.BoolVal(false), nil
+			return self.GetField("_enqueued"), nil
 		})
 	}
 
@@ -2025,6 +1987,7 @@ func (e *Env) RegisterJDKLang() {
 		{"Ljava/lang/reflect/InvocationTargetException;", "Ljava/lang/ReflectiveOperationException;"},
 		{"Ljava/io/IOException;", "Ljava/lang/Exception;"},
 		{"Ljava/io/FileNotFoundException;", "Ljava/io/IOException;"},
+		{"Ljava/io/UnsupportedEncodingException;", "Ljava/io/IOException;"},
 		{"Ljava/io/EOFException;", "Ljava/io/IOException;"},
 		{"Ljava/io/InterruptedIOException;", "Ljava/io/IOException;"},
 		{"Ljava/net/SocketException;", "Ljava/io/IOException;"},
@@ -2039,6 +2002,7 @@ func (e *Env) RegisterJDKLang() {
 		{"Ljava/lang/AssertionError;", "Ljava/lang/Error;"},
 		{"Ljava/lang/LinkageError;", "Ljava/lang/Error;"},
 		{"Ljava/lang/NoClassDefFoundError;", "Ljava/lang/LinkageError;"},
+		{"Ljava/lang/ExceptionInInitializerError;", "Ljava/lang/LinkageError;"},
 		{"Ljava/lang/UnsatisfiedLinkError;", "Ljava/lang/LinkageError;"},
 		{"Ljava/lang/NoSuchMethodError;", "Ljava/lang/LinkageError;"},
 		{"Ljava/lang/OutOfMemoryError;", "Ljava/lang/Error;"},
@@ -2049,25 +2013,34 @@ func (e *Env) RegisterJDKLang() {
 	for _, ec := range excClasses {
 		v.RegisterHostClass(ec[0], ec[1])
 	}
-	v.RegisterNative("Ljava/lang/Throwable;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/Throwable;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.SetField("detailMessage", args[0])
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/Throwable;", "<init>", "(Ljava/lang/Throwable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.SetField("cause", args[0])
-		if args[0].Ref != nil {
-			self.SetField("detailMessage", vm.RefVal(v.NewString(v.GoString(args[0].Ref))))
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/lang/Throwable;", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.SetField("detailMessage", args[0])
-		self.SetField("cause", args[1])
-		return vm.NullVal(), nil
-	})
+	// Constructors are declared on the concrete class, never inherited by
+	// Class.getConstructor. These platform classes expose all four overloads.
+	for _, class := range []string{
+		"Ljava/lang/Throwable;", "Ljava/lang/Exception;", "Ljava/lang/RuntimeException;",
+		"Ljava/lang/IllegalArgumentException;", "Ljava/lang/IllegalStateException;",
+		"Ljava/lang/UnsupportedOperationException;", "Ljava/lang/SecurityException;",
+		"Ljava/lang/Error;", "Ljava/io/IOException;",
+	} {
+		v.RegisterNative(class, "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(class, "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			self.SetField("detailMessage", args[0])
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(class, "<init>", "(Ljava/lang/Throwable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			self.SetField("cause", args[0])
+			if args[0].Ref != nil {
+				self.SetField("detailMessage", vm.RefVal(v.NewString(v.GoString(args[0].Ref))))
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(class, "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			self.SetField("detailMessage", args[0])
+			self.SetField("cause", args[1])
+			return vm.NullVal(), nil
+		})
+	}
 	v.RegisterNative("Ljava/lang/Throwable;", "getMessage", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("detailMessage"), nil
 	})
@@ -2620,24 +2593,8 @@ func (e *Env) registerPrimitives() {
 		return vm.RefVal(v.NewString("false")), nil
 	})
 
-	// Byte / Short / Character
-	v.RegisterHostClass("Ljava/lang/Byte;", "Ljava/lang/Number;", "Ljava/lang/Comparable;")
-	v.RegisterStaticField("Ljava/lang/Byte;", "TYPE", "Ljava/lang/Class;", vm.RefVal(v.ClassObject(v.ResolveClass("B"))))
-	v.RegisterNative("Ljava/lang/Byte;", "valueOf", "(B)Ljava/lang/Byte;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(vm.BoxValue(v, "B", args[0])), nil
-	})
-	v.RegisterNative("Ljava/lang/Byte;", "byteValue", "()B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(int32(int8(vm.UnboxValue("B", self).Int()))), nil
-	})
-
-	v.RegisterHostClass("Ljava/lang/Short;", "Ljava/lang/Number;", "Ljava/lang/Comparable;")
-	v.RegisterStaticField("Ljava/lang/Short;", "TYPE", "Ljava/lang/Class;", vm.RefVal(v.ClassObject(v.ResolveClass("S"))))
-	v.RegisterNative("Ljava/lang/Short;", "valueOf", "(S)Ljava/lang/Short;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(vm.BoxValue(v, "S", args[0])), nil
-	})
-	v.RegisterNative("Ljava/lang/Short;", "shortValue", "()S", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(int32(int16(vm.UnboxValue("S", self).Int()))), nil
-	})
+	registerNarrowInteger(v, "Byte", "B", 8)
+	registerNarrowInteger(v, "Short", "S", 16)
 
 	v.RegisterHostClass("Ljava/lang/Character;", "Ljava/lang/Object;", "Ljava/lang/Comparable;")
 	v.RegisterStaticField("Ljava/lang/Character;", "TYPE", "Ljava/lang/Class;", vm.RefVal(v.ClassObject(v.ResolveClass("C"))))
@@ -3118,6 +3075,101 @@ func (e *Env) registerReflection() {
 		}
 		return vm.RefVal(arr), nil
 	})
+	v.RegisterNative("Ljava/lang/reflect/Method;", "isBridge", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		return vm.BoolVal(m != nil && (m.AccessFlags&0x0040) != 0), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Method;", "isVarArgs", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		return vm.BoolVal(m != nil && (m.AccessFlags&0x0080) != 0), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Method;", "getParameterCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil {
+			return vm.IntVal(0), nil
+		}
+		return vm.IntVal(int32(len(m.Params))), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getName", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil || m.Class == nil {
+			return vm.RefVal(v.NewString("")), nil
+		}
+		return vm.RefVal(v.NewString(vm.DescriptorToClassName(m.Class.Descriptor))), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getDeclaringClass", "()Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil || m.Class == nil {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(v.ClassObject(m.Class)), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getModifiers", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil || m.AccessFlags == 0 {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(int32(m.AccessFlags & 0xffff)), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "isSynthetic", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		return vm.BoolVal(m != nil && (m.AccessFlags&0x1000) != 0), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "isVarArgs", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		return vm.BoolVal(m != nil && (m.AccessFlags&0x0080) != 0), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getParameterCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil {
+			return vm.IntVal(0), nil
+		}
+		return vm.IntVal(int32(len(m.Params))), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getParameterTypes", "()[Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil {
+			return vm.RefVal(v.NewArray("[Ljava/lang/Class;", 0)), nil
+		}
+		arr := v.NewArray("[Ljava/lang/Class;", len(m.Params))
+		for i, pd := range m.Params {
+			arr.Refs()[i] = v.ClassObject(v.ResolveClass(pd))
+		}
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getGenericParameterTypes", "()[Ljava/lang/reflect/Type;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		if m == nil {
+			return vm.RefVal(v.NewArray("[Ljava/lang/reflect/Type;", 0)), nil
+		}
+		if sig := extractDalvikSig(m.ParsedAnnotations); sig != "" {
+			if openIdx := strings.IndexByte(sig, '('); openIdx >= 0 {
+				if closeIdx := strings.IndexByte(sig[openIdx:], ')'); closeIdx >= 0 {
+					var pts []*vm.Object
+					pos := openIdx + 1
+					end := openIdx + closeIdx
+					for pos < end {
+						var pt *vm.Object
+						pt, pos = parseGenType(sig, pos)
+						pts = append(pts, pt)
+					}
+					if len(pts) == len(m.Params) {
+						arr := v.NewArray("[Ljava/lang/reflect/Type;", len(pts))
+						copy(arr.Refs(), pts)
+						return vm.RefVal(arr), nil
+					}
+				}
+			}
+		}
+		arr := v.NewArray("[Ljava/lang/reflect/Type;", len(m.Params))
+		for i, pd := range m.Params {
+			arr.Refs()[i] = v.ClassObject(v.ResolveClass(pd))
+		}
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getExceptionTypes", "()[Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewArray("[Ljava/lang/Class;", 0)), nil
+	})
 	v.RegisterNative("Ljava/lang/reflect/Method;", "getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m, _ := self.Data.(*vm.Method)
 		n := 0
@@ -3134,8 +3186,14 @@ func (e *Env) registerReflection() {
 		}
 		return vm.RefVal(arr), nil
 	})
-	v.RegisterHostClass("Ljava/lang/reflect/Method;", "Ljava/lang/reflect/AccessibleObject;")
-	v.RegisterHostClass("Ljava/lang/reflect/Constructor;", "Ljava/lang/reflect/AccessibleObject;")
+	v.RegisterHostClass("Ljava/lang/reflect/AnnotatedElement;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/lang/reflect/Member;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/Object;", "Ljava/lang/reflect/AnnotatedElement;")
+	v.RegisterHostClass("Ljava/lang/reflect/AccessibleObject;", "Ljava/lang/Object;", "Ljava/lang/reflect/AnnotatedElement;")
+	v.RegisterHostClass("Ljava/lang/reflect/Executable;", "Ljava/lang/reflect/AccessibleObject;", "Ljava/lang/reflect/Member;", "Ljava/lang/reflect/GenericDeclaration;")
+	v.RegisterHostClass("Ljava/lang/reflect/Method;", "Ljava/lang/reflect/Executable;", "Ljava/lang/reflect/Member;", "Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/reflect/AnnotatedElement;")
+	v.RegisterHostClass("Ljava/lang/reflect/Constructor;", "Ljava/lang/reflect/Executable;", "Ljava/lang/reflect/Member;", "Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/reflect/AnnotatedElement;")
+	v.RegisterHostClass("Ljava/lang/reflect/Field;", "Ljava/lang/reflect/AccessibleObject;", "Ljava/lang/reflect/Member;", "Ljava/lang/reflect/AnnotatedElement;")
 	v.RegisterHostClass("Ljava/lang/reflect/Array;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/lang/reflect/Modifier;", "Ljava/lang/Object;")
 
@@ -3198,32 +3256,7 @@ func (e *Env) registerReflection() {
 	})
 
 	// java.lang.Class
-	v.RegisterNative("Ljava/lang/Class;", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		name := v.GoString(args[0].Ref)
-		desc := vm.ClassNameToDescriptor(name)
-		if !v.HasClass(desc) {
-			return vm.NullVal(), v.NewThrowable("Ljava/lang/ClassNotFoundException;", name)
-		}
-		cls := v.ResolveClass(desc)
-		if exc := v.EnsureInit(cls); exc != nil {
-			return vm.NullVal(), exc
-		}
-		return vm.RefVal(v.ClassObject(cls)), nil
-	})
-	v.RegisterNative("Ljava/lang/Class;", "forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		name := v.GoString(args[0].Ref)
-		desc := vm.ClassNameToDescriptor(name)
-		if !v.HasClass(desc) {
-			return vm.NullVal(), v.NewThrowable("Ljava/lang/ClassNotFoundException;", name)
-		}
-		cls := v.ResolveClass(desc)
-		if args[1].Bool() {
-			if exc := v.EnsureInit(cls); exc != nil {
-				return vm.NullVal(), exc
-			}
-		}
-		return vm.RefVal(v.ClassObject(cls)), nil
-	})
+	registerClassLookup(v)
 	v.RegisterNative("Ljava/lang/Class;", "asSubclass", "(Ljava/lang/Class;)Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		sub, sup := getClassFromObj(self), getClassFromObj(args[0].Ref)
 		if sub != nil && sup != nil && v.IsAssignableFrom(sub, sup) {
@@ -3297,13 +3330,10 @@ func (e *Env) registerReflection() {
 		return v.ExecMethod(m, nil, nil)
 	})
 	v.RegisterHostClass("Ljava/lang/ClassLoader;", "Ljava/lang/Object;")
+	e.registerClassResources()
 	defaultClassLoader := v.NewObject("Ljava/lang/ClassLoader;")
 	v.RegisterNative("Ljava/lang/Class;", "getClassLoader", "()Ljava/lang/ClassLoader;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(defaultClassLoader), nil
-	})
-	v.RegisterNative("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		desc := vm.ClassNameToDescriptor(v.GoString(args[0].Ref))
-		return vm.RefVal(v.ClassObject(v.ResolveClass(desc))), nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "getSuperclass", "()Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
@@ -3330,7 +3360,10 @@ func (e *Env) registerReflection() {
 		if c == nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/InstantiationException;", "null class")
 		}
-		obj := v.NewObject(c.Descriptor)
+		obj, exc := v.NewInstance(c)
+		if exc != nil {
+			return vm.NullVal(), exc
+		}
 		if m := v.LookupDirectOrStatic(c.Descriptor, "<init>", "()V"); m != nil {
 			if _, exc := v.ExecMethod(m, obj, nil); exc != nil {
 				return vm.NullVal(), exc
@@ -3374,8 +3407,20 @@ func (e *Env) registerReflection() {
 	})
 	v.RegisterNative("Ljava/lang/Class;", "getModifiers", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
-		if c == nil || c.AccessFlags == 0 {
+		if c == nil {
 			return vm.IntVal(1), nil // ACC_PUBLIC
+		}
+		// DEX class definitions omit member-only modifiers such as static;
+		// the compiler records the source modifiers in InnerClass instead.
+		for _, annotation := range c.ParsedAnnotations {
+			if annotation.Type == "Ldalvik/annotation/InnerClass;" {
+				if flags, ok := annotation.Elements["accessFlags"].(int64); ok {
+					return vm.IntVal(int32(flags)), nil
+				}
+			}
+		}
+		if c.AccessFlags == 0 && c.IsHost {
+			return vm.IntVal(1), nil
 		}
 		return vm.IntVal(int32(c.AccessFlags)), nil
 	})
@@ -3506,6 +3551,16 @@ func (e *Env) registerReflection() {
 		}
 		return vm.RefVal(v.NewArray("[Ljava/lang/annotation/Annotation;", 0)), nil
 	})
+	v.RegisterNative("Ljava/lang/Class;", "isAnnotation", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		c, _ := self.Data.(*vm.Class)
+		return vm.BoolVal(c != nil && (c.AccessFlags&0x2000) != 0), nil
+	})
+	v.RegisterNative("Ljava/lang/Class;", "getEnclosingMethod", "()Ljava/lang/reflect/Method;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/lang/Class;", "getEnclosingConstructor", "()Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Ljava/lang/Class;", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if c := getClassFromObj(self); c != nil {
 			return vm.RefVal(runtimeAnnsToArray(v, c.ParsedAnnotations)), nil
@@ -3602,23 +3657,53 @@ func (e *Env) registerReflection() {
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/lang/reflect/Method;", m)), nil
 	})
-	v.RegisterNative("Ljava/lang/Class;", "getConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	for _, name := range []string{"getConstructor", "getDeclaredConstructor"} {
+		v.RegisterNative("Ljava/lang/Class;", name, "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			c := getClassFromObj(self)
+			pDescs := paramDescsFromClassArr(args[0].Ref)
+			for _, desc := range pDescs {
+				if desc != "" && v.FindDefinedClass(desc) == nil {
+					return vm.NullVal(), v.NewThrowable("Ljava/lang/NoClassDefFoundError;", vm.DescriptorToClassName(desc))
+				}
+			}
+			m := matchMethod(c, "<init>", pDescs, true)
+			if m == nil || (name == "getConstructor" && !isPublicReflectConstructor(m)) {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/NoSuchMethodException;", fmt.Sprintf("%s.<init>(%v)", c.Descriptor, pDescs))
+			}
+			return vm.RefVal(v.NewObjectWithData("Ljava/lang/reflect/Constructor;", m)), nil
+		})
+	}
+	v.RegisterNative("Ljava/lang/Class;", "getDeclaredConstructors", "()[Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
-		pDescs := paramDescsFromClassArr(args[0].Ref)
-		m := matchMethod(c, "<init>", pDescs, true)
-		if m == nil {
-			return vm.NullVal(), v.NewThrowable("Ljava/lang/NoSuchMethodException;", fmt.Sprintf("%s.<init>(%v)", c.Descriptor, pDescs))
+		var cs []*vm.Method
+		if c != nil {
+			for _, m := range c.MethodList {
+				if m.Name == "<init>" {
+					cs = append(cs, m)
+				}
+			}
 		}
-		return vm.RefVal(v.NewObjectWithData("Ljava/lang/reflect/Constructor;", m)), nil
+		arr := v.NewArray("[Ljava/lang/reflect/Constructor;", len(cs))
+		for i, m := range cs {
+			arr.Refs()[i] = v.NewObjectWithData("Ljava/lang/reflect/Constructor;", m)
+		}
+		return vm.RefVal(arr), nil
 	})
-	v.RegisterNative("Ljava/lang/Class;", "getDeclaredConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ljava/lang/Class;", "getConstructors", "()[Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
-		pDescs := paramDescsFromClassArr(args[0].Ref)
-		m := matchMethod(c, "<init>", pDescs, true)
-		if m == nil {
-			return vm.NullVal(), v.NewThrowable("Ljava/lang/NoSuchMethodException;", fmt.Sprintf("%s.<init>(%v)", c.Descriptor, pDescs))
+		var cs []*vm.Method
+		if c != nil {
+			for _, m := range c.MethodList {
+				if m.Name == "<init>" && isPublicReflectConstructor(m) {
+					cs = append(cs, m)
+				}
+			}
 		}
-		return vm.RefVal(v.NewObjectWithData("Ljava/lang/reflect/Constructor;", m)), nil
+		arr := v.NewArray("[Ljava/lang/reflect/Constructor;", len(cs))
+		for i, m := range cs {
+			arr.Refs()[i] = v.NewObjectWithData("Ljava/lang/reflect/Constructor;", m)
+		}
+		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "getDeclaredMethods", "()[Ljava/lang/reflect/Method;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
@@ -3715,6 +3800,46 @@ func (e *Env) registerReflection() {
 		}
 		return vm.RefVal(v.NewArray("[Ljava/lang/annotation/Annotation;", 0)), nil
 	})
+	v.RegisterNative("Ljava/lang/reflect/Field;", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if f, ok := self.Data.(*vm.Field); ok && f != nil {
+			return vm.RefVal(runtimeAnnsToArray(v, f.ParsedAnnotations)), nil
+		}
+		return vm.RefVal(v.NewArray("[Ljava/lang/annotation/Annotation;", 0)), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getAnnotations", "()[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if m, ok := self.Data.(*vm.Method); ok && m != nil {
+			return vm.RefVal(runtimeAnnsToArray(v, m.ParsedAnnotations)), nil
+		}
+		return vm.RefVal(v.NewArray("[Ljava/lang/annotation/Annotation;", 0)), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if m, ok := self.Data.(*vm.Method); ok && m != nil {
+			return vm.RefVal(runtimeAnnsToArray(v, m.ParsedAnnotations)), nil
+		}
+		return vm.RefVal(v.NewArray("[Ljava/lang/annotation/Annotation;", 0)), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if m, ok := self.Data.(*vm.Method); ok && m != nil && len(args) > 0 {
+			return vm.RefVal(findRuntimeAnn(v, m.ParsedAnnotations, args[0].Ref)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/Constructor;", "getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		m, _ := self.Data.(*vm.Method)
+		n := 0
+		if m != nil {
+			n = len(m.Params)
+		}
+		arr := v.NewArray("[[Ljava/lang/annotation/Annotation;", n)
+		for i := 0; i < n; i++ {
+			if m != nil && i < len(m.ParamAnnotations) {
+				arr.Refs()[i] = runtimeAnnsToArray(v, m.ParamAnnotations[i])
+			} else {
+				arr.Refs()[i] = v.NewArray("[Ljava/lang/annotation/Annotation;", 0)
+			}
+		}
+		return vm.RefVal(arr), nil
+	})
 	// java.lang.reflect.Modifier
 	v.RegisterHostClass("Ljava/lang/reflect/Modifier;", "Ljava/lang/Object;")
 	modBits := map[string]int32{
@@ -3744,6 +3869,19 @@ func (e *Env) registerReflection() {
 		}
 		return vm.IntVal(int32(f.AccessFlags)), nil
 	})
+	readReflectStatic := func(v *vm.VM, f *vm.Field) (vm.Val, *vm.Object) {
+		if exc := v.EnsureInit(f.Class); exc != nil {
+			return vm.NullVal(), exc
+		}
+		return v.GetStaticField(f.Class.Descriptor, f.Name), nil
+	}
+	writeReflectStatic := func(v *vm.VM, f *vm.Field, value vm.Val) (vm.Val, *vm.Object) {
+		if exc := v.EnsureInit(f.Class); exc != nil {
+			return vm.NullVal(), exc
+		}
+		v.SetStaticField(f.Class.Descriptor, f.Name, value)
+		return vm.NullVal(), nil
+	}
 	v.RegisterNative("Ljava/lang/reflect/Field;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		f, _ := self.Data.(*vm.Field)
 		if f == nil {
@@ -3751,7 +3889,11 @@ func (e *Env) registerReflection() {
 		}
 		var val vm.Val
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-			val = v.GetStaticField(f.Class.Descriptor, f.Name)
+			var exc *vm.Object
+			val, exc = readReflectStatic(v, f)
+			if exc != nil {
+				return vm.NullVal(), exc
+			}
 		} else {
 			val = args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name))
 		}
@@ -3764,7 +3906,7 @@ func (e *Env) registerReflection() {
 		}
 		val := vm.UnboxValue(f.Type, args[1].Ref)
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-			v.SetStaticField(f.Class.Descriptor, f.Name, val)
+			return writeReflectStatic(v, f, val)
 		} else {
 			args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), val)
 		}
@@ -3774,7 +3916,7 @@ func (e *Env) registerReflection() {
 		f, _ := self.Data.(*vm.Field)
 		if f != nil {
 			if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-				v.SetStaticField(f.Class.Descriptor, f.Name, args[1])
+				return writeReflectStatic(v, f, args[1])
 			} else {
 				args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), args[1])
 			}
@@ -3785,7 +3927,7 @@ func (e *Env) registerReflection() {
 		f, _ := self.Data.(*vm.Field)
 		if f != nil {
 			if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-				v.SetStaticField(f.Class.Descriptor, f.Name, args[1])
+				return writeReflectStatic(v, f, args[1])
 			} else {
 				args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), args[1])
 			}
@@ -3798,7 +3940,7 @@ func (e *Env) registerReflection() {
 			return vm.IntVal(0), nil
 		}
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-			return v.GetStaticField(f.Class.Descriptor, f.Name), nil
+			return readReflectStatic(v, f)
 		}
 		return args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name)), nil
 	})
@@ -3808,7 +3950,7 @@ func (e *Env) registerReflection() {
 			return vm.BoolVal(false), nil
 		}
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
-			return v.GetStaticField(f.Class.Descriptor, f.Name), nil
+			return readReflectStatic(v, f)
 		}
 		return args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name)), nil
 	})
@@ -3847,6 +3989,7 @@ func (e *Env) registerReflection() {
 		}
 		res, exc := v.ExecMethod(execM, target, callArgs)
 		if exc != nil {
+			v.Log("[reflect-exc] %s.%s: %s", execM.Class.Descriptor, execM.Name, v.FormatException(exc))
 			ite := v.NewThrowable("Ljava/lang/reflect/InvocationTargetException;", v.GoString(exc))
 			ite.SetField("cause", vm.RefVal(exc))
 			return vm.NullVal(), ite
@@ -3870,13 +4013,30 @@ func (e *Env) registerReflection() {
 		if m == nil {
 			return vm.NullVal(), nil
 		}
-		obj := v.NewObject(m.Class.Descriptor)
-		argArr := args[0].Ref
+		if m.Class.AccessFlags&dex.AccAbstract != 0 {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/InstantiationException;", m.Class.Descriptor)
+		}
+		var arguments []*vm.Object
+		if arr := args[0].Ref; arr != nil {
+			arguments = arr.Refs()
+			if !arr.Class.IsArray || len(arr.Class.ElemType) == 1 {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "expected argument array")
+			}
+		}
+		if len(arguments) != len(m.Params) {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "wrong number of constructor arguments")
+		}
 		callArgs := make([]vm.Val, len(m.Params))
 		for i, pt := range m.Params {
-			if argArr != nil && i < argArr.Len() {
-				callArgs[i] = vm.UnboxValue(pt, argArr.Refs()[i])
+			value, ok := reflectConstructorArg(v, pt, arguments[i])
+			if !ok {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", fmt.Sprintf("constructor argument %d must be %s", i, pt))
 			}
+			callArgs[i] = value
+		}
+		obj, exc := v.NewInstance(m.Class)
+		if exc != nil {
+			return vm.NullVal(), exc
 		}
 		if _, exc := v.ExecMethod(m, obj, callArgs); exc != nil {
 			ite := v.NewThrowable("Ljava/lang/reflect/InvocationTargetException;", v.GoString(exc))
@@ -3886,6 +4046,15 @@ func (e *Env) registerReflection() {
 		return vm.RefVal(obj), nil
 	})
 
+	v.RegisterNative("Ljava/lang/ExceptionInInitializerError;", "getException", "()Ljava/lang/Throwable;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("cause"), nil
+	})
+	v.RegisterNative("Ljava/lang/reflect/InvocationTargetException;", "getTargetException", "()Ljava/lang/Throwable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			return self.GetField("cause"), nil
+		}
+		return vm.NullVal(), nil
+	})
 	// java.lang.reflect.Array
 	v.RegisterNative("Ljava/lang/reflect/Array;", "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(args[0].Ref)

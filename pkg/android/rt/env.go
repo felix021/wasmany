@@ -9,15 +9,20 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guestcookie"
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
 	"github.com/felix021/wasmany/pkg/gpu"
 	"github.com/felix021/wasmany/pkg/hwsim"
+	"github.com/felix021/wasmany/pkg/preferences"
 )
 
 type HTTPResponse struct {
@@ -34,12 +39,20 @@ type VFSEntry struct {
 	Size  int    `json:"size"`
 }
 
+type vfsReadOnlyMode uint8
+
+const (
+	vfsReadOnlyFile vfsReadOnlyMode = iota + 1
+	vfsReadOnlyMount
+)
+
 type VFS struct {
 	mu       sync.RWMutex
 	RootDir  string // optional host temp dir for CLI sqlite; empty in Wasm
 	DataDir  string
 	Files    map[string][]byte
 	Dirs     map[string]bool
+	readOnly map[string]vfsReadOnlyMode
 	syncers  map[string]func()
 	HW       *hwsim.State
 	OnChange func(op, path string, data []byte)
@@ -84,10 +97,11 @@ func (v *VFS) SyncPath(p string) {
 func NewVFS(hostRoot string) *VFS {
 	dataDir := "/data/user/0/app.wasmany.sandbox"
 	v := &VFS{
-		RootDir: hostRoot,
-		DataDir: dataDir,
-		Files:   make(map[string][]byte),
-		Dirs:    make(map[string]bool),
+		RootDir:  hostRoot,
+		DataDir:  dataDir,
+		Files:    make(map[string][]byte),
+		Dirs:     make(map[string]bool),
+		readOnly: make(map[string]vfsReadOnlyMode),
 	}
 	v.EnsurePackageDirs("app.wasmany.sandbox")
 	return v
@@ -109,7 +123,7 @@ func (v *VFS) EnsurePackageDirs(pkg string) {
 		"/storage/emulated/0/Android/data/" + pkg + "/files",
 		"/storage/emulated/0/Android/data/" + pkg + "/cache",
 	} {
-		v.MkdirAll(d)
+		v.MkdirAllSilent(d)
 	}
 }
 
@@ -133,9 +147,17 @@ func (v *VFS) HostPath(guestPath string) string {
 }
 
 func (v *VFS) MkdirAll(p string) {
+	v.mkdirAll(p, true)
+}
+
+func (v *VFS) MkdirAllSilent(p string) {
+	v.mkdirAll(p, false)
+}
+
+func (v *VFS) mkdirAll(p string, notify bool) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	np := v.Norm(p)
+	existed := v.Dirs[np]
 	parts := strings.Split(strings.Trim(np, "/"), "/")
 	cur := ""
 	v.Dirs["/"] = true
@@ -149,16 +171,61 @@ func (v *VFS) MkdirAll(p string) {
 	if v.RootDir != "" {
 		_ = os.MkdirAll(v.HostPath(np), 0755)
 	}
+	cb := v.OnChange
+	v.mu.Unlock()
+	if notify && !existed && cb != nil {
+		cb("mkdir", np, nil)
+	}
 }
 
-// MountReadOnly exposes an existing byte slice (such as base.apk or an extracted .so)
-// at guest path p without copying it to host disk.
+// MountReadOnly shares an immutable byte slice at p without copying it to host disk.
 func (v *VFS) MountReadOnly(p string, data []byte) {
+	v.setFileView(p, data, true)
+}
+
+// setFileView stores an immutable byte slice without changing existing permissions
+// unless it is an explicitly read-only mount.
+func (v *VFS) setFileView(p string, data []byte, mountReadOnly bool) {
 	np := v.Norm(p)
-	v.MkdirAll(path.Dir(np))
+	v.MkdirAllSilent(path.Dir(np))
 	v.mu.Lock()
-	v.Files[np] = data
+	v.Files[np] = data[:len(data):len(data)]
+	if mountReadOnly {
+		v.readOnly[np] = vfsReadOnlyMount
+	}
 	v.mu.Unlock()
+}
+
+// SetWritable changes guest write permission for an existing ordinary file.
+func (v *VFS) SetWritable(p string, writable bool) bool {
+	np := v.Norm(p)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.readOnly[np] == vfsReadOnlyMount {
+		return false
+	}
+	if _, exists := v.Files[np]; !exists {
+		if v.RootDir == "" || v.Dirs[np] {
+			return false
+		}
+		info, err := os.Stat(v.HostPath(np))
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	if writable {
+		delete(v.readOnly, np)
+	} else {
+		v.readOnly[np] = vfsReadOnlyFile
+	}
+	return true
+}
+
+func (v *VFS) IsReadOnly(p string) bool {
+	np := v.Norm(p)
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.readOnly[np] != 0
 }
 
 func (v *VFS) WriteFile(p string, data []byte) error {
@@ -171,8 +238,12 @@ func (v *VFS) WriteFileSilent(p string, data []byte) error {
 
 func (v *VFS) writeFileInternal(p string, data []byte, notify bool) error {
 	np := v.Norm(p)
-	v.MkdirAll(path.Dir(np))
+	v.MkdirAllSilent(path.Dir(np))
 	v.mu.Lock()
+	if v.readOnly[np] != 0 {
+		v.mu.Unlock()
+		return &os.PathError{Op: "write", Path: np, Err: os.ErrPermission}
+	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	v.Files[np] = cp
@@ -192,15 +263,30 @@ func (v *VFS) writeFileInternal(p string, data []byte, notify bool) error {
 }
 
 func (v *VFS) AppendFile(p string, data []byte) error {
+	np := v.Norm(p)
+	if len(data) != 0 {
+		v.MkdirAllSilent(path.Dir(np))
+	}
+	v.mu.Lock()
+	if v.readOnly[np] != 0 {
+		v.mu.Unlock()
+		return &os.PathError{Op: "append", Path: np, Err: os.ErrPermission}
+	}
 	if len(data) == 0 {
+		v.mu.Unlock()
 		return nil
 	}
-	np := v.Norm(p)
-	v.MkdirAll(path.Dir(np))
-	v.mu.Lock()
-	v.Files[np] = append(v.Files[np], data...)
-	full := make([]byte, len(v.Files[np]))
-	copy(full, v.Files[np])
+	prev, exists := v.Files[np]
+	if !exists && v.RootDir != "" {
+		var err error
+		prev, err = os.ReadFile(v.HostPath(np))
+		if err != nil && !os.IsNotExist(err) {
+			v.mu.Unlock()
+			return err
+		}
+	}
+	full := append(prev[:len(prev):len(prev)], data...)
+	v.Files[np] = full
 	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
@@ -220,7 +306,7 @@ func (v *VFS) AppendFile(p string, data []byte) error {
 		}
 	}
 	if cb != nil {
-		cb("write", np, full)
+		cb("write", np, bytes.Clone(full))
 	}
 	return nil
 }
@@ -328,14 +414,27 @@ func (v *VFS) removeInternal(p string, notify bool) bool {
 	np := v.Norm(p)
 	v.mu.Lock()
 	_, existed := v.Files[np]
+	existed = existed || v.readOnly[np] != 0
+	isDir := v.Dirs[np]
+	if !isDir && !existed && v.RootDir != "" {
+		if info, err := os.Stat(v.HostPath(np)); err == nil {
+			existed, isDir = true, info.IsDir()
+		}
+	}
 	delete(v.Files, np)
-	if v.Dirs[np] {
+	delete(v.readOnly, np)
+	if isDir {
 		existed = true
 		delete(v.Dirs, np)
-		prefix := np + "/"
+		prefix := strings.TrimSuffix(np, "/") + "/"
 		for k := range v.Files {
 			if strings.HasPrefix(k, prefix) {
 				delete(v.Files, k)
+			}
+		}
+		for k := range v.readOnly {
+			if strings.HasPrefix(k, prefix) {
+				delete(v.readOnly, k)
 			}
 		}
 		for k := range v.Dirs {
@@ -462,6 +561,7 @@ func (v *VFS) ListDir(p string) []string {
 }
 
 type ManifestProvider struct {
+	Disabled bool
 	Name     string
 	MetaData map[string]string
 }
@@ -473,35 +573,61 @@ type Env struct {
 	StartTime time.Time
 
 	APKFiles          map[string][]byte
+	lazyWebAssets     map[string]*zip.File
+	layoutXML         map[string]*dex.XMLNode
+	inflating         map[string]bool
 	SplitAPKPaths     []string
 	SigningCerts      [][]byte
 	ResTable          *dex.ResourceTable
 	PkgName           string
 	AppClassName      string
 	MainActivityClass string
+	applicationTheme  uint32
+	activityThemes    map[string]uint32
 	NativeActivityLib string
 	VersionName       string
 	VersionCode       int32
 	AppMetaData       map[string]any
 	Providers         []ManifestProvider
 	Services          []ManifestProvider
+	localServices     map[string]*localService
 	AppObj            *vm.Object
 	BaseCtx           *vm.Object
 	ActThread         *vm.Object
 	LoadedApk         *vm.Object
 	MainAct           *vm.Object
 	TopAct            *vm.Object
+	activityStack     []activityScreen
+	backgrounded      bool
+	activityResults   map[*vm.Object][]activityResult
+	activityIntents   map[*vm.Object][]vm.Val
+	savingTask        bool
+	sqliteDBs         *sqliteConnections
+	smsRoleEligible   bool
+	smsRoleHeld       bool
 	MainThread        *vm.Object
 	ActiveThread      *vm.Object
+	threadSince       time.Duration
 	DialTCP           func(host string, port int) (io.ReadWriteCloser, error)
 
-	Prefs     map[string]map[string]any
-	Clipboard string
-	LastToast string
+	activityLaunchModes map[string]activityLaunchInfo
+	defaultTaskAffinity string
+	foregroundTask      activityTaskInfo
+	backgroundTasks     []activityTask
+	activityTaskSerial  int32
+
+	Prefs           map[string]map[string]any
+	SavePreferences preferences.Save
+	Clipboard       string
+	LastToast       string
 
 	// UI & Ad Presentation state
 	RootView             *ViewNode
+	attachedRoot         *ViewNode
+	animationTasks       []animationTask
 	ActiveDialog         *DialogState
+	dialogSerial         uint64
+	OnAwaitDialog        func()
 	NeedLayout           bool
 	LayoutBusy           bool
 	DidInitialLayout     bool
@@ -513,6 +639,10 @@ type Env struct {
 	ActiveWebClient      *vm.Object
 	WebJSInterfaces      map[string]*vm.Object
 	OnEvalJS             func(script string)
+	OnDocumentJS         func(script string, viewID, revision uint64)
+	OnEvaluateJS         func(script string, viewID, revision, request uint64)
+	webEvalSeq           uint64
+	webCookies           guestcookie.Jar
 	OnUIUpdate           func()
 	OnOpenURL            func(url string)
 	OnNeedVSync          func()
@@ -535,8 +665,16 @@ type Env struct {
 	ActiveSurfaceView *vm.Object
 	ActiveCustomView  *vm.Object
 	SurfaceCallbacks  []*vm.Object
-	PendingSurfaces   []*vm.Object
-	ChoreographerCbs  []*vm.Object
+	surfacePending    atomic.Bool
+	pendingSurfaces   []*surfaceListener
+	frameRequests     []frameRequest
+	frameScratch      []frameRequest
+	frameNumber       int64
+	OnJavaFrame       func(delayMs int64)
+	nextListRowToken  uint64
+	observedScroll    *guestScrollObservation
+	scrollPending     map[*vm.Object]bool
+	propertyRuns      map[*propertyAnimator]*propertyRun
 	FlutterViews      []*vm.Object
 	FlutterViewWidth  map[uint32]bool
 	TextureListeners  []*vm.Object
@@ -545,6 +683,9 @@ type Env struct {
 	NativeKeyHook     func(action, keyCode int32)
 	SurfaceWidth      int32
 	SurfaceHeight     int32
+
+	NativeKeyWithMetaHook func(action, keyCode, metaState, repeatCount int32)
+	keyDownTimes          map[int32]int64
 
 	// Hardware & Sensor Simulator (shared device profile, GPS, motion sensors, camera, mic)
 	HW             *hwsim.State
@@ -594,8 +735,8 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.HTTPFetch = defaultHTTPFetch
 	v.OnMainTask = func(fn func()) {
 		prev := e.ActiveThread
-		e.ActiveThread = e.MainThread
-		defer func() { e.ActiveThread = prev }()
+		e.setActiveThread(e.MainThread)
+		defer func() { e.setActiveThread(prev) }()
 		fn()
 	}
 	v.OnYieldSave = func() any {
@@ -603,14 +744,14 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 		// ActiveThread is shared VM state; clear it while the GIL is
 		// released so the next GIL holder does not observe another
 		// goroutine's Java thread identity.
-		e.ActiveThread = nil
+		e.setActiveThread(nil)
 		return saved
 	}
 	v.OnYieldRestore = func(saved any) {
 		if th, ok := saved.(*vm.Object); ok {
-			e.ActiveThread = th
+			e.setActiveThread(th)
 		} else {
-			e.ActiveThread = nil
+			e.setActiveThread(nil)
 		}
 	}
 	e.RegisterJDKLang()
@@ -623,7 +764,14 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.registerHardwareAndDevicePrimitives()
 	e.registerRSACryptoAndBigInteger()
 	e.RegisterAndroidV06Compat()
+	e.RegisterAndroidV07Compat()
 	e.RegisterAndroidLayout()
+	e.registerVerticalScrollViews()
+	e.registerListView()
+	e.registerArrayAdapter()
+	e.registerActivityResults()
+	e.registerViewState()
+	e.registerRoleManager()
 	return e
 }
 
@@ -728,6 +876,11 @@ func (e *Env) MountAPK(apkBytes []byte) error {
 }
 
 func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
+	largePkg := len(apkBytes) >= 48<<20
+	if largePkg {
+		prevGC := debug.SetGCPercent(40)
+		defer debug.SetGCPercent(prevGC)
+	}
 	if IsAABArchive(apkBytes) {
 		convBase, convSplits, cerr := ConvertAABToAPK(apkBytes)
 		if cerr != nil {
@@ -740,34 +893,106 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	if err != nil {
 		return fmt.Errorf("open apk zip: %w", err)
 	}
+	e.layoutXML = nil
+	e.lazyWebAssets = nil
 	var dexNames []string
+	dexFiles := make(map[string]*zip.File)
+	var arscFile, protoARSCFile *zip.File
 	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || (strings.HasPrefix(f.Name, "META-INF/") && !strings.HasPrefix(f.Name, "META-INF/services/")) {
+			continue
+		}
+		// Skip foreign-ABI native libraries (x86/x86_64/armeabi-v7a) on arm64-v8a runtime to save hundreds of MBs in universal APKs
+		if strings.HasPrefix(f.Name, "lib/") && !strings.HasPrefix(f.Name, "lib/arm64-v8a/") {
+			continue
+		}
+		if strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex") {
+			dexNames = append(dexNames, f.Name)
+			dexFiles[f.Name] = f
+			continue
+		}
+		if f.Name == "resources.arsc" {
+			arscFile = f
+			continue
+		}
+		if f.Name == "resources.pb" {
+			protoARSCFile = f
+			continue
+		}
+		// For massive APKs (>48MB), skip eager decompression of large non-XML media/archive blobs into APKFiles
+		if largePkg && f.UncompressedSize64 > 256*1024 && f.Name != "AndroidManifest.xml" && !strings.HasSuffix(f.Name, ".xml") && !strings.HasPrefix(f.Name, "lib/arm64-v8a/") {
+			if strings.HasPrefix(f.Name, "assets/") {
+				e.deferWebAsset(f)
+			}
+			continue
+		}
 		rc, err := f.Open()
 		if err != nil {
 			continue
 		}
-		b, _ := io.ReadAll(rc)
+		b, readErr := io.ReadAll(rc)
 		rc.Close()
-		e.APKFiles[f.Name] = b
-		if strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex") {
-			dexNames = append(dexNames, f.Name)
+		if readErr != nil && strings.HasPrefix(f.Name, "assets/") {
+			continue
 		}
+		e.APKFiles[f.Name] = b
+		delete(e.lazyWebAssets, f.Name)
 	}
 	sort.Strings(dexNames)
-	for _, dn := range dexNames {
-		df, err := dex.Parse(dn, e.APKFiles[dn])
+	parsedDexes := make([]*dex.File, 0, len(dexNames))
+	for idx, dn := range dexNames {
+		zf := dexFiles[dn]
+		delete(dexFiles, dn)
+		rc, oerr := zf.Open()
+		if oerr != nil {
+			return fmt.Errorf("open %s: %w", dn, oerr)
+		}
+		rawDex, _ := io.ReadAll(rc)
+		rc.Close()
+		df, err := dex.Parse(dn, rawDex)
+		rawDex = nil
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", dn, err)
 		}
-		e.VM.LoadDex(df)
-	}
-	if arsc, ok := e.APKFiles["resources.arsc"]; ok {
-		if rt, err := dex.ParseARSC(arsc); err == nil {
-			e.ResTable = rt
+		parsedDexes = append(parsedDexes, df)
+		if largePkg && (idx+1)%4 == 0 {
+			runtime.GC()
 		}
-	} else if rpb, ok := e.APKFiles["resources.pb"]; ok {
-		if rt, err := dex.ParseProtoARSC(rpb); err == nil {
-			e.ResTable = rt
+	}
+	dexFiles = nil
+	if len(parsedDexes) > 0 {
+		e.VM.BatchLoadDex(parsedDexes)
+		parsedDexes = nil
+		if largePkg {
+			runtime.GC()
+		}
+	}
+	sdk := 34
+	if e.HW != nil {
+		if version := e.HW.GetConfig().Device.SDKInt; version > 0 {
+			sdk = version
+		}
+	}
+	if arscFile != nil {
+		if rc, oerr := arscFile.Open(); oerr == nil {
+			rawARSC, _ := io.ReadAll(rc)
+			rc.Close()
+			if rt, err := dex.ParseARSCForSDK(rawARSC, sdk); err == nil {
+				e.ResTable = rt
+			}
+			rawARSC = nil
+			if largePkg {
+				runtime.GC()
+			}
+		}
+	} else if protoARSCFile != nil {
+		if rc, oerr := protoARSCFile.Open(); oerr == nil {
+			rawProtoARSC, _ := io.ReadAll(rc)
+			rc.Close()
+			if rt, err := dex.ParseProtoARSC(rawProtoARSC); err == nil {
+				e.ResTable = rt
+			}
+			rawProtoARSC = nil
 		}
 	}
 	// Overlay split APKs (ABI native libs, DPI/locale resources, dynamic feature DEXes)
@@ -791,17 +1016,20 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 				continue
 			}
 			// Never overwrite base AndroidManifest.xml or base META-INF signing metadata
-			if f.Name == "AndroidManifest.xml" || strings.HasPrefix(f.Name, "META-INF/") {
+			if f.Name == "AndroidManifest.xml" || (strings.HasPrefix(f.Name, "META-INF/") && !strings.HasPrefix(f.Name, "META-INF/services/")) {
 				continue
 			}
 			rc, oerr := f.Open()
 			if oerr != nil {
 				continue
 			}
-			b, _ := io.ReadAll(rc)
+			b, readErr := io.ReadAll(rc)
 			rc.Close()
+			if readErr != nil && strings.HasPrefix(f.Name, "assets/") {
+				continue
+			}
 			if f.Name == "resources.arsc" || f.Name == "resources.pb" {
-				if srt, rerr := dex.ParseARSC(b); rerr == nil {
+				if srt, rerr := dex.ParseARSCForSDK(b, sdk); rerr == nil {
 					if e.ResTable == nil {
 						e.ResTable = srt
 					} else {
@@ -816,8 +1044,12 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 				splitDexData[key] = b
 				continue
 			}
+			if strings.HasPrefix(f.Name, "META-INF/services/") && len(e.APKFiles[f.Name]) > 0 {
+				b = append(append(e.APKFiles[f.Name], '\n'), b...)
+			}
 			// Overlay lib/*, assets/*, res/* (config splits enrich base entries)
 			e.APKFiles[f.Name] = b
+			delete(e.lazyWebAssets, f.Name)
 		}
 		sort.Strings(splitDexNames)
 		for _, dn := range splitDexNames {
@@ -830,6 +1062,7 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	// Parse AndroidManifest.xml to auto-discover package name, Application class, and launcher Activity
 	if mb, ok := e.APKFiles["AndroidManifest.xml"]; ok {
 		if root, err := dex.ParseAXML(mb); err == nil && root != nil {
+			e.smsRoleEligible = qualifiesForSMSRole(root)
 			if pkgAttr, ok := root.Attrs["package"]; ok && pkgAttr.RawValue != "" {
 				e.PkgName = pkgAttr.RawValue
 				e.VFS.EnsurePackageDirs(e.PkgName)
@@ -874,6 +1107,12 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			var firstAct string
 			for _, ch := range root.Children {
 				if ch.Tag == "application" {
+					e.applicationTheme = ch.Attrs["theme"].Data
+					e.defaultTaskAffinity = e.PkgName
+					if attr, present := ch.Attrs["taskAffinity"]; present {
+						e.defaultTaskAffinity = attr.RawValue
+					}
+					e.activityThemes = make(map[string]uint32)
 					if a, ok := ch.Attrs["name"]; ok && a.RawValue != "" {
 						e.AppClassName = resolveCls(a.RawValue)
 					}
@@ -924,6 +1163,9 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 										}
 									}
 								}
+								if flag, ok := ac.Attrs["enabled"]; ok {
+									mp.Disabled = flag.DataType == 0x12 && flag.Data == 0 || flag.RawValue == "false"
+								}
 								if ac.Tag == "service" {
 									e.Services = append(e.Services, mp)
 								} else {
@@ -944,6 +1186,10 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 							if ta, ok := ac.Attrs["targetActivity"]; ok && ta.RawValue != "" {
 								cls = resolveCls(ta.RawValue)
 							}
+						}
+						e.readActivityLaunchMode(vm.ClassNameToDescriptor(cls), ac)
+						if id := ac.Attrs["theme"].Data; id != 0 {
+							e.activityThemes[vm.ClassNameToDescriptor(cls)] = id
 						}
 						if firstAct == "" {
 							firstAct = cls
@@ -985,13 +1231,27 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			}
 		}
 	}
+	e.refreshMountedApplication()
 	return nil
 }
 
 // Boot launches the APK's Application (defaulting to android.app.Application) and Launcher Activity automatically.
 func (e *Env) Boot() error {
+	return e.boot(nil)
+}
+
+func (e *Env) boot(snapshot []byte) error {
 	e.VM.LockGIL()
 	defer e.VM.UnlockGIL()
+
+	var state *restoredActivityTasks
+	if snapshot != nil {
+		restored, err := e.restoreActivityState(snapshot)
+		if err != nil {
+			return err
+		}
+		state = restored
+	}
 	appDesc := "Landroid/app/Application;"
 	if e.AppClassName != "" {
 		appDesc = vm.ClassNameToDescriptor(e.AppClassName)
@@ -1053,7 +1313,7 @@ func (e *Env) Boot() error {
 	}
 	// If this APK launches android.app.NativeActivity (or has android.app.lib_name and no DEX Activity class),
 	// bootstrap the native ARM64 ANativeActivity_onCreate entrypoint directly!
-	if e.NativeActivityLib != "" && e.OnBootNativeActivity != nil {
+	if state == nil && e.NativeActivityLib != "" && e.OnBootNativeActivity != nil {
 		actDescCheck := vm.ClassNameToDescriptor(e.MainActivityClass)
 		hasDexAct := e.VM.LookupDirectOrStatic(actDescCheck, "onCreate", "(Landroid/os/Bundle;)V") != nil
 		if e.MainActivityClass == "android.app.NativeActivity" || !hasDexAct {
@@ -1069,41 +1329,21 @@ func (e *Env) Boot() error {
 			return nil
 		}
 	}
-	actDesc := vm.ClassNameToDescriptor(e.MainActivityClass)
-	actObj := e.VM.NewObject(actDesc)
-	e.MainAct = actObj
-	e.TopAct = actObj
-	if initM := e.VM.LookupDirectOrStatic(actDesc, "<init>", "()V"); initM != nil {
-		if _, exc := e.VM.ExecMethod(initM, actObj, nil); exc != nil {
-			e.VM.Log("[boot] MainActivity.<init> exc: %s", e.VM.FormatException(exc))
+	if state != nil {
+		if e.TopAct != nil {
+			return fmt.Errorf("application launched an activity before restoring its saved task")
 		}
-	}
-	if _, exc := e.VM.CallVirtual(actObj, "onCreate", "(Landroid/os/Bundle;)V", vm.NullVal()); exc != nil {
-		e.VM.Log("[boot] MainActivity.onCreate exc: %s", e.VM.FormatException(exc))
-	}
-	e.dispatchLifecycleCallbacks(actObj, "onActivityCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
-	e.dispatchLifecycleCallbacks(actObj, "onActivityPostCreated", "(Landroid/app/Activity;Landroid/os/Bundle;)V", vm.RefVal(actObj), vm.NullVal())
-	// Standard Activity lifecycle calls onPostCreate(Bundle) between onCreate and onStart.
-	if m := e.VM.LookupVirtual(actObj.Class, "onPostCreate", "(Landroid/os/Bundle;)V"); m != nil && m.Code != nil {
-		if _, exc := e.VM.ExecMethod(m, actObj, []vm.Val{vm.NullVal()}); exc != nil {
-			e.VM.Log("[boot] MainActivity.onPostCreate exc: %s", e.VM.FormatException(exc))
+		act := e.activateRestoredActivityTask(state)
+		if ex := e.resumeActivity(act); ex != nil {
+			return fmt.Errorf("restore activity task: %s", e.VM.FormatException(ex))
 		}
-	}
-	if !actObj.GetField("_finishing").Bool() && e.TopAct == actObj {
-		if m := e.VM.LookupVirtual(actObj.Class, "onStart", "()V"); m != nil && m.Code != nil {
-			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
-				e.VM.Log("[boot] MainActivity.onStart exc: %s", e.VM.FormatException(exc))
-			}
-		}
-		e.dispatchLifecycleCallbacks(actObj, "onActivityStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
-		e.dispatchLifecycleCallbacks(actObj, "onActivityPostStarted", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
-		if m := e.VM.LookupVirtual(actObj.Class, "onResume", "()V"); m != nil && m.Code != nil {
-			if _, exc := e.VM.ExecMethod(m, actObj, nil); exc != nil {
-				e.VM.Log("[boot] MainActivity.onResume exc: %s", e.VM.FormatException(exc))
-			}
-		}
-		e.dispatchLifecycleCallbacks(actObj, "onActivityResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
-		e.dispatchLifecycleCallbacks(actObj, "onActivityPostResumed", "(Landroid/app/Activity;)V", vm.RefVal(actObj))
+	} else {
+		act := e.VM.NewObject(vm.ClassNameToDescriptor(e.MainActivityClass))
+		e.MainAct, e.TopAct = act, act
+		e.foregroundTask = e.newActivityTask(act.Class.Descriptor, true)
+		act.SetField("_taskID", vm.IntVal(e.foregroundTask.ID))
+		e.initializeActivity(act, vm.NullVal())
+		e.resumeActivity(act)
 	}
 	e.VM.DrainQueues(2000)
 	e.LayoutIfNeeded()
@@ -1116,6 +1356,9 @@ func (e *Env) Boot() error {
 }
 
 func (e *Env) dispatchLifecycleCallbacks(act *vm.Object, method, desc string, args ...vm.Val) {
+	if method == "onActivityDestroyed" {
+		e.releaseServiceConnections(act, nil)
+	}
 	var all []*vm.Object
 	if act != nil {
 		if list, ok := act.Data.([]*vm.Object); ok {

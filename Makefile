@@ -35,7 +35,7 @@ build-arm64-core:
 	@if $(LLVM_OBJDUMP) -h web/runtime/arm64_core.wasm | grep -qw DATA; then \
 		echo "ERROR: arm64_core.wasm contains forbidden static DATA segments!" >&2; exit 1; \
 	fi
-	gzip -9 -k -f web/runtime/arm64_core.wasm
+	gzip -n -9 -k -f web/runtime/arm64_core.wasm
 	@rm -rf /tmp/wasmany-cpp-obj
 
 build-dalvik-core:
@@ -54,29 +54,29 @@ build-dalvik-core:
 	@if $(LLVM_OBJDUMP) -h web/runtime/dalvik_core.wasm | grep -qw DATA; then \
 		echo "ERROR: dalvik_core.wasm contains forbidden static DATA segments!" >&2; exit 1; \
 	fi
-	gzip -9 -k -f web/runtime/dalvik_core.wasm
+	gzip -n -9 -k -f web/runtime/dalvik_core.wasm
 	@rm -rf /tmp/wasmany-dalvik-obj
 
 build-wasm: build-version build-arm64-core build-dalvik-core
 	GOOS=js GOARCH=wasm $(GO) build -tags wasmany_android -trimpath -ldflags="-s -w" -o web/runtime/wasmany-android.wasm ./cmd/wasmany-wasm
 	GOOS=js GOARCH=wasm $(GO) build -tags wasmany_ios -trimpath -ldflags="-s -w" -o web/runtime/wasmany-ios.wasm ./cmd/wasmany-wasm
 	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm
-	@if [ -n "$(WASM_OPT)" ]; then \
+	@set -e; if [ -n "$(WASM_OPT)" ]; then \
 		echo "==> Optimizing Wasm binaries with $(WASM_OPT) $(WASM_OPT_FLAGS)..."; \
-		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-android.wasm -o web/runtime/wasmany-android.wasm.opt && mv web/runtime/wasmany-android.wasm.opt web/runtime/wasmany-android.wasm; \
-		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-ios.wasm -o web/runtime/wasmany-ios.wasm.opt && mv web/runtime/wasmany-ios.wasm.opt web/runtime/wasmany-ios.wasm; \
-		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany.wasm -o web/runtime/wasmany.wasm.opt && mv web/runtime/wasmany.wasm.opt web/runtime/wasmany.wasm; \
+		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-android.wasm -o web/runtime/wasmany-android.wasm.opt; mv web/runtime/wasmany-android.wasm.opt web/runtime/wasmany-android.wasm; \
+		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany-ios.wasm -o web/runtime/wasmany-ios.wasm.opt; mv web/runtime/wasmany-ios.wasm.opt web/runtime/wasmany-ios.wasm; \
+		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany.wasm -o web/runtime/wasmany.wasm.opt; mv web/runtime/wasmany.wasm.opt web/runtime/wasmany.wasm; \
 	else \
 		echo "==> wasm-opt not found in PATH; skipping Binaryen -Oz pass"; \
 	fi
-	gzip -9 -k -f web/runtime/wasmany-android.wasm web/runtime/wasmany-ios.wasm web/runtime/wasmany.wasm
+	gzip -n -9 -k -f web/runtime/wasmany-android.wasm web/runtime/wasmany-ios.wasm web/runtime/wasmany.wasm
 
 build-wasm-unified: build-version build-arm64-core build-dalvik-core
 	GOOS=js GOARCH=wasm $(GO) build -trimpath -ldflags="-s -w" -o web/runtime/wasmany.wasm ./cmd/wasmany-wasm
-	@if [ -n "$(WASM_OPT)" ]; then \
-		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany.wasm -o web/runtime/wasmany.wasm.opt && mv web/runtime/wasmany.wasm.opt web/runtime/wasmany.wasm; \
+	@set -e; if [ -n "$(WASM_OPT)" ]; then \
+		$(WASM_OPT) $(WASM_OPT_FLAGS) web/runtime/wasmany.wasm -o web/runtime/wasmany.wasm.opt; mv web/runtime/wasmany.wasm.opt web/runtime/wasmany.wasm; \
 	fi
-	gzip -9 -k -f web/runtime/wasmany.wasm
+	gzip -n -9 -k -f web/runtime/wasmany.wasm
 
 CF_PAGES_PROJECT ?= wasmany
 CF_PAGES_BRANCH ?= main

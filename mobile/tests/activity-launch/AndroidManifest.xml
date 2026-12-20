@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.example.launch" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <application android:label="Activity launch">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".Main$Plain" android:exported="false"/>
+        <activity android:name=".Main$Single" android:exported="false" android:launchMode="singleTop"/>
+        <activity android:name=".Main$Cover" android:exported="false"/>
+    </application>
+</manifest>

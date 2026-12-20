@@ -1,0 +1,5 @@
+Build this ARM64 UIKit sample with `./build.sh /path/to/nib-controller.ipa`. It initializes the first controller with `initWithNibName:bundle:` and mounts it as the window root. The window shows “Nib controller appeared” when its archived view and outlets load. “Check nib view” verifies that the loaded view is reused.
+
+The build adds a single Files Owner `view` outlet to the existing [MIT-licensed Interface Builder archive](../../nib/ios/fixtures/README.md). The archived view, labels, constraints, and original outlets come from that sample. The SDK executable, nested bundle, and outlet binding are assembled locally. Building on Linux does not require Interface Builder.
+
+The bundle contains three versioned layouts. Only the iOS 16.0 variant has a usable outlet graph. The default device must select it over the older and future variants. The sample also checks Foundation's 24-byte version structure and an Objective-C availability branch. The linker leaves the compiler helper `___isPlatformVersionAtLeast` for WasmAny to resolve.

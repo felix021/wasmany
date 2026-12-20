@@ -2,6 +2,7 @@ package rt
 
 import (
 	"strings"
+	"time"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
@@ -14,6 +15,12 @@ import (
 // override the compatibility no-ops (notably View.measure).
 func (e *Env) RegisterAndroidLayout() {
 	v := e.VM
+	e.registerTextMeasure()
+	e.registerLinearLayoutMeasure()
+	e.registerLayoutDirection()
+	for _, method := range []string{"onViewAdded", "onViewRemoved"} {
+		v.RegisterNative("Landroid/view/ViewGroup;", method, "(Landroid/view/View;)V", func(*vm.VM, *vm.Object, []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	}
 
 	const (
 		modeShift  = 30
@@ -28,9 +35,6 @@ func (e *Env) RegisterAndroidLayout() {
 	_ = specExact
 	_ = specAtMost
 
-	makeSpec := func(size, mode int32) int32 {
-		return (size & 0x3FFFFFFF) | (mode & ^int32(0x3FFFFFFF))
-	}
 	defaultSize := func(minSize, spec int32) int32 {
 		mode := spec & ^int32(0x3FFFFFFF)
 		if mode == 0 { // UNSPECIFIED
@@ -57,13 +61,13 @@ func (e *Env) RegisterAndroidLayout() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getMeasuredWidth", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if w := intField(self, "_mw"); w > 0 {
+		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getMeasuredHeight", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if h := intField(self, "_mh"); h > 0 {
+		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
@@ -116,6 +120,7 @@ func (e *Env) RegisterAndroidLayout() {
 			return vm.NullVal(), nil
 		}
 		measureDepth++
+		self.SetField("_measured", vm.IntVal(1))
 		defer func() { measureDepth-- }()
 		if _, exc := v.CallVirtual(self, "onMeasure", "(II)V", args[0], args[1]); exc != nil {
 			v.Log("[layout] %s.onMeasure exc: %s", self.Class.Descriptor, v.FormatException(exc))
@@ -130,7 +135,16 @@ func (e *Env) RegisterAndroidLayout() {
 		self.SetField("_mh", vm.IntVal(h))
 		return vm.NullVal(), nil
 	})
+	// Host groups can be nested below arbitrary DEX containers. Run their
+	// child layout at the actual onLayout dispatch, including calls from DEX.
+	layoutDepth := 0
 	v.RegisterNative("Landroid/view/View;", "onLayout", "(ZIIII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if layoutDepth < 48 {
+			layoutDepth++
+			defer func() { layoutDepth-- }()
+			n := e.getViewNode(self)
+			e.layoutHostChildren(n, args[3].Int()-args[1].Int(), args[4].Int()-args[2].Int(), layoutDepth)
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "onSizeChanged", "(IIII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -143,11 +157,24 @@ func (e *Env) RegisterAndroidLayout() {
 		self.SetField("_t", vm.IntVal(t))
 		self.SetField("_r", vm.IntVal(r))
 		self.SetField("_b", vm.IntVal(b))
+		m := v.LookupVirtual(self.Class, "onLayout", "(ZIIII)V")
+		node := e.getViewNode(self)
+		node.layoutRequested = false
+		node.customLayout = m != nil && m.Code != nil
+		if node.customLayout {
+			method := v.LookupVirtual(self.Class, "scrollBy", "(II)V")
+			if !node.guestScroll && method != nil && method.Code != nil {
+				node.guestScroll = true
+				for _, child := range node.Children {
+					e.assignGuestRowToken(child)
+				}
+			}
+		}
 		changed := oldL != l || oldT != t || oldR != r || oldB != b
 		if _, exc := v.CallVirtual(self, "onLayout", "(ZIIII)V", vm.BoolVal(changed), vm.IntVal(l), vm.IntVal(t), vm.IntVal(r), vm.IntVal(b)); exc != nil {
 			v.Log("[layout] %s.onLayout exc: %s", self.Class.Descriptor, v.FormatException(exc))
 		}
-		if changed {
+		if r-l != oldR-oldL || b-t != oldB-oldT {
 			if _, exc := v.CallVirtual(self, "onSizeChanged", "(IIII)V", vm.IntVal(r-l), vm.IntVal(b-t), vm.IntVal(oldR-oldL), vm.IntVal(oldB-oldT)); exc != nil {
 				v.Log("[layout] %s.onSizeChanged exc: %s", self.Class.Descriptor, v.FormatException(exc))
 			}
@@ -164,7 +191,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if r := intField(self, "_r"); r != 0 {
 			return vm.IntVal(r), nil
 		}
-		if w := intField(self, "_mw"); w > 0 {
+		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(intField(self, "_l") + w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
@@ -173,7 +200,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if b := intField(self, "_b"); b != 0 {
 			return vm.IntVal(b), nil
 		}
-		if h := intField(self, "_mh"); h > 0 {
+		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(intField(self, "_t") + h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
@@ -182,7 +209,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if r, l := intField(self, "_r"), intField(self, "_l"); r > l {
 			return vm.IntVal(r - l), nil
 		}
-		if w := intField(self, "_mw"); w > 0 {
+		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
@@ -191,7 +218,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if b, t := intField(self, "_b"), intField(self, "_t"); b > t {
 			return vm.IntVal(b - t), nil
 		}
-		if h := intField(self, "_mh"); h > 0 {
+		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
@@ -209,50 +236,21 @@ func (e *Env) RegisterAndroidLayout() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "requestLayout", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		e.NeedLayout = true
+		e.requestViewLayout(e.getViewNode(self))
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "forceLayout", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		e.getViewNode(self).layoutRequested = true
 		e.NeedLayout = true
 		return vm.NullVal(), nil
 	})
 
 	// --- ViewGroup measurement helpers ---
-	getChildMeasureSpec := func(spec, padding, childDimension int32) int32 {
-		specMode := spec & ^int32(0x3FFFFFFF)
-		specSize := spec & 0x3FFFFFFF
-		size := specSize - padding
-		if size < 0 {
-			size = 0
-		}
-		if childDimension >= 0 {
-			return makeSpec(childDimension, 0x40000000) // EXACTLY
-		}
-		if childDimension == -1 { // MATCH_PARENT
-			switch specMode {
-			case 0x40000000:
-				return makeSpec(size, 0x40000000)
-			case -0x80000000:
-				return makeSpec(size, -0x80000000)
-			default:
-				return makeSpec(0, 0)
-			}
-		}
-		// WRAP_CONTENT (-2)
-		switch specMode {
-		case 0x40000000:
-			return makeSpec(size, -0x80000000)
-		case -0x80000000:
-			return makeSpec(size, -0x80000000)
-		default:
-			return makeSpec(0, 0)
-		}
-	}
 	v.RegisterNative("Landroid/view/ViewGroup;", "getChildMeasureSpec", "(III)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(getChildMeasureSpec(args[0].Int(), args[1].Int(), args[2].Int())), nil
+		return vm.IntVal(childMeasureSpec(args[0].Int(), args[1].Int(), args[2].Int())), nil
 	})
 	v.RegisterNative("Landroid/view/ViewGroup;", "getChildMeasureSpec", "(IIII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(getChildMeasureSpec(args[0].Int(), args[1].Int(), args[3].Int())), nil
+		return vm.IntVal(childMeasureSpec(args[0].Int(), args[1].Int(), args[3].Int())), nil
 	})
 
 	measureChildFull := func(v *vm.VM, self, child *vm.Object, pWSpec, wUsed, pHSpec, hUsed int32) {
@@ -272,8 +270,8 @@ func (e *Env) RegisterAndroidLayout() {
 		}
 		padH := intField(self, "_padL") + intField(self, "_padR")
 		padV := intField(self, "_padT") + intField(self, "_padB")
-		cwSpec := getChildMeasureSpec(pWSpec, padH+wUsed+mh, lpW)
-		chSpec := getChildMeasureSpec(pHSpec, padV+hUsed+mv, lpH)
+		cwSpec := childMeasureSpec(pWSpec, padH+wUsed+mh, lpW)
+		chSpec := childMeasureSpec(pHSpec, padV+hUsed+mv, lpH)
 		_, _ = v.CallVirtual(child, "measure", "(II)V", vm.IntVal(cwSpec), vm.IntVal(chSpec))
 	}
 	v.RegisterNative("Landroid/view/ViewGroup;", "measureChildWithMargins", "(Landroid/view/View;IIII)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -302,26 +300,73 @@ func (e *Env) RegisterAndroidLayout() {
 		}
 		return vm.NullVal(), nil
 	})
-	// Re-register addView so child LayoutParams are always stored on the child View.
-	v.RegisterNative("Landroid/view/ViewGroup;", "addView", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if len(args) == 0 || args[0].Ref == nil {
-			return vm.NullVal(), nil
-		}
-		idx := -1
-		var lp *vm.Object
-		if len(args) >= 2 {
-			if args[1].Ref == nil && args[1].I != 0 {
-				idx = int(args[1].Int())
-			} else if args[1].Ref != nil {
-				lp = args[1].Ref
+	// Decode overloads by signature. Index zero and a zero width are both
+	// valid integers and cannot be distinguished by inspecting the values.
+	const group = "Landroid/view/ViewGroup;"
+	const indexed = "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V"
+	for _, sig := range []string{"(Landroid/view/View;)V", "(Landroid/view/View;I)V", "(Landroid/view/View;II)V", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", indexed} {
+		v.RegisterNative(group, "addView", sig, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			child := args[0].Ref
+			if child == nil {
+				return vm.NullVal(), nil
 			}
-		}
-		if len(args) >= 3 && args[2].Ref != nil {
-			lp = args[2].Ref
-		}
-		addChildNode(e, self, args[0].Ref, idx, lp)
+			idx := -1
+			lp := child.GetField("_lp").Ref
+			switch sig {
+			case "(Landroid/view/View;I)V":
+				idx = int(args[1].Int())
+			case "(Landroid/view/View;II)V":
+				lp = e.layoutParamsForGroup(e.getViewNode(self))
+				lp.SetField("width", args[1])
+				lp.SetField("height", args[2])
+			case "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V":
+				lp = args[1].Ref
+			case indexed:
+				idx = int(args[1].Int())
+				lp = args[2].Ref
+			}
+			addChildNode(e, self, child, idx, lp)
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative(group, "attachViewToParent", indexed, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		e.insertChild(self, args[0].Ref, int(args[1].Int()), args[2].Ref)
 		return vm.NullVal(), nil
 	})
+	for _, sig := range []string{"(I)V", "(Landroid/view/View;)V"} {
+		v.RegisterNative(group, "detachViewFromParent", sig, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			p := e.getViewNode(self)
+			if sig == "(I)V" {
+				p.detach(int(args[0].Int()), 1)
+			} else if args[0].Ref != nil {
+				p.detachChild(e.getViewNode(args[0].Ref))
+			}
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative(group, "detachViewsFromParent", "(II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		e.getViewNode(self).detach(int(args[0].Int()), int(args[1].Int()))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(group, "detachAllViewsFromParent", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		p := e.getViewNode(self)
+		p.detach(0, len(p.Children))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(group, "removeDetachedView", "(Landroid/view/View;Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			child := e.getViewNode(args[0].Ref)
+			e.getViewNode(self).detachChild(child)
+			if child.Parent == nil {
+				e.setViewWindow(child, false)
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	e.registerGravity()
+	e.registerRelativeLayout()
+	e.registerViewWindow()
+	e.registerPropertyAnimator()
 
 	// Improved View.getLayoutParams: resolve parent LayoutParams class through the
 	// whole superclass chain so subclasses like SkinViewPager still yield ViewPager$LayoutParams.
@@ -344,8 +389,11 @@ func (e *Env) RegisterAndroidLayout() {
 // LayoutParams subclass (ViewPager$LayoutParams, ConstraintLayout$LayoutParams,
 // etc.), falling back to a superclass-derived class then FrameLayout$LayoutParams.
 func (e *Env) generateLayoutParamsForParent(self *vm.Object) *vm.Object {
+	return e.layoutParamsForGroup(e.getViewNode(self).Parent)
+}
+
+func (e *Env) layoutParamsForGroup(p *ViewNode) *vm.Object {
 	v := e.VM
-	p := e.getViewNode(self).Parent
 	if p == nil || p.Obj == nil || p.Obj.Class == nil {
 		lp := v.NewObject("Landroid/widget/FrameLayout$LayoutParams;")
 		lp.SetField("width", vm.IntVal(-1))
@@ -397,54 +445,150 @@ func (e *Env) generateLayoutParamsForParent(self *vm.Object) *vm.Object {
 	return lp
 }
 
-func addChildNode(e *Env, self, child *vm.Object, idx int, lp *vm.Object) {
-	if child == nil {
+func (e *Env) requestViewLayout(n *ViewNode) {
+	n.layoutRequested = true
+	if n == e.RootView {
+		e.NeedLayout = true
 		return
+	}
+	// A detached child still needs measuring when it is attached. Only a
+	// request that reaches the active root schedules a host layout pass.
+	if p := n.Parent; p != nil && !p.layoutRequested && p.Obj != nil {
+		if _, ex := e.VM.CallVirtual(p.Obj, "requestLayout", "()V"); ex != nil {
+			e.VM.Log("[layout] requestLayout: %s", e.VM.FormatException(ex))
+		}
+	}
+}
+
+func (e *Env) resolveLayoutParams(child *ViewNode) {
+	lp := child.Obj.GetField("_lp").Ref
+	if lp == nil {
+		return
+	}
+	if lp.Class.IsHost {
+		if child.layoutDirection() != lp.GetField("_direction").Int() {
+			resolveMargins(lp, child.layoutDirection())
+		}
+		return
+	}
+	if m := e.VM.LookupVirtual(lp.Class, "resolveLayoutDirection", "(I)V"); m != nil && m.Code != nil {
+		direction, _ := e.VM.CallVirtual(child.Obj, "getLayoutDirection", "()I")
+		if _, ex := e.VM.ExecMethod(m, lp, []vm.Val{direction}); ex != nil {
+			e.VM.Log("[layout] resolveLayoutDirection: %s", e.VM.FormatException(ex))
+		}
+	}
+}
+
+func (e *Env) childChanged(p, ch *ViewNode, added bool) {
+	if p.Obj == nil || ch.Obj == nil {
+		return
+	}
+	method := "onViewRemoved"
+	if added {
+		ch.layoutRequested = true
+		if ch.direction == 0 && p.layoutDirection() != 0 {
+			e.updateDirection(ch)
+		} else {
+			e.resolveLayoutParams(ch)
+		}
+		method = "onViewAdded"
+	}
+	if p.Obj.Class.IsHost {
+		return
+	}
+	if m := e.VM.LookupVirtual(p.Obj.Class, method, "(Landroid/view/View;)V"); m != nil && m.Code != nil {
+		if _, ex := e.VM.ExecMethod(m, p.Obj, []vm.Val{vm.RefVal(ch.Obj)}); ex != nil {
+			e.VM.Log("[layout] %s: %s", method, e.VM.FormatException(ex))
+		}
+	}
+}
+
+func addChildNode(e *Env, self, child *vm.Object, idx int, lp *vm.Object) {
+	if e.insertChild(self, child, idx, lp) {
+		parent := e.getViewNode(self)
+		e.childChanged(parent, e.getViewNode(child), true)
+		if !e.LayoutBusy && !parent.guestScrolling {
+			e.NeedLayout = true
+		}
+	}
+}
+
+func (e *Env) insertChild(self, child *vm.Object, idx int, lp *vm.Object) bool {
+	if child == nil || self == child {
+		return false
 	}
 	e.trackFlutterView(self)
 	e.trackFlutterView(child)
 	if lp != nil {
 		child.SetField("_lp", vm.RefVal(lp))
 	}
-	p := e.getViewNode(self)
-	ch := e.getViewNode(child)
+	p, ch := e.getViewNode(self), e.getViewNode(child)
 	if ch.Parent == p {
-		for _, ex := range p.Children {
-			if ex == ch {
-				return
+		return false
+	}
+	if len(ch.Children) != 0 {
+		for ancestor := p; ancestor != nil; ancestor = ancestor.Parent {
+			if ancestor == ch {
+				return false
 			}
 		}
 	}
+	if ch.Parent != nil {
+		ch.Parent.detachChild(ch)
+	}
+	if idx < 0 || idx > len(p.Children) {
+		idx = len(p.Children)
+	}
+	p.Children = append(p.Children, nil)
+	copy(p.Children[idx+1:], p.Children[idx:])
+	p.Children[idx] = ch
 	ch.Parent = p
-	out := p.Children[:0]
-	for _, ex := range p.Children {
-		if ex != ch {
-			out = append(out, ex)
+	e.adoptChildFocus(ch)
+	e.assignGuestRowToken(ch)
+	if p.attached {
+		e.setViewWindow(ch, true)
+	}
+	return true
+}
+
+func (p *ViewNode) detach(start, count int) {
+	if start < 0 || count <= 0 || count > len(p.Children)-start {
+		return
+	}
+	for _, c := range p.Children[start : start+count] {
+		if p.focusedChild == c {
+			if focus := c.keyboardFocus(); focus != nil {
+				focus.clearKeyboardFocus()
+			}
+		}
+		c.Parent = nil
+		c.recycledRowToken = 0
+	}
+	copy(p.Children[start:], p.Children[start+count:])
+	end := len(p.Children) - count
+	clear(p.Children[end:])
+	p.Children = p.Children[:end]
+}
+
+func (p *ViewNode) detachChild(ch *ViewNode) bool {
+	for i, c := range p.Children {
+		if c == ch {
+			p.detach(i, 1)
+			return true
 		}
 	}
-	p.Children = out
-	if idx >= 0 && idx < len(p.Children) {
-		p.Children = append(p.Children, nil)
-		copy(p.Children[idx+1:], p.Children[idx:])
-		p.Children[idx] = ch
-	} else {
-		p.Children = append(p.Children, ch)
-	}
-	e.NeedLayout = true
+	return false
 }
 
 func removeChildNode(e *Env, self, child *vm.Object) {
-	p := e.getViewNode(self)
-	ch := e.getViewNode(child)
-	out := p.Children[:0]
-	for _, c := range p.Children {
-		if c != ch {
-			out = append(out, c)
+	parent, node := e.getViewNode(self), e.getViewNode(child)
+	if parent.detachChild(node) {
+		e.setViewWindow(node, false)
+		e.childChanged(parent, node, false)
+		if !e.LayoutBusy && !parent.guestScrolling {
+			e.NeedLayout = true
 		}
 	}
-	p.Children = out
-	ch.Parent = nil
-	e.NeedLayout = true
 }
 
 // getFieldNamed reads a field from a host or DEX object, trying both the bare
@@ -481,37 +625,35 @@ func (e *Env) PumpSurfaceCallbacks() {
 	e.pumpSurfaceHoldersLocked()
 	e.pumpTextureListenersLocked()
 	e.pumpFlutterViewportsLocked()
+	e.surfacePending.Store(len(e.pendingSurfaces)+len(e.TextureListeners)+len(e.FlutterViews) > 0)
+}
+
+type surfaceListener struct {
+	holder, callback *vm.Object
+	removed          bool
 }
 
 func (e *Env) pumpSurfaceHoldersLocked() {
-	list := append([]*vm.Object(nil), e.PendingSurfaces...)
-	remain := e.PendingSurfaces[:0]
-	for _, h := range list {
-		if h == nil {
+	list := e.pendingSurfaces
+	e.pendingSurfaces = nil
+	remain := list[:0]
+	for _, listener := range list {
+		if listener.removed {
 			continue
 		}
-		cb := h.GetField("_cb").Ref
-		if cb == nil || h.GetField("_surfChangedSent").Bool() {
-			continue
-		}
+		h := listener.holder
 		owner := h.GetField("_owner").Ref
-		send := false
-		if owner == nil {
-			send = true
-		} else if getFieldNamed(owner, "isAttachedToFlutterRenderer").Bool() && getFieldNamed(owner, "isSurfaceAvailableForRendering").Bool() {
-			send = true
+		if owner != nil && isSubclassDesc(owner.Class, "Lio/flutter/embedding/android/FlutterSurfaceView;") &&
+			(!getFieldNamed(owner, "isAttachedToFlutterRenderer").Bool() || !getFieldNamed(owner, "isSurfaceAvailableForRendering").Bool()) {
+			remain = append(remain, listener)
+			continue
 		}
-		if send {
-			h.SetField("_surfChangedSent", vm.BoolVal(true))
-			if _, exc := e.VM.CallVirtual(cb, "surfaceChanged", "(Landroid/view/SurfaceHolder;III)V",
-				vm.RefVal(h), vm.IntVal(0), vm.IntVal(e.SurfaceWidth), vm.IntVal(e.SurfaceHeight)); exc != nil {
-				e.VM.Log("[surface] surfaceChanged exc: %s", e.VM.FormatException(exc))
-			}
-		} else {
-			remain = append(remain, h)
+		if _, ex := e.VM.CallVirtual(listener.callback, "surfaceChanged", "(Landroid/view/SurfaceHolder;III)V", vm.RefVal(h), vm.IntVal(0), vm.IntVal(e.SurfaceWidth), vm.IntVal(e.SurfaceHeight)); ex != nil {
+			e.VM.Log("[surface] surfaceChanged exc: %s", e.VM.FormatException(ex))
 		}
 	}
-	e.PendingSurfaces = remain
+	clear(list[len(remain):])
+	e.pendingSurfaces = append(remain, e.pendingSurfaces...)
 }
 
 // pumpTextureListenersLocked drives TextureView.onSurfaceTextureAvailable and
@@ -522,8 +664,9 @@ func (e *Env) pumpTextureListenersLocked() {
 		return
 	}
 	seen := make(map[uint32]bool, len(e.TextureListeners))
-	list := append([]*vm.Object(nil), e.TextureListeners...)
-	remain := e.TextureListeners[:0]
+	list := e.TextureListeners
+	e.TextureListeners = nil
+	remain := list[:0]
 	for _, tv := range list {
 		if tv == nil || seen[tv.ID] {
 			continue
@@ -541,6 +684,9 @@ func (e *Env) pumpTextureListenersLocked() {
 				e.VM.Log("[texture] onSurfaceTextureAvailable exc: %s", e.VM.FormatException(exc))
 			}
 		}
+		if tv.GetField("_stListener").Ref != l {
+			continue
+		}
 		attached := getFieldNamed(tv, "isAttachedToFlutterRenderer").Bool()
 		avail := getFieldNamed(tv, "isSurfaceAvailableForRendering").Bool()
 		if tv.Class != nil && !isSubclassDesc(tv.Class, "Lio/flutter/embedding/android/FlutterTextureView;") {
@@ -557,7 +703,8 @@ func (e *Env) pumpTextureListenersLocked() {
 			remain = append(remain, tv)
 		}
 	}
-	e.TextureListeners = remain
+	clear(list[len(remain):])
+	e.TextureListeners = append(remain, e.TextureListeners...)
 }
 
 // trackFlutterView remembers FlutterView instances even when their container
@@ -575,6 +722,7 @@ func (e *Env) trackFlutterView(o *vm.Object) {
 		}
 	}
 	e.FlutterViews = append(e.FlutterViews, o)
+	e.surfacePending.Store(true)
 }
 
 // pumpFlutterViewportsLocked invokes FlutterView.onSizeChanged(0,0,w,h) once
@@ -583,8 +731,10 @@ func (e *Env) pumpFlutterViewportsLocked() {
 	if len(e.FlutterViews) == 0 {
 		return
 	}
-	remain := e.FlutterViews[:0]
-	for _, fv := range e.FlutterViews {
+	list := e.FlutterViews
+	e.FlutterViews = nil
+	remain := list[:0]
+	for _, fv := range list {
 		if fv == nil {
 			continue
 		}
@@ -602,7 +752,8 @@ func (e *Env) pumpFlutterViewportsLocked() {
 			e.VM.Log("[flutter] onSizeChanged exc: %s", e.VM.FormatException(exc))
 		}
 	}
-	e.FlutterViews = remain
+	clear(list[len(remain):])
+	e.FlutterViews = append(remain, e.FlutterViews...)
 }
 
 // LayoutIfNeeded runs a measure+layout pass over the view hierarchy when
@@ -612,17 +763,28 @@ func (e *Env) LayoutIfNeeded() {
 	if e == nil || e.VM == nil {
 		return
 	}
-	e.PumpSurfaceCallbacks()
-	if e.RootView == nil || (!e.NeedLayout && e.DidInitialLayout) {
+	// An empty surface queue needs no reentrant VM lock or goroutine lookup.
+	if e.surfacePending.Load() {
+		e.PumpSurfaceCallbacks()
+	}
+	if !e.NeedLayout && e.DidInitialLayout && e.attachedRoot == e.RootView {
 		return
 	}
 	e.VM.LockGIL()
 	defer e.VM.UnlockGIL()
-	if e.LayoutBusy || e.RootView == nil || e.VM == nil {
+	if e.LayoutBusy || e.VM == nil {
 		return
 	}
 	e.LayoutBusy = true
 	defer func() { e.LayoutBusy = false }()
+	if e.attachedRoot != e.RootView {
+		e.setViewWindow(e.attachedRoot, false)
+		e.attachedRoot = e.RootView
+		e.setViewWindow(e.attachedRoot, true)
+	}
+	if e.RootView == nil {
+		return
+	}
 	e.NeedLayout = false
 	e.DidInitialLayout = true
 	w := e.SurfaceWidth
@@ -633,106 +795,97 @@ func (e *Env) LayoutIfNeeded() {
 	if h <= 0 {
 		h = 1448
 	}
-	e.layoutNode(e.RootView, w, h, 0)
+	if f := e.beginWindowFrame(); f != nil {
+		start := time.Now()
+		defer func() { f.layout += time.Since(start); f.laidOut = true }()
+	}
+	e.layoutNode(e.RootView, 0, 0, w, h, 0)
 }
 
-func (e *Env) hasDexLayout(cls *vm.Class, name string) bool {
-	if cls == nil {
-		return false
-	}
-	m := e.VM.LookupVirtual(cls, name, "(II)V")
-	if name == "onLayout" {
-		m = e.VM.LookupVirtual(cls, name, "(ZIIII)V")
-	}
-	return m != nil && m.Code != nil
-}
-
-func (e *Env) layoutNode(n *ViewNode, w, h int32, depth int) {
+func (e *Env) layoutNode(n *ViewNode, x, y, w, h int32, depth int) {
 	if n == nil || n.Obj == nil || depth > 48 || n.Visibility == 8 {
 		return
 	}
-	if w <= 0 {
-		w = e.SurfaceWidth
-	}
-	if h <= 0 {
-		h = e.SurfaceHeight
-	}
-	if w <= 0 {
-		w = 760
-	}
-	if h <= 0 {
-		h = 1448
-	}
+	w, h = max(0, w), max(0, h)
 	v := e.VM
 	wSpec := (w & 0x3FFFFFFF) | 0x40000000
 	hSpec := (h & 0x3FFFFFFF) | 0x40000000
 	if _, exc := v.CallVirtual(n.Obj, "measure", "(II)V", vm.IntVal(wSpec), vm.IntVal(hSpec)); exc != nil {
 		v.Log("[layout] %s.measure exc: %s", n.Tag, v.FormatException(exc))
 	}
-	mw := n.Obj.GetField("_mw").Int()
-	mh := n.Obj.GetField("_mh").Int()
+	mw := n.Obj.GetField("_mw").Int() & 0xffffff
+	mh := n.Obj.GetField("_mh").Int() & 0xffffff
 	if mw <= 0 {
 		mw = w
 	}
 	if mh <= 0 {
 		mh = h
 	}
-	if _, exc := v.CallVirtual(n.Obj, "layout", "(IIII)V", vm.IntVal(0), vm.IntVal(0), vm.IntVal(mw), vm.IntVal(mh)); exc != nil {
+	if _, exc := v.CallVirtual(n.Obj, "layout", "(IIII)V", vm.IntVal(x), vm.IntVal(y), vm.IntVal(x+mw), vm.IntVal(y+mh)); exc != nil {
 		v.Log("[layout] %s.layout exc: %s", n.Tag, v.FormatException(exc))
+	}
+}
+
+func (e *Env) layoutHostChildren(n *ViewNode, mw, mh int32, depth int) {
+	if n.verticalScroll {
+		e.layoutVerticalScrollView(n, mw, mh, depth)
+		return
 	}
 	if len(n.Children) == 0 {
 		return
 	}
-	if e.hasDexLayout(n.Obj.Class, "onMeasure") || e.hasDexLayout(n.Obj.Class, "onLayout") {
-		// The container's own DEX measure/layout already handled its children.
-		// Still recurse lightly to give any nested host-only containers a chance
-		// to run their own fallback (without re-measuring DEX children).
-		for _, ch := range n.Children {
-			if ch == nil || ch.Obj == nil || ch.Visibility == 8 {
-				continue
-			}
-			if !e.hasDexLayout(ch.Obj.Class, "onMeasure") && len(ch.Children) > 0 {
-				cw, chh := ch.Obj.GetField("_mw").Int(), ch.Obj.GetField("_mh").Int()
-				if cw <= 0 {
-					cw = mw
-				}
-				if chh <= 0 {
-					chh = mh
-				}
-				e.layoutNode(ch, cw, chh, depth+1)
-			}
-		}
+	vertical := n.Orientation == "vertical"
+	linear := vertical || n.Orientation == "horizontal"
+	pad := insets(n.Obj, paddingKeys)
+	contentW, contentH := max(0, mw-pad[0]-pad[2]), max(0, mh-pad[1]-pad[3])
+	if n.Tag == "RelativeLayout" && e.layoutRelative(n, contentW, contentH, pad, depth) {
 		return
 	}
-	// Host-only container fallback: measure and lay out children ourselves.
-	cw, chh := mw, mh
-	var y int32
+	extent := contentW
+	if vertical {
+		extent = contentH
+	}
+	var total float64
+	var fixed int32
+	// Cache the first pass on the child so text shaping is not repeated
+	// when distributing the remaining space among weighted siblings.
 	for _, ch := range n.Children {
 		if ch == nil || ch.Obj == nil || ch.Visibility == 8 {
 			continue
 		}
-		chW, chH := cw, chh
-		if n.Orientation == "vertical" && len(n.Children) > 1 {
-			chH = chh / int32(len(n.Children))
-			if chH < 1 {
-				chH = 1
+		ch.measureBox(contentW, contentH, vertical, linear)
+		if vertical && ch.box.main == 0 && ch.Weight == 0 && n.hasVerticalScrollParent() {
+			lp := ch.Obj.GetField("_lp").Ref
+			if lp != nil && lp.GetField("height").Int() == -2 {
+				ch.box.main = e.intrinsicViewHeight(ch, max(1, ch.box.cross), 0)
+				ch.box.share = 0
 			}
 		}
-		if n.Orientation == "horizontal" && len(n.Children) > 1 {
-			chW = cw / int32(len(n.Children))
-			if chW < 1 {
-				chW = 1
-			}
+		if linear {
+			fixed += ch.box.main + ch.box.before + ch.box.after
+			total += ch.box.share
 		}
-		e.layoutNode(ch, chW, chH, depth+1)
-		if len(ch.Children) > 0 {
-			// children were laid out at local (0,0); shift vertically if needed
-			if n.Orientation == "vertical" {
-				e.VM.CallVirtual(ch.Obj, "offsetTopAndBottom", "(I)V", vm.IntVal(y))
-			}
+	}
+	var cursor, distributed int32
+	var used float64
+	for _, ch := range n.Children {
+		if ch == nil || ch.Obj == nil || ch.Visibility == 8 {
+			continue
 		}
-		if n.Orientation == "vertical" {
-			y += chH
+		b := ch.box
+		if total > 0 {
+			used += b.share
+			end := int32(float64(extent-fixed) * (used / total))
+			b.main = max(0, b.main+end-distributed)
+			distributed = end
+		}
+		x, y, width, height := cursor+b.before, b.offset, b.main, b.cross
+		if vertical {
+			x, y, width, height = y, x, height, width
+		}
+		e.layoutNode(ch, pad[0]+x, pad[1]+y, width, height, depth+1)
+		if linear {
+			cursor += b.before + b.main + b.after
 		}
 	}
 }

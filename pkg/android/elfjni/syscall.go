@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/hwsim"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
 )
@@ -258,6 +259,32 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		f.mu.Unlock()
 		if p != "" && r.Env != nil && r.Env.VFS != nil {
 			_ = r.Env.VFS.WriteFile(p, next)
+		}
+		cpu.X[0] = 0
+		return nil
+	case 47: // fallocate(fd, mode, offset, len)
+		f := r.getFD(int32(cpu.X[0]))
+		mode := int32(cpu.X[1])
+		offset := int64(cpu.X[2])
+		length := int64(cpu.X[3])
+		if f == nil || offset < 0 || length < 0 {
+			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		if (mode & 0x01) == 0 { // FALLOC_FL_KEEP_SIZE not set
+			end := offset + length
+			f.mu.Lock()
+			var next []byte
+			if end > int64(len(f.Data)) {
+				next = make([]byte, end)
+				copy(next, f.Data)
+				f.Data = next
+			}
+			p := f.Path
+			f.mu.Unlock()
+			if next != nil && p != "" && r.Env != nil && r.Env.VFS != nil {
+				_ = r.Env.VFS.WriteFile(p, next)
+			}
 		}
 		cpu.X[0] = 0
 		return nil
@@ -628,10 +655,10 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = 0
 		return nil
 
-	case 93, 94: // exit, exit_group
-		cpu.X[30] = 0
-		cpu.X[0] = 0
-		return fmt.Errorf("guest syscall exit(%d)", cpu.X[0])
+	case 93: // exit terminates the calling thread, without libc cleanup
+		return r.requestPthreadExit(cpu, 0, false)
+	case 94: // exit_group terminates the process
+		return fmt.Errorf("guest syscall exit_group(%d)", int32(cpu.X[0]))
 
 	case 96: // set_tid_address
 		cpu.X[0] = cpu.ThreadID
@@ -655,9 +682,7 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 				if d > 5*time.Second {
 					d = 5 * time.Second
 				}
-				select {
-				case <-time.After(d):
-				case <-r.closedCh:
+				if guesttime.Sleep(d, r.closedCh) {
 					cpu.X[0] = negErr(4) // EINTR
 					return nil
 				}
@@ -759,71 +784,17 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		return nil
 
 	case 215: // munmap
-		cpu.X[0] = 0
+		cpu.X[0] = negErr(int64(r.guestMunmap(cpu.X[0], cpu.X[1])))
 		return nil
 	case 222: // mmap(addr, length, prot, flags, fd, offset)
-		reqAddr := cpu.X[0]
-		length := cpu.X[1]
-		prot := uint32(cpu.X[2])
-		flags := uint32(cpu.X[3])
-		fd := int32(cpu.X[4])
-		if length == 0 {
-			length = 4096
+		address, errno := r.guestMmap(cpu.X[0], cpu.X[1], uint32(cpu.X[2]), uint32(cpu.X[3]), int32(cpu.X[4]), int64(cpu.X[5]))
+		cpu.X[0] = address
+		if errno != 0 {
+			cpu.X[0] = negErr(int64(errno))
 		}
-		alignedLen := (length + 4095) &^ 4095
-		if fd < 0 && (prot == 0 || alignedLen > 64<<20) {
-			if (flags&0x10) != 0 && reqAddr != 0 {
-				cpu.X[0] = reqAddr
-			} else {
-				cpu.X[0] = r.Mem.ReserveVirtual(alignedLen)
-			}
-			return nil
-		}
-		var ptr uint64
-		if (flags&0x10) != 0 && reqAddr != 0 { // MAP_FIXED
-			if dst, ok := r.Mem.Slice(reqAddr, length); ok {
-				for i := range dst {
-					dst[i] = 0
-				}
-				ptr = reqAddr
-			} else {
-				start := reqAddr &^ 4095
-				end := (reqAddr + length + 4095) &^ 4095
-				r.Mem.MapExact(start, make([]byte, end-start), "mmap-fixed")
-				ptr = reqAddr
-			}
-		} else {
-			raw := r.Mem.Calloc(1, alignedLen+4096)
-			if raw == 0 {
-				cpu.X[0] = negErr(12) // ENOMEM
-				return nil
-			}
-			ptr = (raw + 4095) &^ 4095
-		}
-		off := int64(cpu.X[5])
-		if fd >= 0 {
-			if f := r.getFD(fd); f != nil {
-				f.mu.Lock()
-				if off >= 0 && off < int64(len(f.Data)) {
-					n := int64(length)
-					if off+n > int64(len(f.Data)) {
-						n = int64(len(f.Data)) - off
-					}
-					_ = r.Mem.WriteBytes(ptr, f.Data[off:off+n])
-				}
-				f.mu.Unlock()
-			}
-		}
-		cpu.X[0] = ptr
 		return nil
 	case 226: // mprotect(addr, len, prot)
-		addr, length, prot := cpu.X[0], cpu.X[1], uint32(cpu.X[2])
-		if (prot&3) != 0 && length > 0 && length <= 64<<20 {
-			r.Mem.EnsureMapped(addr, length)
-		}
-		if (prot & 2) != 0 { // PROT_WRITE
-			r.Mem.SetWritable(addr, length)
-		}
+		r.guestMprotect(cpu.X[0], cpu.X[1], uint32(cpu.X[2]))
 		cpu.X[0] = 0
 		return nil
 	case 233: // madvise

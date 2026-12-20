@@ -31,7 +31,7 @@ echo "==> Using Android SDK: $SDK (build-tools=$BT_VER, platform=$PLAT_VER)"
 
 # 1. Ensure platform-split Wasm runtimes are up to date
 cd "$ROOT"
-if [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
+if [ ! -f web/runtime/wasmany.wasm.gz ] || [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
   echo "==> Building platform-split Wasm runtimes..."
   make GO="$GO_BIN" build-wasm
 fi
@@ -57,7 +57,7 @@ cp web/runtime/wasm_exec.js web/runtime/sql-wasm.js web/runtime/sqlite-bridge.js
    web/runtime/os-tailscale.js web/runtime/os-browser.js web/runtime/os-terminal.js web/runtime/os-help.js \
    web/runtime/os-agent.js web/runtime/harmony-webapp.js web/runtime/os-multiplatform.js web/runtime/os-playstore.js \
    web/runtime/sql-wasm.wasm.gz web/runtime/arm64_core.wasm.gz web/runtime/wasmany-android.wasm.gz \
-   web/runtime/wasmany-ios.wasm.gz "$WORK/assets/web/runtime/"
+   web/runtime/wasmany-ios.wasm.gz web/runtime/wasmany.wasm.gz "$WORK/assets/web/runtime/"
 if [ -f web/runtime/dalvik-engine.js ]; then cp web/runtime/dalvik-engine.js "$WORK/assets/web/runtime/"; fi
 if [ -f web/runtime/dalvik_core.wasm.gz ]; then cp web/runtime/dalvik_core.wasm.gz "$WORK/assets/web/runtime/"; fi
 if [ -d web/runtime/shells ]; then cp -R web/runtime/shells "$WORK/assets/web/runtime/"; fi

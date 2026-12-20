@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -12,11 +13,20 @@ import (
 )
 
 type urlReqData struct {
-	URL     uint64
-	Method  string
-	Headers map[string]string
-	Body    uint64
-	Timeout float64
+	URL             uint64
+	Method          string
+	Headers         map[string]string
+	Body            uint64
+	Timeout         float64
+	CachePolicy     uint64
+	SkipCookies     bool
+	MainDocumentURL uint64
+}
+
+func (r *urlReqData) clone() *urlReqData {
+	copy := *r
+	copy.Headers = maps.Clone(r.Headers)
+	return &copy
 }
 
 type urlRespData struct {
@@ -28,7 +38,7 @@ type urlRespData struct {
 }
 
 type urlSessionData struct {
-	Config   uint64
+	Config   urlCookieConfig
 	Delegate uint64
 	Queue    uint64
 }
@@ -73,6 +83,8 @@ func (e *Env) registerNetworkAndXML() {
 	rt.RegisterHostClass("NSURLSessionTaskTransactionMetrics", "NSObject")
 	rt.RegisterHostClass("NSXMLParser", "NSObject")
 
+	sharedCookieStorage := e.registerHTTPCookies()
+
 	// NSURLRequest / NSMutableURLRequest
 	getReq := func(self uint64) *urlReqData {
 		ho := rt.EnsureHostObj(self)
@@ -88,12 +100,12 @@ func (e *Env) registerNetworkAndXML() {
 		if self == rt.Classes["NSMutableURLRequest"].Addr {
 			cls = "NSMutableURLRequest"
 		}
-		rt.CPU.X[0] = rt.AllocHostObj(cls, &urlReqData{
-			URL:     rt.CPU.X[2],
-			Method:  "GET",
-			Headers: make(map[string]string),
-			Timeout: 30,
-		})
+		r := &urlReqData{URL: rt.CPU.X[2], Method: "GET", Headers: make(map[string]string), Timeout: 30}
+		if sel == "requestWithURL:cachePolicy:timeoutInterval:" {
+			r.CachePolicy = rt.CPU.X[3]
+			r.Timeout = rt.CPU.GetD(0)
+		}
+		rt.CPU.X[0] = rt.AllocHostObj(cls, r)
 	}
 	rt.AddClassMethod("NSURLRequest", "requestWithURL:", reqWithURL)
 	rt.AddClassMethod("NSURLRequest", "requestWithURL:cachePolicy:timeoutInterval:", reqWithURL)
@@ -105,13 +117,33 @@ func (e *Env) registerNetworkAndXML() {
 	rt.AddMethod("NSURLRequest", "initWithURL:cachePolicy:timeoutInterval:", func(rt *objc.Runtime, self uint64, sel string) {
 		r := getReq(self)
 		r.URL = rt.CPU.X[2]
+		r.CachePolicy = rt.CPU.X[3]
+		r.Timeout = rt.CPU.GetD(0)
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("NSURLRequest", "URL", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = getReq(self).URL
 	})
+	rt.AddMethod("NSURLRequest", "cachePolicy", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = getReq(self).CachePolicy
+	})
+	rt.AddMethod("NSURLRequest", "timeoutInterval", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.SetD(0, getReq(self).Timeout)
+	})
 	rt.AddMethod("NSURLRequest", "HTTPMethod", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.MakeNSString(getReq(self).Method)
+	})
+	rt.AddMethod("NSURLRequest", "HTTPShouldHandleCookies", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = boolInt(!getReq(self).SkipCookies)
+	})
+	rt.AddMethod("NSMutableURLRequest", "setHTTPShouldHandleCookies:", func(rt *objc.Runtime, self uint64, _ string) {
+		getReq(self).SkipCookies = rt.CPU.X[2] == 0
+	})
+	rt.AddMethod("NSURLRequest", "mainDocumentURL", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = getReq(self).MainDocumentURL
+	})
+	rt.AddMethod("NSMutableURLRequest", "setMainDocumentURL:", func(rt *objc.Runtime, self uint64, _ string) {
+		getReq(self).MainDocumentURL = rt.CPU.X[2]
 	})
 	rt.AddMethod("NSURLRequest", "HTTPBody", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = getReq(self).Body
@@ -125,21 +157,25 @@ func (e *Env) registerNetworkAndXML() {
 	})
 	rt.AddMethod("NSURLRequest", "valueForHTTPHeaderField:", func(rt *objc.Runtime, self uint64, sel string) {
 		k := rt.GoString(rt.CPU.X[2])
-		if v, ok := getReq(self).Headers[k]; ok {
+		hdrs := getReq(self).Headers
+		if v, ok := hdrs[k]; ok {
 			rt.CPU.X[0] = rt.MakeNSString(v)
 			return
+		}
+		for hk, hv := range hdrs {
+			if strings.EqualFold(hk, k) {
+				rt.CPU.X[0] = rt.MakeNSString(hv)
+				return
+			}
 		}
 		rt.CPU.X[0] = 0
 	})
 	rt.AddMethod("NSURLRequest", "mutableCopy", func(rt *objc.Runtime, self uint64, sel string) {
-		src := getReq(self)
-		hdrs := make(map[string]string, len(src.Headers))
-		for k, v := range src.Headers {
-			hdrs[k] = v
+		request := getReq(self).clone()
+		if request.Headers == nil {
+			request.Headers = make(map[string]string)
 		}
-		rt.CPU.X[0] = rt.AllocHostObj("NSMutableURLRequest", &urlReqData{
-			URL: src.URL, Method: src.Method, Headers: hdrs, Body: src.Body, Timeout: src.Timeout,
-		})
+		rt.CPU.X[0] = rt.AllocHostObj("NSMutableURLRequest", request)
 	})
 	rt.AddMethod("NSMutableURLRequest", "setURL:", func(rt *objc.Runtime, self uint64, sel string) {
 		getReq(self).URL = rt.CPU.X[2]
@@ -170,7 +206,9 @@ func (e *Env) registerNetworkAndXML() {
 	rt.AddMethod("NSMutableURLRequest", "setTimeoutInterval:", func(rt *objc.Runtime, self uint64, sel string) {
 		getReq(self).Timeout = rt.CPU.GetD(0)
 	})
-	rt.AddMethod("NSMutableURLRequest", "setCachePolicy:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("NSMutableURLRequest", "setCachePolicy:", func(rt *objc.Runtime, self uint64, sel string) {
+		getReq(self).CachePolicy = rt.CPU.X[2]
+	})
 	rt.AddMethod("NSURLRequest", "HTTPBodyStream", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = 0
 	})
@@ -231,14 +269,25 @@ func (e *Env) registerNetworkAndXML() {
 		}
 		rt.CPU.X[0] = e.MakeNSDictionary(m)
 	})
+	rt.AddMethod("NSHTTPURLResponse", "valueForHTTPHeaderField:", func(rt *objc.Runtime, self uint64, sel string) {
+		k := rt.GoString(rt.CPU.X[2])
+		hdrs := getResp(self).Headers
+		if v, ok := hdrs[k]; ok {
+			rt.CPU.X[0] = rt.MakeNSString(v)
+			return
+		}
+		for hk, hv := range hdrs {
+			if strings.EqualFold(hk, k) {
+				rt.CPU.X[0] = rt.MakeNSString(hv)
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
 
 	// NSURLSessionConfiguration
-	rt.AddClassMethod("NSURLSessionConfiguration", "defaultSessionConfiguration", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSURLSessionConfiguration", "default")
-	})
-	rt.AddClassMethod("NSURLSessionConfiguration", "ephemeralSessionConfiguration", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSURLSessionConfiguration", "ephemeral")
-	})
+	defaultCookieConfig := urlCookieConfig{storage: sharedCookieStorage}
+	getCookieConfig := e.registerURLCookieConfig(defaultCookieConfig)
 	for _, s := range []string{
 		"setTimeoutIntervalForRequest:", "setTimeoutIntervalForResource:",
 		"setHTTPAdditionalHeaders:", "setURLCache:", "setRequestCachePolicy:",
@@ -249,19 +298,29 @@ func (e *Env) registerNetworkAndXML() {
 
 	// NSURLSession
 	var taskSeq uint64 = 1
-	sharedSession := rt.AllocHostObj("NSURLSession", &urlSessionData{})
+	sharedSession := rt.AllocHostObj("NSURLSession", &urlSessionData{Config: defaultCookieConfig})
 	rt.AddClassMethod("NSURLSession", "sharedSession", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = sharedSession
 	})
 	rt.AddClassMethod("NSURLSession", "sessionWithConfiguration:", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSURLSession", &urlSessionData{Config: rt.CPU.X[2]})
+		rt.CPU.X[0] = rt.AllocHostObj("NSURLSession", &urlSessionData{Config: *getCookieConfig(rt.CPU.X[2])})
 	})
 	rt.AddClassMethod("NSURLSession", "sessionWithConfiguration:delegate:delegateQueue:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("NSURLSession", &urlSessionData{
-			Config:   rt.CPU.X[2],
+			Config:   *getCookieConfig(rt.CPU.X[2]),
 			Delegate: rt.CPU.X[3],
 			Queue:    rt.CPU.X[4],
 		})
+	})
+
+	rt.AddMethod("NSURLSession", "configuration", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = 0
+		if obj := rt.GetHostObj(self); obj != nil {
+			if session, ok := obj.Data.(*urlSessionData); ok {
+				config := session.Config
+				rt.CPU.X[0] = rt.AllocHostObj("NSURLSessionConfiguration", &config)
+			}
+		}
 	})
 
 	makeTask := func(sessionPtr uint64, reqPtr uint64, isDownload bool, compBlock uint64) uint64 {
@@ -270,7 +329,7 @@ func (e *Env) registerNetworkAndXML() {
 			sd, _ = ho.Data.(*urlSessionData)
 		}
 		if sd == nil {
-			sd = &urlSessionData{}
+			sd = &urlSessionData{Config: defaultCookieConfig}
 		}
 		cls := "NSURLSessionDataTask"
 		if isDownload {
@@ -600,7 +659,7 @@ func (e *Env) executeURLTask(taskPtr uint64, td *urlTaskData) {
 
 	// Allow external HTTP/HTTPS requests to fail cleanly on timeout without hanging
 	// Actually, let HTTPFetch run (with fast timeout) or short-circuit known non-essential analytics if needed.
-	resp := e.HTTPFetch(req.Method, targetURL, req.Headers, body)
+	resp := e.fetchURLTaskWithCookies(req, td.Session.Config, targetURL, body)
 	td.State = 3 // completed
 
 	if resp.Err != nil {
@@ -623,8 +682,12 @@ func (e *Env) executeURLTask(taskPtr uint64, td *urlTaskData) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
+	responseURL := req.URL
+	if resp.URL != "" && resp.URL != targetURL {
+		responseURL = rt.AllocHostObj("NSURL", resp.URL)
+	}
 	httpResp := rt.AllocHostObj("NSHTTPURLResponse", &urlRespData{
-		URL:        req.URL,
+		URL:        responseURL,
 		StatusCode: int64(resp.StatusCode),
 		Headers:    resp.Headers,
 		MIMEType:   strings.Split(mime, ";")[0],

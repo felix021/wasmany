@@ -61,6 +61,74 @@
     function getDB(h) { return handles.get(h); }
     function getStmt(s) { return stmts.get(s); }
 
+    // SQLite changes the big-endian file change counter on a rollback-journal
+    // commit. No SQL parsing, cloning, or statement invalidation on reads.
+    function changeCounter(bytes) {
+      return bytes.length < 100 ? null : (bytes[24] << 24) | (bytes[25] << 16) | (bytes[26] << 8) | bytes[27];
+    }
+
+    // A live cursor can prevent a checkpoint even after COMMIT succeeded.
+    // Let SQLite recover a private copy, ignoring uncommitted trailing frames.
+    function snapshotWAL(image, wal) {
+      const copy = new SQL.Database(image);
+      try {
+        copy.wasmAnyRestoreWAL(wal);
+        copy.exec('PRAGMA schema_version');
+        const result = copy.exec('PRAGMA main.wal_checkpoint(TRUNCATE)');
+        if (result[0]?.values[0][0] !== 0) throw new Error('WAL recovery failed');
+        return copy.wasmAnyFileView().slice();
+      } finally { copy.close(); }
+    }
+
+    function publish(entry) {
+      if (!entry.sinks.size) return;
+      const db = entry.db;
+      let image = db.wasmAnyFileView();
+      if (image.length < 100) return;
+      if (image[18] !== 2) {
+        if (changeCounter(image) === entry.version) return;
+        const journal = db.wasmAnyFileView('-journal');
+        if (journal?.length && journal[0]) return;
+      }
+      let checkpointed = false;
+      // WAL commits can leave the page-1 counter unchanged.
+      const wal = image[18] === 2 && db.wasmAnyFileView('-wal');
+      if (wal?.length > 32) {
+        const view = new DataView(wal.buffer, wal.byteOffset, wal.length);
+        const frameSize = 24 + view.getUint32(8);
+        // Rollback may leave unused frames beyond the next commit. A file's
+        // physical length alone does not identify its last committed frame.
+        let last = wal.length - frameSize;
+        while (last >= 32 && !view.getUint32(last + 4)) last -= frameSize;
+        const stamp = last >= 32 && [last, view.getUint32(last + 16), view.getUint32(last + 20)].join(':');
+        let busy = false;
+        try {
+          const result = db.exec('PRAGMA main.wal_checkpoint(TRUNCATE)');
+          busy = result[0]?.values[0][0] !== 0;
+        } catch (err) {
+          if (!/locked|busy/i.test(err.message)) throw err;
+          busy = true;
+        }
+        if (busy) {
+          if (!stamp || entry.savedWAL === stamp) return;
+          const recovered = snapshotWAL(image, wal);
+          entry.sinks.values().next().value(recovered);
+          entry.savedWAL = stamp;
+          entry.version = changeCounter(recovered);
+          return;
+        }
+        image = db.wasmAnyFileView();
+        checkpointed = entry.savedWAL !== stamp;
+        entry.savedWAL = 0;
+      }
+      const version = changeCounter(image);
+      if (!checkpointed && version === entry.version) return;
+      // All handles for this path point to the same VFS in this Worker.
+      const save = entry.sinks.values().next().value;
+      save(image.slice());
+      entry.version = version;
+    }
+
     return {
       resetAll() {
         for (const s of stmts.values()) {
@@ -73,18 +141,47 @@
         dbsByPath.clear();
         handles.clear();
       },
-      open(path) {
-        const key = normPath(path);
+      open(path, bytes, onCommit, flags = 6) {
+        const name = normPath(path);
+        const memory = name === ':memory:';
+        const readOnly = (flags & 1) !== 0;
+        const key = memory || readOnly ? Symbol(name) : name;
         let entry = dbsByPath.get(key);
+        const isNew = !entry && (memory || !bytes?.length);
         if (!entry) {
-          entry = { db: new SQL.Database(), lastErr: '' };
-          dbsByPath.set(key, entry);
+          let db;
+          try {
+            db = new SQL.Database(memory ? undefined : bytes || undefined);
+            if (readOnly) db.run('PRAGMA query_only=ON');
+            entry = { db, key, lastErr: '', refs: 0, sinks: new Map(),
+              version: changeCounter(db.wasmAnyFileView()), legacy: !memory && arguments.length === 1 };
+            dbsByPath.set(key, entry);
+          } catch (err) {
+            db?.close();
+            return { handle: 0, rc: 14, isNew: false };
+          }
         }
         const h = nextHandle++;
+        if (!memory && !readOnly && typeof onCommit === 'function') entry.sinks.set(h, onCommit);
+        entry.refs++;
         handles.set(h, entry);
-        return { handle: h, rc: 0 };
+        return { handle: h, rc: 0, isNew };
       },
       close(h) {
+        const entry = getDB(h);
+        if (!entry) return 0;
+        for (const stmt of stmts.values()) {
+          if (stmt.handle === h) {
+            entry.lastErr = 'unable to close due to unfinalized statements';
+            return 5;
+          }
+        }
+        if (entry.refs === 1 && !entry.legacy) {
+          entry.db.close();
+          dbsByPath.delete(entry.key);
+        }
+        entry.refs--;
+        entry.sinks.delete(h);
         handles.delete(h);
         return 0;
       },
@@ -92,12 +189,22 @@
         const entry = getDB(h);
         if (!entry) return 1;
         try {
-          entry.db.run(sql);
+          // A batch can commit and start spilling another transaction before
+          // returning. Use SQLite's own statement boundaries, including triggers.
+          if (entry.sinks.size && /;\s*\S/.test(sql)) {
+            for (const statement of entry.db.iterateStatements(sql)) {
+              while (statement.step()) { /* exec discards rows */ }
+              publish(entry);
+            }
+          } else {
+            entry.db.run(sql);
+            publish(entry);
+          }
           entry.lastErr = '';
           return 0;
         } catch (err) {
           entry.lastErr = String((err && err.message) || err);
-          return 1;
+          return /readonly/i.test(entry.lastErr) ? 8 : 1;
         }
       },
       prepare(h, sql) {
@@ -110,7 +217,7 @@
           try { colNames = stmt.getColumnNames() || []; } catch (_) {}
           const id = nextStmt++;
           stmts.set(id, {
-            entry, stmt, sql, paramCount: count, named,
+            entry, handle: h, stmt, sql, paramCount: count, named,
             params: Object.create(null), bound: false, row: null, colNames,
           });
           entry.lastErr = '';
@@ -144,6 +251,7 @@
             s.bound = true;
           }
           const hasRow = s.stmt.step();
+          s.entry.lastErr = '';
           if (hasRow) {
             s.row = s.stmt.get();
             if (!s.colNames.length) {
@@ -152,11 +260,12 @@
             return 100;
           }
           s.row = null;
+          publish(s.entry);
           return 101;
         } catch (err) {
           s.entry.lastErr = String((err && err.message) || err);
           s.row = null;
-          return 1;
+          return /readonly/i.test(s.entry.lastErr) ? 8 : 1;
         }
       },
       reset(id) {
@@ -164,6 +273,7 @@
         if (!s) return 1;
         try {
           s.stmt.reset();
+          if (s.row) publish(s.entry);
           s.bound = false;
           s.row = null;
           return 0;
@@ -177,6 +287,7 @@
         if (!s) return 0;
         try { s.stmt.free(); } catch (_) {}
         stmts.delete(id);
+        if (s.row) publish(s.entry);
         return 0;
       },
       bindNull(id, idx) { const s = getStmt(id); if (!s) return 1; s.params[idx] = null; s.bound = false; return 0; },

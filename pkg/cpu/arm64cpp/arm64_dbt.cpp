@@ -301,10 +301,21 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
             }
             return in;
         }
-        if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / NOP / HINT / barriers)
+        if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / HINT / barriers)
+            if (ins == 0xd5033f5fu) return in; // CLREX -> Tier-1
             in.supported = true;
             if ((ins & 0xfff00000u) == 0xd5300000u) {
+                uint32_t sysreg = (ins >> 5) & 0x7fffu;
                 mark_w(in, ins & 31u);
+                if (sysreg == 0x5a10u) in.reads_nzcv = true;
+            } else if ((ins & 0xfff00000u) == 0xd5100000u) {
+                uint32_t sysreg = (ins >> 5) & 0x7fffu;
+                if (sysreg == 0x5a10u) {
+                    mark_r(in, ins & 31u);
+                    in.writes_nzcv = true;
+                } else if (sysreg == 0x5e82u) {
+                    mark_r(in, ins & 31u);
+                }
             }
             return in;
         }
@@ -1883,7 +1894,7 @@ struct DBTCompiler {
                 emit_exit_dynamic(loc_t0);
                 return;
             }
-            if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / NOP / barriers)
+            if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / barriers)
                 if ((ins & 0xfff00000u) == 0xd5300000u) {
                     uint32_t rt = ins & 31u;
                     uint32_t sysreg = (ins >> 5) & 0x7fffu;
@@ -1891,10 +1902,29 @@ struct DBTCompiler {
                         if (sysreg == 0x5e83u || sysreg == 0x5e82u) {
                             w.local_get(L_CPU);
                             w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TPIDR);
+                        } else if (sysreg == 0x5a10u) {
+                            w.local_get(loc_nzcv);
+                            w.i32_const(static_cast<int32_t>(0xf0000000u));
+                            w.u8(wasm::OP_I32_AND);
+                            w.u8(wasm::OP_I64_EXTEND_I32_U);
                         } else {
                             w.i64_const(0);
                         }
                         emit_setX(rt);
+                    }
+                } else if ((ins & 0xfff00000u) == 0xd5100000u) {
+                    uint32_t rt = ins & 31u;
+                    uint32_t sysreg = (ins >> 5) & 0x7fffu;
+                    if (sysreg == 0x5a10u) {
+                        emit_getX(rt);
+                        w.u8(wasm::OP_I32_WRAP_I64);
+                        w.i32_const(static_cast<int32_t>(0xf0000000u));
+                        w.u8(wasm::OP_I32_AND);
+                        w.local_set(loc_nzcv);
+                    } else if (sysreg == 0x5e82u) {
+                        w.local_get(L_CPU);
+                        emit_getX(rt);
+                        w.mem_op(wasm::OP_I64_STORE, 3, OFF_TPIDR);
                     }
                 }
                 return;

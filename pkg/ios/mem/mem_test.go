@@ -48,3 +48,20 @@ func TestMemoryBoundaryNoWraparoundAndLargeUnmap(t *testing.T) {
 		t.Fatalf("Read64 after EnsureMapped = 0x%x", got)
 	}
 }
+
+func TestModuleMemory(t *testing.T) {
+	m := NewModule()
+	for _, r := range []struct {
+		start uint64
+		data  []byte
+	}{{HeapBase, m.HeapData()}, {StackBase, m.StackData()}} {
+		end := r.start + uint64(len(r.data))
+		m.Write64(end-8, 123)
+		if m.Read64(end-8) != 123 || m.Read64(end) != 0 {
+			t.Fatal("last word of module region")
+		}
+		if _, ok := m.Slice(end-1, ^uint64(0)); ok {
+			t.Fatal("oversized slice")
+		}
+	}
+}

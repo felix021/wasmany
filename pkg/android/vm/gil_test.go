@@ -62,3 +62,21 @@ func TestVMGILAndMonitors(t *testing.T) {
 		t.Fatalf("expected ready flag to be true after NotifyMonitor")
 	}
 }
+
+func TestDrainBackgroundQueueDoesNotDispatchMain(t *testing.T) {
+	v := New()
+	var ran []string
+	v.PostMain(0, func() { ran = append(ran, "first main task") })
+	v.PostBg(0, func() {
+		ran = append(ran, "background work")
+		v.PostMain(0, func() { ran = append(ran, "second main task") })
+	})
+	v.DrainBackgroundQueue()
+	if len(ran) != 1 || ran[0] != "background work" {
+		t.Fatalf("cooperative wait executed %v", ran)
+	}
+	v.DrainQueues(0)
+	if len(ran) != 3 || ran[1] != "first main task" || ran[2] != "second main task" {
+		t.Fatalf("main queue changed order: %v", ran)
+	}
+}

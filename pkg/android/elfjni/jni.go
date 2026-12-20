@@ -464,8 +464,7 @@ func (r *Runtime) initJNI() {
 			return nil
 		}
 		s := r.VM.GoString(obj)
-		buf := r.Mem.Malloc(uint64(len(s) + 1))
-		_ = r.Mem.WriteBytes(buf, append([]byte(s), 0))
+		buf := r.Mem.DupCString(s)
 		if cpu.X[2] != 0 {
 			r.Mem.Write8(cpu.X[2], 1)
 		}
@@ -1103,8 +1102,7 @@ func (r *Runtime) resolveNativeSym(m *vm.Method) (uint64, string) {
 	if ok {
 		return va, key
 	}
-	clsName := strings.TrimPrefix(strings.TrimSuffix(m.Class.Descriptor, ";"), "L")
-	shortSym := "Java_" + jniMangle(clsName) + "_" + jniMangle(m.Name)
+	shortSym := shortJNISymbol(m)
 	r.mu.Lock()
 	va, ok = r.ExportSyms[shortSym]
 	r.mu.Unlock()
@@ -1125,9 +1123,20 @@ func (r *Runtime) resolveNativeSym(m *vm.Method) (uint64, string) {
 	return 0, shortSym
 }
 
+func shortJNISymbol(m *vm.Method) string {
+	clsName := strings.TrimPrefix(strings.TrimSuffix(m.Class.Descriptor, ";"), "L")
+	return "Java_" + jniMangle(clsName) + "_" + jniMangle(m.Name)
+}
+
 // InvokeJNI is plugged into vm.VM.NativeFallback to run ARM64 JNI methods transparently!
 func (r *Runtime) InvokeJNI(m *vm.Method, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-	va, symName := r.resolveNativeSym(m)
+	var va uint64
+	var symName string
+	if r.Initialized() && !r.isClosed() {
+		va, symName = r.resolveNativeSym(m)
+	} else {
+		symName = shortJNISymbol(m)
+	}
 	if va == 0 {
 		r.log("[jni-missing] %s.%s%s (sym=%s)", m.Class.Descriptor, m.Name, m.Descriptor, symName)
 		return vm.NullVal(), nil

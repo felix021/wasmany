@@ -36,13 +36,13 @@ WasmAny runs unmodified mobile binaries (`.ipa` and `.apk`) directly inside a st
 | `cmd/wasmany-server` | Zero-dependency Go HTTP/WebSocket server: `.gz` passthrough, policy-enforced `/api/fetch` (HTTP) and `/api/net` (TCP+UDP), `/api/net-policy` |
 | `web/` | WasmAny OS desktop & Multi-App Studio frontend (`index.html`, `webview-frame.html`, `styles.css`, `app.js`, `worker.js`, `runtime/os-*.js`, `runtime/harmony-webapp.js`) |
 
-## Multi-Platform & OS Layers (v0.6.0)
+## Multi-Platform & OS Layers (v0.7.0)
 
 Beyond iOS/Android app compatibility:
 
 - **WasmAny OS desktop** (`web/runtime/os-wm.js`, `os-fs.js`, `os-terminal.js`, `os-agent.js`, `os-browser.js`): multi-window desktop shell, dock / launchpad, Control Center, persistent IndexedDB VFS, BusyBox / Bash / Zsh WebAssembly terminals, and the built-in **Wabo** agent.
 - **Multi-platform runtimes** (`web/runtime/os-multiplatform.js`, `os-playstore.js`, `harmony-webapp.js`): Linux x86/x86_64 ELF, Win32/Win64 DirectX, HarmonyOS HAP/HPA, and multi-account Google Play / AAB installation — see [multi-platform-runtime.md](multi-platform-runtime.md).
-- **VM & performance** (`pkg/android/vm`): lock-free `vm.Object` slab arena (48 B / 32 B), Tier-2 Dalvik hot-loop engine, zero-copy 2-level inlining, and zero-allocation `String` fast paths — see [perf-vm-object-design.md](perf-vm-object-design.md).
+- **VM & performance** (`pkg/android/vm`): independently collectible Java objects with compact field storage, Tier-2 Dalvik hot-loop engine, zero-copy 2-level inlining, and zero-allocation `String` fast paths — see [perf-vm-object-design.md](perf-vm-object-design.md).
 
 ## Network Relay & Security Model
 

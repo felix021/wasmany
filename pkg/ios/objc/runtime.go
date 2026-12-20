@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/felix021/wasmany/pkg/ios/arm64"
@@ -53,16 +54,18 @@ type Class struct {
 }
 
 type HostObj struct {
-	Ptr   uint64
-	Class *Class
-	Data  any
-	Props map[string]uint64
+	Allocated bool // backed by AllocInstance, not an adopted guest pointer
+	Retains   int32
+	Ptr       uint64
+	Class     *Class
+	Data      any
+	Props     map[string]uint64
 }
 
 type DispatchTask struct {
-	DelayMs int64
-	Block   uint64
-	Fn      func()
+	Due   time.Time
+	Block uint64
+	Fn    func()
 }
 
 type Runtime struct {
@@ -84,16 +87,19 @@ type Runtime struct {
 
 	SymbolHandlers       map[string]func(rt *Runtime)
 	DefaultSwiftMetaFunc func(symName string) (uint64, bool)
+	OnAttachImage        func()
 	DataSymbols          map[string]uint64
-	HostImps       map[uint64]MethodFunc
-	HostImpByAddr  map[uint64]*MethodEntry
+	hostFunctions        map[uint64]func(*Runtime)
+	HostImps             map[uint64]MethodFunc
+	HostImpByAddr        map[uint64]*MethodEntry
 
 	nextHostClsAddr uint64
 	nextHostImpID   uint32
 
 	// Async/Main queue & event loop
-	MainQueue  []DispatchTask
-	AsyncQueue []DispatchTask
+	MainQueue       []DispatchTask
+	AsyncQueue      []DispatchTask
+	dispatchContext dispatchContext
 
 	// Diagnostics
 	LogFunc           func(msg string)
@@ -175,6 +181,8 @@ func (rt *Runtime) Log(format string, args ...any) {
 		rt.LogFunc(fmt.Sprintf(format, args...))
 	}
 }
+
+func (rt *Runtime) HostRegionEnd() uint64 { return rt.nextHostClsAddr }
 
 func (rt *Runtime) allocHostRegion(size uint64) uint64 {
 	aligned := (size + 15) &^ 15
@@ -303,6 +311,18 @@ func (rt *Runtime) AddClassMethod(className, sel string, fn MethodFunc) {
 	meta.Methods[sel] = entry
 	rt.HostImps[addr] = fn
 	rt.HostImpByAddr[addr] = entry
+}
+
+// HostFunction returns a guest-callable C function pointer. Unlike an ObjC
+// method, the second argument is ordinary data, never a selector.
+func (rt *Runtime) HostFunction(fn func(*Runtime)) uint64 {
+	if rt.hostFunctions == nil {
+		rt.hostFunctions = make(map[uint64]func(*Runtime))
+	}
+	addr := mem.ObjCImpBase + uint64(rt.nextHostImpID)*4
+	rt.nextHostImpID++
+	rt.hostFunctions[addr] = fn
+	return addr
 }
 
 func (rt *Runtime) RegisterSymbol(name string, fn func(rt *Runtime)) {
@@ -469,6 +489,9 @@ func (rt *Runtime) AttachImage(img *macho.Image) error {
 		}
 	}
 
+	if rt.OnAttachImage != nil {
+		rt.OnAttachImage()
+	}
 	return nil
 }
 
@@ -679,6 +702,40 @@ func (rt *Runtime) decodeCFString(addr uint64) string {
 }
 
 // GetObjectClass returns the runtime Class (or metaclass, if ptr is itself a Class) for any guest object pointer.
+func (rt *Runtime) EnsureClassForMetadata(clsAddr uint64) *Class {
+	if clsAddr == 0 {
+		return nil
+	}
+	if cls := rt.ClassByAddr[clsAddr]; cls != nil {
+		return cls
+	}
+	if clsAddr < 0x100000000 {
+		return nil
+	}
+	instSize := uint64(rt.Mem.Read32(clsAddr + 0x30))
+	if instSize < 128 || instSize > 4096 {
+		instSize = 128
+	}
+	var superCls *Class
+	if superAddr := rt.Mem.Read64(clsAddr + 8); superAddr != 0 {
+		superCls = rt.ClassByAddr[superAddr]
+	}
+	if superCls == nil {
+		superCls = rt.Classes["NSObject"]
+	}
+	cls := &Class{
+		Name:         fmt.Sprintf("SwiftDynamicClass_0x%x", clsAddr),
+		Addr:         clsAddr,
+		Super:        superCls,
+		InstanceSize: instSize,
+		Methods:      make(map[string]*MethodEntry),
+		Ivars:        make(map[string]*IvarEntry),
+		Props:        make(map[string]*PropEntry),
+	}
+	rt.ClassByAddr[clsAddr] = cls
+	return cls
+}
+
 func (rt *Runtime) GetObjectClass(ptr uint64) *Class {
 	if ptr == 0 {
 		return nil
@@ -733,9 +790,10 @@ func (rt *Runtime) AllocInstance(cls *Class) uint64 {
 	ptr := rt.Mem.Calloc(1, size)
 	rt.Mem.Write64(ptr, cls.Addr)
 	rt.HostObjs[ptr] = &HostObj{
-		Ptr:   ptr,
-		Class: cls,
-		Props: make(map[string]uint64),
+		Allocated: true,
+		Ptr:       ptr,
+		Class:     cls,
+		Props:     make(map[string]uint64),
 	}
 	return ptr
 }
@@ -818,6 +876,24 @@ func (rt *Runtime) MakeNSString(s string) uint64 {
 
 // CallObjC invokes [obj sel:args...] from host Go code (supports both host & guest methods).
 func (rt *Runtime) CallObjC(obj uint64, sel string, args ...uint64) uint64 {
+	return rt.callObjC(obj, sel, nil, args...)
+}
+
+// CallCGFloat invokes a method returning a 64-bit CGFloat in D0.
+func (rt *Runtime) CallCGFloat(obj uint64, sel string, args ...uint64) float64 {
+	var result [1]float64
+	rt.callObjC(obj, sel, result[:], args...)
+	return result[0]
+}
+
+// CallCGSize invokes a method returning two CGFloats in D0 and D1.
+func (rt *Runtime) CallCGSize(obj uint64, sel string, args ...uint64) [2]float64 {
+	var result [2]float64
+	rt.callObjC(obj, sel, result[:], args...)
+	return result
+}
+
+func (rt *Runtime) callObjC(obj uint64, sel string, result []float64, args ...uint64) uint64 {
 	if obj == 0 {
 		return 0
 	}
@@ -845,6 +921,9 @@ func (rt *Runtime) CallObjC(obj uint64, sel string, args ...uint64) uint64 {
 			rt.CPU.X[2+i] = args[i]
 		}
 		m.HostIMP(rt, obj, sel)
+		for i := range result {
+			result[i] = rt.CPU.GetD(uint32(i))
+		}
 		ret := rt.CPU.X[0]
 		rt.CPU.X = savedX
 		rt.CPU.V = savedV
@@ -854,7 +933,7 @@ func (rt *Runtime) CallObjC(obj uint64, sel string, args ...uint64) uint64 {
 		callArgs := make([]uint64, 0, 2+len(args))
 		callArgs = append(callArgs, obj, selPtr)
 		callArgs = append(callArgs, args...)
-		ret, err := rt.CPU.Call(m.GuestIMP, callArgs...)
+		ret, err := rt.CPU.CallWithFloatResult(m.GuestIMP, result, callArgs...)
 		if err != nil {
 			rt.Log("[objc] CallObjC guest error [%s %s]: %v", cls.Name, sel, err)
 		}
@@ -902,36 +981,76 @@ func (rt *Runtime) RunInitAndLoad() error {
 	return nil
 }
 
-// DrainQueues drains immediate and short-delay (<= 2000ms) tasks while holding long timeout guards.
+type dispatchContext uint8
+
+const (
+	dispatchOnCurrentThread dispatchContext = iota
+	dispatchOnMainQueue
+	dispatchOnBackgroundQueue
+)
+
+// IsMainExecution reports the guest's logical execution context. The guest
+// may run a background queue on the same host goroutine as the main queue.
+func (rt *Runtime) IsMainExecution() bool {
+	switch rt.dispatchContext {
+	case dispatchOnMainQueue:
+		return true
+	case dispatchOnBackgroundQueue:
+		return false
+	default:
+		return rt.CPU == nil || rt.CPU.ThreadID == arm64.MainThreadID
+	}
+}
+
+func (rt *Runtime) RunDispatchCallback(main bool, fn func()) {
+	previous := rt.dispatchContext
+	rt.dispatchContext = dispatchOnBackgroundQueue
+	if main {
+		rt.dispatchContext = dispatchOnMainQueue
+	}
+	defer func() { rt.dispatchContext = previous }()
+	fn()
+}
+
+// DrainQueues runs ready tasks, preserving FIFO order within each queue.
 func (rt *Runtime) DrainQueues(maxTasks int) int {
+	if len(rt.MainQueue)+len(rt.AsyncQueue) == 0 {
+		return 0
+	}
+	return rt.drainQueuesAt(maxTasks, time.Now())
+}
+
+func (rt *Runtime) drainQueuesAt(maxTasks int, now time.Time) int {
 	ran := 0
-	popReady := func(q *[]DispatchTask, maxDelay int64) (DispatchTask, bool) {
+	popReady := func(q *[]DispatchTask) (DispatchTask, bool) {
 		for i, t := range *q {
-			if t.DelayMs <= maxDelay {
-				*q = append((*q)[:i], (*q)[i+1:]...)
-				return t, true
+			if t.Due.After(now) {
+				continue
 			}
+			copy((*q)[i:], (*q)[i+1:])
+			last := len(*q) - 1
+			(*q)[last] = DispatchTask{}
+			*q = (*q)[:last]
+			return t, true
 		}
 		return DispatchTask{}, false
 	}
 	for ran < maxTasks {
-		var task DispatchTask
-		var ok bool
-		// Prioritize DelayMs == 0 first, then short delays <= 2000ms
-		if task, ok = popReady(&rt.MainQueue, 0); !ok {
-			if task, ok = popReady(&rt.AsyncQueue, 0); !ok {
-				if task, ok = popReady(&rt.MainQueue, 2000); !ok {
-					if task, ok = popReady(&rt.AsyncQueue, 2000); !ok {
-						break
-					}
-				}
+		task, main := popReady(&rt.MainQueue)
+		if !main {
+			var ok bool
+			task, ok = popReady(&rt.AsyncQueue)
+			if !ok {
+				break
 			}
 		}
-		if task.Fn != nil {
-			task.Fn()
-		} else if task.Block != 0 {
-			rt.InvokeBlock(task.Block)
-		}
+		rt.RunDispatchCallback(main, func() {
+			if task.Fn != nil {
+				task.Fn()
+			} else if task.Block != 0 {
+				rt.InvokeBlock(task.Block)
+			}
+		})
 		ran++
 	}
 	return ran
@@ -943,6 +1062,10 @@ func (rt *Runtime) handleTrap(cpu *arm64.CPU, pc uint64) error {
 		if fn, ok := rt.HostImps[pc]; ok {
 			sel := rt.SelectorName(cpu.X[1])
 			fn(rt, cpu.X[0], sel)
+			return nil
+		}
+		if fn, ok := rt.hostFunctions[pc]; ok {
+			fn(rt)
 			return nil
 		}
 		return fmt.Errorf("unknown host ObjC IMP trampoline 0x%x", pc)
@@ -1106,7 +1229,7 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		receiver := rt.Mem.Read64(superStruct)
 		curClsAddr := rt.Mem.Read64(superStruct + 8)
 		rt.CPU.X[0] = receiver
-		curCls := rt.ClassByAddr[curClsAddr]
+		curCls := rt.EnsureClassForMetadata(curClsAddr)
 		var start *Class
 		if curCls != nil {
 			start = curCls.Super
@@ -1121,7 +1244,7 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 			rt.CPU.X[0] = 0
 			return
 		}
-		cls := rt.ClassByAddr[clsAddr]
+		cls := rt.EnsureClassForMetadata(clsAddr)
 		if cls == nil {
 			rt.CPU.X[0] = 0
 			return
@@ -1138,11 +1261,11 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		rt.CPU.X[0] = rt.AllocInstance(cls)
 	})
 	rt.RegisterSymbol("_objc_allocWithZone", func(rt *Runtime) {
-		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		cls := rt.EnsureClassForMetadata(rt.CPU.X[0])
 		rt.CPU.X[0] = rt.AllocInstance(cls)
 	})
 	rt.RegisterSymbol("_objc_alloc_init", func(rt *Runtime) {
-		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		cls := rt.EnsureClassForMetadata(rt.CPU.X[0])
 		if cls == nil {
 			rt.CPU.X[0] = 0
 			return
@@ -1153,7 +1276,7 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		rt.dispatchMsgSend(inst, rt.CPU.X[1], cls)
 	})
 	rt.RegisterSymbol("_objc_opt_new", func(rt *Runtime) {
-		cls := rt.ClassByAddr[rt.CPU.X[0]]
+		cls := rt.EnsureClassForMetadata(rt.CPU.X[0])
 		if cls == nil {
 			rt.CPU.X[0] = 0
 			return
@@ -1164,30 +1287,44 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		rt.dispatchMsgSend(inst, rt.CPU.X[1], cls)
 	})
 
-	// ARC (bump allocator = no premature frees!)
+	// Retains pin objects during idle UIKit collection. A release alone
+	// cannot prove that guest or framework references have disappeared.
 	noopRetX0 := func(rt *Runtime) {}
 	noopVoid := func(rt *Runtime) { rt.CPU.X[0] = 0 }
 	for _, s := range []string{
-		"_objc_retain", "_objc_autorelease", "_objc_autoreleaseReturnValue",
+		"_objc_autorelease", "_objc_autoreleaseReturnValue",
 		"_objc_retainAutorelease", "_objc_retainAutoreleaseReturnValue",
-		"_objc_retainAutoreleasedReturnValue", "_objc_unsafeClaimAutoreleasedReturnValue",
-		"_objc_opt_self", "_CFRetain",
+		"_objc_retainAutoreleasedReturnValue", "_objc_claimAutoreleasedReturnValue", "_objc_unsafeClaimAutoreleasedReturnValue",
+		"_objc_opt_self",
 	} {
 		rt.RegisterSymbol(s, noopRetX0)
 	}
 	for _, s := range []string{
-		"_objc_release", "_objc_autoreleasePoolPop", "_CFRelease",
+		"_objc_autoreleasePoolPop",
 		"_objc_sync_enter", "_objc_sync_exit", "_os_release",
 	} {
 		rt.RegisterSymbol(s, noopVoid)
+	}
+	for _, sym := range []string{"_objc_retain", "_CFRetain"} {
+		rt.RegisterSymbol(sym, func(rt *Runtime) { rt.retain(rt.CPU.X[0]) })
+	}
+	for _, sym := range []string{"_objc_release", "_CFRelease"} {
+		rt.RegisterSymbol(sym, func(rt *Runtime) {
+			rt.release(rt.CPU.X[0])
+			rt.CPU.X[0] = 0
+		})
 	}
 	// ARM64 register-specialized ARC entry points emitted by modern Apple clang/Swift toolchains
 	for reg := 0; reg <= 28; reg++ {
 		rIdx := reg
 		rt.RegisterSymbol(fmt.Sprintf("_objc_retain_x%d", rIdx), func(rt *Runtime) {
 			rt.CPU.X[0] = rt.CPU.X[rIdx]
+			rt.retain(rt.CPU.X[0])
 		})
-		rt.RegisterSymbol(fmt.Sprintf("_objc_release_x%d", rIdx), noopVoid)
+		rt.RegisterSymbol(fmt.Sprintf("_objc_release_x%d", rIdx), func(rt *Runtime) {
+			rt.release(rt.CPU.X[rIdx])
+			rt.CPU.X[0] = 0
+		})
 	}
 	rt.RegisterSymbol("_objc_autoreleasePoolPush", func(rt *Runtime) { rt.CPU.X[0] = 1 })
 
@@ -1796,7 +1933,7 @@ func (rt *Runtime) copyByref(src uint64) uint64 {
 	}
 	rt.Mem.Write64(nptr+8, nptr)
 	rt.Mem.Write64(src+8, nptr)
-	if (flags&(1<<25)) != 0 {
+	if (flags & (1 << 25)) != 0 {
 		copyHelper := rt.Mem.Read64(src + 24)
 		if copyHelper != 0 {
 			_, _ = rt.CPU.Call(copyHelper, nptr, src)
@@ -1860,6 +1997,36 @@ func (rt *Runtime) registerNSObjectMethods() {
 			rt.CPU.X[0] = 0
 		}
 	})
+	rt.AddClassMethod("NSObject", "instanceMethodForSelector:", func(rt *Runtime, self uint64, sel string) {
+		cls := rt.EnsureClassForMetadata(self)
+		sname := rt.SelectorName(rt.CPU.X[2])
+		if cls != nil {
+			if m := rt.LookupMethod(cls, sname); m != nil {
+				if m.GuestIMP != 0 {
+					rt.CPU.X[0] = m.GuestIMP
+				} else {
+					rt.CPU.X[0] = m.HostAddr
+				}
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddClassMethod("NSObject", "methodForSelector:", func(rt *Runtime, self uint64, sel string) {
+		cls := rt.GetObjectClass(self)
+		sname := rt.SelectorName(rt.CPU.X[2])
+		if cls != nil {
+			if m := rt.LookupMethod(cls, sname); m != nil {
+				if m.GuestIMP != 0 {
+					rt.CPU.X[0] = m.GuestIMP
+				} else {
+					rt.CPU.X[0] = m.HostAddr
+				}
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
+	})
 	rt.AddClassMethod("NSObject", "load", func(rt *Runtime, self uint64, sel string) {})
 	rt.AddClassMethod("NSObject", "initialize", func(rt *Runtime, self uint64, sel string) {})
 	rt.AddClassMethod("NSObject", "description", func(rt *Runtime, self uint64, sel string) {
@@ -1879,9 +2046,11 @@ func (rt *Runtime) registerNSObjectMethods() {
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("NSObject", "retain", func(rt *Runtime, self uint64, sel string) {
+		rt.retain(self)
 		rt.CPU.X[0] = self
 	})
 	rt.AddMethod("NSObject", "release", func(rt *Runtime, self uint64, sel string) {
+		rt.release(self)
 		rt.CPU.X[0] = 0
 	})
 	rt.AddMethod("NSObject", "autorelease", func(rt *Runtime, self uint64, sel string) {
@@ -1933,6 +2102,21 @@ func (rt *Runtime) registerNSObjectMethods() {
 		} else {
 			rt.CPU.X[0] = 0
 		}
+	})
+	rt.AddMethod("NSObject", "methodForSelector:", func(rt *Runtime, self uint64, sel string) {
+		cls := rt.GetObjectClass(self)
+		sname := rt.SelectorName(rt.CPU.X[2])
+		if cls != nil {
+			if m := rt.LookupMethod(cls, sname); m != nil {
+				if m.GuestIMP != 0 {
+					rt.CPU.X[0] = m.GuestIMP
+				} else {
+					rt.CPU.X[0] = m.HostAddr
+				}
+				return
+			}
+		}
+		rt.CPU.X[0] = 0
 	})
 	rt.AddMethod("NSObject", "conformsToProtocol:", func(rt *Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = 1
@@ -1993,7 +2177,7 @@ func (rt *Runtime) registerNSObjectMethods() {
 		arg := rt.CPU.X[3]
 		delay := rt.CPU.GetD(0)
 		rt.MainQueue = append(rt.MainQueue, DispatchTask{
-			DelayMs: int64(delay * 1000),
+			Due: time.Now().Add(time.Duration(delay * float64(time.Second))),
 			Fn: func() {
 				rt.CallObjC(self, s, arg)
 			},
@@ -2286,4 +2470,16 @@ func (rt *Runtime) FormatObjCString(fmtStr string, stackArgStart uint64) string 
 		}
 	}
 	return b.String()
+}
+
+func (rt *Runtime) retain(ptr uint64) {
+	if obj := rt.HostObjs[ptr]; obj != nil {
+		obj.Retains++
+	}
+}
+
+func (rt *Runtime) release(ptr uint64) {
+	if obj := rt.HostObjs[ptr]; obj != nil && obj.Retains > 0 {
+		obj.Retains--
+	}
 }

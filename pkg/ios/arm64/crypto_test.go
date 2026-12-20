@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"testing"
+
+	"github.com/felix021/wasmany/pkg/ios/mem"
 )
 
 func TestARM64CryptoSHA256AndAES(t *testing.T) {
@@ -103,8 +105,6 @@ func TestARM64CryptoSHA256AndAES(t *testing.T) {
 	if !c.execCrypto(encAES(7, 0, 0)) || !c.execCrypto(encAES(5, 1, 0)) { // AESIMC + AESD
 		t.Fatal("AESIMC/AESD failed")
 	}
-	// Note: AESD does XOR-key -> InvShiftRows -> InvSubBytes, whereas AESE did XOR-key -> ShiftRows -> SubBytes;
-	// verify AESE(zero)^0 -> AESMC -> AESIMC -> AESD(zero) recovers pt^key!
 	c.V[0] = setV16B(pt)
 	c.V[2] = [2]uint64{}
 	c.execCrypto(encAES(4, 2, 0))
@@ -121,9 +121,55 @@ func TestARM64CryptoSHA256AndAES(t *testing.T) {
 	if !c.execCrypto(0x0e23e210) {
 		t.Fatal("PMULL 8b->8h (0x0e23e210) failed")
 	}
-	// 0x05 * 0x03 in GF(2)[x] = (x^2+1)*(x+1) = x^3+x^2+x+1 = 0x0f
-	// 0x03 * 0x07 in GF(2)[x] = (x+1)*(x^2+x+1) = x^3+1 = 0x09
 	if got := c.V[16][0] & 0xffffffff; got != 0x0009000f {
 		t.Fatalf("PMULL 8b->8h got=0x%x want=0x0009000f", got)
+	}
+
+	// Verify ChaCha12/ChaCha20 USRA V5.4S, V2.4S, #20 (ins=0x6f2c1445)
+	c.V[5] = [2]uint64{0x00000010_00000001, 0x00000100_00001000}
+	c.V[2] = [2]uint64{0x02000000_00500000, 0x80000000_00100000}
+	nextPC := uint64(4)
+	if err := c.exec(0x6f2c1445, &nextPC); err != nil {
+		t.Fatalf("USRA V5.4S, V2.4S, #20 failed: %v", err)
+	}
+	if c.V[5][0] != 0x00000030_00000006 || c.V[5][1] != 0x00000900_00001001 {
+		t.Fatalf("USRA V5.4S, V2.4S, #20 mismatch: got=[0x%x, 0x%x]", c.V[5][0], c.V[5][1])
+	}
+}
+
+func TestARM64MrsMsrNZCVCarryChain(t *testing.T) {
+	// Verify MRS X22, NZCV (0xd53b4216) and MSR NZCV, X22 (0xd51b4216) preserve interleaved
+	// multi-precision carry chains (as emitted by LLVM AArch64 for fiat-crypto P-384).
+	prog := []uint32{
+		0xab010002, // adds x2, x0, x1       (sets C=1 when x0+x1 overflows)
+		0xd53b4216, // mrs  x22, nzcv        (saves C=1 into x22 bit 29)
+		0xab1f03e3, // adds x3, xzr, xzr     (clears C=0, sets Z=1)
+		0xd51b4216, // msr  nzcv, x22        (restores C=1 from x22)
+		0x9a1f03e0, // adc  x0, xzr, xzr     (x0 = 0 + 0 + C = 1)
+		0xd65f03c0, // ret
+	}
+	code := make([]byte, len(prog)*4)
+	for i, ins := range prog {
+		binary.LittleEndian.PutUint32(code[i*4:], ins)
+	}
+	for _, disableCpp := range []bool{true, false} {
+		m := mem.New()
+		m.Map(mem.ImageBase, code, "code")
+		cpu := New(m, nil)
+		cpu.DisableCpp = disableCpp
+		// Run multiple times (>32) when !disableCpp so both Tier-1 and Tier-2 DBT are exercised.
+		iters := 1
+		if !disableCpp {
+			iters = 40
+		}
+		for i := 0; i < iters; i++ {
+			got, err := cpu.Call(mem.ImageBase, ^uint64(0), 1)
+			if err != nil {
+				t.Fatalf("disableCpp=%v iter=%d err: %v", disableCpp, i, err)
+			}
+			if got != 1 {
+				t.Fatalf("disableCpp=%v iter=%d MRS/MSR NZCV carry lost: got=%d want=1", disableCpp, i, got)
+			}
+		}
 	}
 }

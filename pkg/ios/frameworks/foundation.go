@@ -380,20 +380,7 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = rt.MakeNSString(e.VFS.HomeDir + "/tmp/")
 	})
 	rt.RegisterSymbol("_NSSearchPathForDirectoriesInDomains", func(rt *objc.Runtime) {
-		dir := rt.CPU.X[0]
-		var p string
-		switch dir {
-		case 9: // NSDocumentDirectory
-			p = e.VFS.HomeDir + "/Documents"
-		case 13: // NSCachesDirectory
-			p = e.VFS.HomeDir + "/Library/Caches"
-		case 5: // NSLibraryDirectory
-			p = e.VFS.HomeDir + "/Library"
-		case 14: // NSApplicationSupportDirectory
-			p = e.VFS.HomeDir + "/Library/Application Support"
-		default:
-			p = e.VFS.HomeDir + "/Documents"
-		}
+		p := e.sandboxDirectory(rt.CPU.X[0])
 		e.VFS.MkdirAll(p)
 		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString(p)})
 	})
@@ -408,7 +395,7 @@ func (e *Env) registerFoundationCFunctions() {
 	})
 	rt.RegisterSymbol("_CFURLCreateWithFileSystemPath", func(rt *objc.Runtime) {
 		p := rt.GoString(rt.CPU.X[1])
-		rt.CPU.X[0] = rt.AllocHostObj("NSURL", "file://"+p)
+		rt.CPU.X[0] = rt.AllocHostObj("NSURL", e.fileURLForPath(p, rt.CPU.X[3] != 0))
 	})
 	rt.RegisterSymbol("_CFArrayCreate", func(rt *objc.Runtime) {
 		vals, cnt := rt.CPU.X[1], rt.CPU.X[2]
@@ -485,6 +472,7 @@ func (e *Env) registerFoundationCFunctions() {
 		fireCFObservers(0x20)
 	}
 	rt.RegisterSymbol("_CFRunLoopObserverCreate", func(rt *objc.Runtime) {
+		e.navigationMemory.opaque = true // callback context lives in a Go closure
 		// CFRunLoopObserverCreate(alloc=X0, activities=X1, repeats=X2, order=X3, callout=X4, context=X5)
 		obsPtr := rt.Mem.Calloc(1, 32)
 		var info uint64
@@ -525,13 +513,16 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
 			Fn: func() {
 				cfWakePending = false
-				// Standard Apple CFRunLoop wake cycle: AfterWaiting (0x40) -> BeforeWaiting (0x20)
+				// Standard Apple CFRunLoop wake cycle: AfterWaiting -> BeforeTimers -> BeforeSources -> BeforeWaiting
 				fireCFObservers(0x40)
+				fireCFObservers(0x02)
+				fireCFObservers(0x04)
 				fireCFObservers(0x20)
 			},
 		})
 	})
 	rt.RegisterSymbol("_CFRunLoopSourceCreate", func(rt *objc.Runtime) {
+		e.navigationMemory.opaque = true // callback context lives in a Go closure
 		// CFRunLoopSourceCreate(allocator=X0, order=X1, context=X2)
 		srcPtr := rt.Mem.Calloc(1, 32)
 		ctxPtr := rt.CPU.X[2]
@@ -558,13 +549,52 @@ func (e *Env) registerFoundationCFunctions() {
 			src.valid = false
 		}
 	})
+	rt.RegisterSymbol("_CFRunLoopPerformBlock", func(rt *objc.Runtime) {
+		block := rt.CopyBlock(rt.CPU.X[2])
+		if block != 0 {
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{Block: block})
+		}
+	})
+	type cfRunLoopTimer struct {
+		cb    uint64
+		info  uint64
+		valid bool
+	}
+	cfTimers := map[uint64]*cfRunLoopTimer{}
 	rt.RegisterSymbol("_CFRunLoopTimerCreate", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = rt.Mem.Calloc(1, 32)
+		e.navigationMemory.opaque = true // callback context lives in a Go closure
+		ptr := rt.Mem.Calloc(1, 32)
+		var info uint64
+		if ctx := rt.CPU.X[4]; ctx != 0 {
+			info = rt.Mem.Read64(ctx + 0x08)
+		}
+		cfTimers[ptr] = &cfRunLoopTimer{cb: rt.CPU.X[3], info: info, valid: true}
+		rt.CPU.X[0] = ptr
+	})
+	rt.RegisterSymbol("_CFRunLoopTimerSetNextFireDate", func(rt *objc.Runtime) {
+		ptr := rt.CPU.X[0]
+		fireDate := math.Float64frombits(rt.CPU.V[0][0])
+		nowCFAbs := float64(time.Now().UnixNano())/1e9 - 978307200.0
+		if tm, ok := cfTimers[ptr]; ok && tm.valid && tm.cb != 0 && fireDate <= nowCFAbs+0.25 {
+			cb, info := tm.cb, tm.info
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+				Fn: func() {
+					if tm.valid {
+						_, _ = rt.CPU.Call(cb, ptr, info)
+					}
+				},
+			})
+		}
+	})
+	rt.RegisterSymbol("_CFRunLoopTimerInvalidate", func(rt *objc.Runtime) {
+		if tm, ok := cfTimers[rt.CPU.X[0]]; ok {
+			tm.valid = false
+		}
 	})
 	for _, sym := range []string{
 		"_CFRunLoopRemoveObserver",
 		"_CFRunLoopAddSource", "_CFRunLoopRemoveSource", "_CFRunLoopStop",
-		"_CFRunLoopAddTimer", "_CFRunLoopRemoveTimer", "_CFRunLoopTimerSetNextFireDate", "_CFRunLoopTimerInvalidate",
+		"_CFRunLoopAddTimer", "_CFRunLoopRemoveTimer",
 	} {
 		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
 	}
@@ -623,23 +653,29 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = e.MakeNSDictionary(map[string]uint64{})
 	})
 	rt.RegisterSymbol("_CFDictionarySetValue", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
-			if m, ok := ho.Data.(map[string]uint64); ok {
-				ks := rt.GoString(rt.CPU.X[1])
-				if ks == "" {
-					ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
-				}
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			ks := rt.GoString(rt.CPU.X[1])
+			if ks == "" {
+				ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
+			}
+			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
+				d.Set(ks, rt.CPU.X[1], rt.CPU.X[2])
+			} else if m, ok := ho.Data.(map[string]uint64); ok {
 				m[ks] = rt.CPU.X[2]
 			}
 		}
 	})
 	rt.RegisterSymbol("_CFDictionaryGetValue", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			ks := rt.GoString(rt.CPU.X[1])
+			if ks == "" {
+				ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
+			}
+			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
+				rt.CPU.X[0] = d.Vals[ks]
+				return
+			}
 			if m, ok := ho.Data.(map[string]uint64); ok {
-				ks := rt.GoString(rt.CPU.X[1])
-				if ks == "" {
-					ks = fmt.Sprintf("ptr:0x%x", rt.CPU.X[1])
-				}
 				rt.CPU.X[0] = m[ks]
 				return
 			}
@@ -647,7 +683,11 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_CFDictionaryGetCount", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
+			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
+				rt.CPU.X[0] = uint64(len(d.Vals))
+				return
+			}
 			if m, ok := ho.Data.(map[string]uint64); ok {
 				rt.CPU.X[0] = uint64(len(m))
 				return
@@ -666,7 +706,11 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = e.MakeNSArray(items)
 	})
 	rt.RegisterSymbol("_CFArrayGetCount", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+		if items := e.ReadNSArray(rt.CPU.X[0]); items != nil {
+			rt.CPU.X[0] = uint64(len(items))
+			return
+		}
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
 			if arr, ok := ho.Data.(*[]uint64); ok {
 				rt.CPU.X[0] = uint64(len(*arr))
 				return
@@ -676,7 +720,11 @@ func (e *Env) registerFoundationCFunctions() {
 	})
 	rt.RegisterSymbol("_CFArrayGetValueAtIndex", func(rt *objc.Runtime) {
 		idx := int(int64(rt.CPU.X[1]))
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+		if items := e.ReadNSArray(rt.CPU.X[0]); idx >= 0 && idx < len(items) {
+			rt.CPU.X[0] = items[idx]
+			return
+		}
+		if ho := rt.GetHostObj(rt.CPU.X[0]); ho != nil {
 			if arr, ok := ho.Data.(*[]uint64); ok && idx >= 0 && idx < len(*arr) {
 				rt.CPU.X[0] = (*arr)[idx]
 				return
@@ -692,9 +740,27 @@ func (e *Env) registerFoundationCFunctions() {
 		}
 		rt.CPU.X[0] = e.MakeNSData(rt.Mem.ReadBytes(ptr, n))
 	})
+	emptyCFDataPtr := rt.Mem.Calloc(1, 8)
 	rt.RegisterSymbol("_CFDataGetBytePtr", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
-			if b, ok := ho.Data.([]byte); ok && len(b) > 0 {
+		dPtr := rt.CPU.X[0]
+		if ho := rt.GetHostObj(dPtr); ho != nil {
+			if db, ok := ho.Data.(*nsDataBuf); ok && db != nil {
+				if len(db.Bytes) == 0 {
+					rt.CPU.X[0] = emptyCFDataPtr
+					return
+				}
+				if db.GuestPt == 0 {
+					db.GuestPt = rt.Mem.Calloc(1, uint64(len(db.Bytes)))
+					_ = rt.Mem.WriteBytes(db.GuestPt, db.Bytes)
+				}
+				rt.CPU.X[0] = db.GuestPt
+				return
+			}
+			if b, ok := ho.Data.([]byte); ok {
+				if len(b) == 0 {
+					rt.CPU.X[0] = emptyCFDataPtr
+					return
+				}
 				p := rt.Mem.Calloc(1, uint64(len(b)))
 				_ = rt.Mem.WriteBytes(p, b)
 				rt.CPU.X[0] = p
@@ -704,7 +770,12 @@ func (e *Env) registerFoundationCFunctions() {
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_CFDataGetLength", func(rt *objc.Runtime) {
-		if ho := rt.HostObjs[rt.CPU.X[0]]; ho != nil {
+		dPtr := rt.CPU.X[0]
+		if b := e.ReadNSData(dPtr); b != nil {
+			rt.CPU.X[0] = uint64(len(b))
+			return
+		}
+		if ho := rt.GetHostObj(dPtr); ho != nil {
 			if b, ok := ho.Data.([]byte); ok {
 				rt.CPU.X[0] = uint64(len(b))
 				return
@@ -755,26 +826,6 @@ func (e *Env) registerNSString() {
 		}
 		rt.CPU.X[0] = rt.MakeNSString(out)
 	})
-	rt.AddClassMethod("NSString", "stringWithContentsOfFile:encoding:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
-		b, ok := e.VFS.ReadFile(p)
-		if !ok {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = rt.MakeNSString(string(b))
-	})
-	rt.AddClassMethod("NSString", "stringWithContentsOfURL:encoding:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		u := e.urlString(rt.CPU.X[2])
-		if strings.HasPrefix(u, "file://") {
-			b, ok := e.VFS.ReadFile(strings.TrimPrefix(u, "file://"))
-			if ok {
-				rt.CPU.X[0] = rt.MakeNSString(string(b))
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
 
 	// Init methods
 	setStr := func(self uint64, s string) uint64 {
@@ -788,6 +839,7 @@ func (e *Env) registerNSString() {
 		}
 		return self
 	}
+	e.registerNSStringFiles(setStr)
 	rt.AddMethod("NSString", "init", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = setStr(self, "")
 	})
@@ -811,14 +863,6 @@ func (e *Env) registerNSString() {
 	rt.AddMethod("NSString", "initWithFormat:", func(rt *objc.Runtime, self uint64, sel string) {
 		out := rt.FormatObjCString(rt.GoString(rt.CPU.X[2]), rt.CPU.SP)
 		rt.CPU.X[0] = setStr(self, out)
-	})
-	rt.AddMethod("NSString", "initWithContentsOfFile:encoding:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
-		if !ok {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = setStr(self, string(b))
 	})
 
 	// Crucial! ViewController.m:146 calls [sels[i] stringValue] on NSString!
@@ -1150,10 +1194,6 @@ func (e *Env) registerNSString() {
 	})
 	rt.AddMethod("NSString", "dataUsingEncoding:allowLossyConversion:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = e.MakeNSData([]byte(rt.GoString(self)))
-	})
-	rt.AddMethod("NSString", "writeToFile:atomically:encoding:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.WriteFile(rt.GoString(rt.CPU.X[2]), []byte(rt.GoString(self)))
-		rt.CPU.X[0] = 1
 	})
 
 	// Numeric conversions
@@ -1790,6 +1830,12 @@ func (e *Env) registerCollections() {
 
 	// NSDictionary & NSMutableDictionary
 	dictKeyStr := func(k uint64) string {
+		if obj := rt.GetHostObj(k); obj != nil {
+			if path, ok := obj.Data.(tableIndex); ok {
+				// Keep immutable index paths distinct from Unicode string keys.
+				return fmt.Sprintf("\xffNSIndexPath:%d:%d", path.section, path.row)
+			}
+		}
 		if s := rt.GoString(k); s != "" || rt.IsKindOfClass(k, rt.NSStringClass) {
 			return s
 		}
@@ -2125,33 +2171,7 @@ func (e *Env) registerCollections() {
 	rt.AddClassMethod("NSSortDescriptor", "sortDescriptorWithKey:ascending:selector:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("NSSortDescriptor", map[string]any{"key": rt.GoString(rt.CPU.X[2]), "asc": rt.CPU.X[3] != 0})
 	})
-	rt.AddClassMethod("NSIndexSet", "indexSetWithIndex:", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSIndexSet", [2]uint64{rt.CPU.X[2], 1})
-	})
-	rt.AddClassMethod("NSIndexSet", "indexSetWithIndexesInRange:", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSIndexSet", [2]uint64{rt.CPU.X[2], rt.CPU.X[3]})
-	})
-	rt.AddMethod("NSIndexSet", "count", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if r, ok := ho.Data.([2]uint64); ok {
-				rt.CPU.X[0] = r[1]
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSIndexSet", "containsIndex:", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if r, ok := ho.Data.([2]uint64); ok {
-				idx := rt.CPU.X[2]
-				if idx >= r[0] && idx < r[0]+r[1] {
-					rt.CPU.X[0] = 1
-					return
-				}
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
+	e.registerNSIndexSet()
 	rt.AddClassMethod("NSPointerArray", "weakObjectsPointerArray", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("NSPointerArray", &nsArrayData{})
 	})
@@ -2366,38 +2386,7 @@ func (e *Env) registerNSDataAndJSON() {
 	rt.AddClassMethod("NSData", "dataWithData:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = e.MakeNSData(e.ReadNSData(rt.CPU.X[2]))
 	})
-	rt.AddClassMethod("NSData", "dataWithContentsOfFile:", func(rt *objc.Runtime, self uint64, sel string) {
-		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
-		if !ok {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = e.MakeNSData(b)
-	})
-	rt.AddClassMethod("NSData", "dataWithContentsOfFile:options:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
-		if !ok {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = e.MakeNSData(b)
-	})
-	rt.AddClassMethod("NSData", "dataWithContentsOfURL:", func(rt *objc.Runtime, self uint64, sel string) {
-		u := e.urlString(rt.CPU.X[2])
-		if strings.HasPrefix(u, "file://") {
-			if b, ok := e.VFS.ReadFile(strings.TrimPrefix(u, "file://")); ok {
-				rt.CPU.X[0] = e.MakeNSData(b)
-				return
-			}
-		} else if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-			resp := e.HTTPFetch("GET", u, nil, nil)
-			if resp.Err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				rt.CPU.X[0] = e.MakeNSData(resp.Body)
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
+	e.registerNSDataFiles()
 	rt.AddClassMethod("NSMutableData", "dataWithLength:", func(rt *objc.Runtime, self uint64, sel string) {
 		n := rt.CPU.X[2]
 		rt.CPU.X[0] = rt.AllocHostObj("NSMutableData", &nsDataBuf{Bytes: make([]byte, n)})
@@ -2480,24 +2469,6 @@ func (e *Env) registerNSDataAndJSON() {
 		if n > 0 {
 			rt.Mem.WriteBytes(rt.CPU.X[2], b[:n])
 		}
-	})
-	rt.AddMethod("NSData", "writeToFile:atomically:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.WriteFile(rt.GoString(rt.CPU.X[2]), e.ReadNSData(self))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSData", "writeToFile:options:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.WriteFile(rt.GoString(rt.CPU.X[2]), e.ReadNSData(self))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSData", "writeToURL:atomically:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://")
-		e.VFS.WriteFile(p, e.ReadNSData(self))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSData", "writeToURL:options:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://")
-		e.VFS.WriteFile(p, e.ReadNSData(self))
-		rt.CPU.X[0] = 1
 	})
 	rt.AddMethod("NSMutableData", "appendBytes:length:", func(rt *objc.Runtime, self uint64, sel string) {
 		db := getBuf(self)
@@ -2610,14 +2581,25 @@ func (e *Env) registerURLDateMisc() {
 		}
 		rt.CPU.X[0] = rt.AllocHostObj("NSURL", rel)
 	})
-	rt.AddClassMethod("NSURL", "fileURLWithPath:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
-		rt.CPU.X[0] = rt.AllocHostObj("NSURL", "file://"+p)
-	})
-	rt.AddClassMethod("NSURL", "fileURLWithPath:isDirectory:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
-		rt.CPU.X[0] = rt.AllocHostObj("NSURL", "file://"+p)
-	})
+	initFileURL := func(rt *objc.Runtime, self uint64, sel string) {
+		file := rt.GoString(rt.CPU.X[2])
+		isDirectory := rt.CPU.X[3] != 0
+		if sel == "fileURLWithPath:" || sel == "initFileURLWithPath:" {
+			_, isDirectory = e.VFS.Exists(file)
+			isDirectory = isDirectory || strings.HasSuffix(file, "/")
+		}
+		rawURL := e.fileURLForPath(file, isDirectory)
+		if sel == "initFileURLWithPath:" || sel == "initFileURLWithPath:isDirectory:" {
+			rt.EnsureHostObj(self).Data = rawURL
+			rt.CPU.X[0] = self
+			return
+		}
+		rt.CPU.X[0] = rt.AllocHostObj("NSURL", rawURL)
+	}
+	rt.AddClassMethod("NSURL", "fileURLWithPath:", initFileURL)
+	rt.AddClassMethod("NSURL", "fileURLWithPath:isDirectory:", initFileURL)
+	rt.AddMethod("NSURL", "initFileURLWithPath:", initFileURL)
+	rt.AddMethod("NSURL", "initFileURLWithPath:isDirectory:", initFileURL)
 	rt.AddMethod("NSURL", "initWithString:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.EnsureHostObj(self).Data = rt.GoString(rt.CPU.X[2])
 		rt.CPU.X[0] = self
@@ -2644,12 +2626,12 @@ func (e *Env) registerURLDateMisc() {
 	})
 	rt.AddMethod("NSURL", "path", func(rt *objc.Runtime, self uint64, sel string) {
 		s := e.urlString(self)
-		if strings.HasPrefix(s, "file://") {
-			rt.CPU.X[0] = rt.MakeNSString(strings.TrimPrefix(s, "file://"))
-			return
-		}
 		if u, err := url.Parse(s); err == nil {
-			rt.CPU.X[0] = rt.MakeNSString(u.Path)
+			p := u.Path
+			if isFileURL(s) && len(p) > 1 {
+				p = strings.TrimRight(p, "/")
+			}
+			rt.CPU.X[0] = rt.MakeNSString(p)
 			return
 		}
 		rt.CPU.X[0] = rt.MakeNSString("")
@@ -2678,17 +2660,25 @@ func (e *Env) registerURLDateMisc() {
 		rt.CPU.X[0] = rt.MakeNSString("")
 	})
 	rt.AddMethod("NSURL", "isFileURL", func(rt *objc.Runtime, self uint64, sel string) {
-		if strings.HasPrefix(e.urlString(self), "file://") {
+		if isFileURL(e.urlString(self)) {
 			rt.CPU.X[0] = 1
 		} else {
 			rt.CPU.X[0] = 0
 		}
 	})
-	rt.AddMethod("NSURL", "URLByAppendingPathComponent:", func(rt *objc.Runtime, self uint64, sel string) {
-		base := strings.TrimRight(e.urlString(self), "/")
-		comp := strings.TrimLeft(rt.GoString(rt.CPU.X[2]), "/")
-		rt.CPU.X[0] = rt.AllocHostObj("NSURL", base+"/"+comp)
-	})
+	appendComponent := func(rt *objc.Runtime, self uint64, sel string) {
+		part := rt.GoString(rt.CPU.X[2])
+		directory := strings.HasSuffix(part, "/")
+		if sel == "URLByAppendingPathComponent:isDirectory:" {
+			directory = rt.CPU.X[3] != 0
+		}
+		rt.CPU.X[0] = 0
+		if appended, ok := appendURLPathComponent(e.urlString(self), part, directory); ok {
+			rt.CPU.X[0] = rt.AllocHostObj("NSURL", appended)
+		}
+	}
+	rt.AddMethod("NSURL", "URLByAppendingPathComponent:", appendComponent)
+	rt.AddMethod("NSURL", "URLByAppendingPathComponent:isDirectory:", appendComponent)
 	rt.AddMethod("NSURL", "setResourceValue:forKey:error:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = 1
 	})
@@ -2949,110 +2939,30 @@ func (e *Env) registerURLDateMisc() {
 	rt.AddClassMethod("NSFileManager", "defaultManager", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = fmSingleton
 	})
-	rt.AddMethod("NSFileManager", "fileExistsAtPath:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
+	fileExists := func(p string) (bool, bool) {
 		if e.HW != nil && e.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
-			rt.CPU.X[0] = 0
-			return
-		}
-		ok, _ := e.VFS.Exists(p)
-		if ok {
-			rt.CPU.X[0] = 1
-		} else {
-			rt.CPU.X[0] = 0
-		}
-	})
-	rt.AddMethod("NSFileManager", "fileExistsAtPath:isDirectory:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
-		if e.HW != nil && e.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
-			rt.CPU.X[0] = 0
-			return
-		}
-		ok, isDir := e.VFS.Exists(p)
-		if rt.CPU.X[3] != 0 {
-			if isDir {
-				rt.Mem.Write8(rt.CPU.X[3], 1)
-			} else {
-				rt.Mem.Write8(rt.CPU.X[3], 0)
+			// A name inside the mounted bundle is an application resource,
+			// even when a substring happens to match a device-level probe.
+			clean := e.VFS.clean(p)
+			bundle := e.VFS.BundleDir
+			if clean != bundle && !strings.HasPrefix(clean, bundle+"/") {
+				return false, false
 			}
 		}
-		if ok {
-			rt.CPU.X[0] = 1
-		} else {
-			rt.CPU.X[0] = 0
+		return e.VFS.Exists(p)
+	}
+	rt.AddMethod("NSFileManager", "fileExistsAtPath:", func(rt *objc.Runtime, self uint64, _ string) {
+		ok, _ := fileExists(rt.GoString(rt.CPU.X[2]))
+		rt.CPU.X[0] = boolInt(ok)
+	})
+	rt.AddMethod("NSFileManager", "fileExistsAtPath:isDirectory:", func(rt *objc.Runtime, self uint64, _ string) {
+		ok, isDir := fileExists(rt.GoString(rt.CPU.X[2]))
+		if rt.CPU.X[3] != 0 {
+			rt.Mem.Write8(rt.CPU.X[3], uint8(boolInt(isDir)))
 		}
+		rt.CPU.X[0] = boolInt(ok)
 	})
-	rt.AddMethod("NSFileManager", "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.MkdirAll(rt.GoString(rt.CPU.X[2]))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSFileManager", "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.MkdirAll(strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://"))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSFileManager", "createFileAtPath:contents:attributes:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.VFS.WriteFile(rt.GoString(rt.CPU.X[2]), e.ReadNSData(rt.CPU.X[3]))
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSFileManager", "contentsAtPath:", func(rt *objc.Runtime, self uint64, sel string) {
-		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
-		if !ok {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = e.MakeNSData(b)
-	})
-	rt.AddMethod("NSFileManager", "removeItemAtPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.GoString(rt.CPU.X[2])
-		rt.Log("[fs] removeItemAtPath: %s", p)
-		e.VFS.Remove(p)
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSFileManager", "removeItemAtURL:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://")
-		rt.Log("[fs] removeItemAtURL: %s", p)
-		e.VFS.Remove(p)
-		rt.CPU.X[0] = 1
-	})
-	rt.AddMethod("NSFileManager", "moveItemAtPath:toPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		src, dst := rt.GoString(rt.CPU.X[2]), rt.GoString(rt.CPU.X[3])
-		rt.Log("[fs] moveItemAtPath: %s -> %s", src, dst)
-		if b, ok := e.VFS.ReadFile(src); ok {
-			e.VFS.WriteFile(dst, b)
-			e.VFS.Remove(src)
-			rt.CPU.X[0] = 1
-			return
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSFileManager", "moveItemAtURL:toURL:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		src := strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://")
-		dst := strings.TrimPrefix(e.urlString(rt.CPU.X[3]), "file://")
-		if b, ok := e.VFS.ReadFile(src); ok {
-			e.VFS.WriteFile(dst, b)
-			e.VFS.Remove(src)
-			rt.CPU.X[0] = 1
-			return
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSFileManager", "copyItemAtPath:toPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		src, dst := rt.GoString(rt.CPU.X[2]), rt.GoString(rt.CPU.X[3])
-		if b, ok := e.VFS.ReadFile(src); ok {
-			e.VFS.WriteFile(dst, b)
-			rt.CPU.X[0] = 1
-			return
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSFileManager", "contentsOfDirectoryAtPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		names := e.VFS.ListDir(rt.GoString(rt.CPU.X[2]))
-		items := make([]uint64, len(names))
-		for i, n := range names {
-			items[i] = rt.MakeNSString(n)
-		}
-		rt.CPU.X[0] = e.MakeNSArray(items)
-	})
+	e.registerFileManagerOperations()
 	rt.AddMethod("NSFileManager", "attributesOfItemAtPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
 		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
 		sz := int64(0)
@@ -3071,12 +2981,8 @@ func (e *Env) registerURLDateMisc() {
 		})
 	})
 	rt.AddMethod("NSFileManager", "URLsForDirectory:inDomains:", func(rt *objc.Runtime, self uint64, sel string) {
-		dir := rt.CPU.X[2]
-		p := e.VFS.HomeDir + "/Documents"
-		if dir == 13 {
-			p = e.VFS.HomeDir + "/Library/Caches"
-		}
-		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.AllocHostObj("NSURL", "file://"+p)})
+		p := e.sandboxDirectory(rt.CPU.X[2])
+		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.AllocHostObj("NSURL", e.fileURLForPath(p, true))})
 	})
 	rt.RegisterHostClass("NSDirectoryEnumerator", "NSObject")
 	type dirEnumData struct {
@@ -3119,12 +3025,16 @@ func (e *Env) registerURLDateMisc() {
 		rt.CPU.X[0] = 0
 	})
 	rt.AddMethod("NSFileManager", "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:", func(rt *objc.Runtime, self uint64, sel string) {
-		dirPath := strings.TrimPrefix(e.urlString(rt.CPU.X[2]), "file://")
+		dirPath, err := e.fileArgument(rt.CPU.X[2], true)
+		if err != nil {
+			rt.CPU.X[0] = 0
+			return
+		}
 		names := e.VFS.ListDir(dirPath)
 		items := make([]uint64, 0, len(names))
 		for _, n := range names {
 			p := strings.TrimRight(dirPath, "/") + "/" + n
-			items = append(items, rt.AllocHostObj("NSURL", "file://"+p))
+			items = append(items, rt.AllocHostObj("NSURL", e.fileURLForPath(p, false)))
 		}
 		rt.CPU.X[0] = rt.AllocHostObj("NSDirectoryEnumerator", &dirEnumData{items: items})
 	})
@@ -3269,74 +3179,111 @@ func (e *Env) registerURLDateMisc() {
 		rt.CPU.X[0] = udSingleton
 	})
 	rt.AddMethod("NSUserDefaults", "setObject:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		k := rt.GoString(rt.CPU.X[3])
-		if rt.CPU.X[2] == 0 {
-			delete(e.UserDefaults, k)
-		} else {
-			e.UserDefaults[k] = rt.CPU.X[2]
-		}
+		e.setDefault(rt.GoString(rt.CPU.X[3]), rt.CPU.X[2])
 	})
-	rt.AddMethod("NSUserDefaults", "objectForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		if v, ok := e.UserDefaults[rt.GoString(rt.CPU.X[2])]; ok {
-			if ptr, ok2 := v.(uint64); ok2 {
-				rt.CPU.X[0] = ptr
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSUserDefaults", "stringForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		if v, ok := e.UserDefaults[rt.GoString(rt.CPU.X[2])]; ok {
-			if ptr, ok2 := v.(uint64); ok2 {
-				rt.CPU.X[0] = ptr
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSUserDefaults", "boolForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		if v, ok := e.UserDefaults[rt.GoString(rt.CPU.X[2])]; ok {
-			if ptr, ok2 := v.(uint64); ok2 {
-				nv, _ := e.ReadNSNumber(ptr)
-				if nv.IntVal != 0 {
-					rt.CPU.X[0] = 1
-					return
+	rt.AddMethod("NSUserDefaults", "registerDefaults:", func(rt *objc.Runtime, self uint64, sel string) {
+		if obj := rt.GetHostObj(rt.CPU.X[2]); obj != nil {
+			if d, ok := obj.Data.(*nsDictData); ok {
+				if e.registeredDefaults == nil {
+					e.registeredDefaults = make(map[string]uint64)
+				}
+				for _, k := range d.Keys {
+					e.registeredDefaults[k] = d.Vals[k]
 				}
 			}
 		}
-		rt.CPU.X[0] = 0
 	})
-	rt.AddMethod("NSUserDefaults", "setBool:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.UserDefaults[rt.GoString(rt.CPU.X[3])] = e.MakeNSNumberBool(rt.CPU.X[2] != 0)
-	})
-	rt.AddMethod("NSUserDefaults", "integerForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		if v, ok := e.UserDefaults[rt.GoString(rt.CPU.X[2])]; ok {
-			if ptr, ok2 := v.(uint64); ok2 {
-				nv, _ := e.ReadNSNumber(ptr)
-				rt.CPU.X[0] = uint64(nv.IntVal)
-				return
-			}
+	rt.AddMethod("NSUserDefaults", "dictionaryRepresentation", func(rt *objc.Runtime, self uint64, sel string) {
+		values := make(map[string]uint64, len(e.UserDefaults)+len(e.registeredDefaults))
+		for k, ptr := range e.registeredDefaults {
+			values[k] = ptr
 		}
-		rt.CPU.X[0] = 0
+		for k := range e.UserDefaults {
+			values[k] = e.defaultObject(k)
+		}
+		rt.CPU.X[0] = e.MakeNSDictionary(values)
+	})
+	for _, selector := range []string{"objectForKey:", "dataForKey:", "arrayForKey:", "dictionaryForKey:", "stringArrayForKey:"} {
+		rt.AddMethod("NSUserDefaults", selector, func(rt *objc.Runtime, self uint64, sel string) {
+			ptr := e.defaultObject(rt.GoString(rt.CPU.X[2]))
+			rt.CPU.X[0] = 0
+			switch selector {
+			case "dataForKey:":
+				if !rt.IsKindOfClass(ptr, rt.NSDataClass) {
+					return
+				}
+			case "arrayForKey:", "stringArrayForKey:":
+				if !rt.IsKindOfClass(ptr, rt.NSArrayClass) {
+					return
+				}
+				if selector == "stringArrayForKey:" {
+					for _, item := range e.ReadNSArray(ptr) {
+						if !rt.IsKindOfClass(item, rt.NSStringClass) {
+							return
+						}
+					}
+				}
+			case "dictionaryForKey:":
+				if !rt.IsKindOfClass(ptr, rt.NSDictionaryClass) {
+					return
+				}
+			}
+			rt.CPU.X[0] = ptr
+		})
+	}
+	rt.AddMethod("NSUserDefaults", "stringForKey:", func(rt *objc.Runtime, self uint64, sel string) {
+		ptr := e.defaultObject(rt.GoString(rt.CPU.X[2]))
+		if _, ok := e.ReadNSNumber(ptr); ok {
+			ptr = rt.CallObjC(ptr, "stringValue")
+		} else if !rt.IsKindOfClass(ptr, rt.NSStringClass) {
+			ptr = 0
+		}
+		rt.CPU.X[0] = ptr
+	})
+	for _, selector := range []string{"boolForKey:", "integerForKey:", "floatForKey:", "doubleForKey:"} {
+		rt.AddMethod("NSUserDefaults", selector, func(rt *objc.Runtime, self uint64, sel string) {
+			ptr := e.defaultObject(rt.GoString(rt.CPU.X[2]))
+			n, _ := e.ReadNSNumber(ptr)
+			if rt.IsKindOfClass(ptr, rt.NSStringClass) {
+				s := strings.TrimSpace(rt.GoString(ptr))
+				n.FltVal, _ = strconv.ParseFloat(s, 64)
+				n.IntVal = int64(n.FltVal)
+				if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+					n.IntVal = i
+				}
+				if selector == "boolForKey:" && len(s) > 0 && strings.ContainsAny(s[:1], "YyTt") {
+					n.IntVal = 1
+				}
+			}
+			switch selector {
+			case "boolForKey:":
+				rt.CPU.X[0] = 0
+				if n.IntVal != 0 || n.FltVal != 0 {
+					rt.CPU.X[0] = 1
+				}
+			case "integerForKey:":
+				rt.CPU.X[0] = uint64(n.IntVal)
+			case "doubleForKey:":
+				rt.CPU.SetD(0, n.FltVal)
+			case "floatForKey:":
+				rt.CPU.SetS(0, float32(n.FltVal))
+			}
+		})
+	}
+	rt.AddMethod("NSUserDefaults", "setBool:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.setDefault(rt.GoString(rt.CPU.X[3]), e.MakeNSNumberBool(rt.CPU.X[2] != 0))
 	})
 	rt.AddMethod("NSUserDefaults", "setInteger:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.UserDefaults[rt.GoString(rt.CPU.X[3])] = e.MakeNSNumberInt(int64(rt.CPU.X[2]))
-	})
-	rt.AddMethod("NSUserDefaults", "doubleForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		if v, ok := e.UserDefaults[rt.GoString(rt.CPU.X[2])]; ok {
-			if ptr, ok2 := v.(uint64); ok2 {
-				nv, _ := e.ReadNSNumber(ptr)
-				rt.CPU.SetD(0, nv.FltVal)
-				return
-			}
-		}
-		rt.CPU.SetD(0, 0)
+		e.setDefault(rt.GoString(rt.CPU.X[3]), e.MakeNSNumberInt(int64(rt.CPU.X[2])))
 	})
 	rt.AddMethod("NSUserDefaults", "setDouble:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.UserDefaults[rt.GoString(rt.CPU.X[2])] = e.MakeNSNumberFloat(rt.CPU.GetD(0))
+		e.setDefault(rt.GoString(rt.CPU.X[2]), e.MakeNSNumberFloat(rt.CPU.GetD(0)))
+	})
+	rt.AddMethod("NSUserDefaults", "setFloat:forKey:", func(rt *objc.Runtime, self uint64, sel string) {
+		e.setDefault(rt.GoString(rt.CPU.X[2]), e.MakeNSNumberFloat(float64(rt.CPU.GetS(0))))
 	})
 	rt.AddMethod("NSUserDefaults", "removeObjectForKey:", func(rt *objc.Runtime, self uint64, sel string) {
-		delete(e.UserDefaults, rt.GoString(rt.CPU.X[2]))
+		e.setDefault(rt.GoString(rt.CPU.X[2]), 0)
 	})
 	rt.AddMethod("NSUserDefaults", "synchronize", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
 
@@ -3376,6 +3323,13 @@ func (e *Env) registerURLDateMisc() {
 	rt.AddMethod("NSBundle", "resourcePath", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.MakeNSString(bundlePath(self))
 	})
+	rt.AddMethod("NSBundle", "resourceURL", func(rt *objc.Runtime, self uint64, _ string) {
+		p := bundlePath(self)
+		rt.CPU.X[0] = 0
+		if p != "" {
+			rt.CPU.X[0] = rt.AllocHostObj("NSURL", e.fileURLForPath(p, true))
+		}
+	})
 	rt.AddMethod("NSBundle", "bundleIdentifier", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.MakeNSString(e.BundleID)
 	})
@@ -3397,28 +3351,36 @@ func (e *Env) registerURLDateMisc() {
 		d := rt.CallObjC(self, "infoDictionary")
 		rt.CPU.X[0] = rt.CallObjC(d, "objectForKey:", rt.CPU.X[2])
 	})
-	rt.AddMethod("NSBundle", "pathForResource:ofType:", func(rt *objc.Runtime, self uint64, sel string) {
+	bundleResource := func(self uint64, subdirectory string) (string, bool, bool) {
 		name := rt.GoString(rt.CPU.X[2])
-		ext := rt.GoString(rt.CPU.X[3])
-		fname := name
-		if ext != "" {
-			fname = name + "." + ext
+		if ext := rt.GoString(rt.CPU.X[3]); ext != "" {
+			name += "." + ext
 		}
-		full := path.Join(bundlePath(self), fname)
-		if ok, _ := e.VFS.Exists(full); ok {
-			rt.CPU.X[0] = rt.MakeNSString(full)
-			return
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("NSBundle", "URLForResource:withExtension:", func(rt *objc.Runtime, self uint64, sel string) {
-		p := rt.CallObjC(self, "pathForResource:ofType:", rt.CPU.X[2], rt.CPU.X[3])
-		if p == 0 {
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = rt.AllocHostObj("NSURL", "file://"+rt.GoString(p))
-	})
+		full := path.Join(bundlePath(self), subdirectory, name)
+		exists, isDir := e.VFS.Exists(full)
+		return full, exists, isDir
+	}
+	registerBundleResource := func(selector string, hasSubdirectory, returnsURL bool) {
+		rt.AddMethod("NSBundle", selector, func(rt *objc.Runtime, self uint64, _ string) {
+			subdirectory := ""
+			if hasSubdirectory {
+				subdirectory = rt.GoString(rt.CPU.X[4])
+			}
+			full, exists, isDir := bundleResource(self, subdirectory)
+			switch {
+			case !exists:
+				rt.CPU.X[0] = 0
+			case returnsURL:
+				rt.CPU.X[0] = rt.AllocHostObj("NSURL", e.fileURLForPath(full, isDir))
+			default:
+				rt.CPU.X[0] = rt.MakeNSString(full)
+			}
+		})
+	}
+	registerBundleResource("pathForResource:ofType:", false, false)
+	registerBundleResource("pathForResource:ofType:inDirectory:", true, false)
+	registerBundleResource("URLForResource:withExtension:", false, true)
+	registerBundleResource("URLForResource:withExtension:subdirectory:", true, true)
 	rt.AddMethod("NSBundle", "localizedStringForKey:value:table:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.CPU.X[2]
 	})
@@ -3548,14 +3510,22 @@ func (e *Env) registerURLDateMisc() {
 	})
 
 	// NSThread, NSLock, NSOperationQueue, NSRunLoop, NSTimer, NSCache, NSProcessInfo
-	rt.AddClassMethod("NSThread", "isMainThread", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
-	rt.AddClassMethod("NSThread", "currentThread", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSThread", "main")
+	mainThread := rt.AllocHostObj("NSThread", true)
+	rt.AddClassMethod("NSThread", "isMainThread", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = boolInt(rt.IsMainExecution())
 	})
-	rt.AddClassMethod("NSThread", "mainThread", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.AllocHostObj("NSThread", "main")
+	rt.AddClassMethod("NSThread", "currentThread", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = mainThread
+		if !rt.IsMainExecution() {
+			rt.CPU.X[0] = rt.AllocHostObj("NSThread", false)
+		}
 	})
-	rt.AddMethod("NSThread", "isMainThread", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
+	rt.AddClassMethod("NSThread", "mainThread", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = mainThread
+	})
+	rt.AddMethod("NSThread", "isMainThread", func(rt *objc.Runtime, self uint64, _ string) {
+		rt.CPU.X[0] = boolInt(self == mainThread)
+	})
 
 	rt.AddMethod("NSLock", "lock", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("NSLock", "unlock", func(rt *objc.Runtime, self uint64, sel string) {})
@@ -3644,7 +3614,13 @@ func (e *Env) registerURLDateMisc() {
 	rt.AddClassMethod("NSRunLoop", "currentRunLoop", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.AllocHostObj("NSRunLoop", "current")
 	})
-	rt.AddMethod("NSRunLoop", "addTimer:forMode:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("NSRunLoop", "addTimer:forMode:", func(rt *objc.Runtime, self uint64, sel string) {
+		if ho := rt.GetHostObj(rt.CPU.X[2]); ho != nil {
+			if td, ok := ho.Data.(*NSTimerData); ok {
+				e.scheduleTimer(td, time.Now())
+			}
+		}
+	})
 
 	rt.AddClassMethod("NSTimer", "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", func(rt *objc.Runtime, self uint64, sel string) {
 		td := &NSTimerData{
@@ -3656,7 +3632,7 @@ func (e *Env) registerURLDateMisc() {
 		}
 		t := rt.AllocHostObj("NSTimer", td)
 		td.Ptr = t
-		e.Timers = append(e.Timers, td)
+		e.scheduleTimer(td, time.Now())
 		rt.CPU.X[0] = t
 	})
 	rt.AddClassMethod("NSTimer", "scheduledTimerWithTimeInterval:repeats:block:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -3668,7 +3644,7 @@ func (e *Env) registerURLDateMisc() {
 		}
 		t := rt.AllocHostObj("NSTimer", td)
 		td.Ptr = t
-		e.Timers = append(e.Timers, td)
+		e.scheduleTimer(td, time.Now())
 		rt.CPU.X[0] = t
 	})
 	rt.AddClassMethod("NSTimer", "timerWithTimeInterval:target:selector:userInfo:repeats:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -3785,28 +3761,28 @@ func (e *Env) registerURLDateMisc() {
 		rt.CPU.X[0] = procInfo
 	})
 	rt.AddMethod("NSProcessInfo", "operatingSystemVersion", func(rt *objc.Runtime, self uint64, sel string) {
-		// Returns struct { major, minor, patch } in X0, X1, X2
-		rt.CPU.X[0] = 17
-		rt.CPU.X[1] = 0
-		rt.CPU.X[2] = 0
-	})
-	rt.AddMethod("NSProcessInfo", "operatingSystemVersion", func(rt *objc.Runtime, self uint64, sel string) {
-		// NSOperatingSystemVersion { NSInteger major, minor, patch } = 24 bytes (returned via X8 indirect or X0..X2).
-		maj, min, patch := uint64(17), uint64(5), uint64(1)
-		if rt.CPU.X[8] != 0 {
-			rt.Mem.Write64(rt.CPU.X[8], maj)
-			rt.Mem.Write64(rt.CPU.X[8]+8, min)
-			rt.Mem.Write64(rt.CPU.X[8]+16, patch)
+		_, version := e.systemVersion()
+		// ARM64 returns this 24-byte structure indirectly through X8.
+		for i, n := range version {
+			if dst := rt.CPU.X[8]; dst != 0 {
+				rt.Mem.Write64(dst+uint64(i)*8, uint64(n))
+			}
+			rt.CPU.X[i] = uint64(n)
 		}
-		rt.CPU.X[0] = maj
-		rt.CPU.X[1] = min
-		rt.CPU.X[2] = patch
 	})
 	rt.AddMethod("NSProcessInfo", "isOperatingSystemAtLeastVersion:", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = 1
+		// The argument is also indirect because it exceeds 16 bytes.
+		ptr := rt.CPU.X[2]
+		rt.CPU.X[0] = 0
+		if _, ok := rt.Mem.Slice(ptr, 24); ok && e.iosAtLeast(iosVersion{
+			int64(rt.Mem.Read64(ptr)), int64(rt.Mem.Read64(ptr+8)), int64(rt.Mem.Read64(ptr+16)),
+		}) {
+			rt.CPU.X[0] = 1
+		}
 	})
 	rt.AddMethod("NSProcessInfo", "operatingSystemVersionString", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.MakeNSString("Version 17.0 (Build 21A329)")
+		version, _ := e.systemVersion()
+		rt.CPU.X[0] = rt.MakeNSString("Version " + version)
 	})
 	rt.AddMethod("NSProcessInfo", "physicalMemory", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = 6 * 1024 * 1024 * 1024

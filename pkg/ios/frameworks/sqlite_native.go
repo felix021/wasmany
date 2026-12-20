@@ -17,8 +17,6 @@ static int my_bind_blob(sqlite3_stmt *s, int idx, const void *v, int n) {
 import "C"
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"unsafe"
 
@@ -29,6 +27,16 @@ func (e *Env) RegisterSQLite() {
 	rt := e.RT
 	dbs := make(map[uint64]*C.sqlite3)
 	stmts := make(map[uint64]*C.sqlite3_stmt)
+	e.closeSQLite = func() {
+		for _, stmt := range stmts {
+			C.sqlite3_finalize(stmt)
+		}
+		for _, db := range dbs {
+			C.sqlite3_close_v2(db)
+		}
+		clear(stmts)
+		clear(dbs)
+	}
 	var nextHandle uint64 = 0x50000100
 	allocHandle := func() uint64 {
 		h := nextHandle
@@ -39,10 +47,21 @@ func (e *Env) RegisterSQLite() {
 	openFn := func(rt *objc.Runtime, hasFlags bool) {
 		guestPath := rt.Mem.ReadCString(rt.CPU.X[0])
 		outPtr := rt.CPU.X[1]
+		if outPtr == 0 {
+			rt.CPU.X[0] = sqliteMisuse
+			return
+		}
 		hostPath := guestPath
-		if guestPath != ":memory:" && guestPath != "" {
-			hostPath = e.VFS.HostPath(guestPath)
-			_ = os.MkdirAll(filepath.Dir(hostPath), 0755)
+		if hasFlags && rt.CPU.X[2]&sqliteOpenMemory != 0 {
+			hostPath = ":memory:"
+		}
+		if hostPath != ":memory:" && hostPath != "" {
+			if e.VFS.HostRoot == "" {
+				rt.Mem.Write64(outPtr, 0)
+				rt.CPU.X[0] = sqliteCantOpen
+				return
+			}
+			hostPath = e.VFS.HostPath(hostPath)
 		}
 		cPath := C.CString(hostPath)
 		defer C.free(unsafe.Pointer(cPath))
@@ -54,35 +73,38 @@ func (e *Env) RegisterSQLite() {
 		} else {
 			rc = C.sqlite3_open(cPath, &db)
 		}
+		var h uint64
 		if db != nil {
-			h := allocHandle()
+			h = allocHandle()
 			dbs[h] = db
-			if outPtr != 0 {
-				rt.Mem.Write64(outPtr, h)
-			}
-		} else if outPtr != 0 {
-			rt.Mem.Write64(outPtr, 0)
 		}
-		if err := C.sqlite3_errcode(db); rc != 0 && err != 0 {
-			rt.Log("[sqlite] open(%s) rc=%d", guestPath, int(rc))
-		} else {
-			rt.Log("[sqlite] open(%s) -> handle=0x%x rc=%d", guestPath, rt.Mem.Read64(outPtr), int(rc))
-		}
+		rt.Mem.Write64(outPtr, h)
 		rt.CPU.X[0] = uint64(int64(rc))
 	}
 
 	rt.RegisterSymbol("_sqlite3_open", func(rt *objc.Runtime) { openFn(rt, false) })
 	rt.RegisterSymbol("_sqlite3_open_v2", func(rt *objc.Runtime) { openFn(rt, true) })
-	rt.RegisterSymbol("_sqlite3_close", func(rt *objc.Runtime) {
+	closeDB := func(rt *objc.Runtime, deferred bool) {
 		h := rt.CPU.X[0]
-		if db, ok := dbs[h]; ok {
-			rc := C.sqlite3_close(db)
-			delete(dbs, h)
-			rt.CPU.X[0] = uint64(int64(rc))
+		db := dbs[h]
+		rt.CPU.X[0] = sqliteOK
+		if db == nil {
 			return
 		}
-		rt.CPU.X[0] = 0
-	})
+		var rc C.int
+		if deferred {
+			rc = C.sqlite3_close_v2(db)
+		} else {
+			rc = C.sqlite3_close(db)
+		}
+		if rc == sqliteOK {
+			delete(dbs, h)
+		}
+		rt.CPU.X[0] = uint64(int64(rc))
+	}
+	rt.RegisterSymbol("_sqlite3_close", func(rt *objc.Runtime) { closeDB(rt, false) })
+	rt.RegisterSymbol("_sqlite3_close_v2", func(rt *objc.Runtime) { closeDB(rt, true) })
+
 	rt.RegisterSymbol("_sqlite3_exec", func(rt *objc.Runtime) {
 		db := dbs[rt.CPU.X[0]]
 		sqlStr := rt.Mem.ReadCString(rt.CPU.X[1])
@@ -226,8 +248,16 @@ func (e *Env) RegisterSQLite() {
 			rt.CPU.X[0] = 21
 			return
 		}
-		if ptr == 0 || n <= 0 {
-			rt.CPU.X[0] = uint64(int64(C.my_bind_blob(stmt, idx, nil, 0)))
+		if ptr == 0 {
+			rt.CPU.X[0] = uint64(int64(C.sqlite3_bind_null(stmt, idx)))
+			return
+		}
+		if n == 0 {
+			rt.CPU.X[0] = uint64(int64(C.sqlite3_bind_zeroblob(stmt, idx, 0)))
+			return
+		}
+		if n < 0 {
+			rt.CPU.X[0] = sqliteMisuse
 			return
 		}
 		b := rt.Mem.ReadBytes(ptr, uint64(n))

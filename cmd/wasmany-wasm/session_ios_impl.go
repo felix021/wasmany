@@ -5,12 +5,14 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/felix021/wasmany/pkg/hwsim"
 	iosfw "github.com/felix021/wasmany/pkg/ios/frameworks"
 	"github.com/felix021/wasmany/pkg/ios/macho"
 	"github.com/felix021/wasmany/pkg/ios/mem"
 	"github.com/felix021/wasmany/pkg/ios/objc"
+	"github.com/felix021/wasmany/pkg/netbus"
 )
 
 type iosSessionState struct {
@@ -24,11 +26,11 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	m := mem.New()
 	rt := objc.New(m)
 	vfs := iosfw.NewVFS("")
-	vfs.OnChange = s.emitVFSChange
 	machoBytes, execName, err := vfs.MountIPA(pkgBytes)
 	if err != nil {
 		return fmt.Errorf("mount ipa: %w", err)
 	}
+	// Mounting the immutable bundle is not a guest write to a shared folder.
 	s.ios.mem = m
 	s.ios.rt = rt
 	s.ios.vfs = vfs
@@ -36,12 +38,27 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	rt.LogFunc = s.logLine
 
 	env := iosfw.NewEnv(rt, vfs)
+	env.RestorePreferences(bopts.savedPrefs)
+	env.SavePreferences = bopts.savePrefs
+	env.NetDialer = netbus.NewDefaultDialer(bopts.origin)
+	env.NetDialer.SetAuthToken(s.getAuthToken())
 	env.HW = sharedHW
 	s.ios.env = env
 	s.bundleID = env.BundleID
+	s.files = sessionFiles{
+		info: s.getVfsInfoIOS(), read: s.readVfsFileIOS, list: s.listVfsIOS,
+		mkdir: s.mkdirVfsIOS, write: s.writeVfsFileIOS, remove: s.deleteVfsPathIOS,
+	}
+	s.closeSQLite = func() { env.CloseSQLite() }
+	if err := bopts.restoreFiles(s.files); err != nil {
+		return err
+	}
+	vfs.OnChange = s.emitVFSChange
 	if len(bopts.processArgs) > 0 {
 		env.ProcessArgs = append(env.ProcessArgs, bopts.processArgs...)
 	}
+	// Browser rewrites and relays do not expose the final cookie origin.
+	env.DisableAutomaticCookies = true
 	env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) iosfw.HTTPResponse {
 		fr := browserFetch(u, method, headers, body, bopts.origin, bopts.proxyPrefix, s.getAuthToken(), bopts.rewrites)
 		if fr.err == nil && fr.statusCode >= 200 && fr.statusCode < 300 && strings.Contains(strings.ToLower(u), ".mp4") {
@@ -55,6 +72,7 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 		}
 	}
 	env.OnUIUpdate = s.emitUI
+	env.OnAwaitAlert = s.awaitDialog
 	env.OnOpenURL = s.emitOpenURL
 	env.OnEvalJS = s.emitEvalJS
 	env.OnNeedVSync = s.emitNeedVSync
@@ -90,6 +108,36 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	rt.Log("[wasmany/ios] Ready (%d ARM64 steps)", rt.CPU.Steps)
 	// Lift boot-time step cap so post-boot interactive IPC (e.g. Tauri bundle decompression) never truncates.
 	rt.CPU.MaxSteps = 0
+	if env.RunLoopReady != nil {
+		env.RunLoopReady()
+	}
+	// Start continuous Tokio/CFRunLoop/GCD pump for async native socket/IPC callbacks
+	const interval = 30 * time.Millisecond
+	tk := time.NewTicker(interval)
+	s.setBackgrounded = func(hidden bool) {
+		if hidden {
+			tk.Stop()
+		}
+		env.SetBackgrounded(hidden)
+		if !hidden {
+			tk.Reset(interval)
+		}
+	}
+	go func() {
+		defer tk.Stop()
+		for {
+			select {
+			case <-tk.C:
+				s.mu.Lock()
+				if !s.backgrounded {
+					env.TickTimers()
+				}
+				s.mu.Unlock()
+			case <-s.stopCh:
+				return
+			}
+		}
+	}()
 	return nil
 }
 
@@ -101,9 +149,33 @@ func (s *appSession) exportIOSUI() any {
 	return &snap
 }
 
-func (s *appSession) tapViewIOS(id uint64) {
+func (s *appSession) scrollIOSView(id uint64, x, y float64) bool {
+	return s.ios.env != nil && s.ios.env.ScrollIOSView(id, x, y)
+}
+
+func (s *appSession) scrollTableIOS(id uint64, y float64) bool {
+	return s.ios.env != nil && s.ios.env.ScrollTable(id, y)
+}
+
+func (s *appSession) backIOS() {
 	if s.ios.env != nil {
-		s.ios.env.TapView(id)
+		s.ios.env.NavigateBack()
+	}
+}
+
+func (s *appSession) editTextIOS(id uint64, phase, text string) {
+	if s.ios.env != nil {
+		s.ios.env.EditText(id, phase, text)
+	}
+}
+
+func (s *appSession) tapViewIOS(id, path uint64) {
+	if s.ios.env != nil {
+		if path == 0 {
+			s.ios.env.TapView(id)
+		} else {
+			s.ios.env.TapTableRow(id, path)
+		}
 	}
 }
 
@@ -113,10 +185,12 @@ func (s *appSession) selectSegmentIOS(id uint64, idx int64) {
 	}
 }
 
-func (s *appSession) tapDialogIOS(idx int, txt string) {
-	if s.ios.env != nil {
-		s.ios.env.TapAlertAction(idx, txt)
+func (s *appSession) tapDialogIOS(id uint64, idx int, values []string) bool {
+	if s.ios.env == nil || !s.ios.env.SubmitAlert(id, idx, values) {
+		return false
 	}
+	s.ios.env.TickTimers()
+	return true
 }
 
 func (s *appSession) setClipboardIOS(v string) {
@@ -170,7 +244,7 @@ func (s *appSession) mkdirVfsIOS(p string) bool {
 	if s.ios.vfs == nil {
 		return false
 	}
-	s.ios.vfs.MkdirAll(p)
+	s.ios.vfs.MkdirAllSilent(p)
 	return true
 }
 
@@ -234,6 +308,8 @@ func (s *appSession) webInterceptIOS(reqURL, method string, headers map[string]s
 	if s.ios.env == nil {
 		return 0, "", nil, nil, false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.ios.env.WebInterceptRequest(reqURL, method, headers, body)
 }
 
@@ -241,5 +317,7 @@ func (s *appSession) webCallJSInterfaceIOS(iface, meth, rawArgsJSON string) (str
 	if s.ios.env == nil {
 		return "", fmt.Errorf("iOS runtime not booted")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.ios.env.WebCallScriptMessageHandler(meth, rawArgsJSON)
 }

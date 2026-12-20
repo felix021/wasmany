@@ -128,7 +128,7 @@ public class MainActivity extends Activity {
                 intent.setType("*/*");
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 try {
-                    startActivityForResult(Intent.createChooser(intent, "Select .ipa or .apk"), REQ_FILE_CHOOSER);
+                    startActivityForResult(Intent.createChooser(intent, "Select an application package"), REQ_FILE_CHOOSER);
                 } catch (Exception e) {
                     filePathCallback = null;
                     return false;
@@ -274,7 +274,8 @@ public class MainActivity extends Activity {
                 if (name == null || name.isEmpty()) {
                     name = "package.apk";
                 }
-                String ext = name.toLowerCase().endsWith(".ipa") ? ".ipa" : ".apk";
+                String suffix = name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+                String ext = suffix.matches("ipa|hap|hpa|app|aab") ? "." + suffix : ".apk";
                 String stored = UUID.randomUUID().toString().replace("-", "") + ext;
                 File dst = new File(inboxDir, stored);
                 try (InputStream in = getContentResolver().openInputStream(srcUri);

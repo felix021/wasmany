@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
@@ -703,7 +704,14 @@ func (e *Env) RegisterMediaAndMisc() {
 		rt.CPU.X[0] = cfg
 	})
 	rt.AddMethod("WKWebView", "setNavigationDelegate:", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.EnsureHostObj(self).Props["navigationDelegate"] = rt.CPU.X[2]
+		del := rt.CPU.X[2]
+		ho := rt.EnsureHostObj(self)
+		ho.Props["navigationDelegate"] = del
+		if del != 0 && ho.Props["pendingNav"] != 0 {
+			nav := ho.Props["pendingNav"]
+			ho.Props["pendingNav"] = 0
+			e.fireWebViewDidFinish(self, nav)
+		}
 	})
 	rt.AddMethod("WKWebView", "navigationDelegate", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.EnsureHostObj(self).Props["navigationDelegate"]
@@ -721,17 +729,12 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKWebView", "setInspectable:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "loadRequest:", func(rt *objc.Runtime, self uint64, sel string) {
 		req := rt.CPU.X[2]
-		u := ""
-		if urlObj := rt.CallObjC(req, "URL"); urlObj != 0 {
-			u = e.urlString(urlObj)
-		}
+		u := e.urlString(rt.CallObjC(req, "URL"))
 		vn := e.getView(self)
 		vn.WebURL = u
 		vn.WebHTML = ""
-		if strings.HasPrefix(u, "file://") {
-			if b, ok := e.VFS.ReadFile(strings.TrimPrefix(u, "file://")); ok {
-				vn.WebHTML = string(b)
-			}
+		if isFileURL(u) {
+			vn.WebHTML = e.webFileHTML(u)
 		} else if idx := strings.Index(u, "://"); idx > 0 {
 			scheme := strings.ToLower(u[:idx])
 			cfg := rt.EnsureHostObj(self).Props["configuration"]
@@ -783,9 +786,7 @@ func (e *Env) RegisterMediaAndMisc() {
 		u := e.urlString(rt.CPU.X[2])
 		vn := e.getView(self)
 		vn.WebURL = u
-		if b, ok := e.VFS.ReadFile(strings.TrimPrefix(u, "file://")); ok {
-			vn.WebHTML = string(b)
-		}
+		vn.WebHTML = e.webFileHTML(u)
 		e.ActiveWebView = self
 		e.ActiveWebURL = u
 		e.ActiveWebHTML = vn.WebHTML
@@ -858,9 +859,20 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("SKStoreProductViewController", "setDelegate:", func(rt *objc.Runtime, self uint64, sel string) {})
 }
 
+func (e *Env) webFileHTML(rawURL string) string {
+	if p, err := localFileURLPath(rawURL); err == nil {
+		if data, ok := e.VFS.ReadFile(p); ok {
+			return string(data)
+		}
+	}
+	return ""
+}
+
 func (e *Env) fireWebViewDidFinish(webView, nav uint64) {
-	del := e.RT.EnsureHostObj(webView).Props["navigationDelegate"]
+	ho := e.RT.EnsureHostObj(webView)
+	del := ho.Props["navigationDelegate"]
 	if del == 0 {
+		ho.Props["pendingNav"] = nav
 		return
 	}
 	cls := e.RT.GetObjectClass(del)
@@ -869,6 +881,12 @@ func (e *Env) fireWebViewDidFinish(webView, nav uint64) {
 	}
 	e.RT.MainQueue = append(e.RT.MainQueue, objc.DispatchTask{
 		Fn: func() {
+			if e.RT.LookupMethod(cls, "webView:didStartProvisionalNavigation:") != nil {
+				e.RT.CallObjC(del, "webView:didStartProvisionalNavigation:", webView, nav)
+			}
+			if e.RT.LookupMethod(cls, "webView:didCommitNavigation:") != nil {
+				e.RT.CallObjC(del, "webView:didCommitNavigation:", webView, nav)
+			}
 			if e.RT.LookupMethod(cls, "webView:didFinishNavigation:") != nil {
 				e.RT.CallObjC(del, "webView:didFinishNavigation:", webView, nav)
 			}
@@ -1041,15 +1059,40 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 	td := &schemeTaskData{req: req, status: 200, headers: map[string]string{}}
 	task := e.RT.AllocHostObj("WKURLSchemeTask", td)
 	e.RT.CallObjC(handler, "webView:startURLSchemeTask:", e.ActiveWebView, task)
-	for i := 0; i < 400 && !td.done; i++ {
+	for i := 0; i < 120 && !td.done; i++ {
 		e.RT.DrainQueues(200)
 		if td.done {
 			break
 		}
+		if e.ActiveAlert != 0 {
+			if e.OnUIUpdate != nil {
+				e.OnUIUpdate()
+			}
+			for waitAlert := 0; waitAlert < 800 && !td.done && e.ActiveAlert != 0; waitAlert++ {
+				e.webIpcMu.Unlock()
+				if e.OnAwaitAlert != nil {
+					e.OnAwaitAlert()
+				} else {
+					time.Sleep(25 * time.Millisecond)
+				}
+				e.webIpcMu.Lock()
+				e.RT.DrainQueues(200)
+				if e.PumpThreads != nil {
+					e.PumpThreads(2)
+				}
+				e.RT.DrainQueues(200)
+			}
+			if td.done {
+				break
+			}
+		}
 		if e.PumpThreads != nil {
-			e.PumpThreads(4)
+			e.PumpThreads(2)
 		}
 		e.RT.DrainQueues(200)
+		if !td.done && i >= 2 {
+			time.Sleep(3 * time.Millisecond)
+		}
 	}
 	if td.status == 0 {
 		td.status = 200

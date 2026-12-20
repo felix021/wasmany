@@ -1,0 +1,5 @@
+<resources>
+    <string name="scheme">Night palette</string>
+    <color name="accent">#A8DBFF</color>
+    <color name="on_accent">#00253C</color>
+</resources>

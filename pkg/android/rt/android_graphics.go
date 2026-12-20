@@ -27,6 +27,27 @@ type nioTypedBuf struct {
 	byteArr *vm.Object // optional Java [B backing array
 }
 
+// bindDirectArray wraps a JNI NewDirectByteBuffer Data slice ([]byte) into a
+// nioTypedBuf so all standard ByteBuffer/Buffer natives work on it.
+func bindDirectArray(o *vm.Object) *nioTypedBuf {
+	if o == nil {
+		return nil
+	}
+	if tb, ok := o.Data.(*nioTypedBuf); ok && tb != nil {
+		return tb
+	}
+	if raw, ok := o.Data.([]byte); ok && raw != nil {
+		limit := len(raw)
+		if capField := int(o.GetField("_cap").Long()); capField > 0 && capField <= len(raw) {
+			limit = capField
+		}
+		tb := &nioTypedBuf{raw: raw, lim: limit, cap: len(raw), elemSz: 1, direct: true}
+		o.Data = tb
+		return tb
+	}
+	return nil
+}
+
 func (b *nioTypedBuf) remainingBytes() []byte {
 	if b == nil || len(b.raw) == 0 {
 		return nil
@@ -67,6 +88,7 @@ type paintState struct {
 	TextAlign   uint8 // 0=LEFT, 1=CENTER, 2=RIGHT
 	Bold        bool
 	Alpha       uint8
+	Filter      *vm.Object
 }
 
 type bitmapData struct {
@@ -76,7 +98,9 @@ type bitmapData struct {
 }
 
 type pathData struct {
-	Verbs []gpu.PathVerb
+	Verbs         []gpu.PathVerb
+	fillType      uint8
+	canonicalFill bool // Non-overlapping contours oriented for Canvas2D winding fill.
 }
 
 type motionEventData struct {
@@ -84,11 +108,8 @@ type motionEventData struct {
 	PointerID int32
 	X, Y      float32
 	EventTime int64
-}
-
-type keyEventData struct {
-	Action  int32
-	KeyCode int32
+	DownTime  int64
+	MetaState int32
 }
 
 type javaMemReader struct {
@@ -183,18 +204,35 @@ func (e *Env) TickVSync(tsMs float64) {
 	e.VM.LockGIL()
 	defer e.VM.UnlockGIL()
 
-	// 2. Fire queued Java Choreographer.FrameCallback instances (use System.nanoTime() epoch!)
-	if len(e.ChoreographerCbs) > 0 {
-		cbs := append([]*vm.Object(nil), e.ChoreographerCbs...)
-		e.ChoreographerCbs = e.ChoreographerCbs[:0]
-		nanos := time.Now().UnixNano()
-		for _, cb := range cbs {
-			_, _ = e.VM.CallVirtual(cb, "doFrame", "(J)V", vm.LongVal(nanos))
-		}
+	start := time.Now()
+	frame := e.beginWindowFrame()
+	if len(e.animationTasks) > 0 {
+		e.runAnimationTasks(start)
+	}
+	e.computeScrollFrame()
+	if len(e.propertyRuns) > 0 {
+		e.tickProperties(start)
+	}
+	fired := e.runFrameCallbacks(start)
+	if frame != nil {
+		frame.animation = time.Since(start)
 	}
 
 	// 3. Drain main-thread Handler runnables (e.g. game loops using postDelayed)
 	e.VM.DrainQueues(256)
+
+	draw := e.ActiveGLRenderer != nil || e.ActiveCustomView != nil && e.ActiveCustomView.GetField("_dirty").Bool()
+	if frame != nil {
+		if e.NeedLayout {
+			e.LayoutIfNeeded()
+		}
+		frame.drawStart = time.Now()
+		defer func() {
+			if e.finishWindowFrame(frame, start, draw || fired) {
+				e.VM.DrainQueues(0)
+			}
+		}()
+	}
 
 	// 4. Drive GLSurfaceView.Renderer.onDrawFrame()
 	if e.ActiveGLRenderer != nil {
@@ -254,21 +292,6 @@ func (e *Env) DispatchTouch(action, pointerID int32, x, y float32) {
 	}
 }
 
-// DispatchKey delivers a key event to native AInputQueue and Java Activity handlers.
-func (e *Env) DispatchKey(action, keyCode int32) {
-	if e.NativeKeyHook != nil {
-		e.NativeKeyHook(action, keyCode)
-	}
-	if e.TopAct != nil {
-		ke := e.VM.NewObjectWithData("Landroid/view/KeyEvent;", &keyEventData{Action: action, KeyCode: keyCode})
-		if action == 0 {
-			_, _ = e.VM.CallVirtual(e.TopAct, "onKeyDown", "(ILandroid/view/KeyEvent;)Z", vm.IntVal(keyCode), vm.RefVal(ke))
-		} else {
-			_, _ = e.VM.CallVirtual(e.TopAct, "onKeyUp", "(ILandroid/view/KeyEvent;)Z", vm.IntVal(keyCode), vm.RefVal(ke))
-		}
-	}
-}
-
 func (e *Env) RegisterAndroidGraphics() {
 	v := e.VM
 	e.registerNIOGameBuffers()
@@ -313,26 +336,6 @@ func (e *Env) registerNIOGameBuffers() {
 		obj.SetField("_addr", vm.LongVal(int64(addr)))
 		obj.SetField("_cap", vm.LongVal(int64(tb.cap)))
 		return obj
-	}
-	// bindDirectArray wraps a JNI NewDirectByteBuffer Data slice ([]byte) into a
-	// nioTypedBuf so all standard ByteBuffer/Buffer natives work on it.
-	bindDirectArray := func(o *vm.Object) *nioTypedBuf {
-		if o == nil {
-			return nil
-		}
-		if tb, ok := o.Data.(*nioTypedBuf); ok && tb != nil {
-			return tb
-		}
-		if raw, ok := o.Data.([]byte); ok && raw != nil {
-			limit := len(raw)
-			if capField := int(o.GetField("_cap").Long()); capField > 0 && capField <= len(raw) {
-				limit = capField
-			}
-			tb := &nioTypedBuf{raw: raw, lim: limit, cap: len(raw), elemSz: 1, direct: true}
-			o.Data = tb
-			return tb
-		}
-		return nil
 	}
 	getBufRaw := func(o *vm.Object) (raw []byte, pos, lim, capN *int, little bool) {
 		if o == nil {
@@ -1281,6 +1284,74 @@ func (e *Env) registerNIOGameBuffers() {
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/nio/ByteBuffer;", &nioTypedBuf{raw: raw, pos: p, lim: l, cap: c, elemSz: 1, little: lit})), nil
 	})
+	bbRemainingSlice := func(o *vm.Object) ([]byte, bool) {
+		if o == nil || o.Class == nil || !v.IsAssignableFrom(o.Class, v.ResolveClass("Ljava/nio/ByteBuffer;")) {
+			return nil, false
+		}
+		raw, pos, lim, _, _ := getBufRaw(o)
+		p, l := 0, len(raw)
+		if pos != nil {
+			p = *pos
+		}
+		if lim != nil {
+			l = *lim
+		}
+		if p < 0 {
+			p = 0
+		}
+		if l > len(raw) {
+			l = len(raw)
+		}
+		if p > l {
+			p = l
+		}
+		return raw[p:l], true
+	}
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self == args[0].Ref {
+			return vm.BoolVal(true), nil
+		}
+		a, okA := bbRemainingSlice(self)
+		b, okB := bbRemainingSlice(args[0].Ref)
+		if !okA || !okB {
+			return vm.BoolVal(false), nil
+		}
+		return vm.BoolVal(bytes.Equal(a, b)), nil
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "hashCode", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, _ := bbRemainingSlice(self)
+		h := int32(1)
+		for _, c := range a {
+			h = 31*h + int32(int8(c))
+		}
+		return vm.IntVal(h), nil
+	})
+	bbCompare := func(v *vm.VM, self *vm.Object, other *vm.Object) (vm.Val, *vm.Object) {
+		if other == nil {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/NullPointerException;", "ByteBuffer.compareTo(null)")
+		}
+		a, _ := bbRemainingSlice(self)
+		b, okB := bbRemainingSlice(other)
+		if !okB {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/ClassCastException;", "not a ByteBuffer")
+		}
+		n := len(a)
+		if len(b) < n {
+			n = len(b)
+		}
+		for i := 0; i < n; i++ {
+			if a[i] != b[i] {
+				return vm.IntVal(int32(int8(a[i])) - int32(int8(b[i]))), nil
+			}
+		}
+		return vm.IntVal(int32(len(a) - len(b))), nil
+	}
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "compareTo", "(Ljava/nio/ByteBuffer;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return bbCompare(v, self, args[0].Ref)
+	})
+	v.RegisterNative("Ljava/nio/ByteBuffer;", "compareTo", "(Ljava/lang/Object;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return bbCompare(v, self, args[0].Ref)
+	})
 }
 
 func (e *Env) registerJavaGLES() {
@@ -1925,11 +1996,15 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/Paint;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { getPaint(s); return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/graphics/Paint;", "<init>", "(I)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { getPaint(s); return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/graphics/Paint;", "setColor", "(I)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		getPaint(s).Color = uint32(a[0].Int())
+		p := getPaint(s)
+		p.Color = uint32(a[0].Int())
+		p.Alpha = uint8(p.Color >> 24)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setARGB", "(IIII)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		getPaint(s).Color = (uint32(a[0].Int()&0xFF) << 24) | (uint32(a[1].Int()&0xFF) << 16) | (uint32(a[2].Int()&0xFF) << 8) | uint32(a[3].Int()&0xFF)
+		p := getPaint(s)
+		p.Alpha = uint8(a[0].Int())
+		p.Color = uint32(p.Alpha)<<24 | uint32(a[1].Int()&0xff)<<16 | uint32(a[2].Int()&0xff)<<8 | uint32(a[3].Int()&0xff)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setAlpha", "(I)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -1950,6 +2025,17 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/Paint;", "setStrokeWidth", "(F)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		getPaint(s).StrokeWidth = a[0].Float()
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getStrokeWidth", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.FloatVal(getPaint(s).StrokeWidth), nil
+	})
+	registerPorterDuffColorFilter(v)
+	v.RegisterNative("Landroid/graphics/Paint;", "setColorFilter", "(Landroid/graphics/ColorFilter;)Landroid/graphics/ColorFilter;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		getPaint(s).Filter = a[0].Ref
+		return a[0], nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getColorFilter", "()Landroid/graphics/ColorFilter;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getPaint(s).Filter), nil
 	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setTextSize", "(F)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		getPaint(s).TextSize = a[0].Float()
@@ -1997,29 +2083,35 @@ func (e *Env) registerCanvas2DAndViews() {
 		o.Data = pd
 		return pd
 	}
+	registerPathGeometry(v, getPath)
+	registerImageFormat(v)
 	v.RegisterNative("Landroid/graphics/Path;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { getPath(s); return vm.NullVal(), nil })
 	v.RegisterNative("Landroid/graphics/Path;", "reset", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		getPath(s).Verbs = nil
+		p := getPath(s)
+		p.Verbs = nil
+		p.canonicalFill = false
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Path;", "moveTo", "(FF)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPath(s)
-		p.Verbs = append(p.Verbs, gpu.PathVerb{Op: 0, Args: [6]float32{a[0].Float(), a[1].Float()}})
+		p.appendPath(gpu.PathVerb{Op: 0, Args: [6]float32{a[0].Float(), a[1].Float()}})
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Path;", "lineTo", "(FF)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPath(s)
-		p.Verbs = append(p.Verbs, gpu.PathVerb{Op: 1, Args: [6]float32{a[0].Float(), a[1].Float()}})
+		p.startDrawingContour()
+		p.appendPath(gpu.PathVerb{Op: 1, Args: [6]float32{a[0].Float(), a[1].Float()}})
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Path;", "quadTo", "(FFFF)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPath(s)
-		p.Verbs = append(p.Verbs, gpu.PathVerb{Op: 2, Args: [6]float32{a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()}})
+		p.startDrawingContour()
+		p.appendPath(gpu.PathVerb{Op: 2, Args: [6]float32{a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()}})
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Path;", "close", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPath(s)
-		p.Verbs = append(p.Verbs, gpu.PathVerb{Op: 4})
+		p.appendPath(gpu.PathVerb{Op: 4})
 		return vm.NullVal(), nil
 	})
 
@@ -2101,6 +2193,22 @@ func (e *Env) registerCanvas2DAndViews() {
 		}
 		return e.Canvas2D
 	}
+	v.RegisterNative("Landroid/graphics/drawable/ColorDrawable;", "draw", "(Landroid/graphics/Canvas;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		bounds := s.GetField("_bounds").Ref
+		left, top := bounds.GetField("left").Int(), bounds.GetField("top").Int()
+		width := bounds.GetField("right").Int() - left
+		height := bounds.GetField("bottom").Int() - top
+		color := uint32(s.GetField("_color").Int())
+		if tint := s.GetField("_drawableTint").Ref; tint != nil {
+			tintColor := uint32(tint.GetField("_color").Int())
+			alpha := ((tintColor >> 24) * (color >> 24)) / 255
+			color = alpha<<24 | tintColor&0x00ffffff
+		}
+		if width > 0 && height > 0 && color>>24 != 0 {
+			getC2D(a[0].Ref).DrawRect(float32(left), float32(top), float32(width), float32(height), color, false, 0)
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "getWidth", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(getC2D(s).Width), nil
 	})
@@ -2139,40 +2247,55 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawRect", "(FFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[4].Ref)
 		l, top, r, bot := a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()
-		getC2D(s).DrawRect(l, top, r-l, bot-top, p.Color, p.Style == 1, p.StrokeWidth)
+		getC2D(s).DrawRect(l, top, r-l, bot-top, p.drawColor(), p.Style == 1, p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[6].Ref)
 		l, top, r, bot := a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()
-		getC2D(s).DrawRoundRect(l, top, r-l, bot-top, a[4].Float(), a[5].Float(), p.Color, p.Style == 1, p.StrokeWidth)
+		getC2D(s).DrawRoundRect(l, top, r-l, bot-top, a[4].Float(), a[5].Float(), p.drawColor(), p.Style == 1, p.StrokeWidth)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Canvas;", "drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		p := getPaint(a[3].Ref)
+		l, top, r, bot := rectEdges(a[0].Ref)
+		getC2D(s).DrawRoundRect(l, top, r-l, bot-top, a[1].Float(), a[2].Float(), p.drawColor(), p.Style == 1, p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawCircle", "(FFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[3].Ref)
-		getC2D(s).DrawCircle(a[0].Float(), a[1].Float(), a[2].Float(), p.Color, p.Style == 1, p.StrokeWidth)
+		getC2D(s).DrawCircle(a[0].Float(), a[1].Float(), a[2].Float(), p.drawColor(), p.Style == 1, p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawOval", "(FFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[4].Ref)
 		l, top, r, bot := a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()
-		getC2D(s).DrawOval(l, top, r-l, bot-top, p.Color, p.Style == 1, p.StrokeWidth)
+		getC2D(s).DrawOval(l, top, r-l, bot-top, p.drawColor(), p.Style == 1, p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawLine", "(FFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[4].Ref)
-		getC2D(s).DrawLine(a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float(), p.Color, p.StrokeWidth)
+		getC2D(s).DrawLine(a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float(), p.drawColor(), p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[3].Ref)
-		getC2D(s).DrawText(v.GoString(a[0].Ref), a[1].Float(), a[2].Float(), p.TextSize, p.Color, p.TextAlign, p.Bold)
+		getC2D(s).DrawText(v.GoString(a[0].Ref), a[1].Float(), a[2].Float(), p.TextSize, p.drawColor(), p.TextAlign, p.Bold)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawPath", "(Landroid/graphics/Path;Landroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if a[0].Ref != nil {
 			p := getPaint(a[1].Ref)
-			getC2D(s).DrawPath(getPath(a[0].Ref).Verbs, p.Color, p.Style == 1, p.StrokeWidth)
+			path := getPath(a[0].Ref)
+			verbs := path.Verbs
+			if p.Style != 1 && (path.fillType > pathEvenOdd || path.fillType == pathEvenOdd && !path.canonicalFill) {
+				var ok bool
+				verbs, ok = booleanPath(path, &pathData{}, pathUnion)
+				if !ok {
+					return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "Canvas path fill exceeds supported complexity or uses inverse fill")
+				}
+			}
+			getC2D(s).DrawPath(verbs, p.drawColor(), p.Style == 1, p.StrokeWidth)
 		}
 		return vm.NullVal(), nil
 	})
@@ -2231,16 +2354,6 @@ func (e *Env) registerCanvas2DAndViews() {
 		return vm.NullVal(), nil
 	})
 
-	// Real Choreographer VSync registration
-	v.RegisterNative("Landroid/view/Choreographer;", "postFrameCallback", "(Landroid/view/Choreographer$FrameCallback;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if a[0].Ref != nil {
-			e.ChoreographerCbs = append(e.ChoreographerCbs, a[0].Ref)
-			if e.OnNeedVSync != nil {
-				e.OnNeedVSync()
-			}
-		}
-		return vm.NullVal(), nil
-	})
 }
 
 func (e *Env) registerInputAndAudio() {
@@ -2248,6 +2361,39 @@ func (e *Env) registerInputAndAudio() {
 
 	// MotionEvent & KeyEvent
 	v.RegisterHostClass("Landroid/view/MotionEvent;", "Ljava/lang/Object;")
+	const motion = "Landroid/view/MotionEvent;"
+	v.RegisterNative(motion, "obtain", "(JJIFFI)"+motion, func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		data := &motionEventData{DownTime: a[0].Long(), EventTime: a[1].Long(), Action: a[2].Int(), X: a[3].Float(), Y: a[4].Float(), MetaState: a[5].Int()}
+		return vm.RefVal(v.NewObjectWithData(motion, data)), nil
+	})
+	v.RegisterNative(motion, "obtain", "("+motion+")"+motion, func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if a[0].Ref != nil {
+			if src, ok := a[0].Ref.Data.(*motionEventData); ok {
+				data := *src
+				return vm.RefVal(v.NewObjectWithData(motion, &data)), nil
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(motion, "recycle", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { s.Data = nil; return vm.NullVal(), nil })
+	for _, method := range []string{"getDownTime", "getEventTime", "getMetaState"} {
+		sig := "()J"
+		if method == "getMetaState" {
+			sig = "()I"
+		}
+		v.RegisterNative(motion, method, sig, func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+			if me, ok := s.Data.(*motionEventData); ok {
+				switch method {
+				case "getDownTime":
+					return vm.LongVal(me.DownTime), nil
+				case "getMetaState":
+					return vm.IntVal(me.MetaState), nil
+				}
+				return vm.LongVal(me.EventTime), nil
+			}
+			return vm.LongVal(0), nil
+		})
+	}
 	v.RegisterNative("Landroid/view/MotionEvent;", "getAction", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if me, ok := s.Data.(*motionEventData); ok && me != nil {
 			return vm.IntVal(me.Action), nil
@@ -2292,29 +2438,9 @@ func (e *Env) registerInputAndAudio() {
 		return vm.IntVal(0), nil
 	})
 
-	v.RegisterHostClass("Landroid/view/KeyEvent;", "Ljava/lang/Object;")
-	v.RegisterNative("Landroid/view/KeyEvent;", "getKeyCode", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if ke, ok := s.Data.(*keyEventData); ok && ke != nil {
-			return vm.IntVal(ke.KeyCode), nil
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/view/KeyEvent;", "getAction", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if ke, ok := s.Data.(*keyEventData); ok && ke != nil {
-			return vm.IntVal(ke.Action), nil
-		}
-		return vm.IntVal(0), nil
-	})
+	e.registerKeyEvents()
 
 	// android.media.AudioAttributes / AudioFormat / PlaybackParams / AudioTrack -> pkg/gpu.AudioBridge
-	type audioTrackCfg struct {
-		sampleRate int
-		channels   int
-		encoding   int
-		speed      float32
-		playing    bool
-		written    int
-	}
 	v.RegisterHostClass("Landroid/media/AudioAttributes;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/media/AudioAttributes$Builder;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/media/AudioAttributes$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
@@ -2380,7 +2506,7 @@ func (e *Env) registerInputAndAudio() {
 	v.RegisterHostClass("Landroid/media/AudioTrack;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/media/AudioTrack$Builder;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "<init>", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		s.Data = &audioTrackCfg{sampleRate: 44100, channels: 1, encoding: 2, speed: 1.0}
+		s.Data = newTrack(44100, 1, 2)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "setAudioAttributes", "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -2388,27 +2514,28 @@ func (e *Env) registerInputAndAudio() {
 	})
 	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "setAudioFormat", "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && a[0].Ref != nil {
-			if sr := int(a[0].Ref.GetField("_sr").Int()); sr > 0 {
-				cfg.sampleRate = sr
-			}
-			if ch := int(a[0].Ref.GetField("_ch").Int()); ch > 0 {
-				cfg.channels = ch
-			}
-			if enc := int(a[0].Ref.GetField("_enc").Int()); enc > 0 {
-				cfg.encoding = enc
-			}
+			cfg.applyFormat(a[0].Ref)
 		}
 		return vm.RefVal(s), nil
 	})
-	for _, tm := range []string{"setBufferSizeInBytes", "setTransferMode", "setSessionId", "setPerformanceMode"} {
+	for _, tm := range []string{"setTransferMode", "setSessionId", "setPerformanceMode"} {
 		v.RegisterNative("Landroid/media/AudioTrack$Builder;", tm, "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 			return vm.RefVal(s), nil
 		})
 	}
+	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "setBufferSizeInBytes", "(I)Landroid/media/AudioTrack$Builder;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if size := int(a[0].Int()); size > 0 {
+			if cfg, _ := s.Data.(*audioTrackCfg); cfg != nil {
+				cfg.bufferBytes = size
+			}
+		}
+		return vm.RefVal(s), nil
+	})
 	v.RegisterNative("Landroid/media/AudioTrack$Builder;", "build", "()Landroid/media/AudioTrack;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		cfg := &audioTrackCfg{sampleRate: 44100, channels: 1, encoding: 2, speed: 1.0}
+		cfg := newTrack(44100, 1, 2)
 		if src, ok := s.Data.(*audioTrackCfg); ok && src != nil {
-			*cfg = *src
+			cfg = newTrack(src.sampleRate, src.channels, src.encoding)
+			cfg.bufferBytes = src.bufferBytes
 		}
 		return vm.RefVal(v.NewObjectWithData("Landroid/media/AudioTrack;", cfg)), nil
 	})
@@ -2424,42 +2551,14 @@ func (e *Env) registerInputAndAudio() {
 		if a[2].Int() == 12 { // CHANNEL_OUT_STEREO
 			ch = 2
 		}
-		s.Data = &audioTrackCfg{sampleRate: sr, channels: ch, encoding: int(a[3].Int()), speed: 1.0}
+		cfg := newTrack(sr, ch, int(a[3].Int()))
+		if size := int(a[4].Int()); size > 0 {
+			cfg.bufferBytes = size
+		}
+		s.Data = cfg
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "play", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			cfg.playing = true
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "pause", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			cfg.playing = false
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "flush", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Landroid/media/AudioTrack;", "stop", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			cfg.playing = false
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "release", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	v.RegisterNative("Landroid/media/AudioTrack;", "getState", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(1), nil }) // STATE_INITIALIZED
-	v.RegisterNative("Landroid/media/AudioTrack;", "getPlayState", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && cfg.playing {
-			return vm.IntVal(3), nil // PLAYSTATE_PLAYING
-		}
-		return vm.IntVal(1), nil // PLAYSTATE_STOPPED
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "getPlaybackHeadPosition", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			return vm.IntVal(int32(cfg.written)), nil
-		}
-		return vm.IntVal(0), nil
-	})
+	e.registerTrackState()
 	v.RegisterNative("Landroid/media/AudioTrack;", "getAudioSessionId", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(1), nil
 	})
@@ -2469,102 +2568,26 @@ func (e *Env) registerInputAndAudio() {
 		}
 		return vm.IntVal(44100), nil
 	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "setVolume", "(F)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "setStereoVolume", "(FF)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "write", "(Ljava/nio/ByteBuffer;II)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		sz := int(a[1].Int())
-		if sz <= 0 {
-			return vm.IntVal(0), nil
-		}
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			ch := cfg.channels
-			if ch <= 0 {
-				ch = 2
-			}
-			cfg.written += sz / (2 * ch)
-		}
-		return vm.IntVal(int32(sz)), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([BII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		cnt := int(a[2].Int())
-		if cnt <= 0 {
-			return vm.IntVal(0), nil
-		}
-		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil {
-			ch := cfg.channels
-			if ch <= 0 {
-				ch = 2
-			}
-			cfg.written += cnt / (2 * ch)
-		}
-		return vm.IntVal(int32(cnt)), nil
-	})
+	e.registerTrackWrites()
 	v.RegisterNative("Landroid/media/AudioTrack;", "<init>", "(Landroid/media/AudioAttributes;Landroid/media/AudioFormat;III)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		s.Data = &audioTrackCfg{sampleRate: 44100, channels: 2, encoding: 2, speed: 1.0}
+		cfg := newTrack(44100, 2, 2)
+		cfg.applyFormat(a[1].Ref)
+		if size := int(a[2].Int()); size > 0 {
+			cfg.bufferBytes = size
+		}
+		s.Data = cfg
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/media/AudioTrack;", "setPlaybackParams", "(Landroid/media/PlaybackParams;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		if cfg, ok := s.Data.(*audioTrackCfg); ok && cfg != nil && a[0].Ref != nil {
-			if sp := a[0].Ref.GetField("_speed").Float(); sp > 0 {
+			cfg.mu.Lock()
+			defer cfg.mu.Unlock()
+			if sp := a[0].Ref.GetField("_speed").Float(); sp > 0 && !cfg.released {
 				cfg.speed = sp
 			}
 		}
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([SII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		arr := a[0].Ref
-		off, cnt := int(a[1].Int()), int(a[2].Int())
-		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.Ints()) {
-			return vm.IntVal(0), nil
-		}
-		cfg, _ := s.Data.(*audioTrackCfg)
-		sr, ch := 44100, 1
-		if cfg != nil {
-			sr, ch = cfg.sampleRate, cfg.channels
-			cfg.written += cnt
-		}
-		pcm := make([]int16, cnt)
-		for i := 0; i < cnt; i++ {
-			pcm[i] = int16(arr.Ints()[off+i])
-		}
-		e.Audio.WritePCM16(sr, ch, pcm)
-		return vm.IntVal(int32(cnt)), nil
-	})
-	v.RegisterNative("Landroid/media/AudioTrack;", "write", "([FIII)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		arr := a[0].Ref
-		off, cnt := int(a[1].Int()), int(a[2].Int())
-		if arr == nil || cnt <= 0 || off < 0 || off+cnt > len(arr.Ints()) {
-			return vm.IntVal(0), nil
-		}
-		cfg, _ := s.Data.(*audioTrackCfg)
-		sr, ch := 22050, 1
-		if cfg != nil {
-			sr, ch = cfg.sampleRate, cfg.channels
-			cfg.written += cnt
-		}
-		pcm := make([]int16, cnt)
-		var peak float32
-		for i := 0; i < cnt; i++ {
-			f := math.Float32frombits(uint32(arr.Ints()[off+i]))
-			if f > 1 {
-				f = 1
-			} else if f < -1 {
-				f = -1
-			}
-			if af := float32(math.Abs(float64(f))); af > peak {
-				peak = af
-			}
-			pcm[i] = int16(f * 32767.0)
-		}
-		e.Audio.WritePCM16(sr, ch, pcm)
-		v.Log("[audio] AudioTrack.write(float[%d] @ %dHz ch=%d peak=%.4f)", cnt, sr, ch, peak)
-		return vm.IntVal(int32(cnt)), nil
-	})
-
 	// javax.microedition.khronos.egl.* (EGL10 — used by libGDX, GLSurfaceView, etc.)
 	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLContext;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljavax/microedition/khronos/egl/EGLDisplay;", "Ljava/lang/Object;")

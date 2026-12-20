@@ -2,7 +2,7 @@ package elfjni
 
 import (
 	"fmt"
-	"os"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +61,14 @@ type threadState struct {
 	pthKeys   map[uint32]uint64
 	doneCh    chan struct{}
 	retVal    uint64
+	tlsBase   uint64
+	detached  bool
+	joining   bool
+	userStack bool
+	exitFns   []threadDestructor
+	cleanup   []pthreadCleanup
+	pthread   bool
+	exit      *pthreadExit
 }
 
 type Runtime struct {
@@ -69,11 +77,19 @@ type Runtime struct {
 	Mem *mem.Memory
 	CPU *arm64.CPU
 
+	initMu       sync.Mutex
+	ready        chan struct{}
+	nextJavaAddr uint64
+	javaRegions  []javaMemoryRegion
+	vsyncPacing  atomic.Bool
+
 	mu           sync.Mutex
 	loadMu       sync.Mutex
 	loadingLibs  map[string]*libLoadState
+	libDirMu     sync.Mutex
+	extraLibDirs map[string]bool
 	mainCPUMu    sync.Mutex
-	booted       bool
+	booted       atomic.Bool
 	mainGID      int64
 	traceTraps   bool
 	jniPoolMu    sync.Mutex
@@ -86,6 +102,7 @@ type Runtime struct {
 	trapMu       sync.RWMutex
 	nextTrapAddr uint64
 	traps        map[uint64]TrapFunc
+	leafTraps    map[uint64]bool
 	trapNames    map[uint64]string
 	symTramp     map[string]uint64
 	hostSyms     map[string]uint64
@@ -101,10 +118,16 @@ type Runtime struct {
 	fileLocks   *fileLockTable
 	symlinks    map[string]string
 
-	thMu          sync.Mutex
-	nextTid       uint64
-	threads       map[uint64]*threadState
-	nextPthKey    uint32
+	thMu                sync.Mutex
+	nextTid             uint64
+	threads             map[uint64]*threadState
+	nextPthKey          uint32
+	pthDestructors      map[uint32]uint64
+	pendingPthreadExits atomic.Int32
+
+	mmapMu       sync.Mutex
+	mmapBackings map[uint64]*mmapBacking
+
 	pthOnceMu     sync.Mutex
 	pthOnce       map[uint64]chan struct{}
 	bootMonoStart time.Time
@@ -119,10 +142,14 @@ type Runtime struct {
 	ioNotify chan struct{}
 
 	// ALooper state (per-looper or global main looper)
-	looperMu     sync.Mutex
-	looperAddr   uint64
-	looperFds    map[int32]looperWatch
-	looperWakeCh chan struct{}
+	looperMu   sync.Mutex
+	looperAddr uint64
+	looperFds  map[int32]looperWatch
+	looperWake map[uint64]chan struct{}
+
+	// YieldLooper lets a browser host service incoming events between blocking
+	// polls. Set before starting the first guest thread.
+	YieldLooper func()
 
 	// Shutdown channel
 	closedOnce sync.Once
@@ -164,6 +191,7 @@ type Runtime struct {
 	jniFuncs       map[uint64]TrapFunc
 	jniFuncNames   map[uint64]string
 	totalSteps     uint64
+	mainSteps      atomic.Uint64
 	gfx            *ndkGfxState
 	sigMu          sync.RWMutex
 	sigActions     map[int]sigActionEntry
@@ -198,158 +226,6 @@ type jniFieldRef struct {
 	Name   string
 	Sig    string
 	Static bool
-}
-
-func New(v *vm.VM, env *rt.Env) *Runtime {
-	m := mem.New()
-	if os.Getenv("WASMANY_NO_REUSE") != "" {
-		m.SetNoReuse(true)
-	}
-	r := &Runtime{
-		VM:            v,
-		Env:           env,
-		Mem:           m,
-		nextLoadBase:  mem.ImageBase,
-		LoadedLibs:    make(map[string]*LoadedELF),
-		ExportSyms:    make(map[string]uint64),
-		loadingLibs:   make(map[string]*libLoadState),
-		nextTrapAddr:  mem.ImportBase,
-		traps:         make(map[uint64]TrapFunc),
-		trapNames:     make(map[uint64]string),
-		symTramp:      make(map[string]uint64),
-		hostSyms:      make(map[string]uint64),
-		unimplLogged:  make(map[string]bool),
-		traceTraps:    os.Getenv("WASMANY_TRACE_TRAPS") != "",
-		nextFD:        10,
-		fds:           make(map[int32]*VFSFile),
-		sigActions:    make(map[int]sigActionEntry),
-		nextTid:       2000,
-		threads:       make(map[uint64]*threadState),
-		nextPthKey:    1,
-		pthOnce:       make(map[uint64]chan struct{}),
-		bootMonoStart: time.Now(),
-		futexWaiters:  make(map[uint64][]chan struct{}),
-		ioNotify:      make(chan struct{}),
-		looperFds:     make(map[int32]looperWatch),
-		looperWakeCh:  make(chan struct{}, 16),
-		closedCh:      make(chan struct{}),
-		dnsHostIP:     make(map[string]uint32),
-		dnsIPHost:     make(map[uint32]string),
-		nextDynIP:     0x0afa0001, // 10.250.0.1
-		nextHandle:    0x1000,
-		handles:       make(map[uint64]*vm.Object),
-		objToGlobal:   make(map[*vm.Object]uint64),
-		nextMid:       0x20000,
-		methodIDs:     make(map[uint64]*vm.Method),
-		methodKeyToID: make(map[string]uint64),
-		nextFid:       0x40000,
-		fieldIDs:      make(map[uint64]*jniFieldRef),
-		fieldKeyToID:  make(map[string]uint64),
-		registeredNat: make(map[string]uint64),
-		pendingExc:    make(map[uint64]*vm.Object),
-		jniFuncs:      make(map[uint64]TrapFunc),
-		jniFuncNames:  make(map[uint64]string),
-		dbgTrace:      os.Getenv("WASMANY_DBG_TRACE") != "",
-		mainGID:       curGoID(),
-	}
-	r.CPU = arm64.New(m, r.onTrap)
-	r.CPU.OnSVC = r.handleLinuxSVC
-	r.CPU.MaxSteps = 0 // long-lived interactive native runtime
-	r.CPU.ThreadID = 1000
-	r.CPU.TLSAddr = m.TLSAddr()
-	r.threads[1000] = &threadState{
-		tid:       1000,
-		cpu:       r.CPU,
-		errnoAddr: m.Calloc(1, 16),
-		stackBase: mem.StackBase,
-		stackSize: mem.StackSize,
-		pthKeys:   make(map[uint32]uint64),
-		doneCh:    make(chan struct{}),
-	}
-
-	// Initialize standard FDs 0, 1, 2
-	r.fds[0] = &VFSFile{Path: "/dev/stdin", Kind: "devnull"}
-	r.fds[1] = &VFSFile{Path: "/dev/stdout", Kind: "stdout"}
-	r.fds[2] = &VFSFile{Path: "/dev/stderr", Kind: "stderr"}
-
-	r.initBionic()
-	r.initZlibAndExtraBionic()
-	r.initJNI()
-	r.initGraphicsAndGameNDK()
-	r.mountSystemELFs()
-	if env != nil {
-		env.OpenNativeFD = r.OpenVFSFile
-		env.CloseNativeFD = r.CloseFD
-		env.AllocGuestMem = func(size int) (uint64, []byte) {
-			if size <= 0 {
-				return 0, nil
-			}
-			ptr := r.Mem.Malloc(uint64(size))
-			if ptr == 0 {
-				return 0, nil
-			}
-			sl, ok := r.Mem.Slice(ptr, uint64(size))
-			if !ok {
-				return 0, nil
-			}
-			clear(sl)
-			return ptr, sl
-		}
-		env.AllocArtDexFile = func(dexAddr, dexSize uint64) uint64 {
-			// Allocate a standard AOSP Android 10-14 64-bit art::DexFile object in guest memory:
-			//   +0x00: vtable*
-			//   +0x08: begin_          +0x10: size_
-			//   +0x18: data_begin_     +0x20: data_size_
-			//   +0x28: location_ (24B libc++ SSO std::string)
-			//   +0x40: location_checksum_
-			//   +0x48: header_         +0x50: string_ids_
-			//   +0x58: type_ids_       +0x60: field_ids_
-			//   +0x68: method_ids_     +0x70: proto_ids_
-			//   +0x78: class_defs_     +0x80: oat_dex_file_
-			//   +0x88: container_
-			ptr := r.Mem.Calloc(1, 256)
-			r.Mem.Write64(ptr+0x00, 0x7f80248000)
-			r.Mem.Write64(ptr+0x08, dexAddr)
-			r.Mem.Write64(ptr+0x10, dexSize)
-			r.Mem.Write64(ptr+0x18, dexAddr)
-			r.Mem.Write64(ptr+0x20, dexSize)
-			// libc++ short string "[anonymous]" (len=11 -> tag=22)
-			r.Mem.Write8(ptr+0x28, 11<<1)
-			_ = r.Mem.WriteBytes(ptr+0x29, []byte("[anonymous]\x00"))
-			if dexAddr != 0 && dexSize >= 112 {
-				r.Mem.Write32(ptr+0x40, r.Mem.Read32(dexAddr+0x08)) // checksum
-				r.Mem.Write64(ptr+0x48, dexAddr)
-				if off := uint64(r.Mem.Read32(dexAddr + 0x3c)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x50, dexAddr+off)
-				}
-				if off := uint64(r.Mem.Read32(dexAddr + 0x44)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x58, dexAddr+off)
-				}
-				if off := uint64(r.Mem.Read32(dexAddr + 0x54)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x60, dexAddr+off)
-				}
-				if off := uint64(r.Mem.Read32(dexAddr + 0x5c)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x68, dexAddr+off)
-				}
-				if off := uint64(r.Mem.Read32(dexAddr + 0x4c)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x70, dexAddr+off)
-				}
-				if off := uint64(r.Mem.Read32(dexAddr + 0x64)); off > 0 && off < dexSize {
-					r.Mem.Write64(ptr+0x78, dexAddr+off)
-				}
-			}
-			r.Mem.Write64(ptr+0x88, ptr+0xc0) // non-null DexFileContainer*
-			r.artDexMu.Lock()
-			r.artDexFiles = append(r.artDexFiles, &artDexFileEntry{
-				ptr:       ptr,
-				lastBegin: dexAddr,
-				lastSize:  dexSize,
-			})
-			r.artDexMu.Unlock()
-			return ptr
-		}
-	}
-	return r
 }
 
 // syncArtDexFiles inspects tracked synthetic art::DexFile structs (allocated for
@@ -419,7 +295,7 @@ func dexContentFingerprint(b []byte) uint64 {
 }
 
 func (r *Runtime) OpenVFSFile(p string, flags int) int32 {
-	if r.Env == nil || r.Env.VFS == nil {
+	if r.isClosed() || r.Env == nil || r.Env.VFS == nil {
 		return -1
 	}
 	p = r.Env.VFS.Norm(p)
@@ -459,20 +335,40 @@ func (r *Runtime) CloseFD(fd int32) {
 
 func (r *Runtime) Close() {
 	r.closedOnce.Do(func() {
+		r.initMu.Lock()
 		close(r.closedCh)
+		r.javaRegions = nil
+		r.initMu.Unlock()
 		r.signalIO()
+
 		r.fdMu.Lock()
-		for _, f := range r.fds {
+		fds := r.fds
+		r.fds = make(map[int32]*VFSFile)
+		r.fdMu.Unlock()
+		for _, f := range fds {
 			if f.Sock != nil {
 				f.Sock.Close()
 			}
 		}
-		r.fdMu.Unlock()
 	})
 }
 
 func (r *Runtime) TotalARM64Steps() uint64 {
-	return r.CPU.Steps + atomic.LoadUint64(&r.totalSteps)
+	if r.Initialized() && r.mainCPUMu.TryLock() {
+		r.mainSteps.Store(r.CPU.Steps)
+		r.mainCPUMu.Unlock()
+	}
+	return r.mainSteps.Load() + atomic.LoadUint64(&r.totalSteps)
+}
+
+// HasLoadedLibraries reports whether an ELF was mapped into the native runtime.
+func (r *Runtime) HasLoadedLibraries() bool {
+	if !r.Initialized() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.LoadedLibs) != 0
 }
 
 func (r *Runtime) threadOf(cpu *arm64.CPU) *threadState {
@@ -527,9 +423,17 @@ func (r *Runtime) allocTrap(name string, fn TrapFunc) uint64 {
 	return addr
 }
 
-func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) error {
+func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
+	// A closed runtime cannot service retries after a blocking call wakes.
+	if r.isClosed() {
+		return errRuntimeClosed
+	}
 	r.trapMu.RLock()
 	fn, ok := r.traps[pc]
+	if ok && r.leafTraps[pc] && !r.traceTraps {
+		r.trapMu.RUnlock()
+		return fn(cpu)
+	}
 	name := r.trapNames[pc]
 	if !ok {
 		fn, ok = r.jniFuncs[pc]
@@ -557,6 +461,11 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) error {
 				delete(r.curCPUByGid, gid)
 			}
 			r.curCPUMu.Unlock()
+			// Some host callbacks run nested native calls. An exit from
+			// one of those calls must outlive the nested return sentinel.
+			if err != errPthreadExit && r.hasPendingPthreadExit(cpu) {
+				err = errPthreadExit
+			}
 		}()
 		if r.traceTraps {
 			if name == "strcmp" || name == "strncmp" {
@@ -622,31 +531,70 @@ func (r *Runtime) currentNativeCPU() *arm64.CPU {
 }
 
 func (r *Runtime) loadFromAPKWithCPU(libName string, cpu *arm64.CPU) error {
+	shortName := libName
+	if strings.Contains(libName, "/") {
+		base := path.Base(libName)
+		shortName = strings.TrimSuffix(strings.TrimPrefix(base, "lib"), ".so")
+		if r.Env != nil && r.Env.VFS != nil {
+			if b, ok := r.Env.VFS.ReadFile(libName); ok && len(b) > 0 {
+				dir := path.Dir(libName)
+				r.libDirMu.Lock()
+				if r.extraLibDirs == nil {
+					r.extraLibDirs = make(map[string]bool)
+				}
+				r.extraLibDirs[dir] = true
+				r.libDirMu.Unlock()
+				r.log("[elf] Loading VFS %s (%d bytes)", libName, len(b))
+				return r.loadLibraryWithCPU(shortName, b, cpu)
+			}
+		}
+	} else {
+		shortName = strings.TrimSuffix(strings.TrimPrefix(libName, "lib"), ".so")
+	}
 	candidates := []string{
-		"lib/arm64-v8a/lib" + libName + ".so",
-		"lib/arm64-v8a/" + libName,
+		"lib/arm64-v8a/lib" + shortName + ".so",
+		"lib/arm64-v8a/" + shortName,
+		"lib/arm64-v8a/" + path.Base(libName),
 	}
 	var data []byte
 	var found string
 	for _, c := range candidates {
-		if b, ok := r.Env.APKFiles[c]; ok {
-			data = b
-			found = c
-			break
+		if r.Env != nil {
+			if b, ok := r.Env.APKFiles[c]; ok {
+				data = b
+				found = c
+				break
+			}
+		}
+	}
+	if data == nil && r.Env != nil && r.Env.VFS != nil {
+		r.libDirMu.Lock()
+		dirs := make([]string, 0, len(r.extraLibDirs))
+		for d := range r.extraLibDirs {
+			dirs = append(dirs, d)
+		}
+		r.libDirMu.Unlock()
+		for _, d := range dirs {
+			p := d + "/lib" + shortName + ".so"
+			if b, ok := r.Env.VFS.ReadFile(p); ok && len(b) > 0 {
+				data = b
+				found = p
+				break
+			}
 		}
 	}
 	if data == nil {
-		return fmt.Errorf("native library %q not found in APK (tried lib/arm64-v8a)", libName)
+		return fmt.Errorf("native library %q not found in APK or VFS (tried lib/arm64-v8a)", libName)
 	}
 	r.log("[elf] Loading %s (%d bytes)", found, len(data))
-	return r.loadLibraryWithCPU(libName, data, cpu)
+	return r.loadLibraryWithCPU(shortName, data, cpu)
 }
 
 // MarkBooted signals that initial main-thread Activity boot is complete and
 // subsequent WebView/JNI callbacks should execute on pooled worker CPUs so
 // they never deadlock the main ALooper thread (PumpALooper).
 func (r *Runtime) MarkBooted() {
-	r.booted = true
+	r.booted.Store(true)
 }
 
 func (r *Runtime) acquireJNICPU() *arm64.CPU {
@@ -686,6 +634,8 @@ func (r *Runtime) acquireJNICPU() *arm64.CPU {
 }
 
 func (r *Runtime) releaseJNICPU(c *arm64.CPU) {
+	atomic.AddUint64(&r.totalSteps, c.Steps)
+	c.Steps = 0
 	r.jniPoolMu.Lock()
 	r.jniPool = append(r.jniPool, c)
 	r.jniPoolMu.Unlock()

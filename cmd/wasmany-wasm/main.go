@@ -9,13 +9,17 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall/js"
 	"time"
 
 	"github.com/felix021/wasmany/pkg/hwsim"
+	"github.com/felix021/wasmany/pkg/netbus"
+	"github.com/felix021/wasmany/pkg/preferences"
 )
 
 type urlRewrite struct {
@@ -29,19 +33,23 @@ type splitPackage struct {
 }
 
 type bootOptions struct {
-	fileName    string
-	surfW       int32
-	surfH       int32
-	logicalW    float64
-	logicalH    float64
-	screenScale float64
-	proxyPrefix string
-	origin      string
-	authToken   string
-	rewrites    []urlRewrite
-	processArgs []string
-	initPrefs   map[string]map[string]any
-	splits      []splitPackage
+	loadFiles     js.Value
+	activityState []byte
+	fileName      string
+	surfW         int32
+	surfH         int32
+	logicalW      float64
+	logicalH      float64
+	screenScale   float64
+	proxyPrefix   string
+	origin        string
+	authToken     string
+	rewrites      []urlRewrite
+	processArgs   []string
+	savedPrefs    preferences.Snapshot
+	savePrefs     preferences.Save
+	initPrefs     map[string]map[string]any
+	splits        []splitPackage
 }
 
 type unifiedSnapshot struct {
@@ -53,10 +61,26 @@ type unifiedSnapshot struct {
 	Android         any    `json:"android,omitempty"`
 	Linux           any    `json:"linux,omitempty"`
 	Win32           any    `json:"win32,omitempty"`
-	Harmony         any    `json:"harmony,omitempty"`
+}
+
+// Bind the current platform's file operations after its package has mounted.
+// Host writes are silent so a restored file cannot trigger a write back to the host.
+type sessionFiles struct {
+	info   map[string]any
+	read   func(string) ([]byte, bool)
+	list   func(string) any
+	write  func(string, []byte) bool
+	mkdir  func(string) bool
+	remove func(string) bool
 }
 
 type appSession struct {
+	files           sessionFiles
+	closeSQLite     func()
+	backgrounded    bool
+	setBackgrounded func(bool)
+	dialogActions   chan func()
+	bootDone        chan struct{}
 	mu              sync.Mutex
 	platform        string // "ios" | "android"
 	appName         string
@@ -82,6 +106,9 @@ type appSession struct {
 
 var sess *appSession
 
+// Only dialog clicks may enter a suspended mobile boot.
+var bootingSession *appSession
+
 func makePromise(fn func() (any, error)) js.Value {
 	handler := js.FuncOf(func(this js.Value, args []js.Value) any {
 		resolve, reject := args[0], args[1]
@@ -98,6 +125,26 @@ func makePromise(fn func() (any, error)) js.Value {
 	p := js.Global().Get("Promise").New(handler)
 	handler.Release()
 	return p
+}
+
+// Capture the destination before queueing an input RPC. A visibility
+// change or a new boot can win the session lock while this event waits.
+func inputPromise(apply func(*appSession) error) js.Value {
+	s := sess
+	return makePromise(func() (any, error) {
+		if s == nil {
+			return nil, fmt.Errorf("not booted")
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s != sess || s.backgrounded {
+			return "{}", nil
+		}
+		if err := apply(s); err != nil {
+			return nil, err
+		}
+		return s.snapshotJSON(), nil
+	})
 }
 
 func detectPackagePlatform(pkgBytes []byte, fileName string) (string, error) {
@@ -149,6 +196,13 @@ func (s *appSession) setAuthToken(tok string) {
 	s.setAndroidAuthToken(tok)
 }
 
+func webResourceResult(status int, mime string, headers map[string]string, data []byte) map[string]any {
+	out := js.Global().Get("Uint8Array").New(len(data))
+	js.CopyBytesToJS(out, data)
+	h, _ := json.Marshal(headers)
+	return map[string]any{"status": status, "mime": mime, "headersJSON": string(h), "bytes": out}
+}
+
 func browserFetch(targetURL, method string, headers map[string]string, body []byte, origin, proxyPrefix, authToken string, rewrites []urlRewrite) fetchResult {
 	for _, rw := range rewrites {
 		if rw.From != "" && strings.HasPrefix(targetURL, rw.From) {
@@ -159,21 +213,16 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 
 	fetchURL := targetURL
 	viaProxy := false
-	if origin != "" && strings.HasPrefix(targetURL, origin+"/") {
-		fetchURL = targetURL
-	} else if parsedU, perr := url.Parse(targetURL); perr == nil && (parsedU.Scheme == "http" || parsedU.Scheme == "https") {
-		h := strings.ToLower(parsedU.Hostname())
-		isLocal := h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "::1" || strings.HasPrefix(h, "127.")
-		if isLocal {
-			// Loopback stays local in the browser — never bounce loopback HTTP through wasmany-server's /api/fetch.
-			fetchURL = targetURL
-		} else if proxyPrefix != "" {
+	if parsed, err := url.Parse(targetURL); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+		if netbus.IsLoopbackHost(parsed.Hostname()) {
+			return loopbackHTTP(parsed, method, headers, body)
+		}
+		if proxyPrefix != "" && !(origin != "" && strings.HasPrefix(targetURL, origin+"/")) {
 			fetchURL = proxyPrefix + url.QueryEscape(targetURL)
 			viaProxy = true
 		}
-	} else if proxyPrefix != "" && (strings.HasPrefix(targetURL, "http://") || strings.HasPrefix(targetURL, "https://")) {
-		fetchURL = proxyPrefix + url.QueryEscape(targetURL)
-		viaProxy = true
+	} else if err != nil {
+		return fetchResult{err: err}
 	}
 
 	opts := js.Global().Get("Object").New()
@@ -228,7 +277,7 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 	onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
 		msg := "fetch error"
 		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
-			msg = args[0].Call("toString").String()
+			msg = js.Global().Get("String").Invoke(args[0]).String()
 		}
 		ch <- fetchResult{err: fmt.Errorf("%s", msg)}
 		return nil
@@ -274,6 +323,9 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 }
 
 func (s *appSession) snapshotJSON() string {
+	if s.platform == "harmony" {
+		return s.snapshotHarmonyJSON()
+	}
 	us := &unifiedSnapshot{
 		Platform:        s.platform,
 		AppName:         s.appName,
@@ -291,6 +343,14 @@ func (s *appSession) snapshotJSON() string {
 	return string(b)
 }
 
+func (s *appSession) awaitDialog() {
+	select {
+	case action := <-s.dialogActions:
+		action()
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
 func (s *appSession) emitUI() {
 	if s.onUIUpdate.Type() == js.TypeFunction {
 		s.onUIUpdate.Invoke(s.snapshotJSON())
@@ -306,6 +366,12 @@ func (s *appSession) emitOpenURL(u string) {
 func (s *appSession) emitEvalJS(script string) {
 	if script != "" && s.onEvalJS.Type() == js.TypeFunction {
 		s.onEvalJS.Invoke(script)
+	}
+}
+
+func (s *appSession) emitJavaFrame(delayMs int64) {
+	if s.onNeedVSync.Type() == js.TypeFunction {
+		s.onNeedVSync.Invoke(float64(delayMs))
 	}
 }
 
@@ -334,11 +400,23 @@ func (s *appSession) logLine(msg string) {
 	}
 }
 
+func (s *appSession) shutdown() {
+	close(s.stopCh)
+	s.closeAndroid()
+	if s.closeSQLite != nil {
+		s.closeSQLite()
+	}
+}
+
 func main() {
+	// Proactively pace Go 1.24 GC below wasm32's 2 GiB linear memory ceiling for multi-DEX apps.
+	debug.SetMemoryLimit(1300 << 20)
+	debug.SetGCPercent(60)
 	sharedHW := hwsim.New()
 	api := js.Global().Get("Object").New()
 
 	// boot(pkgUint8Array, options) -> Promise<unifiedSnapshotJSON>
+	var booting bool
 	api.Set("boot", js.FuncOf(func(this js.Value, args []js.Value) any {
 		if len(args) < 1 {
 			return makePromise(func() (any, error) { return nil, fmt.Errorf("missing package bytes") })
@@ -362,6 +440,17 @@ func main() {
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
+			bopts.loadFiles = opts.Get("loadFiles")
+			if state := opts.Get("activityState"); !state.IsUndefined() && !state.IsNull() {
+				// Enforce the Android snapshot limit before allocating Wasm memory.
+				if !state.InstanceOf(js.Global().Get("Uint8Array")) || state.Get("byteLength").Float() > 1<<20 {
+					return makePromise(func() (any, error) {
+						return nil, fmt.Errorf("activityState must be a Uint8Array of at most 1 MiB")
+					})
+				}
+				bopts.activityState = make([]byte, state.Get("byteLength").Int())
+				js.CopyBytesToGo(bopts.activityState, state)
+			}
 			if v := opts.Get("fileName"); v.Type() == js.TypeString {
 				bopts.fileName = v.String()
 			}
@@ -424,6 +513,18 @@ func main() {
 					bopts.processArgs = append(bopts.processArgs, paArr.Index(i).String())
 				}
 			}
+			if saved := opts.Get("savedPreferences"); saved.Type() == js.TypeString && saved.String() != "" {
+				if err := json.Unmarshal([]byte(saved.String()), &bopts.savedPrefs); err != nil {
+					bopts.savedPrefs = nil
+				}
+			}
+			if save := opts.Get("savePreferences"); save.Type() == js.TypeFunction {
+				bopts.savePrefs = func(edit preferences.Edit) {
+					if raw, err := json.Marshal(edit); err == nil {
+						save.Invoke(string(raw))
+					}
+				}
+			}
 			if pfStr := opts.Get("prefsJSON"); pfStr.Type() == js.TypeString && pfStr.String() != "" {
 				_ = json.Unmarshal([]byte(pfStr.String()), &bopts.initPrefs)
 			}
@@ -454,22 +555,24 @@ func main() {
 		}
 
 		return makePromise(func() (any, error) {
-			if sq := js.Global().Get("__wasmanySQLite"); sq.Type() == js.TypeObject {
-				if rst := sq.Get("resetAll"); rst.Type() == js.TypeFunction {
-					sq.Call("resetAll")
-				}
+			if booting {
+				return nil, fmt.Errorf("another boot is already in progress")
 			}
-
+			booting = true
+			defer func() { booting = false }()
 			platform, err := detectPackagePlatform(pkgBytes, bopts.fileName)
 			if err != nil {
 				return nil, err
 			}
 
-			if sess != nil {
-				if sess.stopCh != nil {
-					close(sess.stopCh)
+			if old := sess; old != nil {
+				sess = nil
+				old.shutdown()
+			}
+			if sq := js.Global().Get("__wasmanySQLite"); sq.Type() == js.TypeObject {
+				if rst := sq.Get("resetAll"); rst.Type() == js.TypeFunction {
+					sq.Call("resetAll")
 				}
-				sess.closeAndroid()
 			}
 
 			s := &appSession{
@@ -486,8 +589,22 @@ func main() {
 				onVFSChange: onVFSChange,
 				stopCh:      make(chan struct{}),
 			}
+			defer func() {
+				if sess != s {
+					s.shutdown()
+				}
+			}()
 			gpuSink := newJSGPUSink()
 
+			if platform == "android" || platform == "ios" {
+				s.dialogActions = make(chan func())
+				s.bootDone = make(chan struct{})
+				bootingSession = s
+				defer func() {
+					bootingSession = nil
+					close(s.bootDone)
+				}()
+			}
 			if platform == "ios" {
 				if err := s.bootIOS(pkgBytes, bopts, sharedHW, gpuSink); err != nil {
 					return nil, err
@@ -502,29 +619,68 @@ func main() {
 				}
 			}
 
-			sess = s
-			snap := s.snapshotJSON()
-			s.emitUI()
+			var snap string
+			if platform == "harmony" {
+				// Publish the fully encoded initial view before callbacks
+				// can request synchronous UI while an action is running.
+				snap = s.snapshotJSON()
+				sess = s
+			} else {
+				sess = s
+				snap = s.snapshotJSON()
+			}
+			if s.onUIUpdate.Type() == js.TypeFunction {
+				s.onUIUpdate.Invoke(snap)
+			}
+			if s.platform == "harmony" {
+				s.startHarmonyVSync()
+			}
 			return snap, nil
 		})
 	}))
 
+	api.Set("scrollViewBy", js.FuncOf(func(this js.Value, args []js.Value) any {
+		id, dx, dy := uint64(args[0].Float()), int32(args[1].Int()), int32(args[2].Int())
+		return inputPromise(func(s *appSession) error {
+			if s.platform != "android" || !s.scrollViewByAndroid(id, dx, dy) {
+				return fmt.Errorf("inactive scroll view")
+			}
+			return nil
+		})
+	}))
+	api.Set("scrollIOSView", js.FuncOf(func(this js.Value, args []js.Value) any {
+		id, x, y := uint64(args[0].Float()), args[1].Float(), args[2].Float()
+		return inputPromise(func(s *appSession) error {
+			if s.platform != "ios" || !s.scrollIOSView(id, x, y) {
+				return fmt.Errorf("inactive iOS scroll view")
+			}
+			return nil
+		})
+	}))
+	api.Set("scrollTable", js.FuncOf(func(this js.Value, args []js.Value) any {
+		id, y := uint64(args[0].Float()), args[1].Float()
+		return inputPromise(func(s *appSession) error {
+			if s.platform != "ios" || !s.scrollTableIOS(id, y) {
+				return fmt.Errorf("unknown table")
+			}
+			return nil
+		})
+	}))
 	api.Set("tapView", js.FuncOf(func(this js.Value, args []js.Value) any {
 		id := uint64(args[0].Float())
-		return makePromise(func() (any, error) {
-			if sess == nil {
-				return nil, fmt.Errorf("not booted")
-			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.tapViewIOS(id)
-			} else if sess.platform == "android" {
-				sess.tapViewAndroid(id)
+		var path uint64
+		if len(args) > 1 && args[1].Type() == js.TypeNumber {
+			path = uint64(args[1].Float())
+		}
+		return inputPromise(func(s *appSession) error {
+			if s.platform == "ios" {
+				s.tapViewIOS(id, path)
+			} else if s.platform == "android" {
+				s.tapViewAndroid(id, path)
 			} else {
-				sess.tapViewExtra(id)
+				s.tapViewExtra(id)
 			}
-			return sess.snapshotJSON(), nil
+			return nil
 		})
 	}))
 
@@ -534,53 +690,98 @@ func main() {
 		if len(args) >= 2 && args[1].Type() == js.TypeString {
 			txt = args[1].String()
 		}
-		return makePromise(func() (any, error) {
-			if sess == nil {
-				return nil, fmt.Errorf("not booted")
+		phase := "change"
+		if len(args) > 3 && args[3].Type() == js.TypeString {
+			phase = args[3].String()
+		}
+		var rowToken uint64
+		if len(args) > 2 && args[2].Type() == js.TypeNumber {
+			rowToken = uint64(args[2].Float())
+		}
+		return inputPromise(func(s *appSession) error {
+			if s.platform == "ios" {
+				s.editTextIOS(id, phase, txt)
+			} else if s.platform == "android" {
+				s.setViewTextAndroid(id, txt, rowToken)
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform != "ios" {
-				sess.setViewTextAndroid(id, txt)
-			}
-			return sess.snapshotJSON(), nil
+			return nil
 		})
 	}))
 
 	api.Set("selectSegment", js.FuncOf(func(this js.Value, args []js.Value) any {
 		id := uint64(args[0].Float())
 		idx := int64(args[1].Int())
-		return makePromise(func() (any, error) {
-			if sess == nil {
-				return nil, fmt.Errorf("not booted")
+		return inputPromise(func(s *appSession) error {
+			if s.platform == "ios" {
+				s.selectSegmentIOS(id, idx)
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.selectSegmentIOS(id, idx)
-			}
-			return sess.snapshotJSON(), nil
+			return nil
 		})
 	}))
 
 	api.Set("tapDialog", js.FuncOf(func(this js.Value, args []js.Value) any {
 		idx := args[0].Int()
-		txt := ""
-		if len(args) >= 2 && args[1].Type() == js.TypeString {
-			txt = args[1].String()
+		var id uint64
+		var values []string
+		if len(args) > 1 && args[1].Type() == js.TypeString {
+			values = []string{args[1].String()}
+		}
+		if len(args) > 2 && args[2].Type() == js.TypeNumber {
+			id = uint64(args[2].Float())
+		}
+		if len(args) > 3 && js.Global().Get("Array").Call("isArray", args[3]).Bool() {
+			values = make([]string, args[3].Length())
+			for i := range values {
+				values[i] = args[3].Index(i).String()
+			}
+		}
+		s := bootingSession
+		if s == nil {
+			s = sess
 		}
 		return makePromise(func() (any, error) {
-			if sess == nil {
+			if s == nil {
 				return nil, fmt.Errorf("not booted")
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.tapDialogIOS(idx, txt)
-			} else {
-				sess.tapDialogAndroid(idx, txt)
+			if s.dialogActions == nil {
+				return nil, fmt.Errorf("dialogs unavailable")
 			}
-			return sess.snapshotJSON(), nil
+			// The VM may be waiting inside boot or an RPC that owns mu.
+			// Deliver the tap on that stack, preserving VM and lock ownership.
+			done := make(chan string, 1)
+			tap := func() string {
+				if (s != sess && s != bootingSession) || s.backgrounded {
+					return "{}"
+				}
+				var ok bool
+				if s.platform == "ios" {
+					ok = s.tapDialogIOS(id, idx, values)
+				} else {
+					ok = s.tapDialogAndroid(id, idx, values)
+				}
+				if !ok {
+					return "{}"
+				}
+				return s.snapshotJSON()
+			}
+			action := func() { done <- tap() }
+			select {
+			case s.dialogActions <- action:
+				return <-done, nil
+			case <-s.bootDone:
+			}
+			if s != sess {
+				return nil, fmt.Errorf("session unavailable")
+			}
+			for !s.mu.TryLock() {
+				select {
+				case s.dialogActions <- action:
+					return <-done, nil
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+			defer s.mu.Unlock()
+			return tap(), nil
 		})
 	}))
 
@@ -613,22 +814,57 @@ func main() {
 		})
 	}))
 
-	api.Set("dismissOverlay", js.FuncOf(func(this js.Value, args []js.Value) any {
-		return makePromise(func() (any, error) {
-			if sess == nil {
-				return nil, fmt.Errorf("not booted")
+	api.Set("navigateBack", js.FuncOf(func(this js.Value, args []js.Value) any {
+		return inputPromise(func(s *appSession) error {
+			switch s.platform {
+			case "android":
+				s.backAndroid()
+			case "ios":
+				s.backIOS()
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.dismissOverlayIOS()
-			} else {
-				sess.dismissOverlayAndroid()
-			}
-			return sess.snapshotJSON(), nil
+			return nil
 		})
 	}))
 
+	api.Set("dismissOverlay", js.FuncOf(func(this js.Value, args []js.Value) any {
+		return inputPromise(func(s *appSession) error {
+			if s.platform == "ios" {
+				s.dismissOverlayIOS()
+			} else {
+				s.dismissOverlayAndroid()
+			}
+			return nil
+		})
+	}))
+
+	api.Set("setBackgrounded", js.FuncOf(func(this js.Value, args []js.Value) any {
+		hidden := len(args) > 0 && args[0].Bool()
+		var edits [][2]string
+		if hidden && len(args) > 1 {
+			edits = harmonyEdits(args[1])
+		}
+		s := sess
+		return makePromise(func() (any, error) {
+			if s == nil || s.setBackgrounded == nil {
+				return "{}", nil
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.backgrounded == hidden {
+				return "{}", nil
+			}
+			for _, edit := range edits {
+				s.harmonyActionExtra(edit[0], edit[1])
+			}
+			s.backgrounded = hidden
+			s.setBackgrounded(hidden)
+			// Do not lay out an invisible page. Resume returns a fresh snapshot.
+			if hidden {
+				return "{}", nil
+			}
+			return s.snapshotJSON(), nil
+		})
+	}))
 	api.Set("tickTimers", js.FuncOf(func(this js.Value, args []js.Value) any {
 		return makePromise(func() (any, error) {
 			if sess == nil {
@@ -636,6 +872,9 @@ func main() {
 			}
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
+			if sess.backgrounded {
+				return "{}", nil
+			}
 			if sess.platform == "ios" {
 				sess.tickTimersIOS()
 			} else if sess.platform == "android" {
@@ -647,18 +886,90 @@ func main() {
 		})
 	}))
 
+	// Transfer WebView resource bodies directly. Large scripts and images
+	// should not pass through base64 or a second JSON representation.
+	api.Set("readLocalHTTP", js.FuncOf(func(this js.Value, args []js.Value) any {
+		s := sess
+		if s == nil || len(args) != 4 {
+			return nil
+		}
+		target, method, raw := args[0].String(), args[1].String(), args[2].String()
+		var body []byte
+		if !args[3].IsNull() && !args[3].IsUndefined() {
+			n := args[3].Get("byteLength").Int()
+			if n < 0 || n > 32<<20 {
+				return nil
+			}
+			body = make([]byte, n)
+			js.CopyBytesToGo(body, args[3])
+		}
+		// No session lock while waiting for the guest's own event loop.
+		return makePromise(func() (any, error) {
+			u, err := url.Parse(target)
+			if err != nil {
+				return nil, err
+			}
+			var headers map[string]string
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &headers); err != nil {
+					return nil, err
+				}
+			}
+			res := loopbackHTTP(u, method, headers, body)
+			if res.err != nil {
+				return nil, res.err
+			}
+			if s != sess {
+				return nil, nil
+			}
+			result := webResourceResult(res.statusCode, res.headers["Content-Type"], res.headers, res.body)
+			result["statusText"] = http.StatusText(res.statusCode)
+			return result, nil
+		})
+	}))
+	api.Set("readWebResource", js.FuncOf(func(this js.Value, args []js.Value) any {
+		s := sess
+		if s == nil || s.platform != "android" || len(args) < 5 || len(args) > 6 {
+			return nil
+		}
+		viewID, revision := uint64(args[0].Float()), uint64(args[1].Float())
+		target, method, raw := args[2].String(), args[3].String(), args[4].String()
+		allowCookies := len(args) == 5 || args[5].Truthy()
+		return makePromise(func() (any, error) {
+			var headers map[string]string
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &headers); err != nil {
+					return nil, err
+				}
+			}
+			st, mime, hdrs, data, ok := s.webInterceptAndroid(target, method, headers, viewID, revision, allowCookies)
+			if !ok || sess != s {
+				return nil, nil
+			}
+			return webResourceResult(st, mime, hdrs, data), nil
+		})
+	}))
+	api.Set("readWebAsset", js.FuncOf(func(this js.Value, args []js.Value) any {
+		if sess == nil || sess.platform != "android" || len(args) == 0 {
+			return js.Null()
+		}
+		data, ok := sess.readWebAsset(args[0].String())
+		if !ok {
+			return js.Null()
+		}
+		out := js.Global().Get("Uint8Array").New(len(data))
+		js.CopyBytesToJS(out, data)
+		return out
+	}))
 	api.Set("readVfsFile", js.FuncOf(func(this js.Value, args []js.Value) any {
 		if sess == nil || len(args) < 1 {
 			return js.Null()
 		}
 		p := args[0].String()
-		var data []byte
-		var ok bool
-		if sess.platform == "ios" {
-			data, ok = sess.readVfsFileIOS(p)
-		} else {
-			data, ok = sess.readVfsFileAndroid(p)
+		if sess.files.read == nil {
+			return js.Null()
 		}
+		data, ok := sess.files.read(p)
 		if !ok {
 			return js.Null()
 		}
@@ -676,10 +987,8 @@ func main() {
 			dir = args[0].String()
 		}
 		var out any
-		if sess.platform == "ios" {
-			out = sess.listVfsIOS(dir)
-		} else if sess.platform == "android" {
-			out = sess.listVfsAndroid(dir)
+		if sess.files.list != nil {
+			out = sess.files.list(dir)
 		} else {
 			out = sess.listVfsExtra(dir)
 		}
@@ -701,10 +1010,7 @@ func main() {
 				js.CopyBytesToGo(data, u8)
 			}
 		}
-		if sess.platform == "ios" {
-			return sess.writeVfsFileIOS(p, data)
-		}
-		return sess.writeVfsFileAndroid(p, data)
+		return sess.files.write != nil && sess.files.write(p, data)
 	}))
 
 	api.Set("mkdirVfs", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -712,10 +1018,7 @@ func main() {
 			return false
 		}
 		p := args[0].String()
-		if sess.platform == "ios" {
-			return sess.mkdirVfsIOS(p)
-		}
-		return sess.mkdirVfsAndroid(p)
+		return sess.files.mkdir != nil && sess.files.mkdir(p)
 	}))
 
 	api.Set("deleteVfsPath", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -723,23 +1026,34 @@ func main() {
 			return false
 		}
 		p := args[0].String()
-		if sess.platform == "ios" {
-			return sess.deleteVfsPathIOS(p)
-		}
-		return sess.deleteVfsPathAndroid(p)
+		return sess.files.remove != nil && sess.files.remove(p)
 	}))
 
+	api.Set("saveActivityState", js.FuncOf(func(this js.Value, args []js.Value) any {
+		return makePromise(func() (any, error) {
+			s := sess
+			if s == nil || s.platform != "android" {
+				return nil, fmt.Errorf("Android session required")
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			state, err := s.saveActivityState()
+			if err != nil {
+				return nil, err
+			}
+			out := js.Global().Get("Uint8Array").New(len(state))
+			js.CopyBytesToJS(out, state)
+			return out, nil
+		})
+	}))
 	api.Set("getVfsInfo", js.FuncOf(func(this js.Value, args []js.Value) any {
 		if sess == nil {
 			return "{}"
 		}
-		var info map[string]any
-		if sess.platform == "ios" {
-			info = sess.getVfsInfoIOS()
-		} else {
-			info = sess.getVfsInfoAndroid()
+		if sess.files.info == nil {
+			return "{}"
 		}
-		b, _ := json.Marshal(info)
+		b, _ := json.Marshal(sess.files.info)
 		return string(b)
 	}))
 
@@ -780,7 +1094,7 @@ func main() {
 			if sess.platform == "ios" {
 				st, mime, respHdrs, data, handled = sess.webInterceptIOS(reqURL, method, hdrs, body)
 			} else if sess.platform == "android" {
-				st, mime, respHdrs, data, handled = sess.webInterceptAndroid(reqURL, method, hdrs)
+				st, mime, respHdrs, data, handled = sess.webInterceptAndroid(reqURL, method, hdrs, 0, 0, true)
 			}
 			out, _ := json.Marshal(map[string]any{
 				"handled":    handled,
@@ -791,6 +1105,15 @@ func main() {
 			})
 			return string(out), nil
 		})
+	}))
+
+	api.Set("webEvaluationResult", js.FuncOf(func(this js.Value, args []js.Value) any {
+		s := sess
+		if s == nil || s.platform != "android" || len(args) != 4 || args[0].Type() != js.TypeNumber || args[1].Type() != js.TypeNumber || args[2].Type() != js.TypeNumber || args[3].Type() != js.TypeString {
+			return false
+		}
+		viewID, revision, request, value := uint64(args[0].Float()), uint64(args[1].Float()), uint64(args[2].Float()), args[3].String()
+		return makePromise(func() (any, error) { return s.webEvaluationResult(viewID, revision, request, value), nil })
 	}))
 
 	api.Set("webCallJSInterface", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -804,19 +1127,24 @@ func main() {
 		if len(args) >= 3 && args[2].Type() == js.TypeString {
 			argsJSON = args[2].String()
 		}
+		var viewID, revision uint64
+		if len(args) >= 5 && args[3].Type() == js.TypeNumber && args[4].Type() == js.TypeNumber {
+			viewID, revision = uint64(args[3].Float()), uint64(args[4].Float())
+		}
+		s := sess
 		return makePromise(func() (any, error) {
-			if sess == nil {
+			if s == nil || s != sess {
 				return "", fmt.Errorf("not booted")
 			}
-			if sess.platform == "ios" {
-				return sess.webCallJSInterfaceIOS(iface, meth, argsJSON)
+			if s.platform == "ios" {
+				return s.webCallJSInterfaceIOS(iface, meth, argsJSON)
 			}
-			if sess.platform != "android" {
+			if s.platform != "android" {
 				return "", fmt.Errorf("not booted")
 			}
 			var callArgs []string
 			_ = json.Unmarshal([]byte(argsJSON), &callArgs)
-			return sess.webCallJSInterfaceAndroid(iface, meth, callArgs)
+			return s.webCallJSInterfaceAndroid(iface, meth, callArgs, viewID, revision)
 		})
 	}))
 
@@ -828,10 +1156,14 @@ func main() {
 	}))
 
 	api.Set("getUI", js.FuncOf(func(this js.Value, args []js.Value) any {
-		if sess == nil {
+		s := sess
+		if s == nil {
 			return "{}"
 		}
-		return sess.snapshotJSON()
+		if s.platform == "harmony" {
+			return s.getHarmonyJSON()
+		}
+		return s.snapshotJSON()
 	}))
 
 	api.Set("onVSync", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -839,16 +1171,27 @@ func main() {
 		if len(args) >= 1 && args[0].Type() == js.TypeNumber {
 			ts = args[0].Float()
 		}
+		javaFrame := len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool()
+		s := sess
 		return makePromise(func() (any, error) {
-			if sess == nil {
+			if s == nil {
 				return nil, nil
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.onVSyncIOS(ts)
-			} else if sess.platform == "android" {
-				sess.onVSyncAndroid(ts)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s != sess || s.backgrounded {
+				return nil, nil
+			}
+			switch s.platform {
+			case "ios":
+				s.onVSyncIOS(ts)
+			case "android":
+				s.onVSyncAndroid(ts)
+				if javaFrame {
+					return s.snapshotJSON(), nil
+				}
+			case "harmony":
+				s.onVSyncHarmony(ts)
 			}
 			return nil, nil
 		})
@@ -862,17 +1205,25 @@ func main() {
 		ptrID := int32(args[1].Int())
 		x := float32(args[2].Float())
 		y := float32(args[3].Float())
+		s := sess
 		go func() {
-			if sess.platform == "ios" {
-				sess.mu.Lock()
-				sess.sendTouchIOS(action, ptrID, x, y)
-				sess.mu.Unlock()
-			} else if sess.platform == "android" {
-				sess.sendTouchAndroid(action, ptrID, x, y)
+			if s != sess || (s.backgrounded && action != 3) {
+				return
+			}
+			if s.platform == "ios" {
+				s.mu.Lock()
+				if s == sess && (!s.backgrounded || action == 3) {
+					s.sendTouchIOS(action, ptrID, x, y)
+				}
+				s.mu.Unlock()
+			} else if s.platform == "android" {
+				s.sendTouchAndroid(action, ptrID, x, y)
 			} else {
-				sess.mu.Lock()
-				sess.sendTouchExtra(action, x, y)
-				sess.mu.Unlock()
+				s.mu.Lock()
+				if s == sess && (!s.backgrounded || action == 3) {
+					s.sendTouchExtra(action, x, y)
+				}
+				s.mu.Unlock()
 			}
 		}()
 		return nil
@@ -884,13 +1235,31 @@ func main() {
 		}
 		action := int32(args[0].Int())
 		keyCode := int32(args[1].Int())
+		var meta, repeat int32
+		if len(args) >= 4 {
+			meta, repeat = int32(args[2].Int()), int32(args[3].Int())
+		}
+		// Ordinary views need the updated hierarchy after Java dispatch.
+		// GPU stages consume the key directly without a full snapshot.
+		if len(args) >= 5 && args[4].Truthy() && sess.platform == "android" {
+			return inputPromise(func(s *appSession) error {
+				s.sendKeyAndroid(action, keyCode, meta, repeat, true)
+				return nil
+			})
+		}
+		s := sess
 		go func() {
-			if sess.platform == "android" {
-				sess.sendKeyAndroid(action, keyCode)
+			if s != sess || s.backgrounded {
+				return
+			}
+			if s.platform == "android" {
+				s.sendKeyAndroid(action, keyCode, meta, repeat, false)
 			} else {
-				sess.mu.Lock()
-				sess.sendKeyExtra(action, keyCode)
-				sess.mu.Unlock()
+				s.mu.Lock()
+				if s == sess && !s.backgrounded {
+					s.sendKeyExtra(action, keyCode)
+				}
+				s.mu.Unlock()
 			}
 		}()
 		return nil
@@ -1021,7 +1390,6 @@ func main() {
 		return string(b)
 	}))
 
-
 	api.Set("sendStdin", js.FuncOf(func(this js.Value, args []js.Value) any {
 		txt := ""
 		if len(args) >= 1 {
@@ -1046,17 +1414,79 @@ func main() {
 		if len(args) >= 2 && args[1].Type() == js.TypeString {
 			val = args[1].String()
 		}
+		var edits [][2]string
+		if len(args) > 2 {
+			edits = harmonyEdits(args[2])
+		}
+		s := sess
 		return makePromise(func() (any, error) {
-			if sess == nil {
+			if s == nil {
 				return nil, fmt.Errorf("not booted")
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			sess.harmonyActionExtra(act, val)
-			return sess.snapshotJSON(), nil
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for _, edit := range edits {
+				s.harmonyActionExtra(edit[0], edit[1])
+			}
+			s.harmonyActionExtra(act, val)
+			return s.snapshotJSON(), nil
 		})
 	}))
 
 	js.Global().Set("WasmAny", api)
 	select {}
+}
+
+func harmonyEdits(value js.Value) [][2]string {
+	// Apply pending edits in form order before taking one snapshot.
+	var edits [][2]string
+	if js.Global().Get("Array").Call("isArray", value).Bool() {
+		n := value.Length()
+		for i := 0; i < n; i++ {
+			pair := value.Index(i)
+			if !js.Global().Get("Array").Call("isArray", pair).Bool() || pair.Length() != 2 {
+				continue
+			}
+			key := pair.Index(0).String()
+			if strings.HasPrefix(key, "input:") {
+				edits = append(edits, [2]string{key, pair.Index(1).String()})
+			}
+		}
+	}
+	return edits
+}
+
+// Request the installation's files once the package identity is known, before guest code runs.
+func (b bootOptions) restoreFiles(files sessionFiles) error {
+	if b.loadFiles.Type() != js.TypeFunction {
+		return nil
+	}
+	ready := make(chan js.Value, 1)
+	done := js.FuncOf(func(this js.Value, args []js.Value) any { ready <- args[0]; return nil })
+	defer done.Release()
+	b.loadFiles.Invoke(files.info, done)
+	msg := <-ready
+	if err := msg.Get("error"); err.Type() == js.TypeString {
+		return fmt.Errorf("load app files: %s", err.String())
+	}
+	entries := msg.Get("entries")
+	nextYield := time.Now().Add(8 * time.Millisecond)
+	for i, n := 0, entries.Length(); i < n; i++ {
+		if time.Now().After(nextYield) {
+			time.Sleep(time.Millisecond)
+			nextYield = time.Now().Add(8 * time.Millisecond)
+		}
+		e := entries.Index(i)
+		path := e.Get("path").String()
+		if data := e.Get("bytes"); data.Type() == js.TypeObject {
+			buf := make([]byte, data.Get("byteLength").Int())
+			js.CopyBytesToGo(buf, data)
+			if !files.write(path, buf) {
+				return fmt.Errorf("restore file %q", path)
+			}
+		} else if !files.mkdir(path) {
+			return fmt.Errorf("restore directory %q", path)
+		}
+	}
+	return nil
 }

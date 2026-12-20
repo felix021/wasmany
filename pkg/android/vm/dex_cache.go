@@ -15,7 +15,7 @@ type resolvedField struct {
 
 type resolvedMethod struct {
 	declClass    *Class
-	directTarget *Method // cached target for invoke-direct / invoke-static / invoke-super
+	directTarget *Method // cached target for invoke-direct / invoke-static
 	overrideGen  uint32
 
 	// 2-way polymorphic inline cache for invoke-virtual / invoke-interface
@@ -70,19 +70,13 @@ func (v *VM) getDexCache(f *dex.File) *dexCache {
 	return dc
 }
 
-func (v *VM) resolveDexString(f *dex.File, dc *dexCache, idx uint32, fa *frameArena) *Object {
+func (v *VM) resolveDexString(f *dex.File, dc *dexCache, idx uint32) *Object {
 	if int(idx) < len(dc.strings) {
 		if so := dc.strings[idx]; so != nil {
 			return so
 		}
 	}
-	var so *Object
-	if fa != nil {
-		so = fa.alloc.allocRaw(v, v.strClass)
-		so.Data = f.Strings[idx]
-	} else {
-		so = v.NewString(f.Strings[idx])
-	}
+	so := v.NewString(f.Strings[idx])
 	if f.StringsUTF16 != nil {
 		if u16, ok := f.StringsUTF16[idx]; ok {
 			so.SetUTF16(u16)
@@ -137,28 +131,32 @@ func (v *VM) resolveDexStaticField(f *dex.File, idx uint16, rf *resolvedField) (
 	fid := &f.Fields[idx]
 	rf.name = fid.Name
 	cls := v.ResolveClass(fid.Class)
-	if exc := v.EnsureInit(cls); exc != nil {
-		return nil, exc
-	}
+	var owner *Class
 	for cur := cls; cur != nil; cur = cur.Super {
 		if fld, ok := cur.FieldDefs[fid.Name]; ok && (fld.AccessFlags&dex.AccStatic) != 0 {
-			if exc := v.EnsureInit(cur); exc != nil {
-				return nil, exc
-			}
-			cell := cur.ensureStaticCell(fid.Name)
-			rf.staticCell = cell
-			return cell, nil
+			owner = cur
+			break
 		}
 	}
-	owner := cls
-	for cur := cls; cur != nil; cur = cur.Super {
-		if cell, has := cur.lookupStaticCell(fid.Name); has {
-			rf.staticCell = cell
-			return cell, nil
+	if owner == nil {
+		// Host shims may create static cells without field metadata.
+		owner = cls
+		for cur := cls; cur != nil; cur = cur.Super {
+			if _, has := cur.lookupStaticCell(fid.Name); has {
+				owner = cur
+				break
+			}
 		}
+	}
+	if exc := v.EnsureInit(owner); exc != nil {
+		return nil, exc
 	}
 	cell := owner.ensureStaticCell(fid.Name)
-	rf.staticCell = cell
+	// A recursive read or write in <clinit> can use the cell, but must
+	// not publish it to the fast path until initialization succeeds.
+	if atomic.LoadInt32(&owner.InitState) == classInitialized {
+		rf.staticCell = cell
+	}
 	return cell, nil
 }
 

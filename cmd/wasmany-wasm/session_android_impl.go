@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"syscall/js"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/android/elfjni"
 	androidrt "github.com/felix021/wasmany/pkg/android/rt"
 	androidvm "github.com/felix021/wasmany/pkg/android/vm"
@@ -41,12 +43,13 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	v := androidvm.New()
 	v.LogFunc = s.logLine
 	vfs := androidrt.NewVFS("")
-	vfs.OnChange = s.emitVFSChange
 	env := androidrt.NewEnv(v, vfs)
 	env.HW = sharedHW
 	vfs.HW = sharedHW
 	env.RefreshBuildProfile()
-	natRT := elfjni.New(v, env)
+	natRT := elfjni.NewLazy(v, env)
+	natRT.YieldLooper = yieldAndroidLooper
+	s.android.nat = natRT
 	natRT.EnableVSyncPacing(true)
 	env.SurfaceWidth = bopts.surfW
 	env.SurfaceHeight = bopts.surfH
@@ -56,6 +59,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	env.Canvas2D.Resize(bopts.surfW, bopts.surfH)
 	env.Audio.SetSink(jsWriteAudioPCM16)
 	env.OnNeedVSync = s.emitNeedVSync
+	env.OnJavaFrame = s.emitJavaFrame
 	if bopts.origin != "" {
 		dialer := elfjni.NewWSNetDialer(bopts.origin)
 		dialer.SetAuthToken(bopts.authToken)
@@ -70,10 +74,13 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	s.android.vm = v
 	s.android.vfs = vfs
 	s.android.env = env
-	s.android.nat = natRT
+	s.setBackgrounded = env.SetBackgrounded
+	env.OnAwaitDialog = s.awaitDialog
 	for k, kv := range bopts.initPrefs {
 		env.Prefs[k] = kv
 	}
+	env.RestorePreferences(bopts.savedPrefs)
+	env.SavePreferences = bopts.savePrefs
 	env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) androidrt.HTTPResponse {
 		fr := browserFetch(u, method, headers, body, bopts.origin, bopts.proxyPrefix, s.getAuthToken(), bopts.rewrites)
 		if fr.err == nil && fr.statusCode >= 200 && fr.statusCode < 300 && strings.Contains(strings.ToLower(u), ".mp4") {
@@ -88,7 +95,11 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	}
 	env.OnUIUpdate = s.emitUI
 	env.OnOpenURL = s.emitOpenURL
-	env.OnEvalJS = s.emitEvalJS
+	if s.onEvalJS.Type() == js.TypeFunction {
+		env.OnEvaluateJS = func(script string, viewID, revision, request uint64) {
+			s.onEvalJS.Invoke(script, float64(viewID), float64(revision), float64(request))
+		}
+	}
 	if len(bopts.splits) > 0 {
 		splits := make([]androidrt.SplitAPK, 0, len(bopts.splits))
 		for _, sp := range bopts.splits {
@@ -103,45 +114,82 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 		}
 	}
 	s.bundleID = env.PkgName
+	s.files = sessionFiles{
+		info: s.getVfsInfoAndroid(), read: s.readVfsFileAndroid, list: s.listVfsAndroid,
+		mkdir: s.mkdirVfsAndroid, write: s.writeVfsFileAndroid, remove: s.deleteVfsPathAndroid,
+	}
+	s.closeSQLite = func() { env.CloseSQLite() }
+	if err := bopts.restoreFiles(s.files); err != nil {
+		return err
+	}
+	vfs.OnChange = s.emitVFSChange
 	s.appName = env.MainActivityClass
 	if idx := strings.LastIndexByte(s.appName, '.'); idx >= 0 {
 		s.appName = s.appName[idx+1:]
 	}
 	v.Log("[wasmany/android] Mounted %s (dex=%d, classes=%d, launcher=%s)",
 		env.PkgName, len(v.DexFiles), len(v.Classes), env.MainActivityClass)
-	if err := env.Boot(); err != nil {
+	boot := env.Boot
+	if bopts.activityState != nil {
+		boot = func() error { return env.BootWithActivityState(bopts.activityState) }
+	}
+	if err := boot(); err != nil {
 		return fmt.Errorf("boot apk: %w", err)
 	}
 	// Wait briefly for native ARM64 threads (e.g. Tauri/Wry) to create WebView & load initial HTML
-	if len(natRT.LoadedLibs) > 0 {
+	if natRT.HasLoadedLibraries() && natRT.TotalARM64Steps() > 0 {
 		for i := 0; i < 20; i++ {
 			time.Sleep(40 * time.Millisecond)
 			natRT.PumpALooper()
-			v.DrainQueues(200)
+			v.DrainQueues(64)
 			env.LayoutIfNeeded()
 			if env.ActiveWebHTML != "" || env.GLES.FrameCount > 0 || env.Canvas2D.FrameCount > 0 {
 				break
 			}
 		}
-		natRT.MarkBooted()
-		// Start continuous ALooper + UI queue pump for async native IPC/SSH callbacks
-		go func() {
-			tk := time.NewTicker(25 * time.Millisecond)
-			defer tk.Stop()
-			for {
-				select {
-				case <-tk.C:
-					natRT.PumpALooper()
-					v.DrainQueues(200)
-					env.LayoutIfNeeded()
-				case <-s.stopCh:
-					return
-				}
-			}
-		}()
 	}
+	natRT.MarkBooted()
+	go s.pumpAndroidALooper()
 	v.Log("[wasmany/android] Ready (%d Dalvik steps, %d ARM64 steps)", v.Steps, natRT.TotalARM64Steps())
 	return nil
+}
+
+func yieldAndroidLooper() {
+	guesttime.Sleep(time.Millisecond, nil)
+}
+
+func (s *appSession) pumpAndroidALooper() {
+	nat, v, env := s.android.nat, s.android.vm, s.android.env
+	select {
+	case <-nat.Ready():
+	case <-s.stopCh:
+		return
+	}
+	// Keep the initial delay used to let the Worker boot promise settle, even
+	// when native code is first loaded from a later UI callback.
+	select {
+	case <-time.After(150 * time.Millisecond):
+	case <-s.stopCh:
+		return
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			yieldAndroidLooper()
+			nat.PumpALooper()
+			if s.mu.TryLock() {
+				if env.ActiveWebHTML != "" {
+					v.DrainQueues(24)
+					env.LayoutIfNeeded()
+				}
+				s.mu.Unlock()
+			}
+		case <-s.stopCh:
+			return
+		}
+	}
 }
 
 func (s *appSession) exportAndroidUI() any {
@@ -151,22 +199,39 @@ func (s *appSession) exportAndroidUI() any {
 	return s.android.env.ExportUI()
 }
 
-func (s *appSession) tapViewAndroid(id uint64) {
-	if s.android.env != nil {
-		s.android.env.TapView(id)
+func (s *appSession) scrollViewByAndroid(id uint64, dx, dy int32) bool {
+	return s.android.env != nil && s.android.env.ScrollViewBy(id, dx, dy)
+}
+
+func (s *appSession) backAndroid() {
+	if s.android.env != nil && s.android.env.Back() {
+		s.android.env.LayoutIfNeeded()
 	}
 }
 
-func (s *appSession) setViewTextAndroid(id uint64, text string) {
-	if s.android.env != nil {
-		s.android.env.SetViewText(id, text)
+func (s *appSession) tapViewAndroid(id, rowToken uint64) {
+	if s.android.env != nil && s.android.env.TapViewWithRowToken(id, rowToken) {
+		s.android.env.LayoutIfNeeded()
 	}
 }
 
-func (s *appSession) tapDialogAndroid(idx int, txt string) {
+func (s *appSession) setViewTextAndroid(id uint64, text string, rowToken uint64) {
 	if s.android.env != nil {
-		s.android.env.TapDialogAction(idx, txt)
+		s.android.env.SetViewTextWithRowToken(id, text, rowToken)
 	}
+}
+
+func (s *appSession) tapDialogAndroid(id uint64, idx int, values []string) bool {
+	if s.android.env == nil || !s.android.env.SubmitDialog(id, idx, values) {
+		return false
+	}
+	if s.android.nat != nil {
+		s.android.nat.PumpALooper()
+	}
+	if s.android.vm != nil {
+		s.android.vm.DrainQueues(500)
+	}
+	return true
 }
 
 func (s *appSession) setClipboardAndroid(v string) {
@@ -197,6 +262,8 @@ func (s *appSession) tickTimersAndroid() {
 	if s.android.env != nil {
 		s.android.env.LayoutIfNeeded()
 		s.android.env.TickVSync(float64(time.Now().UnixNano()) / 1e6)
+		// Animation completion callbacks can remove views or request layout.
+		s.android.env.LayoutIfNeeded()
 	}
 }
 
@@ -225,7 +292,7 @@ func (s *appSession) mkdirVfsAndroid(p string) bool {
 	if s.android.vfs == nil {
 		return false
 	}
-	s.android.vfs.MkdirAll(p)
+	s.android.vfs.MkdirAllSilent(p)
 	return true
 }
 
@@ -249,18 +316,47 @@ func (s *appSession) getVfsInfoAndroid() map[string]any {
 	}
 }
 
-func (s *appSession) webInterceptAndroid(reqURL, method string, hdrs map[string]string) (int, string, map[string]string, []byte, bool) {
+func (s *appSession) webInterceptAndroid(reqURL, method string, hdrs map[string]string, viewID, revision uint64, allowCookies bool) (int, string, map[string]string, []byte, bool) {
 	if s.android.env == nil {
 		return 0, "", nil, nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s != sess {
+		return 0, "", nil, nil, false
+	}
+	if viewID != 0 || revision != 0 {
+		return s.android.env.InterceptWebResourceWithCredentials(viewID, revision, reqURL, method, hdrs, allowCookies)
 	}
 	return s.android.env.InterceptWebRequest(reqURL, method, hdrs, nil, false)
 }
 
-func (s *appSession) webCallJSInterfaceAndroid(iface, meth string, callArgs []string) (string, error) {
+func (s *appSession) webEvaluationResult(viewID, revision, request uint64, value string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s != sess || s.android.env == nil || !s.android.env.CompleteWebEvaluation(viewID, revision, request, value) {
+		return false
+	}
+	s.android.vm.DrainQueues(0)
+	return true
+}
+
+func (s *appSession) webCallJSInterfaceAndroid(iface, meth string, callArgs []string, viewID, revision uint64) (string, error) {
 	if s.android.env == nil {
 		return "", fmt.Errorf("not booted")
 	}
-	res, err := s.android.env.CallWebJSInterface(iface, meth, callArgs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s != sess {
+		return "", fmt.Errorf("session closed")
+	}
+	var res string
+	var err error
+	if viewID != 0 || revision != 0 {
+		res, err = s.android.env.CallDocumentInterface(viewID, revision, iface, meth, callArgs)
+	} else {
+		res, err = s.android.env.CallWebJSInterface(iface, meth, callArgs)
+	}
 	if s.android.nat != nil {
 		s.android.nat.PumpALooper()
 	}
@@ -285,9 +381,12 @@ func (s *appSession) sendTouchAndroid(action, ptrID int32, x, y float32) {
 	}
 }
 
-func (s *appSession) sendKeyAndroid(action, keyCode int32) {
+func (s *appSession) sendKeyAndroid(action, keyCode, meta, repeat int32, layout bool) {
 	if s.android.env != nil {
-		s.android.env.DispatchKey(action, keyCode)
+		s.android.env.DispatchKeyWithMeta(action, keyCode, meta, repeat)
+		if layout {
+			s.android.env.LayoutIfNeeded()
+		}
 	}
 }
 
@@ -301,6 +400,10 @@ func (s *appSession) resizeSurfaceAndroid(w, h int32) {
 }
 
 func (s *appSession) gpuStatsAndroid(out map[string]any) {
+	if s.android.nat != nil {
+		out["arm64Initialized"] = s.android.nat.Initialized()
+		out["arm64Steps"] = s.android.nat.TotalARM64Steps()
+	}
 	if s.android.env != nil {
 		out["glFrames"] = s.android.env.GLES.FrameCount
 		out["glDraws"] = s.android.env.GLES.TotalDrawCalls
@@ -314,4 +417,15 @@ func (s *appSession) refreshBuildProfileAndroid() {
 	if s.android.env != nil {
 		s.android.env.RefreshBuildProfile()
 	}
+}
+
+func (s *appSession) saveActivityState() ([]byte, error) {
+	return s.android.env.SaveActivityState()
+}
+
+func (s *appSession) readWebAsset(url string) ([]byte, bool) {
+	if s.android.env == nil {
+		return nil, false
+	}
+	return s.android.env.ReadWebAsset(url)
 }

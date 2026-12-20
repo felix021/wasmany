@@ -572,16 +572,23 @@
     return node;
   }
 
-  async function dbPut(node) {
+  async function dbPut(node, requireStorage = false) {
     const stored = normalizeNodeForStorage(node);
     memNodes.set(stored.path, stored);
     const db = await getDB();
-    if (!db) return;
-    await new Promise((resolve) => {
+    if (!db) {
+      if (requireStorage) throw new Error('IndexedDB unavailable, changes are in memory only');
+      return;
+    }
+    await new Promise((resolve, reject) => {
       const tx = db.transaction('nodes', 'readwrite');
       tx.objectStore('nodes').put(stored);
       tx.oncomplete = resolve;
-      tx.onerror = (ev) => {
+      tx.onerror = tx.onabort = (ev) => {
+        if (requireStorage) {
+          reject(tx.error || new Error('IndexedDB write failed'));
+          return;
+        }
         console.warn('[wasmany/fs] IndexedDB put failed:', stored.path, ev && ev.target && ev.target.error);
         resolve();
       };
@@ -993,7 +1000,7 @@
   }
 
   // ---- 3. Bidirectional Shared Mount Synchronization ----
-  const appVfsInfo = new Map(); // instanceId -> { platform, bundleId, dataDir, bundleDir }
+  const appVfsInfo = new WeakMap(); // Worker -> { platform, bundleId, dataDir, bundleDir }
 
   function getRunningInstances() {
     return (window.__wasmanyStudio && window.__wasmanyStudio.getInstances)
@@ -1050,18 +1057,61 @@
     }
   }
 
+  // Nested mounts (e.g. Documents/Downloads) shadow their parent in both directions.
+  function guestRoots(inst, info) {
+    return mounts.filter(m => mountAppliesToApp(m, inst, info))
+      .flatMap(m => resolveGuestTargets(m, info).map(target => ({ target, host: normPath(m.hostPath) })))
+      .sort((a, b) => b.target.length - a.target.length);
+  }
+
+  function mountFor(roots, path) {
+    return roots.find(r => path === r.target || path.startsWith(r.target === '/' ? '/' : r.target + '/'));
+  }
+
+  function loadAppFiles(inst, info) {
+    const worker = inst.worker;
+    const id = inst.spec?.installationId;
+    return withAppData(async () => {
+      await ensureFSReady();
+      const roots = guestRoots(inst, info);
+      const entries = new Map(roots.map(r => [r.target, { path: r.target }]));
+      const dir = installationDirs.get(id);
+      const sources = roots.slice();
+      if (dir) sources.push({ host: dir + '/data/sandbox', target: info.dataDir });
+      for (const node of memNodes.values()) {
+        let bytes;
+        for (const source of sources) {
+          const prefix = source.host === '/' ? '/' : source.host + '/';
+          if (!node.path.startsWith(prefix)) continue;
+          const path = normPath(source.target + '/' + node.path.slice(prefix.length));
+          const owner = mountFor(roots, path);
+          if (owner && owner !== source) continue;
+          if (!node.isDir && !bytes) bytes = await osReadFile(node.path);
+          entries.set(path, node.isDir ? { path } : { path, bytes: bytes || new Uint8Array() });
+        }
+      }
+      if (worker === inst.worker) {
+        appVfsInfo.set(inst.worker, info);
+      }
+      return [...entries.values()];
+    });
+  }
+
   async function syncAppOnBoot(inst) {
+    if (appVfsInfo.has(inst?.worker)) return;
     if (!inst || !inst.worker || !inst.callWorker) return;
     await ensureFSReady();
+    const worker = inst.worker;
     let info = null;
     try {
       info = await inst.callWorker('getVfsInfo', {});
     } catch (_) {}
+    if (!worker || worker !== inst.worker) return;
     if (info && info.dataDir) {
-      appVfsInfo.set(inst.id, info);
+      appVfsInfo.set(inst.worker, info);
     } else {
       info = { platform: inst.platform || 'android', bundleId: inst.snapshot?.bundleId || '', dataDir: '/' };
-      appVfsInfo.set(inst.id, info);
+      appVfsInfo.set(inst.worker, info);
     }
     for (const m of mounts) {
       if (mountAppliesToApp(m, inst, info)) {
@@ -1075,58 +1125,104 @@
     const nHost = normPath(hostPath);
     for (const inst of getRunningInstances()) {
       if (!inst || !inst.worker || !inst.callWorker || inst.id === skipInstId) continue;
-      const info = appVfsInfo.get(inst.id) || { platform: inst.platform, bundleId: inst.snapshot?.bundleId || '', dataDir: '/' };
-      for (const m of mounts) {
-        if (!mountAppliesToApp(m, inst, info)) continue;
-        const mRoot = normPath(m.hostPath);
-        const mPrefix = mRoot === '/' ? '/' : mRoot + '/';
-        if (nHost !== mRoot && !nHost.startsWith(mPrefix)) continue;
-        const rel = nHost === mRoot ? '' : nHost.slice(mPrefix.length);
-        const targets = resolveGuestTargets(m, info);
-        for (const tgt of targets) {
-          const gPath = rel ? normPath(tgt + '/' + rel) : tgt;
-          try {
-            if (op === 'write' && bytes) {
-              const copy = new Uint8Array(bytes);
-              await inst.callWorker('writeVfsFile', { path: gPath, bytes: copy.buffer }, [copy.buffer]);
-            } else if (op === 'remove') {
-              await inst.callWorker('deleteVfsPath', { path: gPath });
-            }
-          } catch (_) {}
-        }
+      const info = appVfsInfo.get(inst.worker);
+      if (!info) continue;
+      const roots = guestRoots(inst, info);
+      for (const root of roots) {
+        const prefix = root.host === '/' ? '/' : root.host + '/';
+        if (nHost !== root.host && !nHost.startsWith(prefix)) continue;
+        const rel = nHost === root.host ? '' : nHost.slice(prefix.length);
+        const gPath = rel ? normPath(root.target + '/' + rel) : root.target;
+        if (mountFor(roots, gPath) !== root) continue;
+        try {
+          if (op === 'write' && bytes) {
+            const copy = new Uint8Array(bytes);
+            await inst.callWorker('writeVfsFile', { path: gPath, bytes: copy.buffer }, [copy.buffer]);
+          } else if (op === 'mkdir') {
+            await inst.callWorker('mkdirVfs', { path: gPath });
+          } else if (op === 'remove') {
+            await inst.callWorker('deleteVfsPath', { path: gPath });
+          }
+        } catch (_) {}
       }
     }
   }
 
-  async function handleAppVFSChange(inst, op, guestPath, bytes) {
-    if (!inst || !guestPath) return;
-    const nGuest = normPath(guestPath);
-    const info = appVfsInfo.get(inst.id) || { platform: inst.platform, bundleId: inst.snapshot?.bundleId || '', dataDir: '/' };
-    for (const m of mounts) {
-      if (!mountAppliesToApp(m, inst, info)) continue;
-      const targets = resolveGuestTargets(m, info);
-      for (const tgt of targets) {
-        const tPrefix = tgt === '/' ? '/' : tgt + '/';
-        if (nGuest === tgt || nGuest.startsWith(tPrefix)) {
-          const rel = nGuest === tgt ? '' : nGuest.slice(tPrefix.length);
-          if (!rel) continue;
-          const hostDest = normPath(m.hostPath + '/' + rel);
-          if (op === 'write') {
-            await osWriteFile(hostDest, bytes || new Uint8Array(0), true);
-            await broadcastHostChangeToApps('write', hostDest, bytes || new Uint8Array(0), inst.id);
-          } else if (op === 'remove') {
-            await osDelete(hostDest, true);
-            await broadcastHostChangeToApps('remove', hostDest, null, inst.id);
+  function handleAppVFSChange(inst, op, path, bytes) {
+    return handleAppVFSChanges(inst, [{ op, path, bytes }]);
+  }
+
+  async function handleAppVFSChanges(inst, changes) {
+    const info = appVfsInfo.get(inst?.worker);
+    if (!info) return;
+    const roots = guestRoots(inst, info);
+    const id = inst.spec?.installationId;
+    const shared = [];
+    await withAppData(async () => {
+      const dir = installationDirs.get(id);
+      const meta = dir && await osReadFile(dir + '/app.json');
+      const privateDir = meta && JSON.parse(new TextDecoder().decode(meta)).id === id && dir + '/data/sandbox';
+      const transient = info.platform === 'ios' ? /^(tmp|Library\/Caches)(\/|$)/ :
+        info.platform === 'harmony' ? /^(cache|temp)(\/|$)/ : /^(cache|code_cache)(\/|$)/;
+      const pending = new Map();
+      const mtime = Date.now();
+      function mkdir(path) {
+        if (path === '/' || (pending.has(path) ? pending.get(path) : memNodes.has(path))) return;
+        mkdir(parentPath(path));
+        pending.set(path, { path, isDir: true, mode: 0o755, mtime });
+      }
+      for (const { op, path: guest, bytes } of changes) {
+        if (!guest || guest.includes('\0') || normPath(guest) !== guest) continue;
+        const root = mountFor(roots, guest);
+        let path;
+        if (root) {
+          if (guest === root.target) continue;
+          path = normPath(root.host + '/' + guest.slice(root.target.length));
+          if (path === '/' || path === '/Shared') continue;
+          shared.push({ op, path, bytes });
+        } else {
+          if (!privateDir || !info.dataDir || info.dataDir === '/' || !guest.startsWith(info.dataDir + '/')) continue;
+          const rel = guest.slice(info.dataDir.length + 1);
+          if (transient.test(rel)) continue;
+          path = privateDir + '/' + rel;
+        }
+        if (op === 'mkdir') mkdir(path);
+        if (op === 'write') {
+          mkdir(parentPath(path));
+          pending.set(path, normalizeNodeForStorage({ path, isDir: false, bytes: bytes || new Uint8Array(), mtime }));
+        }
+        if (op === 'remove') {
+          const node = pending.has(path) ? pending.get(path) : memNodes.get(path);
+          if (node?.isDir) {
+            const prefix = path + '/';
+            for (const key of memNodes.keys()) if (key.startsWith(prefix)) pending.set(key, null);
+            for (const key of pending.keys()) if (key.startsWith(prefix)) pending.set(key, null);
           }
-          refreshFMIfOpen();
-          return;
+          pending.set(path, null);
         }
       }
+      if (!pending.size) return;
+      const db = await getDB();
+      if (db) await new Promise((resolve, reject) => {
+        const tx = db.transaction('nodes', 'readwrite');
+        const store = tx.objectStore('nodes');
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error || new Error('File transaction failed'));
+        for (const [path, node] of pending) {
+          if (node) store.put(node);
+          else store.delete(path);
+        }
+      });
+      for (const [path, node] of pending) {
+        if (node) memNodes.set(path, node);
+        else memNodes.delete(path);
+      }
+      if (!db) throw new Error('IndexedDB unavailable, changes are in memory only');
+    });
+    for (const { op, path, bytes } of shared) {
+      await broadcastHostChangeToApps(op, path, bytes || new Uint8Array(), inst.id);
     }
-    // Even if outside shared mounts, refresh File Manager if user is browsing this app's sandbox
-    if (fmWinEl && fmScope.type === 'app' && fmScope.instanceId === inst.id) {
-      refreshFMIfOpen();
-    }
+    refreshFMIfOpen();
   }
 
   // ---- 4. Built-in File Manager OS Window ----
@@ -1599,7 +1695,7 @@
       if (nameStart + nameLen <= u8.byteLength) {
         entries.push({
           name: dec.decode(u8.subarray(nameStart, nameStart + nameLen)),
-          compMethod, compSize, uncompSize, localHdrOff,
+          compMethod, compSize, uncompSize, localHdrOff, crc: dv.getUint32(pos + 16, true),
         });
       }
       pos = nameStart + nameLen + extraLen + commLen;
@@ -1607,7 +1703,54 @@
     return entries;
   }
 
-  async function extractZipEntryBytes(u8, entry) {
+  // The UI already owns the immutable APK bytes. Loading a WebView must not
+  // wait for a busy guest VM to finish its current native callback.
+  const assetIndexes = new WeakMap();
+  const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+    for (let bit = 0; bit < 8; bit++) n = (n >>> 1) ^ ((n & 1) ? 0xedb88320 : 0);
+    return n;
+  });
+
+  async function readAPKWebAsset(spec, rawURL) {
+    const url = new URL(rawURL);
+    if (url.protocol !== 'file:' || url.host || !url.pathname.startsWith('/android_asset/')) return null;
+    let name;
+    try { name = decodeURIComponent(url.pathname.slice('/android_asset/'.length)); }
+    catch { return null; }
+    if (!name || name.includes('\0') || name.includes('\\') || name.split('/').some(s => !s || s === '.' || s === '..')) return null;
+    const packages = [spec.bytes, ...(spec.splits || []).map(sp => sp?.bytes)];
+    // The last split shadows earlier packages, including when it is corrupt.
+    for (let i = packages.length - 1; i >= 0; i--) {
+      const pkg = packages[i];
+      if (!pkg) continue;
+      const bytes = pkg instanceof Uint8Array ? pkg : new Uint8Array(pkg);
+      let index = assetIndexes.get(pkg);
+      if (!index) {
+        index = new Map();
+        for (const entry of parseZipCentralDirectory(bytes)) {
+          if (entry.name.startsWith('assets/')) index.set(entry.name.slice(7), entry);
+        }
+        assetIndexes.set(pkg, index);
+      }
+      const entry = index.get(name);
+      if (!entry) continue;
+      if (entry.uncompSize > 32 << 20 || entry.compSize > 33 << 20) return null;
+      try {
+        const data = await extractZipEntryBytes(bytes, entry, true);
+        if (!data || data.length !== entry.uncompSize) return null;
+        let crc = -1;
+        for (let start = 0; start < data.length; start += 1 << 20) {
+          if (start) await new Promise(resolve => setTimeout(resolve, 0));
+          const end = Math.min(start + (1 << 20), data.length);
+          for (let j = start; j < end; j++) crc = crcTable[(crc ^ data[j]) & 255] ^ (crc >>> 8);
+        }
+        return (~crc >>> 0) === entry.crc ? data : null;
+      } catch { return null; }
+    }
+    return null;
+  }
+
+  async function extractZipEntryBytes(u8, entry, bounded = false) {
     if (!u8 || !entry) return null;
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     const lo = entry.localHdrOff;
@@ -1620,8 +1763,21 @@
     if (entry.compMethod === 0) return compSlice;
     if (entry.compMethod === 8 && typeof DecompressionStream === 'function') {
       const ds = new DecompressionStream('deflate-raw');
-      const ab = await new Response(new Blob([compSlice]).stream().pipeThrough(ds)).arrayBuffer();
-      return new Uint8Array(ab);
+      const stream = new Blob([compSlice]).stream().pipeThrough(ds);
+      if (!bounded) return new Uint8Array(await new Response(stream).arrayBuffer());
+      const reader = stream.getReader();
+      const bytes = new Uint8Array(entry.uncompSize);
+      let offset = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) return offset === bytes.length ? bytes : null;
+        if (value.length > bytes.length - offset) {
+          await reader.cancel();
+          return null;
+        }
+        bytes.set(value, offset);
+        offset += value.length;
+      }
     }
     return null;
   }
@@ -2268,6 +2424,49 @@
     return { ...meta, iconDataUrl: iconDataUrl || '' };
   }
 
+  // Serialize file and preference writes with directory moves and removal. A running
+  // Worker only supplies values, never the path of the installation.
+  const installationDirs = new Map();
+  let appDataQueue = Promise.resolve();
+
+  function withAppData(fn) {
+    const result = appDataQueue.then(fn);
+    appDataQueue = result.catch(() => {});
+    return result;
+  }
+
+  function readPreferences(id) {
+    return withAppData(async () => {
+      const dir = installationDirs.get(id);
+      if (!dir) return '';
+      const bytes = await osReadFile(dir + '/data/preferences.json');
+      return bytes ? new TextDecoder().decode(bytes) : '';
+    });
+  }
+
+  function savePreferences(id, edits) {
+    return withAppData(async () => {
+      const dir = installationDirs.get(id);
+      if (!dir) return;
+      const meta = await osReadFile(dir + '/app.json');
+      if (!meta || JSON.parse(new TextDecoder().decode(meta)).id !== id) return;
+      const path = dir + '/data/preferences.json';
+      const bytes = await osReadFile(path);
+      const prior = bytes ? JSON.parse(new TextDecoder().decode(bytes)) : {};
+      const data = Object.assign(Object.create(null), prior);
+      for (const raw of edits) {
+        const edit = JSON.parse(raw);
+        const values = Object.assign(Object.create(null), edit.clear ? null : data[edit.scope]);
+        for (const [key, value] of Object.entries(edit.values)) {
+          if (value === null) delete values[key];
+          else values[key] = value;
+        }
+        data[edit.scope] = values;
+      }
+      await dbPut({ path, isDir: false, bytes: new TextEncoder().encode(JSON.stringify(data)), mtime: Date.now() }, true);
+    });
+  }
+
   async function loadInstalledAppBytes(metaOrDir) {
     await ensureFSReady();
     const appDir = typeof metaOrDir === 'string' ? normPath(metaOrDir) : metaOrDir.appDir;
@@ -2281,6 +2480,7 @@
       const sb = await osReadFile(sp.path);
       if (sb) splits.push({ name: sp.name, bytes: sb });
     }
+    if (meta.id) installationDirs.set(meta.id, appDir);
     return { meta, bytes: pkgBytes, splits };
   }
 
@@ -2311,7 +2511,11 @@
     return meta;
   }
 
-  async function renameInstalledApp(oldAppDir, newName, markUserRenamed = true) {
+  function renameInstalledApp(oldAppDir, newName, markUserRenamed = true) {
+    return withAppData(() => moveInstalledApp(oldAppDir, newName, markUserRenamed));
+  }
+
+  async function moveInstalledApp(oldAppDir, newName, markUserRenamed) {
     await ensureFSReady();
     const oldDir = normPath(oldAppDir);
     const clean = sanitizeAppFolderName(newName);
@@ -2347,6 +2551,7 @@
     const ext = extMatch ? extMatch[1] : (meta.platform === 'ios' ? 'ipa' : meta.platform === 'harmony' ? (/\.hpa$/i.test(meta.originalName || '') ? 'hpa' : 'hap') : 'apk');
     meta.name = clean;
     meta.appDir = newDir;
+    if (meta.id) installationDirs.set(meta.id, newDir);
     meta.pkgPath = `${newDir}/package.${ext}`;
     meta.dataDir = `${newDir}/data`;
     if (meta.iconPath && meta.iconPath.startsWith(oldDir + '/')) {
@@ -2362,7 +2567,12 @@
   }
 
   async function uninstallApp(appDir) {
-    await osDelete(appDir);
+    await withAppData(async () => {
+      await osDelete(appDir);
+      for (const [id, dir] of installationDirs) {
+        if (dir === normPath(appDir)) installationDirs.delete(id);
+      }
+    });
     emitInstalledAppsChanged();
   }
 
@@ -2841,7 +3051,7 @@
     nav.querySelectorAll('[data-app]').forEach((b) => {
       b.onclick = () => {
         const id = Number(b.dataset.app);
-        const info = appVfsInfo.get(id);
+        const info = appVfsInfo.get(getRunningInstances().find(inst => inst.id === id)?.worker);
         fmScope = { type: 'app', instanceId: id, path: (info && info.dataDir) || '/' };
         renderFileManager();
       };
@@ -3017,7 +3227,7 @@
           saveMounts();
           if (m.enabled) {
             for (const inst of getRunningInstances()) {
-              const info = appVfsInfo.get(inst.id);
+              const info = appVfsInfo.get(inst.worker);
               if (mountAppliesToApp(m, inst, info)) await pushMountIntoApp(inst, m, info);
             }
           }
@@ -3043,7 +3253,7 @@
           mounts.push(nm);
           saveMounts();
           for (const inst of getRunningInstances()) {
-            const info = appVfsInfo.get(inst.id);
+            const info = appVfsInfo.get(inst.worker);
             if (mountAppliesToApp(nm, inst, info)) await pushMountIntoApp(inst, nm, info);
           }
           renderFileManager();
@@ -3134,7 +3344,10 @@
       const target = normPath(curPath + '/' + name.trim());
       if (fmScope.type === 'shared') await osMkdir(target);
       else if (fmScope.type === 'net') await mkdirNet(fmScope.mountId, target);
-      else if (activeInst) await activeInst.callWorker('mkdirVfs', { path: target });
+      else if (activeInst) {
+        await activeInst.callWorker('mkdirVfs', { path: target });
+        await handleAppVFSChange(activeInst, 'mkdir', target, null);
+      }
       renderFileManager();
     };
     main.querySelector('[data-fmact="newfile"]').onclick = async () => {
@@ -3317,7 +3530,9 @@
     osDelete,
     osListDir,
     osReadFile,
+    loadAppFiles,
     syncAppOnBoot,
+    handleAppVFSChanges,
     handleAppVFSChange,
     openFileManager,
     openFileViewer,
@@ -3331,10 +3546,13 @@
     installApp,
     parseZipCentralDirectory,
     extractZipEntryBytes,
+    readAPKWebAsset,
     mergeSplitsIntoApp,
     extractAppIconDataUrl,
     ensureAppIcon,
     loadInstalledAppBytes,
+    readPreferences,
+    savePreferences,
     updateInstalledAppMeta,
     renameInstalledApp,
     uninstallApp,

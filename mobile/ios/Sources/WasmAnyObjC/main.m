@@ -89,7 +89,9 @@
                               withIntermediateDirectories:YES
                                                attributes:nil
                                                     error:nil];
-    NSString *ext = [name.lowercaseString hasSuffix:@".ipa"] ? @".ipa" : @".apk";
+    NSString *suffix = name.pathExtension.lowercaseString;
+    NSString *ext = [@[@"ipa", @"hap", @"hpa", @"app", @"aab"] containsObject:suffix]
+        ? [@"." stringByAppendingString:suffix] : @".apk";
     NSString *dstPath = [inboxDir stringByAppendingPathComponent:
         [[[NSUUID UUID] UUIDString] stringByAppendingString:ext]];
     NSURL *dstURL = [NSURL fileURLWithPath:dstPath];

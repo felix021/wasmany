@@ -787,8 +787,18 @@ func (r *Runtime) initBionicNet() {
 			}
 		}
 		ipU32 := r.hostToSyntheticIP(node)
-		// Allocate sockaddr_in (16B) + addrinfo (48B on AArch64)
-		sa := r.Mem.Calloc(1, 16)
+		// Return a single owned allocation: addrinfo, sockaddr_in, canonical name.
+		// This keeps freeaddrinfo independent of mutable guest pointers.
+		if resOut == 0 {
+			cpu.X[0] = 4 // EAI_FAIL
+			return nil
+		}
+		ai := r.Mem.Calloc(1, 64+uint64(len(node))+1)
+		if ai == 0 {
+			cpu.X[0] = 6 // EAI_MEMORY
+			return nil
+		}
+		sa := ai + 48
 		r.Mem.Write16(sa+0, afInet)
 		r.Mem.Write16(sa+2, uint16((port>>8)&0xff|(port&0xff)<<8))
 		r.Mem.Write8(sa+4, byte(ipU32>>24))
@@ -796,29 +806,21 @@ func (r *Runtime) initBionicNet() {
 		r.Mem.Write8(sa+6, byte(ipU32>>8))
 		r.Mem.Write8(sa+7, byte(ipU32))
 
-		ai := r.Mem.Calloc(1, 48)
 		r.Mem.Write32(ai+0, 0)                // ai_flags
 		r.Mem.Write32(ai+4, afInet)           // ai_family
 		r.Mem.Write32(ai+8, uint32(sockType)) // ai_socktype
 		r.Mem.Write32(ai+12, 0)               // ai_protocol
 		r.Mem.Write32(ai+16, 16)              // ai_addrlen
-		r.Mem.Write64(ai+24, sa)              // ai_addr (offset 24 on Android Bionic AArch64? Wait: Bionic swaps ai_canonname & ai_addr? Let's check!)
-		// CRITICAL: On Android Bionic (Linux/POSIX), struct addrinfo layout is:
-		//   int ai_flags(0), ai_family(4), ai_socktype(8), ai_protocol(12), socklen_t ai_addrlen(16), pad(20),
-		//   char *ai_canonname(24), struct sockaddr *ai_addr(32), struct addrinfo *ai_next(40)!!
-		// Wait: glibc has ai_addr at 24 and ai_canonname at 32, WHEREAS Android Bionic has ai_canonname at 24 and ai_addr at 32!!
-		// Let's write ai_canonname at 24 and ai_addr at 32 per Android Bionic NDK netdb.h!
-		r.Mem.Write64(ai+24, r.Mem.AllocCString(node))
+		r.Mem.WriteBytes(ai+64, []byte(node))
+		r.Mem.Write64(ai+24, ai+64)
 		r.Mem.Write64(ai+32, sa)
 		r.Mem.Write64(ai+40, 0)
 
-		if resOut != 0 {
-			r.Mem.Write64(resOut, ai)
-		}
+		r.Mem.Write64(resOut, ai)
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("freeaddrinfo", func(cpu *arm64.CPU) error { return nil })
+	r.regLeaf("freeaddrinfo", func(cpu *arm64.CPU) error { r.Mem.Free(cpu.X[0]); return nil })
 	r.regSym("gai_strerror", func(cpu *arm64.CPU) error {
 		cpu.X[0] = r.Mem.AllocCString("address resolution error")
 		return nil

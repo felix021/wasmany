@@ -144,6 +144,9 @@ func (r *Runtime) handleTrampoline(c *x86.CPU, addr uint64) error {
 		r.cRet(c, 0)
 		return nil
 	}
+	if r.handleNetLibcSym(c, sym) {
+		return nil
+	}
 
 	switch sym {
 	case "__libc_start_main":

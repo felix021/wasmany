@@ -15,7 +15,7 @@ fi
 
 # 1. Ensure platform-split Wasm runtimes are up to date
 cd "$ROOT"
-if [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
+if [ ! -f web/runtime/wasmany.wasm.gz ] || [ ! -f web/runtime/wasmany-android.wasm.gz ] || [ ! -f web/runtime/wasmany-ios.wasm.gz ]; then
   echo "==> Building platform-split Wasm runtimes..."
   make GO="$GO_BIN" build-wasm
 fi
@@ -34,25 +34,40 @@ if [ "$(uname -s)" = "Darwin" ]; then
   else
     IOS_TARGET="arm64-apple-ios16.0"
   fi
-  IOS_CC="$WORK/macos-ios-clang.sh"
+else
+  DARWIN_SDK="${DARWIN_SDK:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}"
+  IOS_SDK="${IOS_SDK:-$DARWIN_SDK/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk}"
+  LD64_LLD="${LD64_LLD:-$DARWIN_SDK/toolset/bin/ld64.lld}"
+  IOS_TARGET=arm64-apple-ios16.0
+  [ -d "$IOS_SDK" ] || { echo "ERROR: iPhoneOS.sdk not found at $IOS_SDK" >&2; exit 1; }
+  [ -x "$LD64_LLD" ] || { echo "ERROR: Darwin ld64.lld not found at $LD64_LLD" >&2; exit 1; }
+  runtimes=("$IOS_SDK"/usr/lib/clang/*/lib/darwin/libclang_rt.ios.a)
+  IOS_RUNTIME="${IOS_RUNTIME:-${runtimes[-1]}}"
+  [ -f "$IOS_RUNTIME" ] || { echo "ERROR: set IOS_RUNTIME to libclang_rt.ios.a" >&2; exit 1; }
+  # Some toolchain shims exit successfully without producing an object.
+  for cc in "${CLANG_BIN:-}" "$HOME"/.local/share/swiftly/toolchains/*/usr/bin/clang "$(command -v clang || true)"; do
+    [ -x "$cc" ] || continue
+    if echo '#import <UIKit/UIKit.h>' | "$cc" -target "$IOS_TARGET" -isysroot "$IOS_SDK" \
+        -fobjc-arc -x objective-c -c - -o "$WORK/probe.o" && [ -s "$WORK/probe.o" ]; then
+      CLANG_BIN="$cc"
+      break
+    fi
+  done
+  [ -s "$WORK/probe.o" ] || { echo "ERROR: set CLANG_BIN to a clang capable of compiling UIKit for $IOS_TARGET" >&2; exit 1; }
+fi
+
+IOS_CC="${IOS_CC:-$WORK/ios-clang}"
+if [ "$IOS_CC" = "$WORK/ios-clang" ]; then
   cat > "$IOS_CC" <<EOF
 #!/usr/bin/env bash
 exec "$CLANG_BIN" -target "$IOS_TARGET" -isysroot "$IOS_SDK" "\$@"
 EOF
   chmod +x "$IOS_CC"
-else
-  DARWIN_SDK="${DARWIN_SDK:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}"
-  IOS_SDK="${IOS_SDK:-$DARWIN_SDK/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk}"
-  LD64_LLD="${LD64_LLD:-$DARWIN_SDK/toolset/bin/ld64.lld}"
-  CLANG_BIN="${CLANG_BIN:-$(command -v clang)}"
-  IOS_CC="${IOS_CC:-$HOME/xtool/tools/scripts/apple-ios-clang.sh}"
-  [ -d "$IOS_SDK" ] || { echo "ERROR: iPhoneOS.sdk not found at $IOS_SDK" >&2; exit 1; }
-  [ -x "$LD64_LLD" ] || { echo "ERROR: Darwin ld64.lld not found at $LD64_LLD" >&2; exit 1; }
-  [ -x "$IOS_CC" ] || { echo "ERROR: apple-ios-clang.sh not found at $IOS_CC" >&2; exit 1; }
 fi
+[ -x "$IOS_CC" ] || { echo "ERROR: IOS_CC is not executable: $IOS_CC" >&2; exit 1; }
 
 echo "==> Compiling Go iOS ARM64 static library ($IOS_PLATFORM -> libwasmany_ios.a)..."
-GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$IOS_CC" \
+GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$IOS_CC" CXX="$IOS_CC" \
   "$GO_BIN" build -buildmode=c-archive -ldflags="-s -w" \
   -o "$IOS_DIR/Vendor/libwasmany_ios.a" ./cmd/wasmany-mobile-ios
 
@@ -71,7 +86,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lresolv \
     -o "$APP_DIR/WasmAny"
 else
-  "$CLANG_BIN" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+  "$CLANG_BIN" -target "$IOS_TARGET" -isysroot "$IOS_SDK" \
     -fobjc-arc -O2 -c \
     -I "$IOS_DIR/Sources/CWasmAnyCore/include" \
     "$IOS_DIR/Sources/WasmAnyObjC/main.m" \
@@ -87,7 +102,7 @@ else
     "$WORK/main.o" \
     "$IOS_DIR/Vendor/libwasmany_ios.a" \
     -framework UIKit -framework WebKit -framework Foundation -framework CoreGraphics \
-    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lobjc -lSystem -lresolv \
+    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lobjc -lSystem -lresolv -lc++ "$IOS_RUNTIME" \
     -o "$APP_DIR/WasmAny"
 fi
 chmod 0755 "$APP_DIR/WasmAny"
@@ -105,7 +120,7 @@ cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/os-tailscale.js" "$ROOT/web/runtime/os-browser.js" "$ROOT/web/runtime/os-terminal.js" "$ROOT/web/runtime/os-help.js" \
    "$ROOT/web/runtime/os-agent.js" "$ROOT/web/runtime/harmony-webapp.js" "$ROOT/web/runtime/os-multiplatform.js" "$ROOT/web/runtime/os-playstore.js" \
    "$ROOT/web/runtime/sql-wasm.wasm.gz" "$ROOT/web/runtime/arm64_core.wasm.gz" \
-   "$ROOT/web/runtime/wasmany-android.wasm.gz" "$ROOT/web/runtime/wasmany-ios.wasm.gz" \
+   "$ROOT/web/runtime/wasmany-android.wasm.gz" "$ROOT/web/runtime/wasmany-ios.wasm.gz" "$ROOT/web/runtime/wasmany.wasm.gz" \
    "$APP_DIR/web/runtime/"
 if [ -f "$ROOT/web/runtime/dalvik-engine.js" ]; then cp "$ROOT/web/runtime/dalvik-engine.js" "$APP_DIR/web/runtime/"; fi
 if [ -f "$ROOT/web/runtime/dalvik_core.wasm.gz" ]; then cp "$ROOT/web/runtime/dalvik_core.wasm.gz" "$APP_DIR/web/runtime/"; fi

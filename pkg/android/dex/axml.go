@@ -204,9 +204,39 @@ func ParseAXML(data []byte) (*XMLNode, error) {
 
 // ResourceTable holds parsed entries from resources.arsc.
 type ResourceTable struct {
-	ByID      map[uint32]ResEntry
-	ByName    map[string]uint32 // "type/name" -> resID (e.g. "layout/activity_main", "id/btnInject")
-	GlobalStr []string
+	ByID       map[uint32]ResEntry
+	ByName     map[string]uint32 // "type/name" -> resID (e.g. "layout/activity_main", "id/btnInject")
+	GlobalStr  []string
+	day, night map[uint32]ResEntry
+}
+
+// Lookup selects an explicit night/notnight variant ahead of the default,
+// without changing the table shared by different Activity contexts.
+func (rt *ResourceTable) Lookup(id uint32, night bool) (ResEntry, bool) {
+	if rt == nil {
+		return ResEntry{}, false
+	}
+	entries := rt.day
+	if night {
+		entries = rt.night
+	}
+	if ent, ok := entries[id]; ok {
+		if base, exists := rt.ByID[id]; ent.sdkRank == 0 && exists && base.sdkRank > 0 {
+			return base, true
+		}
+		return ent, true
+	}
+	ent, ok := rt.ByID[id]
+	return ent, ok
+}
+
+func addResource(entries *map[uint32]ResEntry, id uint32, entry ResEntry) {
+	if *entries == nil {
+		*entries = make(map[uint32]ResEntry)
+	}
+	if prev, exists := (*entries)[id]; !exists || entry.preferredTo(prev) {
+		(*entries)[id] = entry
+	}
 }
 
 // MergeFrom merges resource entries from a split APK's resources.arsc into this table.
@@ -222,9 +252,13 @@ func (rt *ResourceTable) MergeFrom(other *ResourceTable) {
 		rt.ByName = make(map[string]uint32)
 	}
 	for id, ent := range other.ByID {
-		if prev, exists := rt.ByID[id]; !exists || (prev.StrVal == "" && ent.StrVal != "") || (len(prev.Array) == 0 && len(ent.Array) > 0) {
-			rt.ByID[id] = ent
-		}
+		addResource(&rt.ByID, id, ent)
+	}
+	for id, ent := range other.day {
+		addResource(&rt.day, id, ent)
+	}
+	for id, ent := range other.night {
+		addResource(&rt.night, id, ent)
 	}
 	for k, id := range other.ByName {
 		if _, exists := rt.ByName[k]; !exists {
@@ -238,12 +272,47 @@ type ResEntry struct {
 	TypeName string
 	Name     string
 	DataType uint8
+	sdkRank  uint16
 	Data     uint32
 	StrVal   string
 	Array    []ResEntry // elements for complex array resources (array/string-array/integer-array)
 }
 
 func ParseARSC(data []byte) (*ResourceTable, error) {
+	return ParseARSCForSDK(data, 34)
+}
+
+// Android stores the minimum API level at offset 24 in ResTable_config.
+// The day/night dimension is selected separately at lookup time.
+func resourceVariant(config []byte, sdk int) (uint16, bool) {
+	if len(config) < 28 {
+		return 1, true
+	}
+	version := binary.LittleEndian.Uint16(config[24:])
+	if int(version) > sdk {
+		return 0, false
+	}
+	for i, b := range config {
+		if i == 29 {
+			b &^= 0x30
+		} // uiMode, UI_MODE_NIGHT_MASK
+		if i >= 4 && i != 24 && i != 25 && b != 0 {
+			// Other qualifiers need locale, density, or display matching.
+			// Do not rank them by SDK alone.
+			return 0, true
+		}
+	}
+	return version + 1, true
+}
+
+func (ent ResEntry) preferredTo(prev ResEntry) bool {
+	if ent.sdkRank != prev.sdkRank {
+		return ent.sdkRank > prev.sdkRank
+	}
+	return (prev.StrVal == "" && ent.StrVal != "") || (len(prev.Array) == 0 && len(ent.Array) > 0)
+}
+
+func ParseARSCForSDK(data []byte, sdk int) (*ResourceTable, error) {
 	if len(data) < 12 || binary.LittleEndian.Uint16(data[0:]) != resTableType {
 		if rt, err := ParseProtoARSC(data); err == nil {
 			return rt, nil
@@ -288,7 +357,22 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 				if ss < 8 || sub+ss > end {
 					break
 				}
-				if st == resTableTypeType {
+				if st == resTableTypeType && sh >= 20 && uint32(sh) <= ss {
+					config := data[sub+20 : sub+uint32(sh)]
+					rank, compatible := resourceVariant(config, sdk)
+					table := &rt.ByID
+					if len(config) > 29 {
+						switch config[29] & 0x30 {
+						case 0x10:
+							table = &rt.day
+						case 0x20:
+							table = &rt.night
+						}
+					}
+					if !compatible {
+						sub += ss
+						continue
+					}
 					typeID := uint32(data[sub+8])
 					typeFlags := data[sub+9]
 					entryCount := binary.LittleEndian.Uint32(data[sub+12:])
@@ -350,6 +434,7 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 						}
 						resID := (pkgID << 24) | (typeID << 16) | eIdx
 						entry := ResEntry{
+							sdkRank:  rank,
 							ID:       resID,
 							TypeName: tName,
 							Name:     kName,
@@ -357,6 +442,9 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 						if (eFlags & 0x0001) != 0 {
 							// ResTable_map_entry: parent(uint32) at ep+8, count(uint32) at ep+12, maps at ep+16 (12 bytes each).
 							if int(ep+16) <= len(data) {
+								if tName == "style" {
+									entry.Data = binary.LittleEndian.Uint32(data[ep+8:])
+								}
 								count := binary.LittleEndian.Uint32(data[ep+12:])
 								if count > 4096 {
 									count = 4096
@@ -368,7 +456,7 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 									}
 									mdt := data[mp+7]
 									mdata := binary.LittleEndian.Uint32(data[mp+8:])
-									item := ResEntry{DataType: mdt, Data: mdata}
+									item := ResEntry{ID: binary.LittleEndian.Uint32(data[mp:]), DataType: mdt, Data: mdata}
 									if mdt == 0x03 && int(mdata) < len(rt.GlobalStr) {
 										item.StrVal = rt.GlobalStr[mdata]
 									}
@@ -384,10 +472,8 @@ func ParseARSC(data []byte) (*ResourceTable, error) {
 								entry.StrVal = rt.GlobalStr[entry.Data]
 							}
 						}
-						// Prefer first (default config) or fill if missing StrVal/Array
-						if prev, exists := rt.ByID[resID]; !exists || (prev.StrVal == "" && entry.StrVal != "") || (len(prev.Array) == 0 && len(entry.Array) > 0) {
-							rt.ByID[resID] = entry
-						}
+						// Prefer the highest compatible version within each configuration.
+						addResource(table, resID, entry)
 						if tName != "" && kName != "" {
 							rt.ByName[tName+"/"+kName] = resID
 						}

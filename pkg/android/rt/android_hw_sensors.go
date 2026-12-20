@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"math"
 	"net"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -594,6 +595,8 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			return v.NewObject("Landroid/hardware/display/DisplayManager;")
 		case "phone":
 			return v.NewObject("Landroid/telephony/TelephonyManager;")
+		case "role":
+			return v.NewObject(roleManagerClass)
 		case "usb":
 			return v.NewObject("Landroid/hardware/usb/UsbManager;")
 		case "input_method":
@@ -638,8 +641,16 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			return v.NewObject("Landroid/view/accessibility/AccessibilityManager;")
 		case "uimode":
 			return v.NewObject("Landroid/app/UiModeManager;")
+		case "telecom":
+			return v.NewObject("Landroid/telecom/TelecomManager;")
+		case "account":
+			return v.NewObject("Landroid/accounts/AccountManager;")
+		case "usagestats":
+			return v.NewObject("Landroid/app/usage/UsageStatsManager;")
+		case "telephony_subscription_service":
+			return v.NewObject("Landroid/telephony/SubscriptionManager;")
 		default:
-			return v.NewObject("Ljava/lang/Object;")
+			return nil
 		}
 	}
 	v.RegisterHostClass("Landroid/app/UiModeManager;", "Ljava/lang/Object;")
@@ -676,6 +687,9 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.RefVal(v.NewArray("[I", 0)), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if v.GoString(args[0].Ref) == "layout_inflater" {
+			return vm.RefVal(e.inflater(self)), nil
+		}
 		return vm.RefVal(serviceByName(v.GoString(args[0].Ref))), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1329,20 +1343,97 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	v.RegisterNative("Ljavax/crypto/KeyGenerator;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljavax/crypto/KeyGenerator;")), nil
 	})
+	keystorePersistPath := func() string {
+		pkg := e.PkgName
+		if pkg == "" {
+			pkg = "app.wasmany.sandbox"
+		}
+		return "/data/user/0/" + pkg + "/.wasmany_keystore.json"
+	}
+	saveKeyStore := func() {
+		if e.VFS == nil {
+			return
+		}
+		ser := map[string]string{}
+		for k, obj := range keyStoreEntries {
+			if obj == nil {
+				continue
+			}
+			if raw, ok := obj.Data.([]byte); ok && len(raw) > 0 {
+				ser[k] = hex.EncodeToString(raw)
+			}
+		}
+		if b, err := json.Marshal(ser); err == nil {
+			_ = e.VFS.WriteFile(keystorePersistPath(), b)
+		}
+	}
+	loadKeyStoreOnce := false
+	ensureKeyStoreLoaded := func() {
+		if loadKeyStoreOnce || e.VFS == nil {
+			return
+		}
+		loadKeyStoreOnce = true
+		if b, ok := e.VFS.ReadFile(keystorePersistPath()); ok && len(b) > 0 {
+			var ser map[string]string
+			if json.Unmarshal(b, &ser) == nil {
+				for alias, hx := range ser {
+					if raw, derr := hex.DecodeString(hx); derr == nil && len(raw) > 0 {
+						keyStoreEntries[alias] = v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
+					}
+				}
+			}
+		}
+	}
+	v.RegisterNative("Ljava/security/KeyStore;", "load", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureKeyStoreLoaded()
+		return vm.NullVal(), nil
+	})
+	extractSpecAliasAndBits := func(specObj *vm.Object) (string, int) {
+		if specObj == nil {
+			return "", 256
+		}
+		alias := v.GoString(specObj.GetField("alias").Ref)
+		if alias == "" {
+			if s, ok := specObj.Data.(string); ok {
+				alias = s
+			}
+		}
+		bits := int(specObj.GetField("keySize").Int())
+		if bits <= 0 {
+			bits = 256
+		}
+		return alias, bits
+	}
 	v.RegisterNative("Ljavax/crypto/KeyGenerator;", "init", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if len(args) > 0 && args[0].Ref != nil {
-			if alias, ok := args[0].Ref.Data.(string); ok && alias != "" {
-				self.SetField("_alias", vm.RefVal(v.NewString(alias)))
+		if len(args) > 0 {
+			if args[0].Ref != nil {
+				alias, bits := extractSpecAliasAndBits(args[0].Ref)
+				if alias != "" {
+					self.SetField("_alias", vm.RefVal(v.NewString(alias)))
+				}
+				self.SetField("_keyBits", vm.IntVal(int32(bits)))
+			} else if bits := int(args[0].Int()); bits > 0 {
+				self.SetField("_keyBits", vm.IntVal(int32(bits)))
 			}
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljavax/crypto/KeyGenerator;", "generateKey", "()Ljavax/crypto/SecretKey;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		raw := make([]byte, 32)
+		ensureKeyStoreLoaded()
+		bits := int(self.GetField("_keyBits").Int())
+		if bits <= 0 {
+			bits = 256
+		}
+		nBytes := bits / 8
+		if nBytes <= 0 {
+			nBytes = 32
+		}
+		raw := make([]byte, nBytes)
 		_, _ = rand.Read(raw)
-		sk := v.NewObjectWithData("Ljavax/crypto/SecretKey;", raw)
+		sk := v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
 		if alias := v.GoString(self.GetField("_alias").Ref); alias != "" {
 			keyStoreEntries[alias] = sk
+			saveKeyStore()
 		}
 		return vm.RefVal(sk), nil
 	})
@@ -1362,17 +1453,20 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterNative("Ljava/security/KeyPairGenerator;", "initialize", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if len(args) > 0 && args[0].Ref != nil {
-			if alias, ok := args[0].Ref.Data.(string); ok && alias != "" {
+			alias, _ := extractSpecAliasAndBits(args[0].Ref)
+			if alias != "" {
 				self.SetField("_alias", vm.RefVal(v.NewString(alias)))
 			}
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyPairGenerator;", "generateKeyPair", "()Ljava/security/KeyPair;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureKeyStoreLoaded()
 		pub := v.NewObjectWithData("Ljava/security/PublicKey;", []byte("wasmany-pub-key-spki"))
 		priv := v.NewObjectWithData("Ljava/security/PrivateKey;", []byte("wasmany-priv-key-pkcs8"))
 		if alias := v.GoString(self.GetField("_alias").Ref); alias != "" {
 			keyStoreEntries[alias] = priv
+			saveKeyStore()
 		}
 		kp := v.NewObject("Ljava/security/KeyPair;")
 		kp.SetField("_pub", vm.RefVal(pub))
@@ -1385,15 +1479,9 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	v.RegisterNative("Ljava/security/KeyPair;", "getPrivate", "()Ljava/security/PrivateKey;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_priv"), nil
 	})
-	v.RegisterNative("Landroid/security/keystore/KeyGenParameterSpec$Builder;", "<init>", "(Ljava/lang/String;I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.Data = v.GoString(args[0].Ref)
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/security/keystore/KeyGenParameterSpec$Builder;", "build", "()Landroid/security/keystore/KeyGenParameterSpec;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		alias, _ := self.Data.(string)
-		return vm.RefVal(v.NewObjectWithData("Landroid/security/keystore/KeyGenParameterSpec;", alias)), nil
-	})
-	for _, bm := range []string{"setBlockModes", "setEncryptionPaddings", "setDigests", "setSignaturePaddings", "setKeySize", "setUserAuthenticationRequired", "setRandomizedEncryptionRequired", "setInvalidatedByBiometricEnrollment", "setIsStrongBoxBacked", "setCertificateSubject", "setCertificateSerialNumber", "setCertificateNotBefore", "setCertificateNotAfter", "setAttestationChallenge"} {
+	// Preserve android_core.go's field-storing KeyGenParameterSpec$Builder (<init>, setKeySize, setBlockModes, setEncryptionPaddings, build)
+	// and only register the remaining optional Builder setter methods here!
+	for _, bm := range []string{"setDigests", "setSignaturePaddings", "setInvalidatedByBiometricEnrollment", "setIsStrongBoxBacked", "setCertificateSubject", "setCertificateSerialNumber", "setCertificateNotBefore", "setCertificateNotAfter", "setAttestationChallenge", "setUserAuthenticationValidityDurationSeconds", "setUserAuthenticationParameters", "setUnlockedDeviceRequired"} {
 		v.RegisterNative("Landroid/security/keystore/KeyGenParameterSpec$Builder;", bm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			return vm.RefVal(self), nil
 		})
@@ -1515,43 +1603,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return args[0], nil
 	})
-	v.RegisterNative("Ljava/lang/Byte;", "parseByte", "(Ljava/lang/String;I)B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		s := strings.TrimSpace(v.GoString(args[0].Ref))
-		radix := int(args[1].Int())
-		if radix < 2 || radix > 36 {
-			radix = 10
-		}
-		var val int64
-		neg := false
-		if strings.HasPrefix(s, "-") {
-			neg = true
-			s = s[1:]
-		} else if strings.HasPrefix(s, "+") {
-			s = s[1:]
-		}
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			var d int64
-			switch {
-			case c >= '0' && c <= '9':
-				d = int64(c - '0')
-			case c >= 'a' && c <= 'z':
-				d = int64(c-'a') + 10
-			case c >= 'A' && c <= 'Z':
-				d = int64(c-'A') + 10
-			default:
-				return vm.IntVal(0), v.NewThrowable("Ljava/lang/NumberFormatException;", s)
-			}
-			val = val*int64(radix) + d
-		}
-		if neg {
-			val = -val
-		}
-		return vm.IntVal(int32(int8(val))), nil
-	})
-	v.RegisterNative("Ljava/lang/Byte;", "parseByte", "(Ljava/lang/String;)B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return v.CallStatic("Ljava/lang/Byte;", "parseByte", "(Ljava/lang/String;I)B", args[0], vm.IntVal(10))
-	})
 	v.RegisterNative("Ljava/text/SimpleDateFormat;", "setTimeZone", "(Ljava/util/TimeZone;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_tz", args[0])
 		return vm.NullVal(), nil
@@ -1638,14 +1689,16 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			if c, ok := clsObj.Data.(*vm.Class); ok && c != nil {
 				svcName := vm.DescriptorToClassName(c.Descriptor)
 				if raw, ok2 := e.APKFiles["META-INF/services/"+svcName]; ok2 {
+					seen := make(map[string]bool)
 					for _, ln := range strings.Split(string(raw), "\n") {
 						if idx := strings.IndexByte(ln, '#'); idx >= 0 {
 							ln = ln[:idx]
 						}
 						ln = strings.TrimSpace(ln)
-						if ln == "" {
+						if ln == "" || seen[ln] {
 							continue
 						}
+						seen[ln] = true
 						desc := vm.ClassNameToDescriptor(ln)
 						if v.LookupDirectOrStatic(desc, "<init>", "()V") != nil {
 							inst := v.NewObject(desc)
@@ -1670,7 +1723,7 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return v.CallVirtual(e.NewJavaList(items), "iterator", "()Ljava/util/Iterator;")
 	})
 	// Binder, ParcelFileDescriptor, NotificationManager extras, Throwable.initCause, StringBuilder.append(CharSequence, int, int)
-	v.RegisterHostClass("Landroid/os/Binder;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/os/Binder;", "Ljava/lang/Object;", "Landroid/os/IBinder;")
 	v.RegisterNative("Landroid/os/Binder;", "getCallingUid", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(10214), nil
 	})
@@ -1770,7 +1823,7 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterNative("Ljava/util/Calendar;", "getTimeInMillis", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		ms, ok := self.Data.(int64)
-		if !ok || ms == 0 {
+		if !ok {
 			ms = time.Now().UnixMilli()
 		}
 		return vm.LongVal(ms), nil
@@ -1781,14 +1834,14 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterNative("Ljava/util/Calendar;", "getTime", "()Ljava/util/Date;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		ms, ok := self.Data.(int64)
-		if !ok || ms == 0 {
+		if !ok {
 			ms = time.Now().UnixMilli()
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/Date;", ms)), nil
 	})
 	v.RegisterNative("Ljava/util/Calendar;", "get", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		ms, ok := self.Data.(int64)
-		if !ok || ms == 0 {
+		if !ok {
 			ms = time.Now().UnixMilli()
 		}
 		t := time.UnixMilli(ms)
@@ -2006,18 +2059,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return vm.IntVal(size), nil
 	})
-	v.RegisterNative("Landroid/view/ViewConfiguration;", "getMaximumFlingVelocity", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(24000), nil
-	})
-	v.RegisterNative("Landroid/view/ViewConfiguration;", "getScrollBarFadeDuration", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(250), nil
-	})
-	v.RegisterNative("Landroid/view/ViewConfiguration;", "getLongPressTimeout", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(400), nil
-	})
-	v.RegisterNative("Landroid/view/ViewConfiguration;", "getWindowTouchSlop", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(24), nil
-	})
 	v.RegisterNative("Landroid/app/job/JobScheduler;", "forNamespace", "(Ljava/lang/String;)Landroid/app/job/JobScheduler;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(self), nil
 	})
@@ -2079,25 +2120,8 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return vm.RefVal(v.NewString(e.PkgName + ":id/res")), nil
 	})
-	v.RegisterNative("Ljava/util/TreeSet;", "first", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if l, ok := self.Data.(*javaList); ok && l != nil {
-			l.mu.RLock()
-			defer l.mu.RUnlock()
-			if len(l.items) > 0 {
-				return vm.RefVal(l.items[0]), nil
-			}
-		}
-		return vm.NullVal(), v.NewThrowable("Ljava/util/NoSuchElementException;", "empty set")
-	})
-	v.RegisterNative("Ljava/util/TreeSet;", "last", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if l, ok := self.Data.(*javaList); ok && l != nil {
-			l.mu.RLock()
-			defer l.mu.RUnlock()
-			if len(l.items) > 0 {
-				return vm.RefVal(l.items[len(l.items)-1]), nil
-			}
-		}
-		return vm.NullVal(), v.NewThrowable("Ljava/util/NoSuchElementException;", "empty set")
+	v.RegisterNative("Landroid/provider/MediaStore$Files;", "getContentUri", "(Ljava/lang/String;)Landroid/net/Uri;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallStatic("Landroid/net/Uri;", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", vm.RefVal(v.NewString("content://media/"+v.GoString(args[0].Ref)+"/file")))
 	})
 	// Standard Android ContentResolver CONTENT_URI constants (MediaStore, Contacts, Settings)
 	for _, cu := range [][2]string{
@@ -2111,6 +2135,11 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		{"Landroid/provider/ContactsContract$CommonDataKinds$Phone;", "content://com.android.contacts/data/phones"},
 		{"Landroid/provider/ContactsContract$CommonDataKinds$Email;", "content://com.android.contacts/data/emails"},
 		{"Landroid/provider/ContactsContract$Data;", "content://com.android.contacts/data"},
+		{"Landroid/provider/BlockedNumberContract$BlockedNumbers;", blockedNumbersURI},
+		{"Landroid/provider/Telephony$Sms;", "content://sms"},
+		{"Landroid/provider/Telephony$Mms;", "content://mms"},
+		{"Landroid/provider/Telephony$MmsSms;", "content://mms-sms/"},
+		{"Landroid/provider/Telephony$Threads;", "content://mms-sms/conversations"},
 	} {
 		v.RegisterHostClass(cu[0], "Ljava/lang/Object;")
 		u := v.NewObjectWithData("Landroid/net/Uri;", cu[1])
@@ -2118,20 +2147,32 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		v.RegisterStaticField(cu[0], "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;", vm.RefVal(u))
 	}
 	v.RegisterNative("Landroid/content/ContentResolver;", "query", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Landroid/database/MatrixCursor;")), nil
+		var uri string
+		if len(args) > 0 && args[0].Ref != nil {
+			uri, _ = args[0].Ref.Data.(string)
+		}
+		var columns []string
+		if len(args) > 1 && args[1].Ref != nil {
+			for _, column := range args[1].Ref.Refs() {
+				columns = append(columns, v.GoString(column))
+			}
+		}
+		if uri == blockedNumbersURI || strings.HasPrefix(uri, blockedNumbersURI+"/") {
+			if !e.smsRoleHeld {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/SecurityException;", "default SMS role required to read blocked numbers")
+			}
+			if columns == nil {
+				columns = []string{"_id", "original_number", "e164_number"}
+			}
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/database/MatrixCursor;", &cursorState{
+			res: &sqlQueryResult{Columns: columns}, pos: -1,
+		})), nil
 	})
 	v.RegisterNative("Landroid/content/ContentResolver;", "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObjectWithData("Landroid/net/Uri;", "content://local/inserted")), nil
 	})
-	v.RegisterHostClass("Landroid/database/MatrixCursor;", "Ljava/lang/Object;", "Landroid/database/Cursor;", "Ljava/io/Closeable;")
-	for _, cm := range []string{"moveToFirst", "moveToNext", "moveToLast", "isAfterLast"} {
-		isAfter := cm == "isAfterLast"
-		v.RegisterNative("Landroid/database/MatrixCursor;", cm, "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.BoolVal(isAfter), nil
-		})
-	}
-	v.RegisterNative("Landroid/database/MatrixCursor;", "getCount", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(0), nil })
-	v.RegisterNative("Landroid/database/MatrixCursor;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+
 	v.RegisterNative("Landroid/content/pm/ShortcutInfo$Builder;", "build", "()Landroid/content/pm/ShortcutInfo;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Landroid/content/pm/ShortcutInfo;")), nil
 	})
@@ -2151,27 +2192,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		p.SetField("first", args[0])
 		p.SetField("second", args[1])
 		return vm.RefVal(p), nil
-	})
-	v.RegisterNative("Landroid/text/TextUtils;", "getTrimmedLength", "(Ljava/lang/CharSequence;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(int32(len([]rune(strings.TrimSpace(v.GoString(args[0].Ref)))))), nil
-	})
-	v.RegisterNative("Landroid/text/TextUtils;", "indexOf", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		s, sub := v.GoString(args[0].Ref), v.GoString(args[1].Ref)
-		st, en := int(args[2].Int()), int(args[3].Int())
-		if st < 0 {
-			st = 0
-		}
-		if en > len(s) {
-			en = len(s)
-		}
-		if st > en {
-			return vm.IntVal(-1), nil
-		}
-		idx := strings.Index(s[st:en], sub)
-		if idx < 0 {
-			return vm.IntVal(-1), nil
-		}
-		return vm.IntVal(int32(st + idx)), nil
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "deleteDatabase", "(Ljava/io/File;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
@@ -2369,24 +2389,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return vm.RefVal(v.NewString(time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05"))), nil
 	})
-	v.RegisterHostClass("Ljava/lang/ClassLoader;", "Ljava/lang/Object;")
-	sysCL := v.NewObject("Ljava/lang/ClassLoader;")
-	v.RegisterNative("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(sysCL), nil
-	})
-	loadClassResource := func(v *vm.VM, name string) (vm.Val, *vm.Object) {
-		name = strings.TrimPrefix(name, "/")
-		if b, ok := e.APKFiles[name]; ok {
-			return vm.RefVal(v.NewObjectWithData("Ljava/io/ByteArrayInputStream;", &ioInStream{r: bytes.NewReader(b)})), nil
-		}
-		return vm.NullVal(), nil
-	}
-	v.RegisterNative("Ljava/lang/ClassLoader;", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return loadClassResource(v, v.GoString(args[0].Ref))
-	})
-	v.RegisterNative("Ljava/lang/ClassLoader;", "getSystemResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return loadClassResource(v, v.GoString(args[0].Ref))
-	})
 	v.RegisterNative("Ljava/util/regex/Pattern;", "quote", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		s := v.GoString(args[0].Ref)
 		return vm.RefVal(v.NewString("\\Q" + strings.ReplaceAll(s, "\\E", "\\E\\\\E\\Q") + "\\E")), nil
@@ -2519,22 +2521,15 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/UUID;", v.GoString(args[0].Ref))), nil
 	})
 	v.RegisterNative("Landroid/os/Binder;", "attachInterface", "(Landroid/os/IInterface;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_owner", args[0])
+		self.SetField("_descriptor", args[1])
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "createPackageContext", "(Ljava/lang/String;I)Landroid/content/Context;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(self), nil
 	})
-	v.RegisterNative("Landroid/content/Intent;", "setPackage", "(Ljava/lang/String;)Landroid/content/Intent;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(self), nil
-	})
 	v.RegisterNative("Landroid/content/pm/PackageManager;", "queryBroadcastReceivers", "(Landroid/content/Intent;I)Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(e.NewJavaList(nil)), nil
-	})
-	v.RegisterNative("Landroid/view/Window;", "addOnFrameMetricsAvailableListener", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ljava/util/TreeSet;", "descendingSet", "()Ljava/util/NavigableSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(self), nil
 	})
 	v.RegisterHostClass("Ljava/time/LocalDateTime;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/time/OffsetDateTime;", "toLocalDateTime", "()Ljava/time/LocalDateTime;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2572,160 +2567,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			args[0].Ref.SetField("processName", vm.RefVal(v.NewString(e.PkgName)))
 		}
 		return vm.NullVal(), nil
-	})
-	v.RegisterHostClass("Landroid/util/SparseIntArray;", "Ljava/lang/Object;")
-	v.RegisterNative("Landroid/util/SparseIntArray;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.Data = make(map[int32]int32)
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "put", "(II)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, ok := self.Data.(map[int32]int32)
-		if !ok || m == nil {
-			m = make(map[int32]int32)
-			self.Data = m
-		}
-		m[args[0].Int()] = args[1].Int()
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "get", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			return vm.IntVal(m[args[0].Int()]), nil
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "get", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			if val, exists := m[args[0].Int()]; exists {
-				return vm.IntVal(val), nil
-			}
-		}
-		return args[1], nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			return vm.IntVal(int32(len(m))), nil
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "clear", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.Data = make(map[int32]int32)
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "delete", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			delete(m, args[0].Int())
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "indexOfKey", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			keys := make([]int32, 0, len(m))
-			for k := range m {
-				keys = append(keys, k)
-			}
-			sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-			for i, k := range keys {
-				if k == args[0].Int() {
-					return vm.IntVal(int32(i)), nil
-				}
-			}
-		}
-		return vm.IntVal(-1), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "keyAt", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			keys := make([]int32, 0, len(m))
-			for k := range m {
-				keys = append(keys, k)
-			}
-			sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-			idx := int(args[0].Int())
-			if idx >= 0 && idx < len(keys) {
-				return vm.IntVal(keys[idx]), nil
-			}
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Landroid/util/SparseIntArray;", "valueAt", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[int32]int32); ok {
-			keys := make([]int32, 0, len(m))
-			for k := range m {
-				keys = append(keys, k)
-			}
-			sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-			idx := int(args[0].Int())
-			if idx >= 0 && idx < len(keys) {
-				return vm.IntVal(m[keys[idx]]), nil
-			}
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterHostClass("Landroid/net/Uri$Builder;", "Ljava/lang/Object;")
-	v.RegisterNative("Landroid/net/Uri$Builder;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		self.Data = map[string]string{}
-		return vm.NullVal(), nil
-	})
-	uriBuilderSet := func(key string) vm.NativeFunc {
-		return func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			m, ok := self.Data.(map[string]string)
-			if !ok || m == nil {
-				m = map[string]string{}
-				self.Data = m
-			}
-			if len(args) > 0 {
-				m[key] = v.GoString(args[0].Ref)
-			}
-			return vm.RefVal(self), nil
-		}
-	}
-	v.RegisterNative("Landroid/net/Uri$Builder;", "scheme", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", uriBuilderSet("scheme"))
-	v.RegisterNative("Landroid/net/Uri$Builder;", "authority", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", uriBuilderSet("authority"))
-	v.RegisterNative("Landroid/net/Uri$Builder;", "encodedAuthority", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", uriBuilderSet("authority"))
-	v.RegisterNative("Landroid/net/Uri$Builder;", "path", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", uriBuilderSet("path"))
-	v.RegisterNative("Landroid/net/Uri$Builder;", "encodedPath", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", uriBuilderSet("path"))
-	v.RegisterNative("Landroid/net/Uri$Builder;", "appendPath", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, ok := self.Data.(map[string]string)
-		if !ok || m == nil {
-			m = map[string]string{}
-			self.Data = m
-		}
-		m["path"] = m["path"] + "/" + v.GoString(args[0].Ref)
-		return vm.RefVal(self), nil
-	})
-	v.RegisterNative("Landroid/net/Uri$Builder;", "appendEncodedPath", "(Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, ok := self.Data.(map[string]string)
-		if !ok || m == nil {
-			m = map[string]string{}
-			self.Data = m
-		}
-		m["path"] = m["path"] + "/" + v.GoString(args[0].Ref)
-		return vm.RefVal(self), nil
-	})
-	v.RegisterNative("Landroid/net/Uri$Builder;", "appendQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, ok := self.Data.(map[string]string)
-		if !ok || m == nil {
-			m = map[string]string{}
-			self.Data = m
-		}
-		q := v.GoString(args[0].Ref) + "=" + v.GoString(args[1].Ref)
-		if m["query"] != "" {
-			m["query"] += "&" + q
-		} else {
-			m["query"] = q
-		}
-		return vm.RefVal(self), nil
-	})
-	v.RegisterNative("Landroid/net/Uri$Builder;", "build", "()Landroid/net/Uri;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, _ := self.Data.(map[string]string)
-		s := ""
-		if m["scheme"] != "" {
-			s += m["scheme"] + "://"
-		}
-		s += m["authority"] + m["path"]
-		if m["query"] != "" {
-			s += "?" + m["query"]
-		}
-		return vm.RefVal(v.NewObjectWithData("Landroid/net/Uri;", s)), nil
 	})
 	v.RegisterNative("Landroid/os/Bundle;", "putBundle", "(Ljava/lang/String;Landroid/os/Bundle;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m, ok := self.Data.(map[string]vm.Val)
@@ -2812,7 +2653,13 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		w := self.GetField("_window").Ref
 		if w == nil {
 			w = v.NewObject("Landroid/view/Window;")
+			w.SetField("_callback", vm.RefVal(self))
+			if ctx := self.GetField("_context").Ref; ctx != nil {
+				w.SetField("_act", vm.RefVal(ctx))
+			}
 			self.SetField("_window", vm.RefVal(w))
+		} else if w.GetField("_callback").Ref == nil {
+			w.SetField("_callback", vm.RefVal(self))
 		}
 		return vm.RefVal(w), nil
 	})

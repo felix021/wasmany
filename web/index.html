@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body class="os-body">
-  <input id="fileInput" type="file" accept=".ipa,.apk,.aab,.apks,.xapk,.apkm,.hap,.hpa,.exe,.elf,.bin,.zip,.tar.gz,.tgz,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
+  <input id="fileInput" type="file" accept=".ipa,.apk,.aab,.apks,.xapk,.apkm,.hap,.hpa,.app,.exe,.elf,.bin,.zip,.tar.gz,.tgz,application/octet-stream,application/vnd.android.package-archive,*/*" multiple hidden />
   <input id="dirInput" type="file" webkitdirectory multiple hidden />
 
   <main class="os-workspace" id="osWorkspace">
@@ -86,6 +86,10 @@
     <div class="os-taskbar-windows" id="osTaskbarWindows"></div>
 
     <div class="toolbar os-bar-right" id="osRightToolbar">
+      <button class="os-ts-tray-pill" id="osTailscaleTrayPill" title="Tailscale Network Status (Click to Open)">
+        <span class="os-ts-tray-dot" id="osTsTrayDot"></span>
+        <span class="os-ts-tray-label" id="osTsTrayText">Tailscale</span>
+      </button>
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeTile" title="Tile Windows">⊞</button>
       <button class="btn btn-sm btn-ghost os-tray-icon" id="btnArrangeCascade" title="Cascade Windows">❐</button>
       <div id="backendSlot" class="auth-slot" style="display:none;"></div>

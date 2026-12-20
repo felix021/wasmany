@@ -1,6 +1,15 @@
 # WasmAny Roadmap
 
+See the [mobile compatibility review](mobile-compatibility-review.md) for current gaps, benchmarks and regression tests.
+
 ## Completed Milestones
+
+### v0.7.0
+
+- Wabo provides 21 tools, a collapsible list of 17 provider presets and a narrow-screen layout.
+- The Android runtime adds NIO buffers, charset conversion and Java service discovery across split APKs.
+- The iOS runtime adds socket and kqueue calls, keychain support and Tauri IPC. Linux gains socket calls, and HarmonyOS gains a partial ABC interpreter.
+- Linux builds can use the Darwin Swift SDK and Clang to produce an unsigned ARM64 IPA.
 
 ### Android ARM64 `.so` (ELF / JNI) & Multi-Threaded Runtime *(Done)*
 - [x] Reused WasmAny's clean-room 64-bit AArch64 interpreter (`pkg/ios/arm64`) and virtual memory manager (`pkg/ios/mem`) with inline scalar fast-paths and full ASIMD support for Android native libraries.
@@ -38,7 +47,7 @@
 - [ ] Built-in Network Inspector panel per app instance showing guest HTTP, TCP, UDP, and browser-loopback connections alongside active `NetPolicy` decisions.
 - [ ] Automated CI matrix compiling `wasmany.wasm`, `wasmany-server`, and `wasmany-cli` with unit & headless Chromium smoke tests.
 
-### 4. Additional CPU Architectures & App Platforms *(v0.6.0 — see [docs/multi-platform-runtime.md](multi-platform-runtime.md))*
+### 4. Additional CPU Architectures & App Platforms *(see [docs/multi-platform-runtime.md](multi-platform-runtime.md))*
 - [x] **x86 / x86_64 Execution Engine**: Clean-room x86 / x86_64 interpreter (`pkg/cpu/x86`) with SSE/SSE2/SSSE3/SSE4/AVX, BMI1/BMI2, x87 FPU, ELF32/ELF64 loader (`pkg/linux`), POSIX syscalls, `libc`/`libm` shims, and `/dev/fb0`.
 - [x] **Win32 / Win64 PE & DirectX Runtime (`pkg/win32`)**: PE32/PE32+ loader, TEB/PEB, `kernel32`/`msvcrt`/`ucrtbase`/`user32`/`gdi32`, COM vtables, and DirectX 9 / DXGI / 11 / 12 triangle rasterizer.
 - [ ] **Linux LiveCD Runtime (planned)**: Boot Linux LiveCD images in the browser with a neutral x86 web runtime (`libv86.js` + `v86.wasm`). Use WasmAny's own neutral naming and avoid third-party hypervisor brands or trademarks.

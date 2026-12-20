@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/xml"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,6 +27,7 @@ type VFSEntry struct {
 // When HostRoot == "" (e.g. js/wasm), files live purely in memory.
 type VFS struct {
 	mu        sync.RWMutex
+	changeMu  sync.Mutex
 	HomeDir   string // e.g. "/var/mobile/Containers/Data/Application/WASMANY"
 	BundleDir string // e.g. "/var/containers/Bundle/Application/WASMANY/App.app"
 	HostRoot  string // optional host OS root dir for native CLI
@@ -55,7 +57,7 @@ func NewVFS(hostRoot string) *VFS {
 		v.HomeDir + "/tmp",
 		v.BundleDir,
 	} {
-		v.MkdirAll(d)
+		v.MkdirAllSilent(d)
 	}
 	return v
 }
@@ -91,18 +93,26 @@ func (v *VFS) MountIPA(ipaBytes []byte) (machoBytes []byte, execName string, err
 		}
 		guestPath := path.Join(v.BundleDir, rel)
 		if f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/") {
-			v.MkdirAll(guestPath)
+			v.MkdirAllSilent(guestPath)
 			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
-			continue
+			return nil, "", fmt.Errorf("open IPA entry %q: %w", rel, err)
 		}
+		// ReadFrom needs MinRead spare bytes for its final EOF/CRC check.
+		// Cap the initial reservation for untrusted size metadata.
 		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(rc)
+		buf.Grow(int(min(f.UncompressedSize64, 16<<20)) + bytes.MinRead)
+		_, err = buf.ReadFrom(rc)
 		_ = rc.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("read IPA entry %q: %w", rel, err)
+		}
 		b := buf.Bytes()
-		v.WriteFile(guestPath, b)
+		if err := v.storeFile(guestPath, b, fileWriteOptions{parents: true}); err != nil {
+			return nil, "", fmt.Errorf("store IPA entry %q: %w", rel, err)
+		}
 		if rel == "Info.plist" {
 			for k, val := range parseInfoPlistStrings(b) {
 				v.InfoPlist[k] = val
@@ -287,52 +297,6 @@ func (v *VFS) HostPath(guestPath string) string {
 	return filepath.Join(v.HostRoot, filepath.FromSlash(strings.TrimPrefix(c, "/")))
 }
 
-func (v *VFS) MkdirAll(guestPath string) {
-	c := v.clean(guestPath)
-	parts := strings.Split(strings.TrimPrefix(c, "/"), "/")
-	cur := ""
-	v.mu.Lock()
-	v.Dirs["/"] = true
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		cur += "/" + part
-		v.Dirs[cur] = true
-	}
-	v.mu.Unlock()
-	if v.HostRoot != "" {
-		_ = os.MkdirAll(v.HostPath(c), 0755)
-	}
-}
-
-func (v *VFS) WriteFile(guestPath string, data []byte) {
-	v.writeFileInternal(guestPath, data, true)
-}
-
-func (v *VFS) WriteFileSilent(guestPath string, data []byte) {
-	v.writeFileInternal(guestPath, data, false)
-}
-
-func (v *VFS) writeFileInternal(guestPath string, data []byte, notify bool) {
-	c := v.clean(guestPath)
-	v.MkdirAll(path.Dir(c))
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	v.mu.Lock()
-	v.Files[c] = cp
-	cb := v.OnChange
-	v.mu.Unlock()
-	if v.HostRoot != "" {
-		hp := v.HostPath(c)
-		_ = os.MkdirAll(filepath.Dir(hp), 0755)
-		_ = os.WriteFile(hp, cp, 0644)
-	}
-	if notify && cb != nil {
-		cb("write", c, cp)
-	}
-}
-
 // SnapshotFiles returns a consistent shallow copy of the VFS file map.
 func (v *VFS) SnapshotFiles() map[string][]byte {
 	v.mu.RLock()
@@ -345,85 +309,59 @@ func (v *VFS) SnapshotFiles() map[string][]byte {
 }
 
 func (v *VFS) ReadFile(guestPath string) ([]byte, bool) {
+	b, err := v.readFile(guestPath)
+	return b, err == nil
+}
+
+func (v *VFS) readFile(guestPath string) ([]byte, error) {
+	if guestPath == "" {
+		return nil, os.ErrInvalid
+	}
 	c := v.clean(guestPath)
 	if v.HostRoot != "" {
-		if b, err := os.ReadFile(v.HostPath(c)); err == nil {
-			return b, true
-		}
+		return os.ReadFile(v.HostPath(c))
 	}
 	v.mu.RLock()
-	b, ok := v.Files[c]
-	if !ok {
-		v.mu.RUnlock()
-		return nil, false
+	defer v.mu.RUnlock()
+	if b, ok := v.Files[c]; ok {
+		return bytes.Clone(b), nil
 	}
-	cp := make([]byte, len(b))
-	copy(cp, b)
-	v.mu.RUnlock()
-	return cp, true
+	if v.Dirs[c] {
+		return nil, errFileIsDirectory
+	}
+	return nil, os.ErrNotExist
 }
 
 func (v *VFS) Exists(guestPath string) (exists bool, isDir bool) {
-	c := v.clean(guestPath)
-	if v.HostRoot != "" {
-		if fi, err := os.Stat(v.HostPath(c)); err == nil {
-			return true, fi.IsDir()
-		}
+	if guestPath == "" {
+		return false, false
 	}
 	v.mu.RLock()
-	_, isFile := v.Files[c]
-	isD := v.Dirs[c]
-	v.mu.RUnlock()
-	if isFile {
-		return true, false
-	}
-	if isD {
-		return true, true
-	}
-	return false, false
-}
-
-func (v *VFS) Remove(guestPath string) bool {
-	return v.removeInternal(guestPath, true)
-}
-
-func (v *VFS) RemoveSilent(guestPath string) bool {
-	return v.removeInternal(guestPath, false)
-}
-
-func (v *VFS) removeInternal(guestPath string, notify bool) bool {
-	c := v.clean(guestPath)
-	v.mu.Lock()
-	_, existed := v.Files[c]
-	delete(v.Files, c)
-	if v.Dirs[c] {
-		existed = true
-		delete(v.Dirs, c)
-		prefix := c + "/"
-		for k := range v.Files {
-			if strings.HasPrefix(k, prefix) {
-				delete(v.Files, k)
-			}
-		}
-		for k := range v.Dirs {
-			if strings.HasPrefix(k, prefix) {
-				delete(v.Dirs, k)
-			}
-		}
-	}
-	cb := v.OnChange
-	v.mu.Unlock()
-	if v.HostRoot != "" {
-		_ = os.RemoveAll(v.HostPath(c))
-	}
-	if notify && existed && cb != nil {
-		cb("remove", c, nil)
-	}
-	return true
+	defer v.mu.RUnlock()
+	isDir, err := v.fileType(v.clean(guestPath))
+	return err == nil, isDir
 }
 
 func (v *VFS) ListEntries(guestPath string) []VFSEntry {
 	c := v.clean(guestPath)
+	if v.HostRoot != "" {
+		children, err := os.ReadDir(v.HostPath(c))
+		if err != nil {
+			return nil
+		}
+		out := make([]VFSEntry, 0, len(children))
+		for _, child := range children {
+			entry := VFSEntry{Name: child.Name(), Path: path.Join(c, child.Name()), IsDir: child.IsDir()}
+			if !entry.IsDir {
+				if info, err := child.Info(); err == nil {
+					entry.Size = int(info.Size())
+				}
+			}
+			out = append(out, entry)
+		}
+		sortVFSEntries(out)
+		return out
+	}
 	prefix := c
 	if prefix != "/" {
 		prefix += "/"
@@ -464,48 +402,61 @@ func (v *VFS) ListEntries(guestPath string) []VFSEntry {
 	for _, ent := range entries {
 		out = append(out, ent)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		return out[i].Name < out[j].Name
-	})
+	sortVFSEntries(out)
 	return out
 }
 
-func (v *VFS) ListDir(guestPath string) []string {
-	c := v.clean(guestPath)
-	seen := map[string]bool{}
-	if v.HostRoot != "" {
-		if entries, err := os.ReadDir(v.HostPath(c)); err == nil {
-			for _, e := range entries {
-				seen[e.Name()] = true
-			}
+func sortVFSEntries(entries []VFSEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
 		}
+		return entries[i].Name < entries[j].Name
+	})
+}
+
+func (v *VFS) ListDir(guestPath string) []string {
+	names, _ := v.listDir(guestPath)
+	return names
+}
+
+func (v *VFS) listDir(guestPath string) ([]string, error) {
+	if guestPath == "" {
+		return nil, os.ErrInvalid
 	}
+	c := v.clean(guestPath)
+	if v.HostRoot != "" {
+		entries, err := os.ReadDir(v.HostPath(c))
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(entries))
+		for i, entry := range entries {
+			out[i] = entry.Name()
+		}
+		return out, nil
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if err := v.requireDirectory(c); err != nil {
+		return nil, err
+	}
+	var out []string
 	prefix := c
 	if prefix != "/" {
 		prefix += "/"
 	}
-	for f := range v.Files {
-		if strings.HasPrefix(f, prefix) {
-			rest := strings.TrimPrefix(f, prefix)
-			if !strings.Contains(rest, "/") && rest != "" {
-				seen[rest] = true
-			}
+	child := func(p string) {
+		if name, ok := strings.CutPrefix(p, prefix); ok && name != "" && !strings.Contains(name, "/") {
+			out = append(out, name)
 		}
 	}
-	for d := range v.Dirs {
-		if strings.HasPrefix(d, prefix) {
-			rest := strings.TrimPrefix(d, prefix)
-			if !strings.Contains(rest, "/") && rest != "" {
-				seen[rest] = true
-			}
-		}
+	for p := range v.Files {
+		child(p)
 	}
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
+	for p := range v.Dirs {
+		child(p)
 	}
-	return out
+	sort.Strings(out)
+	return out, nil
 }

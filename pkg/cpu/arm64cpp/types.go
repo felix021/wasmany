@@ -54,15 +54,16 @@ type MemRegion struct {
 
 // MemMap mirrors WasmAnyMemMap in arm64_abi.h.
 type MemMap struct {
-	Img        MemRegion
-	Heap       MemRegion
-	Stack      MemRegion
-	TrampBase  uint64
-	ExtraCount uint32
-	MapGen     uint32
-	Extra      [MaxExtraRegions]MemRegion
-	ImgROEnd   uint64
-	ExtraROEnd [MaxExtraRegions]uint64
+	Img          MemRegion
+	Heap         MemRegion
+	Stack        MemRegion
+	TrampBase    uint64
+	ExtraCount   uint32
+	MapGen       uint32
+	Extra        [MaxExtraRegions]MemRegion
+	ImgROEnd     uint64
+	ExtraROEnd   [MaxExtraRegions]uint64
+	HeapSegments [mem.HeapSegmentCount - 1]MemRegion
 }
 
 // ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
@@ -82,6 +83,7 @@ type ExecContext struct {
 	Profile       ProfileTable
 	Arena         [ScratchArenaCap]byte
 	lastRegionGen uint32
+	lastMemory    *mem.Memory
 }
 
 func init() {
@@ -115,10 +117,19 @@ func slicePtr(b []byte) uint64 {
 
 // SyncMemMap updates dst from m when regions have been added, removed, or re-protected.
 func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
-	if gen := m.RegionGen(); gen == ctx.lastRegionGen && ctx.Mem.Heap.Len != 0 {
+	if gen := m.RegionGen(); gen == ctx.lastRegionGen && ctx.lastMemory == m {
 		return
 	}
 	gen, regions := m.SnapshotRegions()
+	ctx.syncMemMap(m, gen, regions)
+}
+
+// syncMemMap pairs the address table with the exact snapshot it was built
+// from. The cgo bridge keeps that snapshot live until its quantum returns.
+func (ctx *ExecContext) syncMemMap(m *mem.Memory, gen uint32, regions []*mem.Region) {
+	if gen == ctx.lastRegionGen && ctx.lastMemory == m {
+		return
+	}
 	mm := &ctx.Mem
 	imgBase, imgData := m.CodeRegion()
 	mm.Img = MemRegion{Base: imgBase, Ptr: slicePtr(imgData), Len: uint64(len(imgData))}
@@ -132,12 +143,18 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 
 	mm.TrampBase = mem.ImportBase
 
+	clear(mm.HeapSegments[:])
 	extraCnt := uint32(0)
 	for _, r := range regions {
 		if len(r.Data) == 0 {
 			continue
 		}
 		if (r.Start == imgBase && len(imgData) > 0) || r.Start == mem.HeapBase || r.Start == mem.StackBase {
+			continue
+		}
+		if off := r.Start - mem.HeapBase; off < mem.HeapSize && off%mem.HeapSegmentSize == 0 &&
+			r.Name == "heap" && uint64(len(r.Data)) == mem.HeapSegmentSize {
+			mm.HeapSegments[off/mem.HeapSegmentSize-1] = MemRegion{Base: r.Start, Ptr: slicePtr(r.Data), Len: uint64(len(r.Data))}
 			continue
 		}
 		if extraCnt < MaxExtraRegions {
@@ -153,4 +170,5 @@ func (ctx *ExecContext) SyncMemMap(m *mem.Memory) {
 	mm.ExtraCount = extraCnt
 	mm.MapGen++
 	ctx.lastRegionGen = gen
+	ctx.lastMemory = m
 }

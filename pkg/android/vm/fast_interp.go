@@ -1119,7 +1119,7 @@ func fuseTier2Peepholes(ins []fastInsn, oldToNew []int32, dc *dexCache, inlines 
 		cur := ins[i]
 		// Quicken new-instance when type is resolved & initialized
 		if cur.op == 0x22 && dc != nil && int(cur.idx) < len(dc.types) {
-			if cls := dc.types[cur.idx]; cls != nil && cls.InitState == 2 {
+			if cls := dc.types[cur.idx]; cls != nil && atomic.LoadInt32(&cls.InitState) == classInitialized {
 				cur.op = opNewInstanceFast
 			}
 		}
@@ -1202,20 +1202,20 @@ func fuseTier2Peepholes(ins []fastInsn, oldToNew []int32, dc *dexCache, inlines 
 	return fused, newOldToNew
 }
 
-// runTier2Hot executes pure Tier-2 bytecode in a zero-call leaf function (regBase == 0)
-// so Go's SSA compiler allocates ZERO call-clobbered stack spills and ZERO register bounds checks.
+// runTier2Hot executes Tier-2 bytecode with a small register file (regBase == 0).
+// Resolved allocations can stay in the loop without spilling the guest registers.
 func runTier2Hot(
 	cm *compiledMethod,
 	dc *dexCache,
 	regIPtr *[fastRegCap + 256]int64,
 	regRPtr *[fastRegCap + 256]*Object,
-	a *objAllocator,
-	gilWaiters *int32,
+	v *VM,
 	startIP int,
 	initResI int64,
 	initResR *Object,
 	remSteps uint64,
 ) (outIP int, resI int64, resR *Object, steps uint64, status uint8) {
+	gilWaiters := &v.gilWaiters
 	var ri [32]int64
 	var rr [32]*Object
 	nLocs := int(cm.nRegs)
@@ -1371,37 +1371,8 @@ func runTier2Hot(
 			ip++
 
 		case opNewInstanceFast:
-			cls := dcTypes[in.idx]
-			ch := a.chunk
-			np := int(cls.numPrims)
-			nr := int(cls.numRefs)
-			if ch == nil || np < 0 || a.objIdx >= chunkObjCount || a.primIdx+np > chunkPrimCount || a.refIdx+nr > chunkRefCount {
-				steps--
-				copy(regIPtr[:nLocs], ri[:nLocs])
-				copy(regRPtr[:nLocs], rr[:nLocs])
-				return ip, resI, resR, steps, 0
-			}
-			{
-				idx := a.objIdx
-				a.objIdx = idx + 1
-				o := &ch.objs[idx]
-				o.Class = cls
-				o.ID = a.nextID
-				a.nextID++
-				oAddr := uintptr(unsafe.Pointer(o))
-				if np > 0 {
-					o.primDelta = uint32(uintptr(unsafe.Pointer(&ch.prims[a.primIdx])) - oAddr)
-					o.fastPrimCap = uint16(np)
-					a.primIdx += np
-				}
-				if nr > 0 {
-					o.refDelta = uint32(uintptr(unsafe.Pointer(&ch.refs[a.refIdx])) - oAddr)
-					o.refCap = uint16(nr)
-					a.refIdx += nr
-				}
-				rr[in.regA&31] = o
-				ri[in.regA&31] = 0
-			}
+			rr[in.regA&31] = v.allocObject(dcTypes[in.idx])
+			ri[in.regA&31] = 0
 			ip++
 
 		case opNullCheckOnly:
@@ -1921,7 +1892,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 	isTier2 := cm.ownerVM == v
 	for {
 		if isTier2 && cm.nRegs <= 32 && sp == 0 && len(enteredMonitors) == 0 && cm.maxLinearSteps > 0 && localSteps+uint64(cm.maxLinearSteps) < stepLimit {
-			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, &fa.alloc, &v.gilWaiters, ip, lastResI, lastResR, stepLimit-localSteps)
+			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, v, ip, lastResI, lastResR, stepLimit-localSteps)
 			localSteps += hSteps
 			if st == 1 {
 				v.Steps += localSteps
@@ -2153,7 +2124,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 
 		case opNewInstanceFast:
 			dst := regBase + int(in.regA)
-			regR[dst] = fa.alloc.allocObject(v, dc.types[in.idx])
+			regR[dst] = v.allocObject(dc.types[in.idx])
 			regI[dst] = 0
 			ip++
 
@@ -2427,7 +2398,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 				so = dc.strings[in.imm]
 			}
 			if so == nil {
-				so = v.resolveDexString(dFile, dc, uint32(in.imm), fa)
+				so = v.resolveDexString(dFile, dc, uint32(in.imm))
 			}
 			dst := regBase + int(in.regA)
 			regR[dst] = so
@@ -2515,14 +2486,14 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			if cls == nil {
 				cls = v.resolveDexType(dFile, dc, in.idx)
 			}
-			if cls.InitState == 0 {
+			if atomic.LoadInt32(&cls.InitState) != classInitialized {
 				if exc := v.EnsureInit(cls); exc != nil {
 					lastExc = exc
 					goto handleLastExc
 				}
 			}
 			dst := regBase + int(in.regA)
-			regR[dst] = fa.alloc.allocObject(v, cls)
+			regR[dst] = v.allocObject(cls)
 			regI[dst] = 0
 			ip++
 
@@ -2537,7 +2508,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 				cls = v.resolveDexType(dFile, dc, in.idx)
 			}
 			dst := regBase + int(in.regA)
-			regR[dst] = v.newArrayWithClass(cls, length, fa)
+			regR[dst] = v.newArrayWithClass(cls, length)
 			regI[dst] = 0
 			ip++
 
@@ -2553,7 +2524,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			argRegs[2] = regBase + int(in.aux&0xff)
 			argRegs[3] = regBase + int(in.aux>>8)
 			argRegs[4] = regBase + int(in.imm)
-			arr := v.newArrayWithClass(cls, cnt, fa)
+			arr := v.newArrayWithClass(cls, cnt)
 			switch cls.ElemType {
 			case "B":
 				bs := arr.Bytes()
@@ -2582,7 +2553,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 				cls = v.resolveDexType(dFile, dc, in.idx)
 			}
 			first := regBase + int(in.aux)
-			arr := v.newArrayWithClass(cls, cnt, fa)
+			arr := v.newArrayWithClass(cls, cnt)
 			switch cls.ElemType {
 			case "B":
 				bs := arr.Bytes()
@@ -3236,7 +3207,9 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			}
 			var res Val
 			var exc *Object
-			if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 {
+			if target.threadTrace {
+				res = v.threadStack(target, m, stack[:sp], fa.methods)
+			} else if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 {
 				res, exc = target.Native(v, receiver, callArgs)
 			} else if target.Native != nil {
 				res, exc = v.execMethodArena(target, receiver, callArgs, fa)

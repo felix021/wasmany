@@ -1,0 +1,5 @@
+<resources>
+    <item type="id" name="actions"/>
+    <item type="id" name="host"/>
+    <item type="id" name="nested"/>
+</resources>

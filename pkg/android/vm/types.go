@@ -78,6 +78,7 @@ type Method struct {
 	ParamAnnotations  [][]dex.Annotation
 
 	canFastCall bool
+	threadTrace bool
 	execCount   uint32
 	compiled    atomic.Pointer[compiledMethod]
 	tier2       atomic.Pointer[compiledMethod]
@@ -86,6 +87,7 @@ type Method struct {
 }
 
 func (m *Method) initFastMeta() {
+	m.threadTrace = m.Native != nil && m.Name == "getStackTrace" && m.Class != nil && m.Class.Descriptor == "Ljava/lang/Thread;" && m.Descriptor == "()[Ljava/lang/StackTraceElement;"
 	if len(m.Params) > 0 && m.ParamWordOffsets == nil {
 		offs := make([]uint8, len(m.Params))
 		w := uint8(0)
@@ -152,6 +154,16 @@ type slotSpec struct {
 	kind     uint8
 	primSlot int16
 	refSlot  int16
+}
+
+// The interpreter encodes field slots as signed 16-bit indices.
+const maxObjectFieldSlots = 1 << 15
+
+func objectFieldSlot(index int) int16 {
+	if index >= maxObjectFieldSlots {
+		return -1
+	}
+	return int16(index)
 }
 
 type ptrCacheItem struct {
@@ -275,8 +287,7 @@ type Class struct {
 	IsPrimitive       bool
 	ElemType          string
 	InitState         int32
-	numPrims          int32
-	numRefs           int32
+	initAttempt       atomic.Pointer[classInitAttempt]
 
 	ptrCache [64]atomic.Pointer[ptrCacheItem]
 
@@ -334,14 +345,14 @@ func (c *Class) ensureLayout() *slotTable {
 	entries := make([]slotSpec, 0, primIdx+refIdx+ownCount)
 	if parentST != nil {
 		for _, pe := range parentST.entries {
-			if (pe.kind == slotPrim && int(pe.primSlot) < parentST.dexPrims) ||
-				(pe.kind == slotRef && int(pe.refSlot) < parentST.dexRefs) {
+			if (pe.kind == slotPrim && pe.primSlot >= 0 && int(pe.primSlot) < parentST.dexPrims) ||
+				(pe.kind == slotRef && pe.refSlot >= 0 && int(pe.refSlot) < parentST.dexRefs) {
 				entries = append(entries, pe)
 			}
 		}
 		for k, sp := range parentST.byKey {
-			if (sp.kind == slotPrim && int(sp.primSlot) < parentST.dexPrims) ||
-				(sp.kind == slotRef && int(sp.refSlot) < parentST.dexRefs) {
+			if (sp.kind == slotPrim && sp.primSlot >= 0 && int(sp.primSlot) < parentST.dexPrims) ||
+				(sp.kind == slotRef && sp.refSlot >= 0 && int(sp.refSlot) < parentST.dexRefs) {
 				byKey[k] = sp
 			}
 		}
@@ -356,19 +367,19 @@ func (c *Class) ensureLayout() *slotTable {
 		}
 		var sp slotSpec
 		if f.Type == "" {
-			sp = slotSpec{name: canon, kind: slotBoth, primSlot: int16(primIdx), refSlot: int16(refIdx)}
-			f.Slot = int32(primIdx)
+			sp = slotSpec{name: canon, kind: slotBoth, primSlot: objectFieldSlot(primIdx), refSlot: objectFieldSlot(refIdx)}
+			f.Slot = int32(sp.primSlot)
 			primIdx++
 			refIdx++
 		} else if isRefTypeDesc(f.Type) {
 			f.IsRef = true
-			f.Slot = int32(refIdx)
-			sp = slotSpec{name: canon, kind: slotRef, primSlot: -1, refSlot: int16(refIdx)}
+			sp = slotSpec{name: canon, kind: slotRef, primSlot: -1, refSlot: objectFieldSlot(refIdx)}
+			f.Slot = int32(sp.refSlot)
 			refIdx++
 		} else {
 			f.IsRef = false
-			f.Slot = int32(primIdx)
-			sp = slotSpec{name: canon, kind: slotPrim, primSlot: int16(primIdx), refSlot: -1}
+			sp = slotSpec{name: canon, kind: slotPrim, primSlot: objectFieldSlot(primIdx), refSlot: -1}
+			f.Slot = int32(sp.primSlot)
 			primIdx++
 		}
 		entries = append(entries, sp)
@@ -378,24 +389,22 @@ func (c *Class) ensureLayout() *slotTable {
 	st := buildSlotTable(byKey, entries, primIdx, refIdx, primIdx, refIdx)
 	c.layout.Store(st)
 	c.clearPtrCache()
-	atomic.StoreInt32(&c.numRefs, int32(refIdx))
-	atomic.StoreInt32(&c.numPrims, int32(primIdx))
 	return st
 }
 
 func (c *Class) assignDynamicSlot(name string) *flatSlotEntry {
-	st := c.ensureLayout()
+	c.ensureLayout()
 	c.layoutMu.Lock()
 	defer c.layoutMu.Unlock()
-	st = c.layout.Load()
+	st := c.layout.Load()
 	if e := st.lookupSlow(name); e != nil {
 		return e
 	}
 	sp := slotSpec{
 		name:     name,
 		kind:     slotBoth,
-		primSlot: int16(st.numPrims),
-		refSlot:  int16(st.numRefs),
+		primSlot: objectFieldSlot(st.numPrims),
+		refSlot:  objectFieldSlot(st.numRefs),
 	}
 	newByKey := make(map[string]slotSpec, len(st.byKey)+2)
 	for k, v := range st.byKey {
@@ -408,8 +417,6 @@ func (c *Class) assignDynamicSlot(name string) *flatSlotEntry {
 	next := buildSlotTable(newByKey, newEntries, st.dexPrims, st.dexRefs, st.numPrims+1, st.numRefs+1)
 	c.layout.Store(next)
 	c.clearPtrCache()
-	atomic.StoreInt32(&c.numRefs, int32(st.numRefs+1))
-	atomic.StoreInt32(&c.numPrims, int32(st.numPrims+1))
 	return next.lookupSlow(name)
 }
 
@@ -446,34 +453,43 @@ func (c *Class) lookupStaticCell(fieldName string) (*Val, bool) {
 	return cell, cell != nil
 }
 
-var (
-	surrogateUTF16 sync.Map
-	extPrimStore   sync.Map
-	extRefStore    sync.Map
-)
+// Overflow fields belong to the object. Its numeric ID is only unique
+// inside a VM, and a global store would retain references after VM teardown.
+type objectExtra struct {
+	prim  []int64
+	refs  []*Object
+	utf16 []uint16
+}
+
+func (o *Object) overflow() *objectExtra {
+	if o.extra == nil {
+		o.extra = &objectExtra{}
+	}
+	return o.extra
+}
 
 // Object is a 48-byte (64-bit) / 32-byte (wasm32) compact Java heap object header.
 // `fastPrimCap` equals `primCap` when inline `primDelta != 0` (0 when external), allowing
 // `it.fastPrim < o.fastPrimCap` to verify kind, bounds, and inline storage in 1 comparison!
 type Object struct {
-	Class       *Class
-	Data        any
-	ID          uint32
-	arrLen      int32
-	primDelta   uint32
-	refDelta    uint32
+	Class  *Class
+	Data   any
+	ID     uint32
+	arrLen int32
+	// Nonzero offsets point to field storage inside this object's allocation.
+	primDelta   uint16
+	refDelta    uint16
 	fastPrimCap uint16
 	refCap      uint16
+	extra       *objectExtra
 }
 
 func (o *Object) primTotalCap() uint16 {
 	if o.fastPrimCap != 0 {
 		return o.fastPrimCap
 	}
-	if o.primDelta == 0 {
-		if v, ok := extPrimStore.Load(o.ID); ok {
-			return uint16(len(v.([]int64)))
-		}
+	if o.extra != nil {
+		return uint16(len(o.extra.prim))
 	}
 	return 0
 }
@@ -486,13 +502,7 @@ func (o *Object) primPtr(slot int16) *int64 {
 }
 
 func (o *Object) extPrimPtr(slot int16) *int64 {
-	if v, ok := extPrimStore.Load(o.ID); ok {
-		sl := v.([]int64)
-		return &sl[slot]
-	}
-	buf := make([]int64, int(slot)+1)
-	extPrimStore.Store(o.ID, buf)
-	return &buf[slot]
+	return &o.extra.prim[slot]
 }
 
 func (o *Object) primSlice() []int64 {
@@ -500,8 +510,8 @@ func (o *Object) primSlice() []int64 {
 		p0 := (*int64)(unsafe.Add(unsafe.Pointer(o), uintptr(o.primDelta)))
 		return unsafe.Slice(p0, int(o.fastPrimCap))
 	}
-	if v, ok := extPrimStore.Load(o.ID); ok {
-		return v.([]int64)
+	if o.extra != nil {
+		return o.extra.prim
 	}
 	return nil
 }
@@ -514,13 +524,7 @@ func (o *Object) refPtr(slot int16) **Object {
 }
 
 func (o *Object) extRefPtr(slot int16) **Object {
-	if v, ok := extRefStore.Load(o.ID); ok {
-		sl := v.([]*Object)
-		return &sl[slot]
-	}
-	buf := make([]*Object, o.refCap)
-	extRefStore.Store(o.ID, buf)
-	return &buf[slot]
+	return &o.extra.refs[slot]
 }
 
 func (o *Object) refSlice() []*Object {
@@ -531,8 +535,8 @@ func (o *Object) refSlice() []*Object {
 		r0 := (**Object)(unsafe.Add(unsafe.Pointer(o), uintptr(o.refDelta)))
 		return unsafe.Slice(r0, int(o.refCap))
 	}
-	if v, ok := extRefStore.Load(o.ID); ok {
-		return v.([]*Object)[:o.refCap]
+	if o.extra != nil {
+		return o.extra.refs
 	}
 	return nil
 }
@@ -573,16 +577,15 @@ func (o *Object) SetUTF16(u []uint16) {
 		return
 	}
 	o.arrLen = -1
-	surrogateUTF16.Store(o.ID, u)
+	o.overflow().utf16 = u
 }
 
 func (o *Object) GetUTF16() []uint16 {
 	if o == nil || o.arrLen >= 0 {
 		return nil
 	}
-	if v, ok := surrogateUTF16.Load(o.ID); ok {
-		u, _ := v.([]uint16)
-		return u
+	if o.extra != nil {
+		return o.extra.utf16
 	}
 	return nil
 }
@@ -726,17 +729,20 @@ func (o *Object) setFieldOther(name string, v Val) {
 }
 
 func (o *Object) growAndSetPrim(slot int16, val int64) {
+	if slot < 0 {
+		return
+	}
 	pCap := o.primTotalCap()
 	if uint16(slot) >= pCap {
 		n := int(slot) + 1
-		if cp := int(o.Class.numPrims); cp > n {
-			n = cp
+		if layout := o.Class.layout.Load(); layout != nil {
+			n = max(n, min(layout.numPrims, maxObjectFieldSlots))
 		}
 		buf := make([]int64, n)
 		if old := o.primSlice(); len(old) > 0 {
 			copy(buf, old)
 		}
-		extPrimStore.Store(o.ID, buf)
+		o.overflow().prim = buf
 		o.primDelta = 0
 		o.fastPrimCap = 0
 		buf[slot] = val
@@ -746,16 +752,22 @@ func (o *Object) growAndSetPrim(slot int16, val int64) {
 }
 
 func (o *Object) growAndSetRef(slot int16, ref *Object) {
+	if slot < 0 {
+		return
+	}
 	if uint16(slot) >= o.refCap {
 		n := int(slot) + 1
-		if cr := int(o.Class.numRefs); cr > n {
-			n = cr
+		if layout := o.Class.layout.Load(); layout != nil {
+			n = max(n, min(layout.numRefs, maxObjectFieldSlots))
 		}
 		buf := make([]*Object, n)
 		if old := o.refSlice(); len(old) > 0 {
 			copy(buf, old)
+			if o.refDelta != 0 {
+				clear(old)
+			}
 		}
-		extRefStore.Store(o.ID, buf)
+		o.overflow().refs = buf
 		o.refDelta = 0
 		o.refCap = uint16(n)
 		buf[slot] = ref
@@ -778,7 +790,7 @@ func (o *Object) CopyFieldsFrom(src *Object) {
 			if o.primTotalCap() < srcPCap {
 				buf := make([]int64, srcPCap)
 				copy(buf, srcSl)
-				extPrimStore.Store(o.ID, buf)
+				o.overflow().prim = buf
 				o.primDelta = 0
 				o.fastPrimCap = 0
 			} else {
@@ -790,7 +802,10 @@ func (o *Object) CopyFieldsFrom(src *Object) {
 			if o.refCap < src.refCap {
 				buf := make([]*Object, src.refCap)
 				copy(buf, srcRefs)
-				extRefStore.Store(o.ID, buf)
+				if o.refDelta != 0 {
+					clear(o.refSlice())
+				}
+				o.overflow().refs = buf
 				o.refDelta = 0
 				o.refCap = src.refCap
 			} else {

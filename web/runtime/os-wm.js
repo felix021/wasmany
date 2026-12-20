@@ -170,7 +170,7 @@
       ctxSizeSm: '小图标',
       ctxSizeMd: '中图标（默认）',
       ctxSizeLg: '大图标（显示更长名称）',
-      ctxInstall: '安装 .ipa / .apk',
+      ctxInstall: '安装应用 (.ipa / .apk / .hpa / .elf)',
       ctxBrowser: '打开浏览器',
       ctxTerminal: '打开终端',
       ctxWabo: '打开 Wabo 助手',
@@ -210,7 +210,7 @@
       ctxSizeSm: 'Small Icons',
       ctxSizeMd: 'Medium Icons',
       ctxSizeLg: 'Large Icons (Long Names)',
-      ctxInstall: 'Install .ipa / .apk',
+      ctxInstall: 'Install App (.ipa / .apk / .hpa / .elf)',
       ctxBrowser: 'Open Browser',
       ctxTerminal: 'Open Terminal',
       ctxWabo: 'Open Wabo Agent',
@@ -503,6 +503,7 @@
     if (w.minimized) {
       w.minimized = false;
       w.el.classList.remove('os-minimized');
+      w.onMinimize?.(false);
     }
     topZ += 1;
     w.z = topZ;
@@ -521,8 +522,10 @@
   function minimizeWindow(id) {
     const w = windows.get(id);
     if (!w) return;
+    if (w.minimized) return;
     w.minimized = true;
     w.el.classList.add('os-minimized');
+    w.onMinimize?.(true);
     w.el.classList.remove('os-focused');
     if (activeWinId === id) activeWinId = null;
     updateEmptyDesktopState();
@@ -612,6 +615,7 @@
       prevGeom: null,
       onResize: opts.onResize || null,
       onFocus: opts.onFocus || null,
+      onMinimize: opts.onMinimize || null,
       onClose: opts.onClose || null,
     };
 

@@ -21,8 +21,77 @@ import (
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
 
+// The ZIP directory needs random access. Reuse the remaining range of
+// memory-backed streams instead of copying the entire APK into a new slice.
+func zipReaderForStream(r io.Reader) (*zip.Reader, error) {
+	for {
+		switch src := r.(type) {
+		case *ioInStream:
+			if src == nil || src.r == nil {
+				return nil, io.EOF
+			}
+			r = src.r
+		case *vfsFileReader:
+			b, ok := src.vfs.ReadFileView(src.path)
+			if !ok || src.pos >= len(b) {
+				return nil, io.EOF
+			}
+			b = b[src.pos:]
+			src.pos += len(b)
+			return zip.NewReader(bytes.NewReader(b), int64(len(b)))
+		case *bytes.Reader:
+			n := int64(src.Len())
+			section := io.NewSectionReader(src, src.Size()-n, n)
+			_, _ = src.Seek(0, io.SeekEnd)
+			return zip.NewReader(section, n)
+		default:
+			b, err := io.ReadAll(r)
+			if err != nil {
+				return nil, err
+			}
+			return zip.NewReader(bytes.NewReader(b), int64(len(b)))
+		}
+	}
+}
+
+type zipInputStream struct {
+	zr    *zip.Reader
+	idx   int
+	entry *zip.File
+	cur   io.ReadCloser
+}
+
+func (s *zipInputStream) closeEntry() {
+	if s.cur != nil {
+		_ = s.cur.Close()
+		s.cur = nil
+	}
+	s.entry = nil
+}
+
+func (s *zipInputStream) Close() error {
+	s.closeEntry()
+	s.zr = nil
+	return nil
+}
+
+func (s *zipInputStream) Read(p []byte) (int, error) {
+	if s.entry == nil {
+		return 0, io.EOF
+	}
+	if s.cur == nil {
+		rc, err := s.entry.Open()
+		if err != nil {
+			return 0, err
+		}
+		s.cur = rc
+	}
+	return s.cur.Read(p)
+}
+
 // Shared file-channel state usable by RandomAccessFile, FileInputStream, and FileOutputStream.
 type rafState struct {
+	readOnly   bool
 	path       string
 	buf        []byte
 	pos        int64
@@ -31,7 +100,7 @@ type rafState struct {
 }
 
 func (r *rafState) writeAt(e *Env, pos int64, src []byte) {
-	if r == nil || len(src) == 0 {
+	if r == nil || r.readOnly || len(src) == 0 {
 		return
 	}
 	if pos < 0 {
@@ -83,6 +152,9 @@ type rafOutWriter struct {
 func (w *rafOutWriter) Write(p []byte) (int, error) {
 	if w.r == nil {
 		return len(p), nil
+	}
+	if w.r.readOnly {
+		return 0, io.ErrClosedPipe
 	}
 	w.r.writeAt(w.e, w.r.pos, p)
 	w.r.pos += int64(len(p))
@@ -266,6 +338,7 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	v.RegisterHostClass("Ljava/nio/channels/WritableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/Channel;")
 	v.RegisterHostClass("Ljava/nio/channels/ByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/ReadableByteChannel;", "Ljava/nio/channels/WritableByteChannel;")
 	v.RegisterHostClass("Ljava/nio/channels/SeekableByteChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/ByteChannel;")
+	v.RegisterHostClass("Ljava/nio/channels/NonWritableChannelException;", "Ljava/lang/IllegalStateException;")
 	v.RegisterHostClass("Ljava/nio/channels/FileChannel;", "Ljava/lang/Object;", "Ljava/nio/channels/SeekableByteChannel;", "Ljava/nio/channels/ByteChannel;", "Ljava/io/Closeable;")
 	v.RegisterHostClass("Ljava/nio/channels/FileLock;", "Ljava/lang/Object;", "Ljava/lang/AutoCloseable;")
 	v.RegisterNative("Ljava/nio/channels/FileLock;", "isValid", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -379,6 +452,9 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "write", "(Ljava/nio/ByteBuffer;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r, _ := self.Data.(*rafState)
+		if r != nil && r.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/channels/NonWritableChannelException;", "file opened for reading")
+		}
 		if r == nil {
 			return vm.IntVal(0), nil
 		}
@@ -386,6 +462,9 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "write", "(Ljava/nio/ByteBuffer;J)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r, _ := self.Data.(*rafState)
+		if r != nil && r.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/channels/NonWritableChannelException;", "file opened for reading")
+		}
 		return vm.IntVal(fcWriteAt(r, args[0].Ref, args[1].Long(), false)), nil
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "position", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -408,6 +487,9 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	})
 	v.RegisterNative("Ljava/nio/channels/FileChannel;", "truncate", "(J)Ljava/nio/channels/FileChannel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if r, ok := self.Data.(*rafState); ok && r != nil {
+			if r != nil && r.readOnly {
+				return vm.NullVal(), v.NewThrowable("Ljava/nio/channels/NonWritableChannelException;", "file opened for reading")
+			}
 			sz := int(args[0].Long())
 			if sz < 0 {
 				sz = 0
@@ -906,57 +988,34 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 		return vm.NullVal(), nil
 	})
 
-	type zisState struct {
-		zr  *zip.Reader
-		idx int
-		cur *bytes.Reader
-	}
 	v.RegisterHostClass("Ljava/util/zip/ZipInputStream;", "Ljava/io/InputStream;")
 	v.RegisterNative("Ljava/util/zip/ZipInputStream;", "<init>", "(Ljava/io/InputStream;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
 			if r, ok := args[0].Ref.Data.(io.Reader); ok {
-				b, _ := io.ReadAll(r)
-				if zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b))); err == nil {
-					self.Data = &zisState{zr: zr, idx: -1}
+				if zr, err := zipReaderForStream(r); err == nil {
+					self.Data = &zipInputStream{zr: zr, idx: -1}
 				}
 			}
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/zip/ZipInputStream;", "getNextEntry", "()Ljava/util/zip/ZipEntry;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		zs, _ := self.Data.(*zisState)
+		zs, _ := self.Data.(*zipInputStream)
 		if zs == nil || zs.zr == nil {
 			return vm.NullVal(), nil
 		}
+		zs.closeEntry()
 		zs.idx++
 		if zs.idx >= len(zs.zr.File) {
-			zs.cur = nil
 			return vm.NullVal(), nil
 		}
 		f := zs.zr.File[zs.idx]
-		rc, err := f.Open()
-		if err == nil {
-			b, _ := io.ReadAll(rc)
-			_ = rc.Close()
-			zs.cur = bytes.NewReader(b)
-		}
+		zs.entry = f
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/zip/ZipEntry;", f)), nil
 	})
-	v.RegisterNative("Ljava/util/zip/ZipInputStream;", "read", "([BII)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		zs, _ := self.Data.(*zisState)
-		if zs == nil || zs.cur == nil || args[0].Ref == nil {
-			return vm.IntVal(-1), nil
-		}
-		off, ln := int(args[1].Int()), int(args[2].Int())
-		n, err := zs.cur.Read(args[0].Ref.Bytes()[off : off+ln])
-		if n == 0 && err != nil {
-			return vm.IntVal(-1), nil
-		}
-		return vm.IntVal(int32(n)), nil
-	})
 	v.RegisterNative("Ljava/util/zip/ZipInputStream;", "closeEntry", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if zs, ok := self.Data.(*zisState); ok && zs != nil {
-			zs.cur = nil
+		if zs, ok := self.Data.(*zipInputStream); ok && zs != nil {
+			zs.closeEntry()
 		}
 		return vm.NullVal(), nil
 	})

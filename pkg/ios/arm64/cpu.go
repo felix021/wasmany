@@ -40,12 +40,14 @@ type CPU struct {
 	cppCtx     *arm64cpp.ExecContext
 }
 
+const MainThreadID = 1000
+
 func New(m *mem.Memory, onTrap TrapHandler) *CPU {
 	return &CPU{
 		SP:       m.StackTop(),
 		Mem:      m,
 		TLSAddr:  m.TLSAddr(),
-		ThreadID: 1000,
+		ThreadID: MainThreadID,
 		OnTrap:   onTrap,
 		MaxSteps: 50_000_000,
 	}
@@ -93,6 +95,25 @@ func (c *CPU) SetS(r uint32, v float32) {
 // Call invokes a guest ARM64 function at targetPC with up to 8 integer args and returns X0.
 // Supports arbitrary nesting (host -> guest -> host -> guest).
 func (c *CPU) Call(targetPC uint64, args ...uint64) (uint64, error) {
+	return c.CallWithFloatResult(targetPC, nil, args...)
+}
+
+// CallWithD0 optionally captures D0 before restoring the caller.
+func (c *CPU) CallWithD0(targetPC uint64, d0 *float64, args ...uint64) (uint64, error) {
+	if d0 == nil {
+		return c.CallWithFloatResult(targetPC, nil, args...)
+	}
+	var result [1]float64
+	ret, err := c.CallWithFloatResult(targetPC, result[:], args...)
+	if targetPC != 0 && err == nil {
+		*d0 = result[0]
+	}
+	return ret, err
+}
+
+// CallWithFloatResult captures up to four doubles from D0–D3 before restoring
+// the caller. ARM64 returns homogeneous aggregates such as CGSize this way.
+func (c *CPU) CallWithFloatResult(targetPC uint64, result []float64, args ...uint64) (uint64, error) {
 	if targetPC == 0 {
 		return 0, nil
 	}
@@ -114,6 +135,11 @@ func (c *CPU) Call(targetPC uint64, args ...uint64) (uint64, error) {
 
 	err := c.RunUntil(mem.SentinelRet)
 	ret := c.X[0]
+	if err == nil {
+		for i := range result[:min(len(result), 4)] {
+			result[i] = c.GetD(uint32(i))
+		}
+	}
 
 	// Restore caller context (caller expects X0..X7 clobbered only if it wants ret, which we return)
 	c.X = savedX
@@ -427,7 +453,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 				if rt < 31 {
 					v = c.X[rt]
 				}
-				if off := addr - mem.HeapBase; off+8 <= mem.HeapSize {
+				if off := addr - mem.HeapBase; off <= uint64(len(heapData))-8 {
 					switch size {
 					case 0:
 						heapData[off] = uint8(v)
@@ -438,7 +464,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 					case 3:
 						binary.LittleEndian.PutUint64(heapData[off:off+8], v)
 					}
-				} else if off := addr - mem.StackBase; off+8 <= mem.StackSize {
+				} else if off := addr - mem.StackBase; off <= uint64(len(stackData))-8 {
 					switch size {
 					case 0:
 						stackData[off] = uint8(v)
@@ -454,7 +480,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 				}
 			} else { // LDR
 				var v uint64
-				if off := addr - mem.HeapBase; off+8 <= mem.HeapSize {
+				if off := addr - mem.HeapBase; off <= uint64(len(heapData))-8 {
 					switch size {
 					case 0:
 						v = uint64(heapData[off])
@@ -465,7 +491,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 					case 3:
 						v = binary.LittleEndian.Uint64(heapData[off : off+8])
 					}
-				} else if off := addr - mem.StackBase; off+8 <= mem.StackSize {
+				} else if off := addr - mem.StackBase; off <= uint64(len(stackData))-8 {
 					switch size {
 					case 0:
 						v = uint64(stackData[off])
@@ -497,9 +523,9 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			imm9 := int64(int32((ins>>12)&0x1ff)<<23) >> 23
 			if ((ins >> 22) & 1) != 0 { // LDRB
 				var v uint64
-				if off := base - mem.HeapBase; off < mem.HeapSize {
+				if off := base - mem.HeapBase; off < uint64(len(heapData)) {
 					v = uint64(heapData[off])
-				} else if off := base - mem.StackBase; off < mem.StackSize {
+				} else if off := base - mem.StackBase; off < uint64(len(stackData)) {
 					v = uint64(stackData[off])
 				} else {
 					v = uint64(c.Mem.Read8(base))
@@ -512,9 +538,9 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 				if rt < 31 {
 					v = uint8(c.X[rt])
 				}
-				if off := base - mem.HeapBase; off < mem.HeapSize {
+				if off := base - mem.HeapBase; off < uint64(len(heapData)) {
 					heapData[off] = v
-				} else if off := base - mem.StackBase; off < mem.StackSize {
+				} else if off := base - mem.StackBase; off < uint64(len(stackData)) {
 					stackData[off] = v
 				} else {
 					c.Mem.Write8(base, v)
@@ -544,9 +570,9 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			addr := base + idx
 			if ((ins >> 22) & 1) != 0 { // LDRB
 				var v uint64
-				if off := addr - mem.HeapBase; off < mem.HeapSize {
+				if off := addr - mem.HeapBase; off < uint64(len(heapData)) {
 					v = uint64(heapData[off])
-				} else if off := addr - mem.StackBase; off < mem.StackSize {
+				} else if off := addr - mem.StackBase; off < uint64(len(stackData)) {
 					v = uint64(stackData[off])
 				} else {
 					v = uint64(c.Mem.Read8(addr))
@@ -559,9 +585,9 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 				if rt < 31 {
 					v = uint8(c.X[rt])
 				}
-				if off := addr - mem.HeapBase; off < mem.HeapSize {
+				if off := addr - mem.HeapBase; off < uint64(len(heapData)) {
 					heapData[off] = v
-				} else if off := addr - mem.StackBase; off < mem.StackSize {
+				} else if off := addr - mem.StackBase; off < uint64(len(stackData)) {
 					stackData[off] = v
 				} else {
 					c.Mem.Write8(addr, v)
@@ -1130,10 +1156,42 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				}
 				return nil
 			}
+			if sysreg == 0x5a10 { // NZCV
+				var nzcv uint64
+				if c.N {
+					nzcv |= 1 << 31
+				}
+				if c.Z {
+					nzcv |= 1 << 30
+				}
+				if c.C {
+					nzcv |= 1 << 29
+				}
+				if c.O {
+					nzcv |= 1 << 28
+				}
+				c.setX(rt, nzcv)
+				return nil
+			}
 			c.setX(rt, 0)
 			return nil
 		}
-		// Hints / Barriers / MSR -> no-op
+		// MSR register (L=0)
+		if (ins & 0xfff00000) == 0xd5100000 {
+			rt := ins & 31
+			sysreg := (ins >> 5) & 0x7fff
+			val := c.getX(rt)
+			if sysreg == 0x5a10 { // NZCV
+				c.N = (val & (1 << 31)) != 0
+				c.Z = (val & (1 << 30)) != 0
+				c.C = (val & (1 << 29)) != 0
+				c.O = (val & (1 << 28)) != 0
+			} else if sysreg == 0x5e82 { // TPIDR_EL0
+				c.TLSAddr = val
+			}
+			return nil
+		}
+		// Hints / Barriers / other MSR -> no-op
 		return nil
 	}
 	// Exception generation (BRK / SVC)
@@ -2726,13 +2784,36 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			}
 			return nil
 		}
-		if opcode == 0x00 || opcode == 0x0a || (opcode == 0x08 && u == 1) {
+		if opcode == 0x00 || opcode == 0x02 || opcode == 0x04 || opcode == 0x06 || opcode == 0x0a || (opcode == 0x08 && u == 1) {
 			words := 1
 			if q == 1 {
 				words = 2
 			}
 			lanes := uint(64) / esize
 			var out [2]uint64
+			shrElem := func(a uint64, round bool) uint64 {
+				var rndBit uint64
+				if round && rsh > 0 && rsh <= esize {
+					rndBit = (a >> (rsh - 1)) & 1
+				}
+				if u == 0 {
+					sa := signExt(a)
+					var shifted int64
+					if rsh >= esize {
+						if sa < 0 {
+							shifted = -1
+						}
+					} else {
+						shifted = sa >> rsh
+					}
+					return uint64(shifted+int64(rndBit)) & mask
+				}
+				var shifted uint64
+				if rsh < esize {
+					shifted = a >> rsh
+				}
+				return (shifted + rndBit) & mask
+			}
 			for w := 0; w < words; w++ {
 				var res uint64
 				for l := uint(0); l < lanes; l++ {
@@ -2742,19 +2823,13 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					var r uint64
 					switch opcode {
 					case 0x00: // SSHR (u=0) / USHR (u=1)
-						if u == 0 {
-							if rsh >= esize {
-								if signExt(a) < 0 {
-									r = mask
-								}
-							} else {
-								r = uint64(signExt(a)>>rsh) & mask
-							}
-						} else {
-							if rsh < esize {
-								r = (a >> rsh) & mask
-							}
-						}
+						r = shrElem(a, false)
+					case 0x02: // SSRA (u=0) / USRA (u=1)
+						r = (d + shrElem(a, false)) & mask
+					case 0x04: // SRSHR (u=0) / URSHR (u=1)
+						r = shrElem(a, true)
+					case 0x06: // SRSRA (u=0) / URSRA (u=1)
+						r = (d + shrElem(a, true)) & mask
 					case 0x0a: // SHL (u=0) / SLI (u=1)
 						if u == 0 {
 							r = (a << lsh) & mask

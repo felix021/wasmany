@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/felix021/wasmany/pkg/cpu/elf64"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
 )
 
@@ -38,17 +39,6 @@ const (
 	dtAndroidRelrSz = 0x6fffe001
 )
 
-type elf64Phdr struct {
-	Type   elf.ProgType
-	Flags  elf.ProgFlag
-	Off    uint64
-	Vaddr  uint64
-	Paddr  uint64
-	Filesz uint64
-	Memsz  uint64
-	Align  uint64
-}
-
 type elf64DynSym struct {
 	Name  string
 	Info  uint8
@@ -56,50 +46,6 @@ type elf64DynSym struct {
 	Shndx uint16
 	Value uint64
 	Size  uint64
-}
-
-// parseELF64Phdrs parses only the ELF64 header and Program Headers, matching Android
-// Bionic linker64 behavior. Section headers (e_shoff / .shstrtab) are intentionally
-// ignored because commercial Android packers routinely strip or corrupt them (e.g.
-// setting .shstrtab to SHT_NOBITS) to break static analyzers.
-func parseELF64Phdrs(data []byte) ([]elf64Phdr, error) {
-	if len(data) < 64 {
-		return nil, fmt.Errorf("file too short (%d bytes)", len(data))
-	}
-	if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
-		return nil, fmt.Errorf("invalid ELF magic")
-	}
-	if elf.Class(data[4]) != elf.ELFCLASS64 {
-		return nil, fmt.Errorf("not ELFCLASS64 (class=%d)", data[4])
-	}
-	if elf.Data(data[5]) != elf.ELFDATA2LSB {
-		return nil, fmt.Errorf("not little-endian ELF (data=%d)", data[5])
-	}
-	machine := elf.Machine(binary.LittleEndian.Uint16(data[18:20]))
-	if machine != elf.EM_AARCH64 {
-		return nil, fmt.Errorf("not AArch64 (machine=%v)", machine)
-	}
-	phoff := binary.LittleEndian.Uint64(data[32:40])
-	phentsize := uint64(binary.LittleEndian.Uint16(data[54:56]))
-	phnum := uint64(binary.LittleEndian.Uint16(data[56:58]))
-	if phentsize < 56 || phnum == 0 || phoff+phnum*phentsize > uint64(len(data)) {
-		return nil, fmt.Errorf("invalid ELF program header table (phoff=0x%x phentsize=%d phnum=%d)", phoff, phentsize, phnum)
-	}
-	progs := make([]elf64Phdr, 0, phnum)
-	for i := uint64(0); i < phnum; i++ {
-		off := phoff + i*phentsize
-		progs = append(progs, elf64Phdr{
-			Type:   elf.ProgType(binary.LittleEndian.Uint32(data[off : off+4])),
-			Flags:  elf.ProgFlag(binary.LittleEndian.Uint32(data[off+4 : off+8])),
-			Off:    binary.LittleEndian.Uint64(data[off+8 : off+16]),
-			Vaddr:  binary.LittleEndian.Uint64(data[off+16 : off+24]),
-			Paddr:  binary.LittleEndian.Uint64(data[off+24 : off+32]),
-			Filesz: binary.LittleEndian.Uint64(data[off+32 : off+40]),
-			Memsz:  binary.LittleEndian.Uint64(data[off+40 : off+48]),
-			Align:  binary.LittleEndian.Uint64(data[off+48 : off+56]),
-		})
-	}
-	return progs, nil
 }
 
 func readCStringFromSlice(buf []byte, off uint64) string {
@@ -254,8 +200,14 @@ func (r *Runtime) LoadLibrary(name string, data []byte) error {
 }
 
 func (r *Runtime) loadLibraryWithCPU(name string, data []byte, cpu *arm64.CPU) error {
+	if err := r.ensureNative(); err != nil {
+		return err
+	}
 	gid := curGoID()
 	for {
+		if r.isClosed() {
+			return errRuntimeClosed
+		}
 		r.loadMu.Lock()
 		r.mu.Lock()
 		_, loaded := r.LoadedLibs[name]
@@ -272,10 +224,16 @@ func (r *Runtime) loadLibraryWithCPU(name string, data []byte, cpu *arm64.CPU) e
 			}
 			done := st.done
 			r.loadMu.Unlock()
+			wait := func() {
+				select {
+				case <-done:
+				case <-r.closedCh:
+				}
+			}
 			if r.VM != nil && r.VM.HasGIL() {
-				r.VM.YieldGIL(func() { <-done })
+				r.VM.YieldGIL(wait)
 			} else {
-				<-done
+				wait()
 			}
 			continue
 		}
@@ -292,14 +250,14 @@ func (r *Runtime) loadLibraryWithCPU(name string, data []byte, cpu *arm64.CPU) e
 }
 
 func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) error {
-	progs, err := parseELF64Phdrs(data)
+	progs, err := elf64.Headers(data)
 	if err != nil {
 		return fmt.Errorf("parse ELF %s: %w", name, err)
 	}
 
 	// Compute total virtual span of PT_LOAD segments
 	var minVaddr, maxVaddr uint64 = ^uint64(0), 0
-	var dynProg *elf64Phdr
+	var dynProg *elf64.Program
 	for i := range progs {
 		p := &progs[i]
 		if p.Type == elf.PT_DYNAMIC && dynProg == nil {
@@ -452,6 +410,21 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 			if data, ok := r.Env.APKFiles["lib/arm64-v8a/"+dep]; ok {
 				if lerr := r.loadLibraryWithCPU(depName, data, cpu); lerr != nil {
 					r.log("[elf] DT_NEEDED %s load err: %v", dep, lerr)
+				}
+			} else if r.Env.VFS != nil {
+				r.libDirMu.Lock()
+				dirs := make([]string, 0, len(r.extraLibDirs))
+				for d := range r.extraLibDirs {
+					dirs = append(dirs, d)
+				}
+				r.libDirMu.Unlock()
+				for _, d := range dirs {
+					if vdata, vok := r.Env.VFS.ReadFile(d + "/" + dep); vok && len(vdata) > 0 {
+						if lerr := r.loadLibraryWithCPU(depName, vdata, cpu); lerr != nil {
+							r.log("[elf] DT_NEEDED %s load err: %v", dep, lerr)
+						}
+						break
+					}
 				}
 			}
 		}
@@ -930,7 +903,7 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 				}
 			}
 		}
-		reg.ROEnd = roEnd
+		r.Mem.SetReadOnlyPrefix(reg, roEnd)
 	}
 
 	// Call JNI_OnLoad(JavaVM*, NULL) if exported

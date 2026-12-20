@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.localservice">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="35"/>
+    <application android:label="Local service" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".LocalService" android:exported="false"/>
+    </application>
+</manifest>

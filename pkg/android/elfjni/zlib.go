@@ -577,7 +577,7 @@ func (r *Runtime) initZlibAndExtraBionic() {
 	})
 	r.regSym("clearerr", func(cpu *arm64.CPU) error {
 		if cpu.X[0] != 0 {
-			r.Mem.Write32(cpu.X[0]+4, 0)
+			r.Mem.Write64(cpu.X[0]+4, 0)
 		}
 		return nil
 	})

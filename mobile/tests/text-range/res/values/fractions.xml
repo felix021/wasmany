@@ -1,0 +1,4 @@
+<resources>
+    <fraction name="share">25%</fraction>
+    <fraction name="parent_share">37.5%p</fraction>
+</resources>

@@ -13,7 +13,7 @@
     const lower = String(fileName || '').toLowerCase();
     const out = {
       isAAB: lower.endsWith('.aab'),
-      isHarmony: /\.(hap|hpa)$/i.test(lower),
+      isHarmony: /\.(hap|hpa|app)$/i.test(lower),
       isLinux: /\.(elf|tar\.gz|tgz)$/i.test(lower),
       isWindows: lower.endsWith('.exe'),
     };
@@ -79,7 +79,7 @@
 
     const origDerive = fs.deriveDisplayName;
     fs.deriveDisplayName = function (fileName) {
-      const cleaned = String(fileName || 'App').replace(/\.(aab|hap|hpa|exe|elf|zip|tar\.gz|tgz)$/i, '');
+      const cleaned = String(fileName || 'App').replace(/\.(aab|hap|hpa|app|exe|elf|zip|tar\.gz|tgz)$/i, '');
       return origDerive ? origDerive.call(this, cleaned) : cleaned;
     };
 
@@ -112,6 +112,46 @@
   }
 
   // 2. Renderers for Linux POSIX, Win32/Win64 DirectX 9–12, and HarmonyOS NEXT ArkUI
+  function renderAnsiToFragment(raw) {
+    const frag = document.createDocumentFragment();
+    const text = String(raw || '');
+    const fgMap = {
+      30:'#475569',31:'#f87171',32:'#4ade80',33:'#facc15',34:'#60a5fa',35:'#c084fc',36:'#22d3ee',37:'#e2e8f0',
+      90:'#64748b',91:'#fca5a5',92:'#86efac',93:'#fde047',94:'#93c5fd',95:'#d8b4fe',96:'#67e8f9',97:'#ffffff'
+    };
+    let color = '';
+    let bold = false;
+    let last = 0;
+    const re = /\x1b\[([0-9;]*)m/g;
+    let m;
+    const pushSeg = (seg) => {
+      if (!seg) return;
+      if (!color && !bold) {
+        frag.appendChild(document.createTextNode(seg));
+        return;
+      }
+      const sp = document.createElement('span');
+      if (color) sp.style.color = color;
+      if (bold) sp.style.fontWeight = '700';
+      sp.textContent = seg;
+      frag.appendChild(sp);
+    };
+    while ((m = re.exec(text)) !== null) {
+      pushSeg(text.slice(last, m.index));
+      last = re.lastIndex;
+      const codes = (m[1] || '0').split(';').map((x) => parseInt(x || '0', 10));
+      for (const c of codes) {
+        if (c === 0) { color = ''; bold = false; }
+        else if (c === 1) bold = true;
+        else if (c === 22) bold = false;
+        else if (fgMap[c]) color = fgMap[c];
+        else if (c === 39) color = '';
+      }
+    }
+    pushSeg(text.slice(last));
+    return frag;
+  }
+
   function stripAnsi(s) {
     return String(s || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
   }
@@ -139,6 +179,34 @@
     `;
     wrap.appendChild(hdr);
 
+    const argsBar = document.createElement('form');
+    argsBar.className = 'linux-args-bar';
+    argsBar.style.cssText = 'display:flex;align-items:center;gap:6px;padding:6px 10px;background:#0d1322;border-bottom:1px solid rgba(148,163,184,0.16);font-size:11.5px;flex-shrink:0;';
+    const curArgs = Array.isArray(snap.args) && snap.args.length > 1 ? snap.args.slice(1).join(' ') : '';
+    argsBar.innerHTML = `
+      <span style="color:#94a3b8;white-space:nowrap;">argv:</span>
+      <input type="text" class="linux-args-input" value="${curArgs.replace(/"/g, '&quot;')}" placeholder="命令行参数 (如 --help 或 host port)" style="flex:1;background:#020617;border:1px solid rgba(148,163,184,0.24);border-radius:6px;color:#e2e8f0;padding:4px 8px;font-family:inherit;font-size:11.5px;outline:none;" />
+      <button class="btn btn-sm linux-rerun-btn" type="submit" style="font-size:11px;padding:3px 9px;">↻ 重新运行</button>
+      <button class="btn btn-sm btn-ghost linux-copy-btn" type="button" title="复制终端输出" style="font-size:11px;padding:3px 7px;">📋</button>
+    `;
+    argsBar.onsubmit = (e) => {
+      e.preventDefault();
+      const rawArgs = argsBar.querySelector('.linux-args-input').value || '';
+      inst.callWorker('sendStdin', { text: '\x00RERUN:' + rawArgs + '\n' })
+        .then((sj) => inst.applySnapshotJSON(sj, true))
+        .catch(() => {});
+    };
+    const copyBtn = argsBar.querySelector('.linux-copy-btn');
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        const plain = stripAnsi((snap.stdout || '') + (snap.stderr ? '\n' + snap.stderr : ''));
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(plain).then(() => { copyBtn.textContent = '✓'; setTimeout(() => { copyBtn.textContent = '📋'; }, 1200); }).catch(() => {});
+        }
+      };
+    }
+    wrap.appendChild(argsBar);
+
     if (snap.hasFramebuffer && snap.frameDataUri) {
       const imgBox = document.createElement('div');
       imgBox.style.cssText = 'padding:8px;background:#020617;display:flex;justify-content:center;border-bottom:1px solid rgba(148,163,184,0.16);max-height:55%;';
@@ -152,8 +220,13 @@
     const pre = document.createElement('pre');
     pre.className = 'linux-stdout-box';
     pre.style.cssText = 'flex:1;margin:0;padding:12px;overflow:auto;font-size:12.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word;color:#d1fae5;';
-    const combined = stripAnsi(snap.stdout || '') + (snap.stderr ? ('\n[stderr]\n' + stripAnsi(snap.stderr)) : '');
-    pre.textContent = combined || '(Process completed with empty stdout)';
+    const rawCombined = (snap.stdout || '') + (snap.stderr ? ('\n\x1b[31m[stderr]\x1b[0m\n' + snap.stderr) : '');
+    if (rawCombined) {
+      pre.textContent = '';
+      pre.appendChild(renderAnsiToFragment(rawCombined));
+    } else {
+      pre.textContent = '(Process completed with empty stdout)';
+    }
     wrap.appendChild(pre);
 
     const inputBar = document.createElement('form');
@@ -282,8 +355,188 @@
     inst.elScreen.appendChild(wrap);
   }
 
+  // A tap on a child and a pan on its parent can start from the same
+  // pointerdown. The first recognized drag or hold suppresses the tap.
+  const claimedArkPresses = new WeakSet();
+
+  function bindArkGestures(inst, el, node, dispatch) {
+    const { gestures: actions, tap, longPress, pan } = node;
+    const screen = inst.elScreen;
+    const hasPan = !!(actions.start || actions.update || actions.end || actions.cancel);
+    const direction = pan?.direction ?? 15;
+    if (hasPan) el.style.touchAction = !(direction & 12) ? 'pan-y' : !(direction & 3) ? 'pan-x' : 'none';
+    else if (actions.longPress || tap?.fingers > 1) el.style.touchAction = 'none';
+    else el.style.touchAction = 'manipulation';
+    el.style.userSelect = 'none';
+    if (actions.tap) {
+      el.style.cursor = 'pointer';
+      el.dataset.arkTap = '';
+    }
+    if (actions.longPress) el.oncontextmenu = e => e.preventDefault();
+
+    let session, taps = 0, lastTap;
+    el.addEventListener('pointerdown', down => {
+      if (down.button !== 0) return;
+      const control = down.target.closest('button,input,textarea,a');
+      if (control && control !== el && el.contains(control)) return;
+      if (hasPan) down.stopPropagation();
+      const tapTarget = down.target.closest('[data-ark-tap]');
+      if (!hasPan && !actions.longPress && tapTarget !== el) return;
+      if (session) {
+        session.add(down);
+        return;
+      }
+      const worker = inst.worker;
+      const box = el.getBoundingClientRect(), viewport = screen.getBoundingClientRect();
+      if (!viewport.width || !viewport.height) return;
+      const sx = screen.offsetWidth / viewport.width, sy = screen.offsetHeight / viewport.height;
+      const listeners = new AbortController();
+      const points = new Map();
+      let origin, previous, mode = 'pending', timer, moved = false;
+      let count = 0, draining;
+      const queue = [];
+      const flush = async () => {
+        while (queue.length && inst.worker === worker && screen.isConnected) {
+          const { phase, data } = queue.shift();
+          await dispatch(actions[phase], data);
+        }
+        draining = null;
+      };
+      const center = () => {
+        let x = 0, y = 0;
+        for (const e of points.values()) { x += e.clientX; y += e.clientY; }
+        return { x: x / points.size, y: y / points.size, time: performance.now() };
+      };
+      const send = (phase, pos, repeat = false) => {
+        if (!actions[phase]) return;
+        const dt = Math.max(1, pos.time - previous.time);
+        const fingerList = Array.from(points.values(), e => ({
+          id: e.pointerId, localX: (e.clientX - box.left) * sx, localY: (e.clientY - box.top) * sy,
+          globalX: (e.clientX - viewport.left) * sx, globalY: (e.clientY - viewport.top) * sy,
+          displayX: e.screenX, displayY: e.screenY,
+        }));
+        const data = JSON.stringify({
+          offsetX: (pos.x - origin.x) * sx, offsetY: (pos.y - origin.y) * sy,
+          x: (pos.x - box.left) * sx, y: (pos.y - box.top) * sy,
+          windowX: (pos.x - viewport.left) * sx, windowY: (pos.y - viewport.top) * sy,
+          displayX: fingerList[0].displayX, displayY: fingerList[0].displayY,
+          velocityX: (pos.x - previous.x) * sx * 1000 / dt, velocityY: (pos.y - previous.y) * sy * 1000 / dt,
+          timestamp: Math.round(pos.time * 1e6), repeat, fingerList, pressure: points.values().next().value.pressure,
+          source: down.pointerType === 'mouse' ? 1 : 2,
+          sourceTool: down.pointerType === 'mouse' ? 7 : down.pointerType === 'pen' ? 2 : 1,
+        });
+        if ((phase === 'update' || repeat) && queue.at(-1)?.phase === phase && queue.at(-1).repeat === repeat) queue.pop();
+        queue.push({ phase, data, repeat });
+        if (!draining) draining = flush();
+      };
+      const capture = id => {
+        if (screen.hasPointerCapture(id)) return;
+        try { screen.setPointerCapture(id); } catch { /* A pointer can end before the timer runs. */ }
+      };
+      const stop = () => {
+        clearTimeout(timer);
+        listeners.abort();
+        inst.pointerCancels.delete(cancel);
+        for (const id of points.keys()) {
+          if (screen.hasPointerCapture(id)) screen.releasePointerCapture(id);
+        }
+        session = null;
+      };
+      const hold = () => {
+        if (!screen.isConnected || inst.worker !== worker || document.hidden) return stop();
+        const repeat = mode === 'hold';
+        if (!repeat && claimedArkPresses.has(down)) return stop();
+        claimedArkPresses.add(down);
+        mode = 'hold';
+        for (const id of points.keys()) capture(id);
+        send('longPress', center(), repeat);
+        if (longPress?.repeat) timer = setTimeout(hold, longPress.duration || 500);
+      };
+      const add = e => {
+        if (mode !== 'pending' || moved) return;
+        points.set(e.pointerId, e);
+        count = points.size;
+        origin = previous = center();
+        clearTimeout(timer);
+        if (actions.longPress && count === (longPress?.fingers || 1)) timer = setTimeout(hold, longPress?.duration || 500);
+      };
+      const move = e => {
+        if (!points.has(e.pointerId)) return;
+        points.set(e.pointerId, e);
+        const pos = center();
+        const dx = (pos.x - origin.x) * sx, dy = (pos.y - origin.y) * sy;
+        const distance = Math.hypot(dx, dy);
+        if (mode === 'pending') {
+          if (distance > (tap?.distanceThreshold ?? 10)) moved = true;
+          if (distance > 10) clearTimeout(timer);
+          if (!hasPan || count !== (pan?.fingers || 1) || distance < (pan?.distance ?? 5)) return;
+          const axis = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? 1 : 2) : (dy < 0 ? 4 : 8);
+          if (!(direction & axis) || claimedArkPresses.has(down)) return;
+          claimedArkPresses.add(down);
+          clearTimeout(timer);
+          for (const id of points.keys()) capture(id);
+          mode = 'pan';
+          send('start', pos);
+        }
+        if (mode === 'pan') send('update', pos);
+        previous = pos;
+      };
+      const finish = e => {
+        if (e.pointerId != null && !points.has(e.pointerId)) return;
+        const up = e.type === 'pointerup';
+        if (up) points.set(e.pointerId, e);
+        const pos = center();
+        if (mode === 'pan') send(up ? 'end' : 'cancel', pos);
+        else if (mode === 'hold') send(up ? 'longPressEnd' : 'longPressCancel', pos);
+        else if (up && !moved && actions.tap && tapTarget === el && !claimedArkPresses.has(down) && count === (tap?.fingers || 1) &&
+            Math.hypot((pos.x - origin.x) * sx, (pos.y - origin.y) * sy) <= (tap?.distanceThreshold ?? 10)) {
+          if (!lastTap || pos.time - lastTap.time > 300 || Math.hypot((pos.x - lastTap.x) * sx, (pos.y - lastTap.y) * sy) > 30) taps = 0;
+          lastTap = pos;
+          if (++taps >= (tap?.count || 1)) {
+            taps = 0;
+            send('tap', pos);
+          }
+        } else taps = 0;
+        stop();
+      };
+      // Redrawing a page replaces its nodes. Listen on the document until the
+      // sequence ends, and keep capture on the stable device screen.
+      const cancel = () => {
+        queue.length = 0;
+        finish({ type: 'pointercancel' });
+        return draining;
+      };
+      inst.pointerCancels.add(cancel);
+      session = { add };
+      add(down);
+      const options = { signal: listeners.signal, capture: true };
+      document.addEventListener('pointermove', move, options);
+      document.addEventListener('pointerup', finish, options);
+      document.addEventListener('pointercancel', finish, options);
+      window.addEventListener('blur', finish, options);
+    });
+  }
+
   function renderHarmonyNative(inst, snap) {
-    inst.elScreen.innerHTML = '';
+    inst.btnBack.style.display = snap.canGoBack ? '' : 'none';
+    if (inst.arkListPatch?.(snap)) return;
+    const restoreLists = [];
+    const focused = document.activeElement;
+    const activeSlider = inst.elScreen.contains(focused) && focused.classList.contains('harmony-slider')
+      ? focused.dataset.action : null;
+    let restoreSlider;
+    // Serialize scroll responses per rendered screen. A second list must
+    // compare against the last accepted window, even during simultaneous input.
+    let scrollTail = Promise.resolve();
+    const restoreWindows = () => {
+      for (const restore of restoreLists.splice(0)) restore();
+    };
+    // Keep the composition target mounted while an earlier edit is being
+    // rendered. Recreating it per snapshot interrupts IMEs and loses focus.
+    const editor = inst.elScreen.querySelector(':scope > .harmony-ime');
+    const reuse = editor && snap.inputSession && editor.dataset.session === String(snap.inputSession);
+    if (reuse) inst.elScreen.querySelector(':scope > .harmony-arkui-view')?.remove();
+    else inst.elScreen.replaceChildren();
     const primary = snap.themePrimary || '#0A59F7';
     const isDark = snap.state && snap.state.darkMode === 'true';
     const bgMain = isDark ? '#0B0F17' : '#F3F5F9';
@@ -303,26 +556,154 @@
           ? `<img src="${snap.iconDataUri}" alt="" style="width:34px;height:34px;border-radius:9px;object-fit:cover;flex-shrink:0;" />`
           : `<div style="width:34px;height:34px;border-radius:9px;background:${primary};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:14px;">HM</div>`}
         <div style="min-width:0;">
-          <div style="font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${snap.appName || 'HarmonyOS App'}</div>
-          <div style="font-size:10.5px;color:${fgSub};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${(snap.packageFormat || 'hap').toUpperCase()} · ${snap.arkVmVersion || 'ArkTS'} · ${snap.bundleName || ''}</div>
+          <div data-app-label style="font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+          <div data-app-meta style="font-size:10.5px;color:${fgSub};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
         </div>
       </div>
       <span style="font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(10,89,247,0.12);color:${primary};font-weight:700;flex-shrink:0;">HarmonyOS</span>
     `;
+    bar.querySelector('[data-app-label]').textContent = snap.appName || 'HarmonyOS App';
+    bar.querySelector('[data-app-meta]').textContent = [(snap.packageFormat || 'hap').toUpperCase(), snap.arkVmVersion, snap.bundleName].filter(Boolean).join(' · ');
     wrap.appendChild(bar);
 
     const body = document.createElement('div');
     body.style.cssText = 'flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px;';
 
-    const dispatchArk = (action, value) => {
-      inst.callWorker('harmonyAction', { action, value: value || '' })
-        .then((sj) => inst.applySnapshotJSON(sj, true))
-        .catch(() => {});
+    // Commit edited fields in DOM order before the action. Replacing the
+    // tree on blur would remove the clicked button before click fires.
+    const worker = inst.worker;
+    const dispatchArk = async (action, value) => {
+      if (worker !== inst.worker) return;
+      try {
+        const edits = [];
+        for (const input of body.querySelectorAll('input.harmony-text-input')) {
+          if (input.dataset.action === action || input.value === input.defaultValue) continue;
+          edits.push([input.dataset.action, input.value]);
+        }
+        const sj = await inst.callWorker('harmonyAction', { action, value: value || '', edits });
+        if (worker === inst.worker) inst.applySnapshotJSON(sj, true);
+      } catch (err) {
+        if (worker === inst.worker) inst.appendLog('[harmony] ' + String(err));
+      }
     };
 
-    const renderNode = (node) => {
+    inst.arkBack = snap.canGoBack ? () => dispatchArk('router:back', '') : null;
+
+    if (inst.arkSliderWorker !== worker) {
+      inst.arkSliderWorker = worker;
+      inst.arkSliderJobs = new Map();
+    }
+    const sliderJobs = inst.arkSliderJobs;
+    const scheduleSlider = (action, job) => {
+      if (job.frame || job.sending) return;
+      job.frame = requestAnimationFrame(async () => {
+        job.frame = 0;
+        if (worker !== inst.worker || !job.input.isConnected || !job.pending) {
+          sliderJobs.delete(action);
+          return;
+        }
+        job.sending = job.pending;
+        job.pending = null;
+        await job.dispatch(action, job.sending.mode + ':' + job.sending.value);
+        job.sending = null;
+        if (job.pending) scheduleSlider(action, job);
+        else sliderJobs.delete(action);
+      });
+    };
+
+    const renderNode = node => {
+      const el = renderElement(node);
+      if (node?.gestures) bindArkGestures(inst, el, node, dispatchArk);
+      return el;
+    };
+    const renderElement = (node) => {
       if (!node) return document.createElement('span');
       switch (node.type) {
+        case 'List': {
+          const list = document.createElement('div');
+          list.className = 'harmony-list';
+          list.dataset.action = node.action;
+          list.style.cssText = 'overflow-y:auto;overflow-anchor:none;max-height:100%;min-height:0;flex:1 1 auto;';
+          if (node.height > 0) {
+            list.style.height = node.height + 'px';
+            list.style.flex = 'none';
+          }
+          const content = document.createElement('div');
+          list.appendChild(content);
+          const size = node.itemExtent;
+          const paint = next => {
+            content.style.height = next.totalItems * size + 'px';
+            content.style.boxSizing = 'border-box';
+            content.style.paddingTop = (next.firstIndex || 0) * size + 'px';
+            content.replaceChildren(...(next.children || []).map(child => {
+              const row = renderNode(child);
+              if (row.classList.contains('harmony-card')) row.style.paddingBlock = '4px';
+              row.style.height = size + 'px';
+              row.style.boxSizing = 'border-box';
+              return row;
+            }));
+          };
+          paint(node);
+          let painted = node;
+          const index = () => Math.floor(list.scrollTop / size);
+          let sent = node.scrollIndex || 0;
+          restoreLists.push(() => {
+            // A nested flex item's automatic minimum would expand every card
+            // to the full scroll height and leave the list itself unscrollable.
+            for (let p = list.parentElement; !node.height && p && p !== body && !p.classList.contains('harmony-list'); p = p.parentElement) {
+              p.style.minHeight = '0';
+              p.style.flex = '1 1 0';
+            }
+            list.scrollTop = sent * size;
+          });
+          let pending = false;
+          const sendWindow = async () => {
+            if (!list.isConnected || index() === sent) return;
+            sent = index();
+            // Keep the scroll container mounted while swapping its row window.
+            // A change elsewhere on the page still needs a full render.
+            const withoutRows = (tree, visit) => JSON.stringify(tree, (_, child) => {
+              if (child?.type !== 'List' || child.action !== node.action) return child;
+              visit?.(child);
+              const { children, firstIndex, scrollIndex, ...rest } = child;
+              return rest;
+            });
+            const outside = withoutRows(snap);
+            const patch = next => {
+              let rows;
+              if (!list.isConnected || withoutRows(next, n => { rows = n; }) !== outside ||
+                  !rows || (rows.scrollIndex || 0) !== sent) return false;
+              // Small scrolls can reuse the guest window. Compare the actual
+              // contents too, since a pending edit can change the same rows.
+              if (rows.firstIndex !== painted.firstIndex ||
+                  JSON.stringify(rows.children) !== JSON.stringify(painted.children)) {
+                paint(rows);
+                painted = rows;
+                restoreWindows();
+              }
+              snap = next;
+              return true;
+            };
+            inst.arkListPatch = patch;
+            try {
+              await dispatchArk(node.action, String(sent));
+            } finally {
+              if (inst.arkListPatch === patch) inst.arkListPatch = null;
+            }
+          };
+          const update = () => {
+            if (pending || !list.isConnected || index() === sent) return;
+            pending = true;
+            scrollTail = scrollTail.then(sendWindow).catch(err => {
+              inst.appendLog('[harmony] ' + String(err));
+            }).finally(() => {
+              pending = false;
+              if (list.isConnected && index() !== sent) requestAnimationFrame(update);
+            });
+          };
+          list.onscroll = () => { if (!pending) requestAnimationFrame(update); };
+          return list;
+        }
         case 'Tabs': {
           const row = document.createElement('div');
           row.style.cssText = 'display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;flex-shrink:0;';
@@ -360,9 +741,13 @@
           inp.type = 'text';
           inp.className = 'harmony-text-input';
           inp.placeholder = node.placeholder || '';
-          inp.value = node.value || '';
+          inp.defaultValue = node.value || '';
+          inp.dataset.action = node.action;
           inp.style.cssText = `flex:1;width:100%;padding:8px 11px;border-radius:10px;border:1px solid rgba(148,163,184,0.3);background:${isDark ? '#0F172A' : '#F8FAFC'};color:${fgText};font-size:13px;outline:none;`;
-          inp.onchange = () => dispatchArk(node.action, inp.value);
+          inp.onchange = () => {
+            // Focus changes between form controls are committed on submit.
+            if (!body.querySelector('button, input[type="checkbox"], [data-ark-tap]')) dispatchArk(node.action, inp.value);
+          };
           inp.onkeydown = (e) => { if (e.key === 'Enter') dispatchArk(node.action, inp.value); };
           return inp;
         }
@@ -371,18 +756,79 @@
           btn.className = 'harmony-action-btn';
           btn.textContent = node.text || 'Button';
           btn.style.cssText = `border:none;cursor:pointer;padding:8px 14px;border-radius:999px;font-size:12.5px;font-weight:700;background:${node.bgColor || primary};color:${node.color || '#FFFFFF'};align-self:flex-start;`;
-          btn.onclick = () => {
-            const pendingInp = body.querySelector('input.harmony-text-input');
-            if (pendingInp && pendingInp.value) {
-              inst.callWorker('harmonyAction', { action: 'input:draftText', value: pendingInp.value })
-                .then(() => inst.callWorker('harmonyAction', { action: node.action, value: '' }))
-                .then((sj) => inst.applySnapshotJSON(sj, true))
-                .catch(() => {});
-            } else {
-              dispatchArk(node.action, '');
-            }
-          };
+          btn.onclick = () => dispatchArk(node.action, '');
           return btn;
+        }
+        case 'Slider': {
+          const slider = node.slider;
+          const input = document.createElement('input');
+          input.type = 'range';
+          input.className = 'harmony-slider';
+          input.dataset.action = node.action;
+          input.min = slider.min;
+          input.max = slider.max;
+          input.step = slider.step;
+          input.value = slider.value;
+          input.disabled = Boolean(slider.disabled);
+          input.setAttribute('aria-label', slider.label || '滑块');
+          input.style.cssText = `width:100%;height:36px;margin:0;box-sizing:border-box;accent-color:${primary};touch-action:pan-y;`;
+          const existing = sliderJobs.get(node.action);
+          if (existing) {
+            existing.input = input;
+            existing.dispatch = dispatchArk;
+            if (existing.pending) input.value = existing.pending.value;
+          }
+          if (activeSlider === node.action) restoreSlider = input;
+          let pointerStart, dragged;
+          input.onpointerdown = e => {
+            pointerStart = e.clientX;
+            dragged = false;
+          };
+          input.onpointermove = e => {
+            if (pointerStart != null && Math.abs(e.clientX - pointerStart) > 4) dragged = true;
+          };
+          input.onkeydown = () => { pointerStart = null; };
+          // Native range input previews all touch positions. Commit only
+          // once per completed pointer edit and coalesce keyboard changes.
+          input.onchange = () => {
+            const value = input.value;
+            const mode = pointerStart != null && dragged ? 2 : 3;
+            pointerStart = null;
+            let job = sliderJobs.get(node.action);
+            if (!job && Number(value) === slider.value) return;
+            if (!job) {
+              job = { input, dispatch: dispatchArk };
+              sliderJobs.set(node.action, job);
+            }
+            if ((job.pending || job.sending)?.value === value) return;
+            job.pending = { value, mode };
+            scheduleSlider(node.action, job);
+          };
+          return input;
+        }
+        case 'Toggle': {
+          const row = document.createElement('label');
+          row.style.cssText = 'display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:600;';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = Boolean(node.active);
+          cb.onchange = () => dispatchArk(node.action, cb.checked ? 'true' : 'false');
+          row.appendChild(cb);
+          const sp = document.createElement('span');
+          sp.textContent = node.text || '开关';
+          row.appendChild(sp);
+          return row;
+        }
+        case 'Divider': {
+          const hr = document.createElement('div');
+          hr.style.cssText = 'height:1px;background:rgba(148,163,184,0.22);margin:4px 0;';
+          return hr;
+        }
+        case 'Image': {
+          const im = document.createElement('img');
+          im.src = node.src || '';
+          im.style.cssText = 'max-width:100%;max-height:160px;border-radius:10px;object-fit:contain;';
+          return im;
         }
         default: {
           const col = document.createElement('div');
@@ -405,6 +851,49 @@
     }
 
     inst.elScreen.appendChild(wrap);
+    restoreWindows();
+    restoreSlider?.focus({ preventScroll: true });
+    if (snap.inputSession) {
+      wrap.style.bottom = '44px';
+      const input = reuse ? editor : document.createElement('input');
+      if (!reuse) {
+        input.className = 'harmony-ime';
+        input.dataset.session = String(snap.inputSession);
+        input.placeholder = '输入文字';
+        input.autocomplete = 'off';
+        input.style.cssText = 'position:absolute;bottom:4px;left:3%;width:94%;height:36px;box-sizing:border-box';
+        let composing = false;
+        const commit = () => {
+          if (composing || !input.value) return;
+          const text = input.value;
+          input.value = '';
+          input.sendEdit('insertText', text);
+        };
+        input.addEventListener('compositionstart', () => { composing = true; });
+        input.addEventListener('compositionend', () => {
+          composing = false;
+          queueMicrotask(commit);
+        });
+        input.oninput = e => { if (!e.isComposing) commit(); };
+        input.onbeforeinput = e => {
+          if (composing || e.isComposing) return;
+          if (e.inputType === 'deleteContentBackward' || e.inputType === 'deleteContentForward') {
+            e.preventDefault();
+            input.sendEdit(e.inputType === 'deleteContentBackward' ? 'deleteLeft' : 'deleteRight');
+          }
+        };
+        inst.elScreen.appendChild(input);
+      }
+      input.sendEdit = (event, text) => dispatchArk('ime:' + snap.inputSession + ':' + event, text);
+    }
+  }
+
+  function hasHarmonyVisibleNode(node) {
+    if (!node || node.type === 'Tabs') return false;
+    if (node.type === 'Text' && node.text?.trim()) return true;
+    if (node.type === 'Image' && node.src) return true;
+    if (node.type === 'Button' || node.type === 'TextInput' || node.type === 'Slider' || node.type === 'Toggle' || node.type === 'Divider') return true;
+    return (node.children || []).some(hasHarmonyVisibleNode);
   }
 
   // 3. Patch AppInstance prototype lazily via __wasmanyStudio.addInstance
@@ -423,13 +912,22 @@
       return origCallWorker.call(this, cmd, payload, transfers);
     };
 
-    const origHasVisibleUI = proto.hasVisibleUI;
-    proto.hasVisibleUI = function () {
-      const s = this.snapshot;
-      if (s && ((s.platform === 'linux' && s.linux) || (s.platform === 'win32' && s.win32) || (s.platform === 'harmony' && s.harmony))) {
-        return true;
+    const origClassifySnapshotVisibility = proto.classifySnapshotVisibility;
+    proto.classifySnapshotVisibility = function (snapshot, visibility) {
+      if ((snapshot?.platform === 'linux' && snapshot.linux) || (snapshot?.platform === 'win32' && snapshot.win32)) {
+        visibility.visible = true;
+        return;
       }
-      return origHasVisibleUI.call(this);
+      const harmony = snapshot?.platform === 'harmony' && snapshot.harmony;
+      if (harmony) {
+        if (harmony.renderMode === 'abc' || harmony.renderMode === 'ets') {
+          visibility.visible = hasHarmonyVisibleNode(harmony.root);
+        } else if (harmony.renderMode === 'web' && harmony.webApp && harmony.webEntry && !harmony.diagnostic) {
+          visibility.visible = true;
+        }
+        return;
+      }
+      origClassifySnapshotVisibility.call(this, snapshot, visibility);
     };
 
     const origRenderSnapshot = proto.renderSnapshot;
@@ -490,14 +988,7 @@
           splits: [],
         });
       }
-      return studio.addInstance({
-        name: meta.name,
-        displayName: meta.name,
-        originalName: meta.originalName || file.name,
-        platform,
-        appDir: meta.appDir,
-        bytes,
-      });
+      return studio.launchInstalledApp(meta);
     }
     return studio.addInstance({
       name: file.name,
@@ -510,15 +1001,16 @@
   function patchStudio() {
     patchFS();
     const studio = window.__wasmanyStudio;
-    if (!studio || studio.__multiPlatformPatched) return;
+    if (!studio || typeof studio.handleIncomingPackageFiles !== 'function') {
+      setTimeout(patchStudio, 120);
+      return;
+    }
+    if (studio.__multiPlatformPatched) return;
     studio.__multiPlatformPatched = true;
 
-    const origAdd = studio.addInstance;
-    studio.addInstance = function (spec) {
-      const inst = origAdd.call(this, spec);
-      ensureInstancePatched(inst);
-      return inst;
-    };
+    // All launch paths, including installed applications, pass through
+    // the internal addInstance before the first boot RPC.
+    studio.prepareInstance = ensureInstancePatched;
 
     // If any instance was already auto-launched before this script ran, patch its prototype now
     const existing = studio.getInstances ? studio.getInstances() : [];
@@ -578,6 +1070,144 @@
       }
     }, true);
   }
+
+
+
+  // Live Tailscale bottom-bar pill + Aero Edge-Snap + Global Desktop Shortcuts
+  function setupDesktopEnhancements() {
+    const pill = document.getElementById('osTailscaleTrayPill');
+    const dot = document.getElementById('osTsTrayDot');
+    const txt = document.getElementById('osTsTrayText');
+    if (pill) {
+      pill.onclick = () => {
+        if (window.__wasmanyTailscale && typeof window.__wasmanyTailscale.toggle === 'function') {
+          window.__wasmanyTailscale.toggle();
+        }
+      };
+      const syncPill = () => {
+        const ts = window.__wasmanyTailscale;
+        if (!ts || typeof ts.getStatus !== 'function') return;
+        const st = ts.getStatus() || {};
+        const connected = st.state === 'connected';
+        const connecting = st.state === 'connecting' || st.state === 'needs_login';
+        pill.classList.toggle('is-connected', connected);
+        pill.classList.toggle('is-connecting', connecting);
+        if (txt) {
+          txt.textContent = connected ? (st.selfIp || 'Tailnet') : (connecting ? 'TS…' : 'Tailscale');
+        }
+        if (dot) {
+          dot.dataset.state = st.state || 'disconnected';
+        }
+      };
+      syncPill();
+      setInterval(syncPill, 1800);
+    }
+
+    // Aero Window Edge-Snap (Left 50%, Right 50%, Top Maximize)
+    let snapPreview = document.getElementById('osSnapPreview');
+    if (!snapPreview) {
+      snapPreview = document.createElement('div');
+      snapPreview.id = 'osSnapPreview';
+      snapPreview.className = 'os-snap-preview';
+      document.body.appendChild(snapPreview);
+    }
+    let draggingWinId = null;
+    let snapZone = '';
+    const detectZone = (cx, cy) => {
+      const vw = window.innerWidth;
+      if (cy <= 8) return 'top';
+      if (cx <= 14) return 'left';
+      if (cx >= vw - 14) return 'right';
+      return '';
+    };
+    const showSnapZone = (zone) => {
+      snapZone = zone;
+      if (!zone) {
+        snapPreview.classList.remove('visible');
+        return;
+      }
+      const desk = document.getElementById('osDesktop');
+      const r = desk ? desk.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight - 48 };
+      snapPreview.classList.add('visible');
+      if (zone === 'top') {
+        snapPreview.style.cssText = `left:${r.left + 6}px;top:${r.top + 6}px;width:${r.width - 12}px;height:${r.height - 12}px;`;
+      } else if (zone === 'left') {
+        snapPreview.style.cssText = `left:${r.left + 6}px;top:${r.top + 6}px;width:${Math.floor(r.width / 2) - 9}px;height:${r.height - 12}px;`;
+      } else if (zone === 'right') {
+        const hw = Math.floor(r.width / 2);
+        snapPreview.style.cssText = `left:${r.left + hw + 3}px;top:${r.top + 6}px;width:${r.width - hw - 9}px;height:${r.height - 12}px;`;
+      }
+    };
+    window.addEventListener('pointerdown', (ev) => {
+      const tb = ev.target && ev.target.closest && ev.target.closest('.os-win-titlebar');
+      if (!tb || ev.target.closest('button, input, select, a')) return;
+      const winEl = tb.closest('.os-window, .device-card');
+      if (winEl && winEl.dataset && winEl.dataset.wmId) {
+        draggingWinId = winEl.dataset.wmId;
+      } else if (winEl && winEl.id === 'osTailscaleWindow') {
+        draggingWinId = 'os-tailscale';
+      }
+    }, true);
+    window.addEventListener('pointermove', (ev) => {
+      if (!draggingWinId) return;
+      showSnapZone(detectZone(ev.clientX, ev.clientY));
+    }, true);
+    window.addEventListener('pointerup', () => {
+      if (draggingWinId && snapZone && window.__wasmanyWM) {
+        const wm = window.__wasmanyWM;
+        const desk = document.getElementById('osDesktop');
+        const r = desk ? desk.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight - 48 };
+        if (snapZone === 'top' && typeof wm.toggleMaximize === 'function') {
+          wm.toggleMaximize(draggingWinId);
+        } else if ((snapZone === 'left' || snapZone === 'right') && typeof wm.resizeWindowTo === 'function') {
+          const hw = Math.floor((r.width - 18) / 2);
+          wm.resizeWindowTo(draggingWinId, hw, r.height - 16);
+          const targetWin = document.querySelector(`[data-wm-id="${draggingWinId}"]`);
+          if (targetWin) {
+            targetWin.style.left = (snapZone === 'left' ? 6 : hw + 12) + 'px';
+            targetWin.style.top = '8px';
+          }
+        }
+      }
+      draggingWinId = null;
+      showSnapZone('');
+    }, true);
+
+    // Keyboard shortcuts: Alt+Space toggles Launchpad, Alt+T tiles windows
+    window.addEventListener('keydown', (ev) => {
+      if (ev.altKey && ev.code === 'Space') {
+        ev.preventDefault();
+        const lpBtn = document.getElementById('btnOsLauncher');
+        if (lpBtn) lpBtn.click();
+      } else if (ev.altKey && (ev.key === 't' || ev.key === 'T')) {
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          ev.preventDefault();
+          const tileBtn = document.getElementById('btnArrangeTile');
+          if (tileBtn) tileBtn.click();
+        }
+      }
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', setupDesktopEnhancements);
+  } else {
+    setupDesktopEnhancements();
+  }
+
+  // Universal iframe pointer shield during window drag / resize so mouse movement over WebView iframes never stalls
+  window.addEventListener('pointerdown', (ev) => {
+    const t = ev.target;
+    if (t && t.closest && (t.closest('.os-win-titlebar') || t.closest('.os-win-resize') || t.closest('.win-resize-handle'))) {
+      if (!t.closest('button, input, select, a')) {
+        document.body.classList.add('wm-pointer-active');
+      }
+    }
+  }, true);
+  const clearPointerShield = () => document.body.classList.remove('wm-pointer-active');
+  window.addEventListener('pointerup', clearPointerShield, true);
+  window.addEventListener('pointercancel', clearPointerShield, true);
+  window.addEventListener('blur', clearPointerShield);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', patchStudio);

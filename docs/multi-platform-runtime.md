@@ -1,6 +1,6 @@
-# Multi-Platform Runtimes & WasmAny OS (v0.6.0)
+# Multi-Platform Runtimes & WasmAny OS (v0.7.0)
 
-WasmAny v0.6.0 extends the browser runtime beyond iOS `.ipa` and Android `.apk` into a browser-native desktop OS and additional execution backends. All runtimes are written in pure Go / JavaScript (zero third-party Go modules) and execute inside the browser using WebAssembly or pure-JS guest engines.
+WasmAny v0.7.0 extends the browser runtime beyond iOS `.ipa` and Android `.apk` into a browser-native desktop OS and additional execution backends. All runtimes are written in pure Go / JavaScript (zero third-party Go modules) and execute inside the browser using WebAssembly or pure-JS guest engines.
 
 ## Supported Package Types
 
@@ -43,24 +43,28 @@ WasmAny v0.6.0 extends the browser runtime beyond iOS `.ipa` and Android `.apk` 
 
 - `.hap` / `.hpa` / `.app` archive loader and JSON5 `module.json5` parser.
 - `RestoolV2` / `RestoolV1` binary `resources.index` decoder.
-- ArkCompiler Panda `.abc` (`v9`–`v13+`) bytecode inspector and reactive ArkUI engine (fallback rendering for native HAPs).
-- Hybrid **WebApp fast path**: HarmonyOS apps that ship a web app bundle (e.g. Podic Dictionary HAP/HPA) render and run their interactive web UI directly inside WasmAny with full browser capabilities.
-- Known limitation: full native ArkTS `.abc` JIT execution is still partial; native HAPs currently use the ArkUI fallback renderer.
+- The runtime reports `web` for bundled web content, `ets` for supported source templates and `abc` for the supported subset of Panda bytecode.
+- Some self-contained ARM64 libraries can register synchronous N-API functions. Each instance runs them in isolated guest memory. The loader reports missing dependencies such as native graphics libraries before running constructors.
+- When a page cannot execute, `inspector` shows package information and a diagnostic. It does not generate a substitute app screen.
+- See the [mobile compatibility review](mobile-compatibility-review.md) for limits and verification steps.
 
 ### Google Play & Direct AAB Install (`pkg/playstore`, `web/runtime/os-playstore.js`, `pkg/android/dex/proto_aab.go`)
 
 - Multi-account Google Play login, AES-256-GCM encrypted credential vault, and active account switching.
 - Direct `.aab` download and zero-dependency protobuf `resources.pb` → AXML / ARSC conversion so bundles install without a prebuilt APK.
 
-## Performance: `vm.Object` Slab Arena & Tier-2 Dalvik Engine
+## Performance: `vm.Object` Storage & Tier-2 Dalvik Engine
 
 See [perf-vm-object-design.md](perf-vm-object-design.md) for benchmark details:
 
-- `vm.Object` header reduced to **48 B (64-bit)** / **32 B (`wasm32`)**, lock-free slab allocator pools (`pkg/android/vm/arena.go`), compact primitive/reference field slots.
+- Each Java object can be collected independently. Small objects store fields inline in the same allocation (`pkg/android/vm/object_alloc.go`).
 - Tier-2 Dalvik hot-loop compiler (`fast_interp.go`): quickened field/new-instance ops, superinstructions, 2-level zero-copy inlining, speculative type-guard hoisting, and zero-allocation `java.lang.String` fast paths.
-- Measured ~10× faster object/graph workloads and ~13× faster string operations versus the v0.5 baseline.
 
-## Framework Compatibility Additions (v0.6.0)
+## Framework compatibility
+
+In v0.7.0 the HarmonyOS interpreter runs a subset of ABC instructions. Linux and iOS provide socket interfaces, and the browser uses a shared loopback bus for local traffic. Android reads Java service declarations from APKs and handles dialog clicks while the VM waits for a latch.
+
+### Earlier additions
 
 - `resources.arsc` complex array resources (`ResTable_map_entry`) and sparse / offset16 type chunk parsing (`pkg/android/dex/axml.go`), including AAB protobuf arrays (`proto_aab.go`).
 - Android host class hierarchy mapping (`pkg/android/vm/android_framework_hierarchy.go`) so stub classes inherit real framework parents (e.g. `TextPaint` → `Paint`).

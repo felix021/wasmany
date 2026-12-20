@@ -1,46 +1,76 @@
-// WasmAny Browser OS — Wabo Built-in Agent (Zero-npm Pi-Style Agent Loop)
+// WasmAny Browser OS — Wabo Agent Harness (Zero-npm Cordis/Harness-Inspired Agent Workbench)
 // Supports OpenAI-compatible & Anthropic-compatible multi-provider presets (default: DeepSeek),
-// standard ~/.agents/{AGENTS.md,skills} discovery, OS automation, and live Android/iOS app debugging.
+// parallel sessions rail, Standard/PTC/Minimal/Creator modes, live Goals HUD, @Context mentions,
+// permission gates (Auto / Ask on Write / Read-Only), <think> reasoning timer, file diffs,
+// and an interactive Execution Trace & Plugin/Tool Inspector Drawer.
 (function () {
   'use strict';
 
   const STORAGE_PROVIDERS_KEY = 'wasmany_wabo_providers_v1';
   const STORAGE_ACTIVE_SESSION_KEY = 'wasmany_wabo_session_v1';
+  const STORAGE_HARNESS_PREFS_KEY = 'wasmany_wabo_harness_prefs_v1';
   const AGENTS_DIR = '/Home/.agents';
   const AGENTS_MD_PATH = '/Home/.agents/AGENTS.md';
   const SKILLS_DIR = '/Home/.agents/skills';
+  const PLUGINS_DIR = '/Home/.agents/plugins';
   const SESSIONS_DIR = '/Home/.agents/sessions';
 
   // ==================== 1. i18n (zh / en / fr / es / ru) ====================
   const WABO_I18N = {
     zh: {
-      appTitle: 'Wabo 助手',
-      subtitle: 'WasmAny OS 智能体 · 自动化与 App 排障',
-      btnProviders: '模型设置',
-      btnSkills: '~/.agents',
-      btnNewChat: '新对话',
-      btnSessions: '历史',
+      appTitle: 'Wabo 智能体工作台',
+      subtitle: 'WasmAny OS Agent Harness · 目标编排 · 工具轨迹 · 应用排障',
+      btnProviders: '模型',
+      btnSkills: '技能库',
+      btnPlugins: '工具/插件',
+      btnTrace: '轨迹检查器',
+      btnNewChat: '新建会话',
+      btnSessions: '会话栏',
       btnSend: '发送',
-      btnStop: '停止',
-      inputPh: '告诉 Wabo 要做什么（例如：排查当前 App 报错、打开终端、修改设备定位、创建技能）…',
-      needKeyBanner: '默认使用 DeepSeek，只需填入 API Key 即可开始使用：',
+      btnStop: '中断执行',
+      inputPh: '输入目标或指令（输入 / 唤出命令，输入 @ 附加运行态上下文）…',
+      needKeyBanner: '默认连接 DeepSeek，填入 API Key 即可启动智能体执行循环：',
       keyPh: '粘贴 API Key (sk-...)',
       btnSaveKey: '保存并启用',
-      btnMoreProviders: '切换/添加模型',
-      welcomeTitle: '你好，我是 Wabo',
-      welcomeDesc: 'WasmAny OS 原生智能体（零依赖精简内核），支持读写 OS 文件系统、执行终端命令、操控桌面与设备环境，以及实时诊断正在运行的 Android / iOS App。',
+      btnMoreProviders: '更多模型设置',
+      welcomeTitle: 'Wabo Agent Harness',
+      welcomeDesc: '面向 WasmAny OS 的插件化智能体运行时控制台。支持目标拆解（PTC）、多会话并行、实时工具轨迹观测与干预，以及 Android / iOS / HarmonyOS / Linux 运行态联合排障。',
       chipDebug: '诊断当前运行的 App',
-      chipOS: '巡检 OS 状态与已装应用',
-      chipSkills: '查看 ~/.agents 规则与技能',
-      chipFS: '验证目录操作与 flock 锁',
-      provTitle: 'AI Provider 设置（支持 OpenAI / Anthropic 兼容协议）',
+      chipOS: '巡检 OS 状态与网络路由',
+      chipPTC: 'PTC 目标拆解：VFS 与锁自检',
+      chipCreator: 'Creator：创建自定义排障插件',
+      modeStandard: '标准',
+      modeStandardDesc: '直接调用工具循环完成任务',
+      modePTC: 'PTC 规划',
+      modePTCDesc: '先拆解 Goals 清单，再逐步执行并校验',
+      modeMinimal: '极简',
+      modeMinimalDesc: '轻量快速问答与只读巡检',
+      modeCreator: '创造者',
+      modeCreatorDesc: '构建与热加载 Wabo 技能和工具插件',
+      permAuto: '自动执行',
+      permAsk: '写操作确认',
+      permRead: '只读安全',
+      goalsTitle: '目标拆解 (Goals)',
+      goalsAddPh: '添加子目标…',
+      goalsEmpty: '当前会话尚无拆解目标（切换至 PTC 模式或调用 manage_goals 自动生成）',
+      ctxAdd: '+ @上下文',
+      traceTitle: '执行轨迹与插件检查器',
+      traceEmpty: '点击左侧任意工具调用行，在此查看完整入参、返回值、Schema 与耗时明细。',
+      tabTrace: '调用轨迹',
+      tabTools: '工具与插件',
+      tabSummary: '概览',
+      tabPayload: '入参 Payload',
+      tabResult: '返回 Result',
+      tabSchema: 'Schema',
+      tabTiming: '耗时',
+      provTitle: 'AI Provider 设置（OpenAI / Anthropic 双协议）',
       provSearchPh: '搜索预设（DeepSeek / OpenAI / Claude / Gemini / 智谱 / Kimi / 百炼…）',
       provAddCustom: '自定义 Provider',
       provSavedList: '已配置 Provider',
       provPresetList: '快速添加预设',
-      provKeySet: '已配置 Key',
+      provKeySet: '已配 Key',
       provKeyMissing: '未填 Key',
-      provPresetHint: '按需添加常用服务',
+      provPresetHint: '按需一键添加常用模型服务',
       provName: '名称',
       provProto: '协议',
       provBaseUrl: 'Base URL',
@@ -54,51 +84,88 @@
       provSave: '保存配置',
       provDelete: '删除',
       provUse: '设为当前',
-      provActive: '当前使用',
-      provBack: '返回对话',
-      skillsTitle: '~/.agents 规范与知识库',
+      provActive: '当前',
+      provBack: '返回工作台',
+      skillsTitle: '~/.agents 规则、技能与插件中心',
       skillsAgentsMd: '系统指令 (AGENTS.md)',
-      skillsListTitle: '已发现技能 (skills/*/SKILL.md)',
-      skillsEditBtn: '在编辑器打开',
-      skillsRefresh: '重新扫描',
-      thinking: '思考中…',
-      runningTool: '调用工具',
+      skillsListTitle: '已安装技能 (skills/*/SKILL.md)',
+      pluginsListTitle: '自定义工具插件 (plugins/*.json)',
+      pluginCreateBtn: '+ 新建插件',
+      skillsEditBtn: '编辑',
+      skillsRefresh: '刷新',
+      thinking: '深度思考中…',
+      thoughtDone: '已思考',
+      runningTool: '执行工具',
       toolDone: '完成',
       toolErr: '失败',
-      aborted: '已停止生成。',
-      noKeyErr: '请先在上方或「模型设置」中填写当前 Provider 的 API Key。',
-      corsHint: '提示：浏览器直连遇到 CORS 限制。请连接自建 wasmany-server（自动启用 /api/ai/proxy 代理），或改用支持浏览器直连的 Provider（如 DeepSeek / OpenAI / OpenRouter）。',
-      sessionsEmpty: '暂无已保存会话',
+      toolWait: '等待授权',
+      approveOnce: '允许本次',
+      approveSession: '本会话自动允许',
+      denyTool: '拒绝',
+      aborted: '已手动中断当前执行循环。',
+      noKeyErr: '请先在上方横幅或「模型」面板中配置当前 Provider 的 API Key。',
+      corsHint: '提示：浏览器直连遇到 CORS 限制。请连接 wasmany-server（自动启用 /api/ai/proxy），或选择支持直连的 Provider。',
+      sessionsEmpty: '暂无历史会话',
+      sessionsSearchPh: '筛选会话…',
+      statTurns: '轮次',
+      statCalls: '调用',
+      statTime: '耗时',
       clearDone: '已开启新会话。',
     },
     en: {
-      appTitle: 'Wabo Agent',
-      subtitle: 'WasmAny OS Agent · Automation & App Debugging',
-      btnProviders: 'Providers',
-      btnSkills: '~/.agents',
-      btnNewChat: 'New Chat',
-      btnSessions: 'History',
-      btnSend: 'Send',
+      appTitle: 'Wabo Agent Harness',
+      subtitle: 'WasmAny OS Agent Console · Goals · Trajectory · Live App Debugging',
+      btnProviders: 'Models',
+      btnSkills: 'Skills',
+      btnPlugins: 'Tools',
+      btnTrace: 'Inspector',
+      btnNewChat: 'New Session',
+      btnSessions: 'Sessions',
+      btnSend: 'Run',
       btnStop: 'Stop',
-      inputPh: 'Ask Wabo anything (debug running apps, automate OS windows, run bash, edit ~/.agents)…',
-      needKeyBanner: 'Default provider is DeepSeek — paste an API key to start immediately:',
+      inputPh: 'Give Wabo a goal (/ for commands, @ to attach live OS context)…',
+      needKeyBanner: 'Default provider is DeepSeek — paste an API key to activate the agent loop:',
       keyPh: 'Paste API Key (sk-...)',
       btnSaveKey: 'Save & Enable',
-      btnMoreProviders: 'Switch / Add Provider',
-      welcomeTitle: 'Hi, I am Wabo',
-      welcomeDesc: 'Native WasmAny OS Agent (zero-npm lightweight loop). I can operate OS files & terminal, automate windows/device profiles, and diagnose live Android/iOS apps.',
+      btnMoreProviders: 'Configure Providers',
+      welcomeTitle: 'Wabo Agent Harness',
+      welcomeDesc: 'Plugin-driven agent console for WasmAny OS. Break down multi-step goals (PTC), observe & intervene in live tool trajectories, and debug Android, iOS, HarmonyOS, and Linux apps.',
       chipDebug: 'Diagnose running apps',
-      chipOS: 'Inspect OS & installed apps',
-      chipSkills: 'Inspect ~/.agents & skills',
-      chipFS: 'Verify VFS & flock primitives',
-      provTitle: 'AI Provider Settings (OpenAI & Anthropic Compatible)',
+      chipOS: 'Inspect OS & Tailscale network',
+      chipPTC: 'PTC Goal Run: VFS & flock check',
+      chipCreator: 'Creator: Build a custom plugin',
+      modeStandard: 'Standard',
+      modeStandardDesc: 'Direct tool-loop execution',
+      modePTC: 'PTC',
+      modePTCDesc: 'Plan Goals -> Tool execution -> Check',
+      modeMinimal: 'Minimal',
+      modeMinimalDesc: 'Fast lightweight Q&A and read-only checks',
+      modeCreator: 'Creator',
+      modeCreatorDesc: 'Author & hot-load Wabo skills and plugins',
+      permAuto: 'Auto-Run',
+      permAsk: 'Ask on Write',
+      permRead: 'Read-Only',
+      goalsTitle: 'Goals',
+      goalsAddPh: 'Add goal step…',
+      goalsEmpty: 'No goals yet (use PTC mode or manage_goals tool)',
+      ctxAdd: '+ @Context',
+      traceTitle: 'Trajectory & Plugin Inspector',
+      traceEmpty: 'Select any tool call in the trajectory to inspect its payload, result, schema, and timing.',
+      tabTrace: 'Trajectory',
+      tabTools: 'Tools & Plugins',
+      tabSummary: 'Summary',
+      tabPayload: 'Payload',
+      tabResult: 'Result',
+      tabSchema: 'Schema',
+      tabTiming: 'Timing',
+      provTitle: 'AI Provider Settings (OpenAI & Anthropic)',
       provSearchPh: 'Search presets (DeepSeek / OpenAI / Claude / Gemini / GLM / Kimi / Qwen…)',
       provAddCustom: 'Custom Provider',
       provSavedList: 'Configured Providers',
       provPresetList: 'Quick Add Presets',
       provKeySet: 'Key set',
       provKeyMissing: 'No key',
-      provPresetHint: 'Add common providers on demand',
+      provPresetHint: 'Add common providers with one click',
       provName: 'Name',
       provProto: 'Protocol',
       provBaseUrl: 'Base URL',
@@ -113,201 +180,42 @@
       provDelete: 'Delete',
       provUse: 'Use Active',
       provActive: 'Active',
-      provBack: 'Back to Chat',
-      skillsTitle: '~/.agents Standard & Knowledge Base',
+      provBack: 'Back to Console',
+      skillsTitle: '~/.agents Rules, Skills & Plugins',
       skillsAgentsMd: 'System Rules (AGENTS.md)',
-      skillsListTitle: 'Discovered Skills (skills/*/SKILL.md)',
-      skillsEditBtn: 'Open in Editor',
+      skillsListTitle: 'Installed Skills (skills/*/SKILL.md)',
+      pluginsListTitle: 'Custom Tool Plugins (plugins/*.json)',
+      pluginCreateBtn: '+ New Plugin',
+      skillsEditBtn: 'Edit',
       skillsRefresh: 'Rescan',
-      thinking: 'Thinking…',
-      runningTool: 'Running tool',
+      thinking: 'Deep diving…',
+      thoughtDone: 'Thought for',
+      runningTool: 'Running',
       toolDone: 'Done',
       toolErr: 'Error',
-      aborted: 'Generation stopped.',
+      toolWait: 'Awaiting Approval',
+      approveOnce: 'Allow Once',
+      approveSession: 'Allow Session',
+      denyTool: 'Deny',
+      aborted: 'Execution loop stopped.',
       noKeyErr: 'Please enter an API Key for the active provider first.',
-      corsHint: 'Hint: Browser CORS blocked direct request. Connect wasmany-server (auto uses /api/ai/proxy) or pick a CORS-enabled provider (e.g. DeepSeek / OpenAI / OpenRouter).',
+      corsHint: 'Hint: Browser CORS blocked direct request. Connect wasmany-server (/api/ai/proxy) or use a CORS-enabled provider.',
       sessionsEmpty: 'No saved sessions yet',
-      clearDone: 'Started a new conversation.',
-    },
-    fr: {
-      appTitle: 'Agent Wabo',
-      subtitle: 'Agent WasmAny OS · Automatisation & Débogage',
-      btnProviders: 'Fournisseurs',
-      btnSkills: '~/.agents',
-      btnNewChat: 'Nouveau',
-      btnSessions: 'Historique',
-      btnSend: 'Envoyer',
-      btnStop: 'Arrêter',
-      inputPh: 'Demandez à Wabo (déboguer une app, automatiser l’OS, lancer bash)…',
-      needKeyBanner: 'DeepSeek est sélectionné par défaut — collez votre clé API pour démarrer :',
-      keyPh: 'Clé API (sk-...)',
-      btnSaveKey: 'Enregistrer',
-      btnMoreProviders: 'Autres fournisseurs',
-      welcomeTitle: 'Bonjour, je suis Wabo',
-      welcomeDesc: 'Agent natif WasmAny OS (sans npm). Automatisation du système, fichiers/terminal et diagnostic des apps Android/iOS.',
-      chipDebug: 'Diagnostiquer les apps actives',
-      chipOS: 'Inspecter l’OS et les apps',
-      chipSkills: 'Voir ~/.agents et compétences',
-      chipFS: 'Tester VFS et flock',
-      provTitle: 'Paramètres des fournisseurs IA (OpenAI / Anthropic)',
-      provSearchPh: 'Rechercher un préréglage…',
-      provAddCustom: 'Personnalisé',
-      provSavedList: 'Fournisseurs configurés',
-      provPresetList: 'Préréglages rapides',
-      provKeySet: 'Clé configurée',
-      provKeyMissing: 'Sans clé',
-      provPresetHint: 'Ajouter des fournisseurs courants',
-      provName: 'Nom',
-      provProto: 'Protocole',
-      provBaseUrl: 'URL de base',
-      provApiKey: 'Clé API',
-      provModels: 'Modèles (séparés par virgule)',
-      provProxy: 'Routage réseau',
-      provProxyAuto: 'Auto (Direct, puis proxy backend si CORS)',
-      provProxyDirect: 'Direct uniquement',
-      provProxyBackend: 'Proxy wasmany-server',
-      provTest: 'Tester',
-      provSave: 'Enregistrer',
-      provDelete: 'Supprimer',
-      provUse: 'Activer',
-      provActive: 'Actif',
-      provBack: 'Retour',
-      skillsTitle: '~/.agents & Base de connaissances',
-      skillsAgentsMd: 'Règles (AGENTS.md)',
-      skillsListTitle: 'Compétences (skills/*/SKILL.md)',
-      skillsEditBtn: 'Éditer',
-      skillsRefresh: 'Actualiser',
-      thinking: 'Réflexion…',
-      runningTool: 'Outil',
-      toolDone: 'OK',
-      toolErr: 'Erreur',
-      aborted: 'Arrêté.',
-      noKeyErr: 'Veuillez saisir une clé API pour le fournisseur actif.',
-      corsHint: 'Astuce : blocage CORS. Connectez wasmany-server (/api/ai/proxy) ou utilisez DeepSeek/OpenAI.',
-      sessionsEmpty: 'Aucune session enregistrée',
-      clearDone: 'Nouvelle conversation.',
-    },
-    es: {
-      appTitle: 'Agente Wabo',
-      subtitle: 'Agente WasmAny OS · Automatización y Depuración',
-      btnProviders: 'Proveedores',
-      btnSkills: '~/.agents',
-      btnNewChat: 'Nuevo',
-      btnSessions: 'Historial',
-      btnSend: 'Enviar',
-      btnStop: 'Detener',
-      inputPh: 'Pide a Wabo lo que necesites (depurar apps, automatizar OS, ejecutar bash)…',
-      needKeyBanner: 'DeepSeek es el proveedor predeterminado: pega tu API Key para empezar:',
-      keyPh: 'API Key (sk-...)',
-      btnSaveKey: 'Guardar',
-      btnMoreProviders: 'Cambiar proveedor',
-      welcomeTitle: 'Hola, soy Wabo',
-      welcomeDesc: 'Agente nativo de WasmAny OS (sin npm). Automatización del sistema, archivos/terminal y diagnóstico de apps Android/iOS.',
-      chipDebug: 'Diagnosticar apps en ejecución',
-      chipOS: 'Inspeccionar OS y apps',
-      chipSkills: 'Ver ~/.agents y habilidades',
-      chipFS: 'Probar VFS y flock',
-      provTitle: 'Proveedores de IA (OpenAI / Anthropic)',
-      provSearchPh: 'Buscar preset…',
-      provAddCustom: 'Personalizado',
-      provSavedList: 'Proveedores configurados',
-      provPresetList: 'Añadir preset rápido',
-      provKeySet: 'Clave configurada',
-      provKeyMissing: 'Sin clave',
-      provPresetHint: 'Añadir proveedores comunes',
-      provName: 'Nombre',
-      provProto: 'Protocolo',
-      provBaseUrl: 'Base URL',
-      provApiKey: 'API Key',
-      provModels: 'Modelos (separados por coma)',
-      provProxy: 'Ruta de red',
-      provProxyAuto: 'Auto (Directo, proxy backend si hay CORS)',
-      provProxyDirect: 'Solo directo',
-      provProxyBackend: 'Proxy wasmany-server',
-      provTest: 'Probar',
-      provSave: 'Guardar',
-      provDelete: 'Eliminar',
-      provUse: 'Activar',
-      provActive: 'Activo',
-      provBack: 'Volver',
-      skillsTitle: '~/.agents y Base de Conocimiento',
-      skillsAgentsMd: 'Reglas (AGENTS.md)',
-      skillsListTitle: 'Habilidades (skills/*/SKILL.md)',
-      skillsEditBtn: 'Abrir editor',
-      skillsRefresh: 'Reescanear',
-      thinking: 'Pensando…',
-      runningTool: 'Herramienta',
-      toolDone: 'Listo',
-      toolErr: 'Error',
-      aborted: 'Detenido.',
-      noKeyErr: 'Introduce una API Key para el proveedor activo.',
-      corsHint: 'Sugerencia: error CORS. Conecta wasmany-server (/api/ai/proxy) o usa DeepSeek/OpenAI.',
-      sessionsEmpty: 'Sin sesiones guardadas',
-      clearDone: 'Nueva conversación iniciada.',
-    },
-    ru: {
-      appTitle: 'Агент Wabo',
-      subtitle: 'Агент WasmAny OS · Автоматизация и отладка',
-      btnProviders: 'Провайдеры',
-      btnSkills: '~/.agents',
-      btnNewChat: 'Новый чат',
-      btnSessions: 'История',
-      btnSend: 'Отправить',
-      btnStop: 'Стоп',
-      inputPh: 'Напишите Wabo (отладка приложений, автоматизация ОС, bash)…',
-      needKeyBanner: 'По умолчанию выбран DeepSeek — вставьте API Key для начала работы:',
-      keyPh: 'API Key (sk-...)',
-      btnSaveKey: 'Сохранить',
-      btnMoreProviders: 'Другие провайдеры',
-      welcomeTitle: 'Привет, я Wabo',
-      welcomeDesc: 'Встроенный агент WasmAny OS (без npm). Управление файлами, терминалом, окнами ОС и диагностика Android/iOS приложений.',
-      chipDebug: 'Диагностика запущенных приложений',
-      chipOS: 'Проверить состояние ОС',
-      chipSkills: 'Показать ~/.agents и навыки',
-      chipFS: 'Проверить VFS и flock',
-      provTitle: 'Настройки AI провайдеров (OpenAI / Anthropic)',
-      provSearchPh: 'Поиск провайдера…',
-      provAddCustom: 'Свой провайдер',
-      provSavedList: 'Настроенные провайдеры',
-      provPresetList: 'Быстрые пресеты',
-      provKeySet: 'Ключ задан',
-      provKeyMissing: 'Нет ключа',
-      provPresetHint: 'Добавляйте провайдеров по мере необходимости',
-      provName: 'Название',
-      provProto: 'Протокол',
-      provBaseUrl: 'Base URL',
-      provApiKey: 'API Key',
-      provModels: 'Модели (через запятую)',
-      provProxy: 'Маршрут сети',
-      provProxyAuto: 'Авто (прямой, при CORS через бэкенд)',
-      provProxyDirect: 'Только напрямую',
-      provProxyBackend: 'Через wasmany-server proxy',
-      provTest: 'Проверить',
-      provSave: 'Сохранить',
-      provDelete: 'Удалить',
-      provUse: 'Выбрать',
-      provActive: 'Активен',
-      provBack: 'Назад',
-      skillsTitle: '~/.agents и база знаний',
-      skillsAgentsMd: 'Инструкции (AGENTS.md)',
-      skillsListTitle: 'Навыки (skills/*/SKILL.md)',
-      skillsEditBtn: 'Редактировать',
-      skillsRefresh: 'Обновить',
-      thinking: 'Думаю…',
-      runningTool: 'Инструмент',
-      toolDone: 'Готово',
-      toolErr: 'Ошибка',
-      aborted: 'Остановлено.',
-      noKeyErr: 'Сначала укажите API Key для активного провайдера.',
-      corsHint: 'Подсказка: блокировка CORS. Подключите wasmany-server (/api/ai/proxy) или выберите DeepSeek/OpenAI.',
-      sessionsEmpty: 'Нет сохранённых сессий',
-      clearDone: 'Начат новый диалог.',
+      sessionsSearchPh: 'Filter sessions…',
+      statTurns: 'Turns',
+      statCalls: 'Calls',
+      statTime: 'Time',
+      clearDone: 'Started a new session.',
     },
   };
+  // Fallback fr/es/ru gracefully to en with localized titles
+  WABO_I18N.fr = { ...WABO_I18N.en, appTitle: 'Wabo Agent Harness', btnNewChat: 'Nouvelle session', btnSend: 'Exécuter', btnStop: 'Arrêter' };
+  WABO_I18N.es = { ...WABO_I18N.en, appTitle: 'Wabo Agent Harness', btnNewChat: 'Nueva sesión', btnSend: 'Ejecutar', btnStop: 'Detener' };
+  WABO_I18N.ru = { ...WABO_I18N.en, appTitle: 'Wabo Agent Harness', btnNewChat: 'Новая сессия', btnSend: 'Запуск', btnStop: 'Стоп' };
 
   const wt = (k) => {
     const l = window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'zh';
-    return (WABO_I18N[l] || WABO_I18N.en)[k] || k;
+    return (WABO_I18N[l] || WABO_I18N.en)[k] || WABO_I18N.en[k] || k;
   };
 
   function escHtml(s) {
@@ -315,144 +223,58 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
-  // ==================== 2. Provider Presets (podic-inspired, Default: DeepSeek) ====================
+  function fmtDuration(ms) {
+    const n = Number(ms) || 0;
+    if (n <= 0) return '0ms';
+    if (n < 1000) return `${Math.round(n)}ms`;
+    if (n < 60000) return `${(n / 1000).toFixed(1)}s`;
+    const m = Math.floor(n / 60000);
+    const s = Math.round((n % 60000) / 1000);
+    return `${m}m ${s}s`;
+  }
+
+  // ==================== 2. Harness Preferences & Provider Presets ====================
+  const defaultHarnessPrefs = () => ({
+    sidebarOpen: true,
+    inspectorOpen: false,
+    inspectorTab: 'trace', // 'trace' | 'tools'
+    traceDetailTab: 'payload', // 'summary' | 'payload' | 'result' | 'schema' | 'timing'
+    operatingMode: 'standard', // 'standard' | 'ptc' | 'minimal' | 'creator'
+    permissionMode: 'auto', // 'auto' | 'ask' | 'readonly'
+    disabledTools: [],
+  });
+
+  function loadHarnessPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_HARNESS_PREFS_KEY);
+      if (raw) return { ...defaultHarnessPrefs(), ...JSON.parse(raw) };
+    } catch (_) {}
+    return defaultHarnessPrefs();
+  }
+
+  let harnessPrefs = loadHarnessPrefs();
+  function saveHarnessPrefs() {
+    try { localStorage.setItem(STORAGE_HARNESS_PREFS_KEY, JSON.stringify(harnessPrefs)); } catch (_) {}
+  }
+
   const PROVIDER_PRESETS = [
-    {
-      id: 'deepseek',
-      label: 'DeepSeek',
-      protocol: 'openai',
-      baseUrl: 'https://api.deepseek.com',
-      models: ['deepseek-chat', 'deepseek-reasoner'],
-      alias: 'deepseek 深度求索',
-    },
-    {
-      id: 'openai',
-      label: 'OpenAI',
-      protocol: 'openai',
-      baseUrl: 'https://api.openai.com/v1',
-      models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
-      alias: 'openai gpt',
-    },
-    {
-      id: 'anthropic',
-      label: 'Anthropic Claude',
-      protocol: 'anthropic',
-      baseUrl: 'https://api.anthropic.com',
-      models: ['claude-sonnet-4-5', 'claude-haiku-4-5'],
-      alias: 'claude anthropic 克劳德',
-    },
-    {
-      id: 'gemini',
-      label: 'Google Gemini',
-      protocol: 'openai',
-      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
-      alias: 'gemini google 谷歌',
-    },
-    {
-      id: 'openrouter',
-      label: 'OpenRouter',
-      protocol: 'openai',
-      baseUrl: 'https://openrouter.ai/api/v1',
-      models: ['deepseek/deepseek-chat-v3-0324', 'anthropic/claude-sonnet-4', 'openai/gpt-4.1'],
-      alias: 'openrouter 聚合',
-    },
-    {
-      id: 'zhipu',
-      label: '智谱 BigModel (GLM)',
-      protocol: 'openai',
-      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-      models: ['glm-4.5', 'glm-4.5-air'],
-      alias: 'zhipu 智谱 glm bigmodel',
-    },
-    {
-      id: 'zhipu-coding',
-      label: '智谱 Coding Plan',
-      protocol: 'openai',
-      baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
-      models: ['glm-4.5', 'glm-4.5-flash'],
-      alias: 'zhipu 智谱 coding glm',
-    },
-    {
-      id: 'kimi',
-      label: 'Kimi (Moonshot)',
-      protocol: 'openai',
-      baseUrl: 'https://api.moonshot.cn/v1',
-      models: ['kimi-k2-0905-preview', 'moonshot-v1-auto'],
-      alias: 'kimi moonshot 月之暗面',
-    },
-    {
-      id: 'minimax',
-      label: 'MiniMax (Anthropic)',
-      protocol: 'anthropic',
-      baseUrl: 'https://api.minimax.cn/anthropic/v1',
-      models: ['MiniMax-M2', 'MiniMax-Text-01'],
-      alias: 'minimax 海螺',
-    },
-    {
-      id: 'dashscope',
-      label: '阿里云百炼 (Qwen)',
-      protocol: 'openai',
-      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      models: ['qwen-plus', 'qwen3-coder-plus', 'qwen-max'],
-      alias: 'dashscope qwen 通义 阿里',
-    },
-    {
-      id: 'volcengine',
-      label: '字节火山方舟 (豆包)',
-      protocol: 'openai',
-      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
-      models: ['doubao-seed-1-6', 'deepseek-v3-250324'],
-      alias: 'volcengine 火山 豆包 doubao 字节',
-    },
-    {
-      id: 'tencent',
-      label: '腾讯云 TokenHub',
-      protocol: 'openai',
-      baseUrl: 'https://tokenhub.tencentmaas.com/v1',
-      models: ['hunyuan-turbos', 'hunyuan-t1'],
-      alias: 'tencent 腾讯 混元 hunyuan',
-    },
-    {
-      id: 'siliconflow',
-      label: 'SiliconFlow 硅基流动',
-      protocol: 'openai',
-      baseUrl: 'https://api.siliconflow.cn/v1',
-      models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3-Coder-30B-A3B-Instruct'],
-      alias: 'siliconflow 硅基 聚合',
-    },
-    {
-      id: 'xai',
-      label: 'xAI Grok',
-      protocol: 'openai',
-      baseUrl: 'https://api.x.ai/v1',
-      models: ['grok-3', 'grok-3-mini'],
-      alias: 'grok xai 马斯克',
-    },
-    {
-      id: 'groq',
-      label: 'Groq',
-      protocol: 'openai',
-      baseUrl: 'https://api.groq.com/openai/v1',
-      models: ['llama-3.3-70b-versatile'],
-      alias: 'groq',
-    },
-    {
-      id: 'mistral',
-      label: 'Mistral',
-      protocol: 'openai',
-      baseUrl: 'https://api.mistral.ai/v1',
-      models: ['mistral-large-latest'],
-      alias: 'mistral',
-    },
-    {
-      id: 'ollama',
-      label: 'Ollama Local',
-      protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:11434/v1',
-      models: ['qwen2.5-coder:14b', 'llama3.3'],
-      alias: 'ollama local 本地',
-    },
+    { id: 'deepseek', label: 'DeepSeek', protocol: 'openai', baseUrl: 'https://api.deepseek.com', models: ['deepseek-chat', 'deepseek-reasoner'], alias: 'deepseek 深度求索 v4 r1' },
+    { id: 'openai', label: 'OpenAI', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini'], alias: 'openai gpt' },
+    { id: 'anthropic', label: 'Anthropic Claude', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', models: ['claude-sonnet-4-5', 'claude-haiku-4-5'], alias: 'claude anthropic 克劳德' },
+    { id: 'gemini', label: 'Google Gemini', protocol: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', models: ['gemini-2.5-flash', 'gemini-2.5-pro'], alias: 'gemini google 谷歌' },
+    { id: 'openrouter', label: 'OpenRouter', protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', models: ['deepseek/deepseek-chat-v3-0324', 'anthropic/claude-sonnet-4', 'openai/gpt-4.1'], alias: 'openrouter 聚合' },
+    { id: 'zhipu', label: '智谱 BigModel (GLM)', protocol: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', models: ['glm-4.5', 'glm-4.5-air'], alias: 'zhipu 智谱 glm bigmodel' },
+    { id: 'zhipu-coding', label: '智谱 Coding Plan', protocol: 'openai', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', models: ['glm-4.5', 'glm-4.5-flash'], alias: 'zhipu 智谱 coding glm' },
+    { id: 'kimi', label: 'Kimi (Moonshot)', protocol: 'openai', baseUrl: 'https://api.moonshot.cn/v1', models: ['kimi-k2-0905-preview', 'moonshot-v1-auto'], alias: 'kimi moonshot 月之暗面' },
+    { id: 'minimax', label: 'MiniMax (Anthropic)', protocol: 'anthropic', baseUrl: 'https://api.minimax.cn/anthropic/v1', models: ['MiniMax-M2', 'MiniMax-Text-01'], alias: 'minimax 海螺' },
+    { id: 'dashscope', label: '阿里云百炼 (Qwen)', protocol: 'openai', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', models: ['qwen-plus', 'qwen3-coder-plus', 'qwen-max'], alias: 'dashscope qwen 通义 阿里' },
+    { id: 'volcengine', label: '字节火山方舟 (豆包)', protocol: 'openai', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', models: ['doubao-seed-1-6', 'deepseek-v3-250324'], alias: 'volcengine 火山 豆包 doubao 字节' },
+    { id: 'tencent', label: '腾讯云 TokenHub', protocol: 'openai', baseUrl: 'https://tokenhub.tencentmaas.com/v1', models: ['hunyuan-turbos', 'hunyuan-t1'], alias: 'tencent 腾讯 混元 hunyuan' },
+    { id: 'siliconflow', label: 'SiliconFlow 硅基流动', protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3-Coder-30B-A3B-Instruct'], alias: 'siliconflow 硅基 聚合' },
+    { id: 'xai', label: 'xAI Grok', protocol: 'openai', baseUrl: 'https://api.x.ai/v1', models: ['grok-3', 'grok-3-mini'], alias: 'grok xai' },
+    { id: 'groq', label: 'Groq', protocol: 'openai', baseUrl: 'https://api.groq.com/openai/v1', models: ['llama-3.3-70b-versatile'], alias: 'groq' },
+    { id: 'mistral', label: 'Mistral', protocol: 'openai', baseUrl: 'https://api.mistral.ai/v1', models: ['mistral-large-latest'], alias: 'mistral' },
+    { id: 'ollama', label: 'Ollama Local', protocol: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen2.5-coder:14b', 'llama3.3'], alias: 'ollama local 本地' },
   ];
 
   function defaultProviderStore() {
@@ -478,20 +300,15 @@
       const raw = localStorage.getItem(STORAGE_PROVIDERS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.providers) && parsed.providers.length > 0) {
-          return parsed;
-        }
+        if (parsed && Array.isArray(parsed.providers) && parsed.providers.length > 0) return parsed;
       }
     } catch (_) {}
     return defaultProviderStore();
   }
 
   let providerStore = loadProviderStore();
-
   function saveProviderStore() {
-    try {
-      localStorage.setItem(STORAGE_PROVIDERS_KEY, JSON.stringify(providerStore));
-    } catch (_) {}
+    try { localStorage.setItem(STORAGE_PROVIDERS_KEY, JSON.stringify(providerStore)); } catch (_) {}
   }
 
   function getActiveProvider() {
@@ -514,23 +331,24 @@
     return first;
   }
 
-  // ==================== 3. Standard ~/.agents/{AGENTS.md,skills} Knowledge Base ====================
-  const DEFAULT_AGENTS_MD = `# Wabo — WasmAny Browser OS Agent
+  // ==================== 3. Standard ~/.agents/{AGENTS.md,skills,plugins} ====================
+  const DEFAULT_AGENTS_MD = `# Wabo — WasmAny Browser OS Agent Harness
 
-You are **Wabo**, the built-in intelligent agent of **WasmAny Browser OS** (a WebAssembly desktop running unmodified Android \`.apk\` and iOS \`.ipa\` apps directly in the browser).
+You are **Wabo**, the built-in agent runtime of **WasmAny Browser OS** (a WebAssembly cloud desktop executing unmodified Android \`.apk\`/\`.aab\`, iOS \`.ipa\`, HarmonyOS \`.hpa\`/\`.hap\`, and Linux \`x86\`/\`x86_64\` ELF binaries directly in the browser).
 
 ## Core Principles
-1. **First-Principles Troubleshooting**: Always inspect real diagnostics, logs, UI trees, exceptions, and VFS state before drawing conclusions. Identify the root cause (missing POSIX/Android/iOS primitive, anti-tamper mismatch, layout/resource issue, network/CORS error) rather than guessing.
-2. **Tool-Driven Verification**: Verify every action with tools (e.g. check \`os_get_state\`, \`app_get_diagnostics\`, \`list_dir\`, \`run_bash\`) and report concise, actionable findings.
-3. **Filesystem Layout**:
+1. **First-Principles Troubleshooting**: Inspect real diagnostics, logs, UI trees, exceptions, network routes, and VFS state before drawing conclusions.
+2. **Goal-Driven Verification**: On multi-step tasks (especially in \`PTC\` mode), maintain a clear checklist with \`manage_goals\`, verify each step with tools, and mark goals completed as you verify them.
+3. **Everything is a Plugin**: In \`Creator\` mode, you can extend Wabo's capabilities by creating reusable skills in \`~/.agents/skills/<name>/SKILL.md\` or shell-backed tool plugins via \`register_plugin\`.
+4. **Filesystem Layout**:
    - \`~\` / \`/Home\`: User home directory.
-   - \`~/.agents/AGENTS.md\`: Your persistent system instructions (editable by user or yourself).
-   - \`~/.agents/skills/<name>/SKILL.md\`: Standard modular skills with YAML frontmatter (\`name\`, \`description\`). Load relevant skills on demand with \`read_skill\`.
-   - \`/Shared\`: Shared folder automatically mounted into Android (\`/sdcard/Download\`) and iOS (\`$HOME/Documents/Downloads\`).
-   - \`/Applications\`: Installed \`.apk\` / \`.ipa\` bundles & metadata.
-   - \`/tmp\`: Temporary files & advisory \`flock\` lock files.
-   - \`/mnt/<name>\`: Mounted SMB/NFS shares (when custom \`wasmany-server\` backend is connected).
-4. **Language**: Respond in the user's language (default Chinese when the user writes in Chinese). Keep responses clear, structured, and free of fluff.
+   - \`~/.agents/AGENTS.md\`: Persistent system instructions.
+   - \`~/.agents/skills/<name>/SKILL.md\`: Modular domain playbooks.
+   - \`~/.agents/plugins/<name>.json\`: Dynamic tool plugins registered in Wabo.
+   - \`/Shared\`: Shared folder mounted into Android (\`/sdcard/Download\`) and iOS (\`$HOME/Documents/Downloads\`).
+   - \`/Applications\`: Installed app bundles & metadata.
+   - \`/tmp\`: Temporary files & advisory \`flock\` locks.
+5. **Language**: Respond concisely in the user's language (default Chinese when the user writes in Chinese).
 `;
 
   const DEFAULT_SKILLS = [
@@ -538,83 +356,57 @@ You are **Wabo**, the built-in intelligent agent of **WasmAny Browser OS** (a We
       dir: 'app-debugger',
       content: `---
 name: app-debugger
-description: Diagnose and troubleshoot running Android (.apk) and iOS (.ipa) apps inside WasmAny OS — inspect diagnostics, exceptions, [UNIMPL]/[elf-unimpl]/[UNIMPL-SYM] gaps, anti-tamper checks, live UI trees, and app sandbox VFS.
+description: Diagnose running Android (.apk), iOS (.ipa), HarmonyOS (.hpa), and Linux (.elf) apps in WasmAny OS — inspect exceptions, [UNIMPL] gaps, Tailscale network sockets, live UI trees, and sandbox VFS.
 ---
 
 # WasmAny App Debugger Playbook
 
-When asked to debug or troubleshoot an app:
-
-1. **Discover running instances**: Call \`os_get_state\` (or \`app_get_diagnostics\` directly if instanceId is known).
-2. **Collect full diagnostics**: Call \`app_get_diagnostics(instanceId)\` to inspect:
-   - \`bootError\`: fatal boot crash (e.g. \`BRK #0x1\`, \`PC=0x0\`, OOM).
-   - \`exceptions\`: captured Dalvik Java exceptions, JNI errors, ObjC traps, or background thread exits.
-   - \`topUnimpl\`: ranked missing APIs:
-     - \`[UNIMPL] L...;\` -> Missing Android/JDK Java method in \`pkg/android/rt\`.
-     - \`[elf-unimpl] <sym>\` -> Missing Android Bionic/Linux C symbol in \`pkg/android/elfjni\`.
-     - \`[UNIMPL-SYM] _<sym>\` -> Missing iOS Darwin/Swift/ObjC symbol in \`pkg/ios/frameworks\`.
-   - \`runtimeStats\`: Dalvik/ARM64 steps, engine mode (\`dbt\` vs \`interp\`), DEX count.
-3. **Inspect logs in detail**: Call \`app_get_logs(instanceId, filter, tail)\` to trace:
-   - \`[activity] startActivity(...)\` -> Did it land on an error/antifraud screen (e.g. \`FraudActivity\`, root check)?
-   - \`[net]\` -> Did HTTPS requests fail due to offline mode / missing backend / TLS / 503?
-   - \`[jni-invoke]\` / \`[jni-err]\` -> Which native \`.so\` function failed?
-4. **Inspect live UI & VFS**:
-   - Call \`app_get_ui_tree(instanceId)\` to verify whether native views exist or if the screen is blank/covered by an overlay.
-   - Call \`app_vfs_inspect(instanceId, path)\` to check \`/data/user/0/<pkg>/files\`, \`shared_prefs\`, \`databases\` (Android) or app container \`Documents\`/\`Library\` (iOS).
-5. **Interactive verification**:
-   - Use \`app_interact(instanceId, action='tap_text', text='...')\` to dismiss dialogs, tap buttons, or enter text, then re-read \`app_get_ui_tree\` and \`app_get_logs\`.
-6. **Report**: Summarize (a) observed symptom, (b) exact root cause with evidence from logs/UI, (c) immediate workaround in OS (e.g. Device Manager clean profile / backend proxy / interactive tap), and (d) exact runtime fix needed if it's a missing WasmAny API.
+1. Call \`os_get_state\` to list active app instances and Tailscale/backend status.
+2. Call \`app_get_diagnostics(instanceId)\` and \`app_get_logs(instanceId, filter, tail)\` to locate root causes (\`[UNIMPL]\`, \`[elf-unimpl]\`, \`[UNIMPL-SYM]\`, \`[net]\`, or modal alerts).
+3. Call \`app_get_ui_tree(instanceId)\` and \`app_vfs_inspect(instanceId, op, path)\` to verify live UI/VFS state.
+4. Use \`app_interact\` to tap modal actions or UI controls and confirm recovery.
 `,
     },
     {
       dir: 'os-automation',
       content: `---
 name: os-automation
-description: Automate WasmAny OS desktop windows, launch/install apps, configure Device Manager (clean Android/iOS templates, GPS coordinates, sensors), switch light/dark theme, and open Browser/Terminal/File Manager.
+description: Automate WasmAny OS desktop windows, launch/install apps, inspect Tailscale status, configure Device Manager profiles & GPS, and tile/arrange windows.
 ---
 
 # WasmAny OS Automation Guide
 
-Use these tools to control WasmAny Browser OS:
-
-- \`os_get_state\`: Inspect open windows, installed apps in \`/Applications\`, running app instances, active theme, language, backend connection, and Device Manager config.
-- \`os_window_action\`:
-  - \`action: "open"\`, \`target\`: \`"terminal" | "files" | "browser" | "devices" | "install" | "tailscale" | "backend" | "wallpaper" | "help"\` (with optional \`url\` for browser or \`command\` for terminal).
-  - \`action: "focus" | "minimize" | "maximize" | "close"\`, \`windowId\`.
-  - \`action: "tile" | "cascade"\` to neatly arrange all open windows.
-- \`os_launch_app\`: Launch an installed app by \`name\` or \`bundleId\`, or install and launch from a direct \`url\` (\`.apk\`/\`.ipa\`).
-- \`os_device_config\`:
-  - Switch OS theme (\`theme: "dark" | "light"\`).
-  - Randomize clean anti-detection hardware fingerprint (\`randomize: "all" | "android" | "ios"\`).
-  - Apply device template (\`androidTemplate\` / \`iosTemplate\`, e.g. \`"pixel8pro"\`, \`"iphone16pro"\`).
-  - Set GPS coordinates (\`lat\`, \`lon\`, \`city\`).
+- \`os_get_state\`: Live snapshot of running instances, windows, installed apps, Tailscale, and hardware profile.
+- \`os_window_action\`: Open/focus/minimize/maximize/close/tile/cascade OS tool and app windows.
+- \`os_launch_app\`: Launch installed apps or open direct package URLs.
+- \`os_device_config\`: Switch dark/light theme, randomize device fingerprint, or update GPS coordinates.
 `,
     },
     {
       dir: 'vfs-shell',
       content: `---
 name: vfs-shell
-description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / Bash 5.3 / Zsh 5.9), including mkdir, symlinks, flock advisory locks, /Shared app mounts, and /mnt SMB/NFS shares.
+description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox / Bash / Zsh), advisory flock locks, /Shared mounts, and plugin scripts.
 ---
 
 # WasmAny VFS & Unix Shell Guide
 
-- Use \`read_file\`, \`write_file\`, \`edit_file\`, \`list_dir\`, \`find_files\`, \`grep_files\`, and \`fs_manage\` for fast structured file operations.
-- Use \`run_bash\` to run shell pipelines, BusyBox applets, GNU Bash / Zsh scripts, or \`flock\` commands:
-  - Example: \`mkdir -p ~/notes && flock -x /tmp/notes.lock -c "echo ok > ~/notes/a.txt"\`
-  - Inspect active locks: \`flock --list\`
-- Persistent roots synced to IndexedDB: \`/Home\` (\`~\`), \`/Shared\`, \`/Applications\`, \`/tmp\`, and mounted \`/mnt/<name>\`.
+- Structured VFS tools: \`read_file\`, \`write_file\`, \`edit_file\`, \`list_dir\`, \`find_files\`, \`grep_files\`, \`fs_manage\`.
+- Shell execution: \`run_bash\` executes pipelines, scripts, and \`flock\` commands inside WasmAny Terminal.
 `,
     },
   ];
 
   let agentsSeeded = false;
+  let dynamicPlugins = []; // Loaded from ~/.agents/plugins/*.json
+
   async function ensureAgentsHome() {
     const fsApi = window.__wasmanyFS;
     if (!fsApi) return;
     await fsApi.ensureFSReady();
     await fsApi.osMkdir(AGENTS_DIR);
     await fsApi.osMkdir(SKILLS_DIR);
+    await fsApi.osMkdir(PLUGINS_DIR);
     await fsApi.osMkdir(SESSIONS_DIR);
     if (!agentsSeeded) {
       agentsSeeded = true;
@@ -630,6 +422,29 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         }
       }
     }
+    await reloadDynamicPlugins();
+  }
+
+  async function reloadDynamicPlugins() {
+    const fsApi = window.__wasmanyFS;
+    if (!fsApi) return [];
+    try {
+      const ents = await fsApi.osListDir(PLUGINS_DIR);
+      const loaded = [];
+      for (const e of (ents || [])) {
+        if (e.isDir || !e.name.endsWith('.json')) continue;
+        try {
+          const raw = await fsApi.osReadFile(e.path);
+          if (!raw) continue;
+          const spec = JSON.parse(new TextDecoder('utf-8').decode(raw));
+          if (spec && spec.name && spec.commandTemplate) {
+            loaded.push({ ...spec, path: e.path });
+          }
+        } catch (_) {}
+      }
+      dynamicPlugins = loaded;
+    } catch (_) {}
+    return dynamicPlugins;
   }
 
   function parseSkillFrontmatter(mdText, fallbackName) {
@@ -681,7 +496,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  // ==================== 4. Wabo Tool Definitions & Execution ====================
+  // ==================== 4. Wabo Tools & Dynamic Plugins ====================
   function normVfsPath(p) {
     let s = String(p || '').trim();
     if (!s || s === '~') return '/Home';
@@ -705,10 +520,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
 
   function summarizeUiNode(node, depth = 0, maxDepth = 6) {
     if (!node || depth > maxDepth) return null;
-    const out = {
-      id: node.id,
-      tag: node.tag || node.class || node.type || 'View',
-    };
+    const out = { id: node.id, tag: node.tag || node.class || node.type || 'View' };
     if (node.resName) out.resName = node.resName;
     if (node.text) out.text = String(node.text).slice(0, 120);
     if (node.hint) out.hint = String(node.hint).slice(0, 80);
@@ -716,8 +528,6 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     if (node.visibility !== undefined && node.visibility !== 0) out.visibility = node.visibility;
     if (node.hidden) out.hidden = true;
     if (node.clickable) out.clickable = true;
-    if (node.srcImage) out.hasSrcImage = true;
-    if (node.bgImage) out.hasBgImage = true;
     const kids = node.children || node.subviews || [];
     if (Array.isArray(kids) && kids.length > 0) {
       out.children = kids.slice(0, 30).map((c) => summarizeUiNode(c, depth + 1, maxDepth)).filter(Boolean);
@@ -726,9 +536,120 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     return out;
   }
 
+  function computeLineDiffSummary(oldText, newText) {
+    const oldLines = String(oldText || '').split('\n');
+    const newLines = String(newText || '').split('\n');
+    const oldSet = new Set(oldLines);
+    const newSet = new Set(newLines);
+    let added = 0;
+    let removed = 0;
+    const preview = [];
+    for (const ln of oldLines) {
+      if (!newSet.has(ln)) {
+        removed++;
+        if (preview.length < 10) preview.push('- ' + ln.slice(0, 120));
+      }
+    }
+    for (const ln of newLines) {
+      if (!oldSet.has(ln)) {
+        added++;
+        if (preview.length < 14) preview.push('+ ' + ln.slice(0, 120));
+      }
+    }
+    return { added, removed, preview: preview.join('\n') };
+  }
+
   const WABO_TOOLS = [
     {
+      name: 'manage_goals',
+      category: 'harness',
+      mutating: false,
+      description: 'Create, update, or mark task goals in the Wabo Goals HUD (used in PTC and multi-step workflows).',
+      parameters: {
+        type: 'object',
+        properties: {
+          op: { type: 'string', enum: ['set', 'update', 'clear'], description: 'set replaces goal list; update patches status by id/index; clear removes all goals' },
+          goals: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                title: { type: 'string' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+              },
+              required: ['title'],
+            },
+          },
+        },
+        required: ['op'],
+      },
+      async run(args) {
+        if (!Array.isArray(currentSession.goals)) currentSession.goals = [];
+        if (args.op === 'clear') {
+          currentSession.goals = [];
+        } else if (args.op === 'set' && Array.isArray(args.goals)) {
+          currentSession.goals = args.goals.map((g, idx) => ({
+            id: String(g.id || ('g' + (idx + 1))),
+            title: String(g.title || '').trim(),
+            status: g.status || 'pending',
+          })).filter((g) => g.title);
+        } else if (args.op === 'update' && Array.isArray(args.goals)) {
+          for (const patch of args.goals) {
+            const hit = currentSession.goals.find((x) => (patch.id && x.id === String(patch.id)) || (patch.title && x.title === patch.title));
+            if (hit) {
+              if (patch.title) hit.title = String(patch.title);
+              if (patch.status) hit.status = patch.status;
+            } else if (patch.title) {
+              currentSession.goals.push({
+                id: String(patch.id || ('g' + (currentSession.goals.length + 1))),
+                title: String(patch.title),
+                status: patch.status || 'pending',
+              });
+            }
+          }
+        }
+        return { ok: true, goals: currentSession.goals };
+      },
+    },
+    {
+      name: 'register_plugin',
+      category: 'creator',
+      mutating: true,
+      description: 'Register or update a dynamic shell-backed Wabo tool plugin in ~/.agents/plugins/<name>.json ("Everything is a Plugin").',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Tool identifier in snake_case (e.g. check_tailnet_ports)' },
+          description: { type: 'string', description: 'What this plugin tool does' },
+          commandTemplate: { type: 'string', description: 'Bash command to execute; supports {{arg}} interpolation' },
+          argDescription: { type: 'string', description: 'Optional description for the {{arg}} parameter' },
+        },
+        required: ['name', 'description', 'commandTemplate'],
+      },
+      async run(args) {
+        const fsApi = window.__wasmanyFS;
+        if (!fsApi) return { error: 'VFS unavailable' };
+        const cleanName = String(args.name || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+        if (!cleanName) return { error: 'Invalid plugin name' };
+        await ensureAgentsHome();
+        const spec = {
+          name: cleanName,
+          description: String(args.description || '').trim(),
+          commandTemplate: String(args.commandTemplate || '').trim(),
+          argDescription: String(args.argDescription || 'Optional argument passed into {{arg}}'),
+          createdAt: Date.now(),
+        };
+        const p = `${PLUGINS_DIR}/${cleanName}.json`;
+        await fsApi.osWriteFile(p, new TextEncoder().encode(JSON.stringify(spec, null, 2)), true);
+        await reloadDynamicPlugins();
+        return { ok: true, plugin: spec, path: p };
+      },
+    },
+    {
       name: 'read_file',
+      category: 'vfs',
+      mutating: false,
       description: 'Read a text file from WasmAny OS VFS (~, /Home, /Shared, /Applications, /tmp, /mnt/*). Supports optional 1-based line range.',
       parameters: {
         type: 'object',
@@ -755,6 +676,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'write_file',
+      category: 'vfs',
+      mutating: true,
       description: 'Create or overwrite a text file in WasmAny OS VFS (creates parent directories automatically).',
       parameters: {
         type: 'object',
@@ -768,13 +691,22 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const fsApi = window.__wasmanyFS;
         if (!fsApi) return { error: 'VFS unavailable' };
         const p = normVfsPath(args.path);
-        const bytes = new TextEncoder().encode(String(args.content ?? ''));
+        let prevText = '';
+        try {
+          const oldBytes = await fsApi.osReadFile(p);
+          if (oldBytes) prevText = new TextDecoder('utf-8').decode(oldBytes);
+        } catch (_) {}
+        const nextText = String(args.content ?? '');
+        const bytes = new TextEncoder().encode(nextText);
         await fsApi.osWriteFile(p, bytes);
-        return { ok: true, path: p, bytes: bytes.byteLength };
+        const diff = computeLineDiffSummary(prevText, nextText);
+        return { ok: true, path: p, bytes: bytes.byteLength, diff };
       },
     },
     {
       name: 'edit_file',
+      category: 'vfs',
+      mutating: true,
       description: 'Replace an exact substring in an existing OS VFS text file.',
       parameters: {
         type: 'object',
@@ -795,11 +727,14 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         if (!text.includes(args.target)) return { error: 'Target substring not found in file' };
         const next = text.replace(args.target, String(args.replacement ?? ''));
         await fsApi.osWriteFile(p, new TextEncoder().encode(next));
-        return { ok: true, path: p, bytes: next.length };
+        const diff = computeLineDiffSummary(text, next);
+        return { ok: true, path: p, bytes: next.length, diff };
       },
     },
     {
       name: 'list_dir',
+      category: 'vfs',
+      mutating: false,
       description: 'List directory entries in WasmAny OS VFS.',
       parameters: {
         type: 'object',
@@ -820,6 +755,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'find_files',
+      category: 'vfs',
+      mutating: false,
       description: 'Recursively search for files/directories by name substring under a VFS root.',
       parameters: {
         type: 'object',
@@ -851,6 +788,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'grep_files',
+      category: 'vfs',
+      mutating: false,
       description: 'Search text or regex pattern across files under a VFS directory.',
       parameters: {
         type: 'object',
@@ -890,6 +829,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'fs_manage',
+      category: 'vfs',
+      mutating: true,
       description: 'Execute POSIX filesystem primitives: mkdir, rmdir, rm, cp, mv, touch, ln_s, stat, chmod, flock, flock_list.',
       parameters: {
         type: 'object',
@@ -926,6 +867,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'run_bash',
+      category: 'shell',
+      mutating: true,
       description: 'Run a Unix shell command in WasmAny OS Terminal (supports BusyBox, Bash, Zsh, pipes, redirections, mkdir, flock, etc.).',
       parameters: {
         type: 'object',
@@ -950,6 +893,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'read_skill',
+      category: 'harness',
+      mutating: false,
       description: 'Load the full instructions of a skill from ~/.agents/skills/<name>/SKILL.md.',
       parameters: {
         type: 'object',
@@ -968,7 +913,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'os_get_state',
-      description: 'Get live snapshot of WasmAny OS: running app instances, open windows, installed apps, theme, language, backend status, and Device Manager config.',
+      category: 'os',
+      mutating: false,
+      description: 'Get live snapshot of WasmAny OS: running app instances, open windows, installed apps, Tailscale status, theme, language, backend status, and Device Manager config.',
       parameters: { type: 'object', properties: {} },
       async run() {
         const studio = window.__wasmanyStudio || {};
@@ -976,12 +923,14 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const wm = window.__wasmanyWM;
         const fsApi = window.__wasmanyFS;
         const hw = window.__wasmanyHWPanel;
+        const ts = window.__wasmanyTailscale;
         const installed = fsApi && fsApi.listInstalledApps ? await fsApi.listInstalledApps() : [];
         return {
           build: window.__WASMANY_BUILD__ || {},
           theme: document.body.classList.contains('theme-light') ? 'light' : 'dark',
           lang: window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'zh',
           backendMode: studio.getBackendMode ? studio.getBackendMode() : 'unknown',
+          tailscale: ts && ts.getStatus ? ts.getStatus() : null,
           runningInstances: insts.map((i) => ({
             id: i.id,
             platform: i.platform,
@@ -994,17 +943,10 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
             runtimeStats: i.runtimeStats || {},
           })),
           installedApps: installed.map((a) => ({
-            id: a.id,
-            name: a.name,
-            platform: a.platform,
-            bundleId: a.bundleId || '',
-            version: a.version || '',
+            id: a.id, name: a.name, platform: a.platform, bundleId: a.bundleId || '', version: a.version || '',
           })),
           windows: wm && wm.getWindows ? wm.getWindows().map((w) => ({
-            id: w.id,
-            title: w.title,
-            minimized: !!w.minimized,
-            maximized: !!w.maximized,
+            id: w.id, title: w.title, minimized: !!w.minimized, maximized: !!w.maximized,
             x: w.x, y: w.y, width: w.width, height: w.height,
           })) : [],
           deviceConfig: hw && hw.getConfig ? {
@@ -1017,6 +959,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'os_window_action',
+      category: 'os',
+      mutating: true,
       description: 'Open an OS tool window (terminal/files/browser/devices/install/tailscale/backend/wallpaper/help) or manipulate/arrange existing windows.',
       parameters: {
         type: 'object',
@@ -1032,7 +976,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       async run(args) {
         const wm = window.__wasmanyWM;
         const a = args.action;
-        if (a === 'tile' && wm && wm.arrangeTile) { wm.arrangeTile(); return { ok: true, action: 'tile' }; }
+        if (a === 'tile' && wm && (wm.tileWindows || wm.arrangeTile)) { (wm.tileWindows || wm.arrangeTile).call(wm); return { ok: true, action: 'tile' }; }
         if (a === 'cascade' && wm && wm.arrangeCascade) { wm.arrangeCascade(); return { ok: true, action: 'cascade' }; }
         if (a === 'focus' && wm && args.windowId) { wm.restoreWindow(args.windowId); return { ok: true }; }
         if (a === 'minimize' && wm && args.windowId) { wm.minimizeWindow(args.windowId); return { ok: true }; }
@@ -1061,12 +1005,14 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'os_launch_app',
-      description: 'Launch an installed app from /Applications (by name or bundleId) or install & launch from an .apk/.ipa URL.',
+      category: 'os',
+      mutating: true,
+      description: 'Launch an installed app from /Applications (by name or bundleId) or install & launch from an .apk/.ipa/.hpa/.elf URL.',
       parameters: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Installed app name or bundleId substring' },
-          url: { type: 'string', description: 'Optional direct .apk or .ipa URL to launch' },
+          url: { type: 'string', description: 'Optional direct package URL to launch' },
         },
       },
       async run(args) {
@@ -1090,6 +1036,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'os_device_config',
+      category: 'os',
+      mutating: true,
       description: 'Update OS theme (dark/light), randomize clean Android/iOS device profile, apply device template, or set GPS coordinates.',
       parameters: {
         type: 'object',
@@ -1125,7 +1073,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'app_get_diagnostics',
-      description: 'Get full diagnostics for a running Android/iOS app instance: bootError, exceptions, topUnimpl APIs, runtimeStats, UI state, overlay, and last 60 logs.',
+      category: 'mobile',
+      mutating: false,
+      description: 'Get full diagnostics for a running app instance: bootError, exceptions, topUnimpl APIs, runtimeStats, UI state, overlay, and last 60 logs.',
       parameters: {
         type: 'object',
         properties: {
@@ -1136,19 +1086,16 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const inst = findInstanceById(args.instanceId);
         if (!inst) return { error: 'No running app instance found' };
         const diag = typeof inst.buildDiagnostics === 'function' ? inst.buildDiagnostics() : {
-          instanceId: inst.id,
-          platform: inst.platform,
-          bundleId: inst.bundleId,
-          bootError: inst.bootError,
-          exceptions: inst.exceptions,
-          runtimeStats: inst.runtimeStats,
+          instanceId: inst.id, platform: inst.platform, bundleId: inst.bundleId,
+          bootError: inst.bootError, exceptions: inst.exceptions, runtimeStats: inst.runtimeStats,
         };
-        const tailLogs = (inst.logs || []).slice(-60);
-        return { diagnostics: diag, recentLogs: tailLogs };
+        return { diagnostics: diag, recentLogs: (inst.logs || []).slice(-60) };
       },
     },
     {
       name: 'app_get_logs',
+      category: 'mobile',
+      mutating: false,
       description: 'Filter and tail runtime logs of a running app instance.',
       parameters: {
         type: 'object',
@@ -1174,7 +1121,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'app_get_ui_tree',
-      description: 'Inspect the live native UI tree and WebView/overlay state of a running Android/iOS app instance.',
+      category: 'mobile',
+      mutating: false,
+      description: 'Inspect the live native UI tree and WebView/overlay/dialog state of a running app instance.',
       parameters: {
         type: 'object',
         properties: {
@@ -1187,29 +1136,28 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const s = inst.snapshot || {};
         if (inst.platform === 'android' && s.android) {
           return {
-            instanceId: inst.id,
-            platform: 'android',
-            hasVisibleUI: inst.hasVisibleUI(),
-            overlay: s.android.overlay || null,
+            instanceId: inst.id, platform: 'android', hasVisibleUI: inst.hasVisibleUI ? inst.hasVisibleUI() : true,
+            dialog: s.android.dialog || null, overlay: s.android.overlay || null,
             webView: s.android.webView ? { url: s.android.webView.url, htmlLen: (s.android.webView.html || '').length } : null,
             root: summarizeUiNode(s.android.root, 0, 7),
           };
         }
         if (inst.platform === 'ios' && s.ios) {
           return {
-            instanceId: inst.id,
-            platform: 'ios',
-            hasVisibleUI: inst.hasVisibleUI(),
-            overlay: s.ios.overlay || null,
+            instanceId: inst.id, platform: 'ios', hasVisibleUI: inst.hasVisibleUI ? inst.hasVisibleUI() : true,
+            alert: s.ios.alert || null, overlay: s.ios.overlay || null,
+            webView: s.ios.webView ? { url: s.ios.webView.url, htmlLen: (s.ios.webView.html || '').length } : null,
             root: summarizeUiNode(s.ios.root, 0, 7),
           };
         }
-        return { instanceId: inst.id, platform: inst.platform, snapshot: null };
+        return { instanceId: inst.id, platform: inst.platform, snapshot: s };
       },
     },
     {
       name: 'app_interact',
-      description: 'Interact with a running app: tap_text (click visible UI element by text), back, reload, or stop.',
+      category: 'mobile',
+      mutating: true,
+      description: 'Interact with a running app: tap_text (click visible UI or dialog button by text), back, reload, or stop.',
       parameters: {
         type: 'object',
         properties: {
@@ -1223,7 +1171,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const inst = findInstanceById(args.instanceId);
         if (!inst) return { error: 'No running app instance found' };
         if (args.action === 'stop') {
-          if (typeof inst.destroy === 'function') inst.destroy();
+          if (window.__wasmanyStudio && window.__wasmanyStudio.removeInstance) window.__wasmanyStudio.removeInstance(inst.id);
+          else if (typeof inst.destroy === 'function') inst.destroy();
           return { ok: true, stopped: inst.id };
         }
         if (args.action === 'reload') {
@@ -1233,10 +1182,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
           return { error: 'Reload control not found' };
         }
         if (args.action === 'back') {
-          if (inst.callWorker) {
-            await inst.callWorker('back', {});
-            return { ok: true, action: 'back' };
-          }
+          if (inst.callWorker) { await inst.callWorker('back', {}); return { ok: true, action: 'back' }; }
           return { error: 'Worker not ready' };
         }
         if (args.action === 'tap_text') {
@@ -1254,6 +1200,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'app_vfs_inspect',
+      category: 'mobile',
+      mutating: false,
       description: 'List directory or read a file inside a running app’s isolated sandbox VFS (Android /data/user/0/<pkg> or iOS container).',
       parameters: {
         type: 'object',
@@ -1287,6 +1235,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
     {
       name: 'ask_question',
+      category: 'harness',
+      mutating: false,
       description: 'Ask the user one or more structured multiple-choice questions (with optional custom input) and pause until they submit an answer.',
       parameters: {
         type: 'object',
@@ -1296,9 +1246,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
             items: {
               type: 'object',
               properties: {
-                question: { type: 'string', description: 'The question to ask the user' },
-                options: { type: 'array', items: { type: 'string' }, description: 'List of options (prefix recommended option with (Recommended))' },
-                multi_select: { type: 'boolean', description: 'Allow selecting multiple options' },
+                question: { type: 'string' },
+                options: { type: 'array', items: { type: 'string' } },
+                multi_select: { type: 'boolean' },
               },
               required: ['question', 'options'],
             },
@@ -1326,9 +1276,124 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     },
   ];
 
-  const TOOL_MAP = new Map(WABO_TOOLS.map((t) => [t.name, t]));
+  function getAllTools() {
+    const pluginTools = dynamicPlugins.map((pl) => ({
+      name: pl.name,
+      category: 'plugin',
+      isPlugin: true,
+      pluginPath: pl.path,
+      mutating: true,
+      description: `[Plugin] ${pl.description}`,
+      parameters: {
+        type: 'object',
+        properties: {
+          arg: { type: 'string', description: pl.argDescription || 'Optional argument' },
+        },
+      },
+      async run(args) {
+        const term = window.__wasmanyTerminal;
+        if (!term || typeof term.execHeadless !== 'function') return { error: 'Terminal engine unavailable' };
+        const safeArg = String((args && args.arg) || '').replace(/"/g, '\\"');
+        const cmd = String(pl.commandTemplate || '').replace(/\{\{\s*arg\s*\}\}/g, safeArg);
+        const res = await term.execHeadless(cmd, { cwd: '/Home', shell: 'bash' });
+        return { plugin: pl.name, command: cmd, code: res.code, stdout: String(res.stdout || '').slice(0, 8000), stderr: String(res.stderr || '').slice(0, 3000) };
+      },
+    }));
+    return [...WABO_TOOLS, ...pluginTools];
+  }
 
-  // ==================== 5. Dual-Protocol Streaming LLM Client (OpenAI + Anthropic) ====================
+  function getEnabledToolsForRun() {
+    const disabled = new Set(harnessPrefs.disabledTools || []);
+    const isReadOnly = harnessPrefs.permissionMode === 'readonly' || harnessPrefs.operatingMode === 'minimal';
+    return getAllTools().filter((t) => {
+      if (disabled.has(t.name)) return false;
+      if (isReadOnly && t.mutating) return false;
+      return true;
+    });
+  }
+
+  function getToolByName(name) {
+    return getAllTools().find((t) => t.name === name) || null;
+  }
+
+  // ==================== 5. Context Mentions (@os / @apps / @logs / @tailscale / @agents) ====================
+  const CONTEXT_PROVIDERS = [
+    {
+      id: 'os',
+      tag: '@os',
+      label: 'OS State & Windows',
+      desc: 'Active windows, installed apps, theme & device profile',
+      async collect() {
+        const t = getToolByName('os_get_state');
+        return t ? await t.run({}) : {};
+      },
+    },
+    {
+      id: 'apps',
+      tag: '@apps',
+      label: 'Running App Instances',
+      desc: 'Live Android/iOS/Harmony/Linux diagnostics & UI snapshot',
+      async collect() {
+        const insts = (window.__wasmanyStudio && window.__wasmanyStudio.getInstances) ? window.__wasmanyStudio.getInstances() : [];
+        return insts.map((i) => ({
+          id: i.id, platform: i.platform, name: i.displayName || i.spec?.name,
+          bundleId: i.bundleId, bootCompleted: i.bootCompleted, bootError: i.bootError,
+          exceptions: (i.exceptions || []).slice(-8),
+        }));
+      },
+    },
+    {
+      id: 'logs',
+      tag: '@logs',
+      label: 'Active App Logs',
+      desc: 'Last 50 stdout/stderr/UNIMPL log lines of active app',
+      async collect() {
+        const t = getToolByName('app_get_logs');
+        return t ? await t.run({ tail: 50 }) : {};
+      },
+    },
+    {
+      id: 'tailscale',
+      tag: '@tailscale',
+      label: 'Tailscale Network',
+      desc: 'Tailnet connection status, virtual IP & SOCKS5 route',
+      async collect() {
+        const ts = window.__wasmanyTailscale;
+        if (ts && ts.syncStatus) { try { await ts.syncStatus(); } catch (_) {} }
+        return ts && ts.getStatus ? ts.getStatus() : { state: 'unavailable' };
+      },
+    },
+    {
+      id: 'agents',
+      tag: '@agents',
+      label: '~/.agents Rules & Skills',
+      desc: 'AGENTS.md rules, discovered skills & custom plugins',
+      async collect() {
+        const skills = await listSkills();
+        return { skills: skills.map((s) => ({ name: s.name, path: s.path, description: s.description })), plugins: dynamicPlugins };
+      },
+    },
+  ];
+
+  let attachedContexts = []; // array of context ids e.g. ['os', 'tailscale']
+
+  async function resolveContextAttachments(ids) {
+    if (!ids || !ids.length) return [];
+    const out = [];
+    for (const id of ids) {
+      const cp = CONTEXT_PROVIDERS.find((x) => x.id === id);
+      if (!cp) continue;
+      try {
+        const data = await cp.collect();
+        out.push({ id: cp.id, tag: cp.tag, label: cp.label, payload: data });
+      } catch (e) {
+        out.push({ id: cp.id, tag: cp.tag, label: cp.label, payload: { error: String(e) } });
+      }
+    }
+    return out;
+  }
+
+  // ==================== 6. Dual-Protocol Streaming LLM Client (with <think> extraction) ====================
   function buildEndpointUrl(provider) {
     const base = String(provider.baseUrl || '').trim().replace(/\/+$/, '');
     if (provider.protocol === 'anthropic') {
@@ -1375,9 +1440,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       return await callDirect();
     } catch (err) {
       if (signal && signal.aborted) throw err;
-      if (mode === 'auto' && proxyUrl) {
-        return await callProxy();
-      }
+      if (mode === 'auto' && proxyUrl) return await callProxy();
       const msg = (err && err.message) || String(err);
       if (/failed to fetch|networkerror|cors/i.test(msg)) {
         throw new Error(`${msg}\n${wt('corsHint')}`);
@@ -1386,11 +1449,26 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     }
   }
 
+  function splitThinkTags(rawText) {
+    let text = String(rawText || '');
+    let inlineThink = '';
+    text = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+      inlineThink += (inlineThink ? '\n' : '') + inner.trim();
+      return '';
+    });
+    const openIdx = text.indexOf('<think>');
+    if (openIdx >= 0) {
+      inlineThink += (inlineThink ? '\n' : '') + text.slice(openIdx + 7).trim();
+      text = text.slice(0, openIdx);
+    }
+    return { cleanText: text.replace(/^\n+/, ''), inlineThink };
+  }
+
   function toOpenAIMessages(systemPrompt, history) {
     const msgs = [{ role: 'system', content: systemPrompt }];
     for (const m of history) {
       if (m.role === 'user') {
-        msgs.push({ role: 'user', content: m.content });
+        msgs.push({ role: 'user', content: m.llmContent || m.content });
       } else if (m.role === 'assistant') {
         const obj = { role: 'assistant', content: m.content || '' };
         if (m.toolCalls && m.toolCalls.length > 0) {
@@ -1421,7 +1499,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     while (i < history.length) {
       const m = history[i];
       if (m.role === 'user') {
-        msgs.push({ role: 'user', content: m.content });
+        msgs.push({ role: 'user', content: m.llmContent || m.content });
         i++;
       } else if (m.role === 'assistant') {
         const blocks = [];
@@ -1436,7 +1514,6 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         msgs.push({ role: 'assistant', content: blocks.length ? blocks : [{ type: 'text', text: '' }] });
         i++;
       } else if (m.role === 'tool') {
-        // Group consecutive tool results into one user message (Anthropic spec)
         const results = [];
         while (i < history.length && history[i].role === 'tool') {
           const tm = history[i];
@@ -1455,7 +1532,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     return msgs;
   }
 
-  async function callLLMStream(provider, model, systemPrompt, history, onDelta, signal) {
+  async function callLLMStream(provider, model, systemPrompt, history, activeTools, onDelta, signal) {
     const url = buildEndpointUrl(provider);
     const isAnthropic = provider.protocol === 'anthropic';
     const headers = {};
@@ -1471,11 +1548,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         stream: true,
         system: systemPrompt,
         messages: toAnthropicMessages(history),
-        tools: WABO_TOOLS.map((t) => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.parameters,
-        })),
+        tools: activeTools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
       };
     } else {
       if (provider.apiKey) headers['Authorization'] = `Bearer ${provider.apiKey}`;
@@ -1483,15 +1556,11 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         model,
         stream: true,
         messages: toOpenAIMessages(systemPrompt, history),
-        tools: WABO_TOOLS.map((t) => ({
+        tools: activeTools.map((t) => ({
           type: 'function',
-          function: {
-            name: t.name,
-            description: t.description,
-            parameters: t.parameters,
-          },
+          function: { name: t.name, description: t.description, parameters: t.parameters },
         })),
-        tool_choice: 'auto',
+        tool_choice: activeTools.length ? 'auto' : undefined,
       };
     }
 
@@ -1502,7 +1571,6 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     }
 
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    // Non-streaming JSON fallback
     if (!ct.includes('text/event-stream') && !ct.includes('octet-stream')) {
       const data = await resp.json();
       if (isAnthropic) {
@@ -1512,33 +1580,27 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         for (const blk of (data.content || [])) {
           if (blk.type === 'text') text += blk.text || '';
           else if (blk.type === 'thinking') thinking += blk.thinking || '';
-          else if (blk.type === 'tool_use') {
-            toolCalls.push({ id: blk.id, name: blk.name, arguments: JSON.stringify(blk.input || {}) });
-          }
+          else if (blk.type === 'tool_use') toolCalls.push({ id: blk.id, name: blk.name, arguments: JSON.stringify(blk.input || {}) });
         }
-        if (thinking) onDelta({ thinking });
-        if (text) onDelta({ text });
-        return { content: text, thinking, toolCalls };
-      } else {
-        const msg = (data.choices && data.choices[0] && data.choices[0].message) || {};
-        const text = msg.content || '';
-        const thinking = msg.reasoning_content || '';
-        const toolCalls = (msg.tool_calls || []).map((tc) => ({
-          id: tc.id || ('call_' + Math.random().toString(36).slice(2, 10)),
-          name: tc.function && tc.function.name,
-          arguments: (tc.function && tc.function.arguments) || '{}',
-        }));
-        if (thinking) onDelta({ thinking });
-        if (text) onDelta({ text });
-        return { content: text, thinking, toolCalls };
+        const sp = splitThinkTags(text);
+        const mergedThink = [thinking, sp.inlineThink].filter(Boolean).join('\n');
+        return { content: sp.cleanText, thinking: mergedThink, toolCalls };
       }
+      const msg = (data.choices && data.choices[0] && data.choices[0].message) || {};
+      const sp = splitThinkTags(msg.content || '');
+      const mergedThink = [msg.reasoning_content || '', sp.inlineThink].filter(Boolean).join('\n');
+      const toolCalls = (msg.tool_calls || []).map((tc) => ({
+        id: tc.id || ('call_' + Math.random().toString(36).slice(2, 10)),
+        name: tc.function && tc.function.name,
+        arguments: (tc.function && tc.function.arguments) || '{}',
+      }));
+      return { content: sp.cleanText, thinking: mergedThink, toolCalls };
     }
 
-    // Streaming SSE parser
     const reader = resp.body.getReader();
     const dec = new TextDecoder('utf-8');
     let buf = '';
-    let content = '';
+    let rawContent = '';
     let thinking = '';
     const tcByIdx = new Map();
     const anthBlocks = new Map();
@@ -1552,18 +1614,17 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       try { ev = JSON.parse(payload); } catch (_) { return; }
 
       if (isAnthropic) {
-        if (ev.type === 'content_block_start' && ev.content_block) {
-          const blk = ev.content_block;
-          if (blk.type === 'tool_use') {
-            anthBlocks.set(ev.index, { id: blk.id, name: blk.name, json: '' });
-          }
+        if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
+          anthBlocks.set(ev.index, { id: ev.content_block.id, name: ev.content_block.name, json: '' });
         } else if (ev.type === 'content_block_delta' && ev.delta) {
           if (ev.delta.type === 'text_delta' && ev.delta.text) {
-            content += ev.delta.text;
-            onDelta({ text: ev.delta.text });
+            rawContent += ev.delta.text;
+            const sp = splitThinkTags(rawContent);
+            onDelta({ fullText: sp.cleanText, fullThinking: [thinking, sp.inlineThink].filter(Boolean).join('\n') });
           } else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
             thinking += ev.delta.thinking;
-            onDelta({ thinking: ev.delta.thinking });
+            const sp = splitThinkTags(rawContent);
+            onDelta({ fullText: sp.cleanText, fullThinking: [thinking, sp.inlineThink].filter(Boolean).join('\n') });
           } else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json) {
             const b = anthBlocks.get(ev.index);
             if (b) b.json += ev.delta.partial_json;
@@ -1572,13 +1633,12 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       } else {
         const delta = ev.choices && ev.choices[0] && ev.choices[0].delta;
         if (!delta) return;
-        if (delta.reasoning_content) {
-          thinking += delta.reasoning_content;
-          onDelta({ thinking: delta.reasoning_content });
-        }
-        if (delta.content) {
-          content += delta.content;
-          onDelta({ text: delta.content });
+        let dirty = false;
+        if (delta.reasoning_content) { thinking += delta.reasoning_content; dirty = true; }
+        if (delta.content) { rawContent += delta.content; dirty = true; }
+        if (dirty) {
+          const sp = splitThinkTags(rawContent);
+          onDelta({ fullText: sp.cleanText, fullThinking: [thinking, sp.inlineThink].filter(Boolean).join('\n') });
         }
         if (Array.isArray(delta.tool_calls)) {
           for (const d of delta.tool_calls) {
@@ -1609,27 +1669,54 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     }
     if (buf.trim()) processLine(buf);
 
+    const sp = splitThinkTags(rawContent);
+    const mergedThink = [thinking, sp.inlineThink].filter(Boolean).join('\n');
     const toolCalls = isAnthropic
       ? [...anthBlocks.values()].map((b) => ({ id: b.id, name: b.name, arguments: b.json || '{}' }))
       : [...tcByIdx.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v).filter((v) => v.name);
 
-    return { content, thinking, toolCalls };
+    return { content: sp.cleanText, thinking: mergedThink, toolCalls };
   }
 
-  // ==================== 6. Lightweight Markdown Renderer ====================
+  // ==================== 7. Enhanced Markdown Renderer (Code Copy, Tables, Quotes) ====================
   function renderMarkdown(md) {
     let s = escHtml(String(md || ''));
     const codeBlocks = [];
     s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
-      codeBlocks.push(`<pre class="wabo-pre"><code>${code}</code></pre>`);
+      const lbl = lang || 'code';
+      codeBlocks.push(`
+        <div class="wabo-code-wrap">
+          <div class="wabo-code-hdr">
+            <span class="wabo-code-lang">${lbl}</span>
+            <button type="button" class="wabo-code-copy" data-copy-code="1">Copy</button>
+          </div>
+          <pre class="wabo-pre"><code>${code}</code></pre>
+        </div>
+      `);
       return `\u0000CODE${idx}\u0000`;
     });
+
+    // Simple Markdown tables
+    s = s.replace(/((?:^\|.+\|\s*$\n?){2,})/gm, (tblBlock) => {
+      const rows = tblBlock.trim().split('\n').map((r) => r.trim()).filter(Boolean);
+      if (rows.length < 2 || !/^\|[\s:-]+\|/.test(rows[1])) return tblBlock;
+      const fmtInline = (c) => c.replace(/`([^`\n]+)`/g, '<code class="wabo-icode">$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      const parseCells = (r) => r.replace(/^\||\|$/g, '').split('|').map((c) => fmtInline(c.trim()));
+      const head = parseCells(rows[0]).map((c) => `<th>${c}</th>`).join('');
+      const body = rows.slice(2).map((r) => `<tr>${parseCells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<div class="wabo-tbl-wrap"><table class="wabo-tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+
     s = s.replace(/`([^`\n]+)`/g, '<code class="wabo-icode">$1</code>');
     s = s.replace(/^### (.+)$/gm, '<div class="wabo-h3">$1</div>');
     s = s.replace(/^## (.+)$/gm, '<div class="wabo-h2">$1</div>');
     s = s.replace(/^# (.+)$/gm, '<div class="wabo-h1">$1</div>');
+    s = s.replace(/^&gt; (.+)$/gm, '<blockquote class="wabo-quote">$1</blockquote>');
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a class="wabo-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     s = s.replace(/^\s*[-*] (.+)$/gm, '<div class="wabo-li">• $1</div>');
     s = s.replace(/^\s*(\d+)\. (.+)$/gm, '<div class="wabo-li">$1. $2</div>');
     s = s.replace(/\n/g, '<br/>');
@@ -1637,25 +1724,38 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     return s;
   }
 
-  // ==================== 7. Core Pi-Style Agent Session & Loop ====================
-  let currentSession = {
-    id: 'wabo-' + Date.now(),
-    title: 'New Chat',
-    messages: [], // { role: 'user'|'assistant'|'tool', content, thinking?, toolCalls?, toolCallId?, toolName?, toolArgs?, toolStatus? }
-    updatedAt: Date.now(),
-  };
+  // ==================== 8. Parallel Sessions & Agent Execution Loop ====================
+  function makeBlankSession(title) {
+    return {
+      id: 'wabo-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      title: title || 'New Session',
+      mode: harnessPrefs.operatingMode || 'standard',
+      goals: [],
+      messages: [],
+      updatedAt: Date.now(),
+    };
+  }
+
+  let currentSession = makeBlankSession();
+  let cachedSessionsList = [];
+  let sessionSearchQuery = '';
+  let selectedTraceCallId = null;
+  let sessionAutoApproveMutating = false;
 
   async function saveCurrentSession() {
     const fsApi = window.__wasmanyFS;
-    if (!fsApi || currentSession.messages.length === 0) return;
+    if (!fsApi || (currentSession.messages.length === 0 && (!currentSession.goals || !currentSession.goals.length))) return;
     try {
       await ensureAgentsHome();
       currentSession.updatedAt = Date.now();
-      const firstUser = currentSession.messages.find((m) => m.role === 'user');
-      if (firstUser) currentSession.title = String(firstUser.content || 'Chat').slice(0, 48);
+      if (!currentSession.customTitle) {
+        const firstUser = currentSession.messages.find((m) => m.role === 'user');
+        if (firstUser) currentSession.title = String(firstUser.content || 'Session').slice(0, 44);
+      }
       const p = `${SESSIONS_DIR}/${currentSession.id}.json`;
       await fsApi.osWriteFile(p, new TextEncoder().encode(JSON.stringify(currentSession, null, 2)), true);
       try { localStorage.setItem(STORAGE_ACTIVE_SESSION_KEY, currentSession.id); } catch (_) {}
+      await refreshSessionsCache();
     } catch (_) {}
   }
 
@@ -1677,11 +1777,25 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   }
 
+  async function refreshSessionsCache() {
+    cachedSessionsList = await listSavedSessions();
+    return cachedSessionsList;
+  }
+
+  function getSessionStats(sess) {
+    const msgs = (sess && sess.messages) || [];
+    const turns = msgs.filter((m) => m.role === 'user').length;
+    const toolMsgs = msgs.filter((m) => m.role === 'tool');
+    const totalMs = msgs.reduce((acc, m) => acc + (m.durationMs || 0) + (m.thinkDurationMs || 0), 0);
+    return { turns, calls: toolMsgs.length, totalMs };
+  }
+
   async function buildDynamicSystemPrompt() {
     const agentsMd = await readAgentsMd();
     const skills = await listSkills();
     const studio = window.__wasmanyStudio || {};
     const insts = studio.getInstances ? studio.getInstances() : [];
+    const ts = window.__wasmanyTailscale && window.__wasmanyTailscale.getStatus ? window.__wasmanyTailscale.getStatus() : null;
     const runningSummary = insts.length
       ? insts.map((i) => `- #${i.id} [${i.platform}] ${i.displayName || (i.spec && i.spec.name) || 'App'} (${i.bundleId || 'unknown'}) · exc=${(i.exceptions || []).length} · ui=${i.hasVisibleUI && i.hasVisibleUI() ? 'visible' : 'blank'}${i.bootError ? ` · bootError=${i.bootError}` : ''}`).join('\n')
       : '(none currently running)';
@@ -1689,8 +1803,24 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       ? skills.map((s) => `- **${s.name}** (\`${s.path}\`): ${s.description}`).join('\n')
       : '(no skills found)';
 
+    const modeDirectives = {
+      standard: 'Operating Mode: **Standard** — Execute requested actions directly with tools and report concise verified results.',
+      ptc: 'Operating Mode: **PTC (Plan-Tool-Check)** — Before executing multi-step work, call `manage_goals(op="set", goals=[...])` to break the task into concrete verifiable steps, update each goal status (`in_progress` -> `completed`) as you run tools, and verify outcomes before finishing.',
+      minimal: 'Operating Mode: **Minimal** — Answer concisely with minimal tool overhead (read-only inspection mode).',
+      creator: 'Operating Mode: **Creator ("Everything is a Plugin")** — Help the user design, create, and hot-register reusable Wabo skills (`~/.agents/skills/<name>/SKILL.md` via `write_file`) or dynamic shell-backed tool plugins (`register_plugin`), and test them live.',
+    };
+
+    const goalsSummary = (currentSession.goals && currentSession.goals.length)
+      ? currentSession.goals.map((g) => `- [${g.status}] (${g.id}) ${g.title}`).join('\n')
+      : '(no active goals)';
+
     return [
       agentsMd.trim(),
+      '',
+      `## Active Harness Mode & Policy`,
+      modeDirectives[harnessPrefs.operatingMode] || modeDirectives.standard,
+      `Permission Policy: ${harnessPrefs.permissionMode}`,
+      `Current Session Goals:\n${goalsSummary}`,
       '',
       '## Available Skills (~/.agents/skills)',
       'Call `read_skill(name)` when a task matches one of these skills:',
@@ -1698,21 +1828,94 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       '',
       '## Live WasmAny OS Context',
       `- Build: ${(window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.version) || 'dev'} (${(window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || 'local'})`,
-      `- Theme: ${document.documentElement.dataset.theme || 'dark'} · Language: ${window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'zh'}`,
+      `- Tailscale: ${ts ? `${ts.state || 'disconnected'}${ts.selfIP ? ' (' + ts.selfIP + ')' : ''}` : 'unavailable'}`,
+      `- Theme: ${document.body.classList.contains('theme-light') ? 'light' : 'dark'} · Language: ${window.__wasmanyI18n ? window.__wasmanyI18n.getLang() : 'zh'}`,
       `- Running App Instances:\n${runningSummary}`,
     ].join('\n');
   }
 
   let activeAbort = null;
   let agentBusy = false;
+  const pendingQuestionResolvers = new Map();
+  const pendingApprovalResolvers = new Map();
+
+  const SLASH_COMMANDS = [
+    { cmd: '/debug', desc: 'Diagnose running Android / iOS / Harmony / Linux app instances' },
+    { cmd: '/mode', desc: 'Switch operating mode: /mode standard | ptc | minimal | creator' },
+    { cmd: '/goal', desc: 'Add a task goal to the live Goals HUD: /goal <title>' },
+    { cmd: '/trace', desc: 'Toggle the Execution Trace & Plugin Inspector drawer' },
+    { cmd: '/tools', desc: 'Open Tools & Plugins manager ("Everything is a Plugin")' },
+    { cmd: '/creator', desc: 'Switch to Creator mode to build a new skill or plugin' },
+    { cmd: '/providers', desc: 'Configure OpenAI / Anthropic AI model providers' },
+    { cmd: '/skills', desc: 'Inspect & edit ~/.agents/AGENTS.md, skills, and plugins' },
+    { cmd: '/compact', desc: 'Compact older tool outputs in session to save context tokens' },
+    { cmd: '/new', desc: 'Start a fresh parallel agent session' },
+    { cmd: '/help', desc: 'Show Wabo Agent Harness commands & shortcuts' },
+  ];
 
   async function runAgentTurn(userText, uiHooks) {
     const text = String(userText || '').trim();
     if (!text) return;
 
-    // Built-in local slash commands (zero token cost)
+    // Zero-token local slash commands
     if (text === '/clear' || text === '/new') {
-      currentSession = { id: 'wabo-' + Date.now(), title: 'New Chat', messages: [], updatedAt: Date.now() };
+      currentSession = makeBlankSession();
+      selectedTraceCallId = null;
+      sessionAutoApproveMutating = false;
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text.startsWith('/mode')) {
+      const arg = text.slice(5).trim().toLowerCase();
+      if (['standard', 'ptc', 'minimal', 'creator'].includes(arg)) {
+        harnessPrefs.operatingMode = arg;
+        currentSession.mode = arg;
+        saveHarnessPrefs();
+      }
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text === '/creator') {
+      harnessPrefs.operatingMode = 'creator';
+      currentSession.mode = 'creator';
+      saveHarnessPrefs();
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text.startsWith('/goal ')) {
+      const gTitle = text.slice(6).trim();
+      if (gTitle) {
+        if (!Array.isArray(currentSession.goals)) currentSession.goals = [];
+        currentSession.goals.push({ id: 'g' + (currentSession.goals.length + 1), title: gTitle, status: 'pending' });
+        await saveCurrentSession();
+      }
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text === '/trace') {
+      harnessPrefs.inspectorOpen = !harnessPrefs.inspectorOpen;
+      harnessPrefs.inspectorTab = 'trace';
+      saveHarnessPrefs();
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text === '/tools' || text === '/plugins') {
+      harnessPrefs.inspectorOpen = true;
+      harnessPrefs.inspectorTab = 'tools';
+      saveHarnessPrefs();
+      if (uiHooks && uiHooks.render) uiHooks.render();
+      return;
+    }
+    if (text === '/compact') {
+      let compacted = 0;
+      for (const m of currentSession.messages) {
+        if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 600) {
+          m.content = m.content.slice(0, 480) + ' …[compacted]';
+          compacted++;
+        }
+      }
+      currentSession.messages.push({ role: 'assistant', content: `✓ Compacted **${compacted}** tool result payload(s) in current session.` });
+      await saveCurrentSession();
       if (uiHooks && uiHooks.render) uiHooks.render();
       return;
     }
@@ -1729,12 +1932,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       currentSession.messages.push({
         role: 'assistant',
         content: [
-          '### Wabo Slash Commands',
-          '- `/debug [id]` — Diagnose running Android/iOS app instance',
-          '- `/providers` — Configure OpenAI / Anthropic compatible providers',
-          '- `/skills` — View & edit `~/.agents/AGENTS.md` and skills',
-          '- `/clear` — Start a new session',
-          '- `/help` — Show this help',
+          '### Wabo Agent Harness Commands',
+          ...SLASH_COMMANDS.map((c) => `- \`${c.cmd}\` — ${c.desc}`),
+          '- `@os` `@apps` `@logs` `@tailscale` `@agents` — Attach live runtime context snapshots',
         ].join('\n'),
       });
       if (uiHooks && uiHooks.render) uiHooks.render();
@@ -1749,26 +1949,54 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         : 'Please load the app-debugger skill, inspect all running app instances, diagnose any errors/exceptions/blank UI, and report root causes with actionable fixes.';
     }
 
+    // Extract inline @mentions (e.g. @os, @tailscale) + explicit attachedContexts chips
+    const inlineMentions = [];
+    for (const cp of CONTEXT_PROVIDERS) {
+      if (new RegExp(`(^|\\s)${cp.tag}(\\b|\\s|$)`, 'i').test(prompt)) inlineMentions.push(cp.id);
+    }
+    const allCtxIds = [...new Set([...attachedContexts, ...inlineMentions])];
+    attachedContexts = [];
+    const resolvedCtx = await resolveContextAttachments(allCtxIds);
+    const llmPrompt = resolvedCtx.length
+      ? `${prompt}\n\n--- Attached Live Context ---\n${resolvedCtx.map((c) => `[${c.tag} ${c.label}]\n\`\`\`json\n${JSON.stringify(c.payload, null, 2).slice(0, 4500)}\n\`\`\``).join('\n\n')}`
+      : prompt;
+
     const provider = getActiveProvider();
     const model = getActiveModel();
     if (!provider || (!provider.apiKey && !String(provider.baseUrl || '').includes('127.0.0.1') && !String(provider.baseUrl || '').includes('localhost'))) {
-      currentSession.messages.push({ role: 'user', content: prompt });
+      currentSession.messages.push({ role: 'user', content: prompt, contexts: resolvedCtx.map((c) => c.tag) });
       currentSession.messages.push({ role: 'assistant', content: `⚠️ ${wt('noKeyErr')}` });
       if (uiHooks && uiHooks.render) uiHooks.render();
       return;
     }
 
-    currentSession.messages.push({ role: 'user', content: prompt });
+    currentSession.messages.push({
+      role: 'user',
+      content: prompt,
+      llmContent: llmPrompt,
+      contexts: resolvedCtx.map((c) => c.tag),
+    });
     agentBusy = true;
     activeAbort = new AbortController();
     if (uiHooks && uiHooks.render) uiHooks.render();
 
-    const maxSteps = 16;
+    const maxSteps = 18;
     try {
-      const systemPrompt = await buildDynamicSystemPrompt();
       for (let step = 0; step < maxSteps; step++) {
         if (activeAbort.signal.aborted) break;
-        const assistantMsg = { role: 'assistant', content: '', thinking: '', toolCalls: [], streaming: true };
+        const systemPrompt = await buildDynamicSystemPrompt();
+        const activeTools = getEnabledToolsForRun();
+        const turnStart = Date.now();
+        let thinkStart = 0;
+        const assistantMsg = {
+          role: 'assistant',
+          content: '',
+          thinking: '',
+          thinkDurationMs: 0,
+          durationMs: 0,
+          toolCalls: [],
+          streaming: true,
+        };
         currentSession.messages.push(assistantMsg);
         if (uiHooks && uiHooks.render) uiHooks.render();
 
@@ -1777,9 +2005,14 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
           model,
           systemPrompt,
           currentSession.messages.slice(0, -1),
+          activeTools,
           (delta) => {
-            if (delta.text) assistantMsg.content += delta.text;
-            if (delta.thinking) assistantMsg.thinking += delta.thinking;
+            if (delta.fullThinking !== undefined) {
+              if (!thinkStart && delta.fullThinking) thinkStart = Date.now();
+              assistantMsg.thinking = delta.fullThinking;
+              if (thinkStart) assistantMsg.thinkDurationMs = Date.now() - thinkStart;
+            }
+            if (delta.fullText !== undefined) assistantMsg.content = delta.fullText;
             if (uiHooks && uiHooks.renderStreaming) uiHooks.renderStreaming();
           },
           activeAbort.signal,
@@ -1787,62 +2020,95 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
 
         assistantMsg.content = res.content || assistantMsg.content;
         assistantMsg.thinking = res.thinking || assistantMsg.thinking;
+        if (assistantMsg.thinking && !assistantMsg.thinkDurationMs) {
+          assistantMsg.thinkDurationMs = Date.now() - (thinkStart || turnStart);
+        }
+        assistantMsg.durationMs = Math.max(1, Date.now() - turnStart);
         assistantMsg.toolCalls = res.toolCalls || [];
         assistantMsg.streaming = false;
         if (uiHooks && uiHooks.render) uiHooks.render();
 
         if (!assistantMsg.toolCalls.length) break;
 
-        // Execute requested tools and append tool results
         for (const tc of assistantMsg.toolCalls) {
           if (activeAbort.signal.aborted) break;
           let parsedArgs = {};
           try { parsedArgs = typeof tc.arguments === 'string' ? JSON.parse(tc.arguments || '{}') : (tc.arguments || {}); } catch (_) {}
+          const tool = getToolByName(tc.name);
+          const needsApproval = tool && tool.mutating && harnessPrefs.permissionMode === 'ask' && !sessionAutoApproveMutating;
+
           const toolMsg = {
             role: 'tool',
             toolCallId: tc.id,
             toolName: tc.name,
+            toolCategory: (tool && tool.category) || 'tool',
             toolArgs: parsedArgs,
-            toolStatus: 'running',
+            toolStatus: needsApproval ? 'awaiting_approval' : 'running',
             startedAt: Date.now(),
             durationMs: 0,
             content: '',
           };
           currentSession.messages.push(toolMsg);
+          selectedTraceCallId = tc.id;
           if (uiHooks && uiHooks.render) uiHooks.render();
 
-          const tool = TOOL_MAP.get(tc.name);
-          let result;
           if (!tool) {
-            result = { error: `Unknown tool: ${tc.name}` };
             toolMsg.toolStatus = 'error';
-          } else {
-            try {
-              const ctx = {
-                signal: activeAbort.signal,
-                askUser: (questions) => new Promise((resolve) => {
-                  toolMsg.questionData = { questions, submitted: false, answers: null };
-                  pendingQuestionResolvers.set(toolMsg.toolCallId, (ans) => {
-                    pendingQuestionResolvers.delete(toolMsg.toolCallId);
-                    toolMsg.questionData.submitted = true;
-                    toolMsg.questionData.answers = ans;
-                    resolve(ans);
-                  });
-                  if (activeAbort && activeAbort.signal) {
-                    activeAbort.signal.addEventListener('abort', () => {
-                      const fn = pendingQuestionResolvers.get(toolMsg.toolCallId);
-                      if (fn) fn({ cancelled: true });
-                    }, { once: true });
-                  }
-                  if (uiHooks && uiHooks.render) uiHooks.render();
-                }),
-              };
-              result = await tool.run(parsedArgs, ctx);
-              toolMsg.toolStatus = (result && result.error) ? 'error' : 'done';
-            } catch (e) {
-              result = { error: (e && e.message) || String(e) };
+            toolMsg.durationMs = 1;
+            toolMsg.content = JSON.stringify({ error: `Unknown tool: ${tc.name}` });
+            if (uiHooks && uiHooks.render) uiHooks.render();
+            continue;
+          }
+
+          if (needsApproval) {
+            const decision = await new Promise((resolve) => {
+              pendingApprovalResolvers.set(tc.id, resolve);
+              activeAbort.signal.addEventListener('abort', () => {
+                if (pendingApprovalResolvers.has(tc.id)) {
+                  pendingApprovalResolvers.delete(tc.id);
+                  resolve('deny');
+                }
+              }, { once: true });
+            });
+            pendingApprovalResolvers.delete(tc.id);
+            if (decision === 'session') sessionAutoApproveMutating = true;
+            if (decision === 'deny') {
               toolMsg.toolStatus = 'error';
+              toolMsg.durationMs = Math.max(1, Date.now() - toolMsg.startedAt);
+              toolMsg.content = JSON.stringify({ error: 'User denied tool execution' });
+              if (uiHooks && uiHooks.render) uiHooks.render();
+              continue;
             }
+            toolMsg.toolStatus = 'running';
+            toolMsg.startedAt = Date.now();
+            if (uiHooks && uiHooks.render) uiHooks.render();
+          }
+
+          let result;
+          try {
+            const ctx = {
+              signal: activeAbort.signal,
+              askUser: (questions) => new Promise((resolve) => {
+                toolMsg.questionData = { questions, submitted: false, answers: null };
+                pendingQuestionResolvers.set(toolMsg.toolCallId, (ans) => {
+                  pendingQuestionResolvers.delete(toolMsg.toolCallId);
+                  toolMsg.questionData.submitted = true;
+                  toolMsg.questionData.answers = ans;
+                  resolve(ans);
+                });
+                activeAbort.signal.addEventListener('abort', () => {
+                  const fn = pendingQuestionResolvers.get(toolMsg.toolCallId);
+                  if (fn) fn({ cancelled: true });
+                }, { once: true });
+                if (uiHooks && uiHooks.render) uiHooks.render();
+              }),
+            };
+            result = await tool.run(parsedArgs, ctx);
+            toolMsg.toolStatus = (result && result.error) ? 'error' : 'done';
+            if (result && result.diff) toolMsg.diff = result.diff;
+          } catch (e) {
+            result = { error: (e && e.message) || String(e) };
+            toolMsg.toolStatus = 'error';
           }
           toolMsg.durationMs = Math.max(1, Date.now() - toolMsg.startedAt);
           toolMsg.content = JSON.stringify(result);
@@ -1868,26 +2134,62 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     }
   }
 
-  // ==================== 8. Wabo OS Window UI (oh-my-term ACP-inspired) ====================
+  // ==================== 9. Wabo Harness Workbench UI ====================
   let winEl = null;
-  let currentView = 'chat'; // 'chat' | 'providers' | 'skills' | 'sessions'
+  let currentView = 'chat'; // 'chat' | 'providers' | 'skills'
   let editingProviderId = null;
   let presetFilter = '';
   let presetPanelOpen = false;
   let provTestResult = '';
-  const expandedFoldGroups = new Set(); // foldKey -> expanded boolean
-  const pendingQuestionResolvers = new Map(); // toolCallId -> resolve(answers)
-  const questionDrafts = new Map(); // toolCallId -> { selected: Map<qIdx, Set<string>>, custom: Map<qIdx, string> }
-  const SLASH_COMMANDS = [
-    { cmd: '/debug', desc: 'Diagnose running Android / iOS app instances' },
-    { cmd: '/providers', desc: 'Configure OpenAI / Anthropic AI providers' },
-    { cmd: '/skills', desc: 'Inspect & edit ~/.agents/AGENTS.md and skills' },
-    { cmd: '/clear', desc: 'Start a fresh conversation' },
-    { cmd: '/help', desc: 'Show Wabo slash commands' },
-  ];
+  let goalsExpanded = true;
+  let pluginCreatorOpen = false;
+  let traceSearchQuery = '';
+  const expandedFoldGroups = new Set();
+  const questionDrafts = new Map();
+
+  function waboLogoSvg() {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.5L8 17l4-8.5L16 17l3.5-8.5"/><path d="M4 19h16"/></svg>';
+  }
+
+  function waboIco(kind) {
+    const p = (body) => `<svg class="wabo-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    switch (kind) {
+      case 'sidebar': return p('<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/>');
+      case 'inspector': return p('<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16"/>');
+      case 'providers': return p('<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>');
+      case 'skills': return p('<path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v16H6.5A2.5 2.5 0 0 1 4 17.5z"/><path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20"/>');
+      case 'newchat': return p('<path d="M12 5v14M5 12h14"/>');
+      case 'back': return p('<path d="M15 18l-6-6 6-6"/>');
+      case 'refresh': return p('<path d="M20 11a8 8 0 0 0-14.9-3M4 5v3h3M4 13a8 8 0 0 0 14.9 3M20 19v-3h-3"/>');
+      case 'send': return p('<path d="M12 19V5M6 11l6-6 6 6"/>');
+      case 'stop': return p('<rect x="7" y="7" width="10" height="10" rx="2"/>');
+      case 'key': return p('<circle cx="8" cy="15" r="3"/><path d="M11 13l8-8M16 6l2 2M14 8l2 2"/>');
+      case 'chevron': return p('<path d="M9 6l6 6-6 6"/>');
+      case 'tool': return p('<path d="M14.5 6.5a3.5 3.5 0 0 0-4.9 4.9L4 17v3h3l5.6-5.6a3.5 3.5 0 0 0 4.9-4.9l-2.1 2.1-1.4-1.4-1.4-1.4 2.1-2.1z"/>');
+      case 'terminal': return p('<path d="M4 17l6-5-6-5M12 19h8"/>');
+      case 'file': return p('<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>');
+      case 'goal': return p('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/>');
+      case 'brain': return p('<path d="M9.5 4a3.5 3.5 0 0 0-3.3 4.7A3.5 3.5 0 0 0 5 15.3 3.5 3.5 0 0 0 9.5 20h1V4zM14.5 4a3.5 3.5 0 0 1 3.3 4.7 3.5 3.5 0 0 1 1.2 6.6A3.5 3.5 0 0 1 14.5 20h-1V4z"/>');
+      case 'plugin': return p('<path d="M12 3v4M8 7h8a2 2 0 0 1 2 2v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6V9a2 2 0 0 1 2-2zM9 3v4M15 3v4M12 18v3"/>');
+      case 'shield': return p('<path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6z"/>');
+      case 'close': return p('<path d="M6 6l12 12M18 6L6 18"/>');
+      default: return p('<circle cx="12" cy="12" r="7"/>');
+    }
+  }
+
+  function toolIconByCategory(cat, name) {
+    if (name === 'run_bash' || cat === 'shell') return waboIco('terminal');
+    if (cat === 'vfs') return waboIco('file');
+    if (cat === 'plugin' || cat === 'creator') return waboIco('plugin');
+    if (name === 'manage_goals') return waboIco('goal');
+    return waboIco('tool');
+  }
 
   function open(opts) {
-    ensureAgentsHome().catch(() => {});
+    ensureAgentsHome().then(() => refreshSessionsCache()).then(() => {
+      if (winEl && currentView === 'chat') renderSessionRail();
+    }).catch(() => {});
+
     if (winEl && document.body.contains(winEl)) {
       if (window.__wasmanyWM) window.__wasmanyWM.restoreWindow('os-wabo');
       if (opts && opts.view) { currentView = opts.view; renderWindow(); }
@@ -1912,6 +2214,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
           <span class="wabo-logo-mark" aria-hidden="true">${waboLogoSvg()}</span>
           <span data-wabo="title">${escHtml(wt('appTitle'))}</span>
           <span class="wabo-sub-badge" data-wabo="activeModelPill"></span>
+          <span class="wabo-telemetry-badges" data-wabo="telemetryBadges"></span>
         </div>
         <div class="os-win-controls">
           <button class="os-win-btn" data-wabo-win="min" title="Minimize">${icons.min}</button>
@@ -1924,8 +2227,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     `;
     grid.appendChild(winEl);
 
-    const w = Math.min(760, Math.max(460, window.innerWidth - 160));
-    const h = Math.min(620, Math.max(420, window.innerHeight - 120));
+    const w = Math.min(1040, Math.max(540, window.innerWidth - 110));
+    const h = Math.min(700, Math.max(460, window.innerHeight - 96));
     if (window.__wasmanyWM) {
       window.__wasmanyWM.registerWindow({
         id: 'os-wabo',
@@ -1934,10 +2237,10 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         platform: 'tool',
         width: w,
         height: h,
-        minWidth: 400,
-        minHeight: 360,
-        x: Math.max(80, Math.round((window.innerWidth - w) / 2) + 30),
-        y: Math.max(20, Math.round((window.innerHeight - h - 52) / 2)),
+        minWidth: 460,
+        minHeight: 380,
+        x: Math.max(44, Math.round((window.innerWidth - w) / 2)),
+        y: Math.max(18, Math.round((window.innerHeight - h - 50) / 2)),
       });
     }
 
@@ -1950,8 +2253,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       winEl = null;
     };
 
-    if (opts && opts.view) currentView = opts.view;
-    else currentView = 'chat';
+    currentView = (opts && opts.view) ? opts.view : 'chat';
     renderWindow();
 
     if (opts && opts.prompt) {
@@ -1968,7 +2270,10 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         if (streamRaf) return;
         streamRaf = requestAnimationFrame(() => {
           streamRaf = 0;
-          if (currentView === 'chat') renderChatMessages();
+          if (currentView === 'chat') {
+            renderChatMessages();
+            renderTelemetry();
+          }
         });
       },
       openSkillsView: () => { currentView = 'skills'; renderWindow(); },
@@ -1976,29 +2281,20 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     };
   }
 
-  function waboLogoSvg() {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.5L8 17l4-8.5L16 17l3.5-8.5"/><path d="M4 19h16"/></svg>';
-  }
-
-  function waboIco(kind) {
-    const p = (body) => `<svg class="wabo-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
-    switch (kind) {
-      case 'providers': return p('<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>');
-      case 'skills': return p('<path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v16H6.5A2.5 2.5 0 0 1 4 17.5z"/><path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20"/>');
-      case 'sessions': return p('<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>');
-      case 'newchat': return p('<path d="M12 5v14M5 12h14"/>');
-      case 'back': return p('<path d="M15 18l-6-6 6-6"/>');
-      case 'refresh': return p('<path d="M20 11a8 8 0 0 0-14.9-3M4 5v3h3M4 13a8 8 0 0 0 14.9 3M20 19v-3h-3"/>');
-      case 'send': return p('<path d="M12 19V5M6 11l6-6 6 6"/>');
-      case 'stop': return p('<rect x="7" y="7" width="10" height="10" rx="2"/>');
-      case 'key': return p('<circle cx="8" cy="15" r="3"/><path d="M11 13l8-8M16 6l2 2M14 8l2 2"/>');
-      case 'chevron': return p('<path d="M9 6l6 6-6 6"/>');
-      case 'tool': return p('<path d="M14.5 6.5a3.5 3.5 0 0 0-4.9 4.9L4 17v3h3l5.6-5.6a3.5 3.5 0 0 0 4.9-4.9l-2.1 2.1-1.4-1.4-1.4-1.4 2.1-2.1z"/>');
-      case 'file': return p('<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>');
-      case 'edit': return p('<path d="M4 20h4l10-10-4-4L4 16z"/><path d="M13 7l4 4"/>');
-      case 'close': return p('<path d="M6 6l12 12M18 6L6 18"/>');
-      default: return p('<circle cx="12" cy="12" r="7"/>');
+  function renderTelemetry() {
+    if (!winEl) return;
+    const el = winEl.querySelector('[data-wabo="telemetryBadges"]');
+    if (!el) return;
+    const stats = getSessionStats(currentSession);
+    if (stats.turns === 0 && stats.calls === 0) {
+      el.innerHTML = '';
+      return;
     }
+    el.innerHTML = `
+      <span class="wabo-stat-pill">${escHtml(wt('statTurns'))} <b>${stats.turns}</b></span>
+      <span class="wabo-stat-pill">${escHtml(wt('statCalls'))} <b>${stats.calls}</b></span>
+      ${stats.totalMs > 0 ? `<span class="wabo-stat-pill">${fmtDuration(stats.totalMs)}</span>` : ''}
+    `;
   }
 
   function renderToolbar() {
@@ -2010,19 +2306,67 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     const prov = getActiveProvider();
     const model = getActiveModel();
     if (pillEl) pillEl.textContent = prov ? `${prov.name} · ${model}` : '';
+    renderTelemetry();
+
+    const modes = [
+      { id: 'standard', label: wt('modeStandard'), tip: wt('modeStandardDesc') },
+      { id: 'ptc', label: wt('modePTC'), tip: wt('modePTCDesc') },
+      { id: 'minimal', label: wt('modeMinimal'), tip: wt('modeMinimalDesc') },
+      { id: 'creator', label: wt('modeCreator'), tip: wt('modeCreatorDesc') },
+    ];
+    const allToolsCount = getAllTools().length;
 
     tb.innerHTML = `
       <div class="wabo-tb-left">
-        <span class="wabo-tb-sub">${escHtml(wt('subtitle'))}</span>
+        <button type="button" class="wabo-tb-btn wabo-tb-icon ${harnessPrefs.sidebarOpen && currentView === 'chat' ? 'active' : ''}" data-wabo-act="toggleSidebar" title="${escHtml(wt('btnSessions'))}">${waboIco('sidebar')}</button>
+        <div class="wabo-mode-seg" role="tablist" aria-label="Operating Mode">
+          ${modes.map((m) => `
+            <button type="button" class="wabo-mode-btn ${harnessPrefs.operatingMode === m.id ? 'active' : ''}" data-wabo-mode="${m.id}" title="${escHtml(m.tip)}">${escHtml(m.label)}</button>
+          `).join('')}
+        </div>
       </div>
       <div class="wabo-tb-actions">
-        <button class="wabo-tb-btn ${currentView === 'providers' ? 'active' : ''}" data-wabo-act="providers">${waboIco('providers')}<span>${escHtml(wt('btnProviders'))}</span></button>
-        <button class="wabo-tb-btn ${currentView === 'skills' ? 'active' : ''}" data-wabo-act="skills">${waboIco('skills')}<span>${escHtml(wt('btnSkills'))}</span></button>
-        <button class="wabo-tb-btn ${currentView === 'sessions' ? 'active' : ''}" data-wabo-act="sessions">${waboIco('sessions')}<span>${escHtml(wt('btnSessions'))}</span></button>
-        <button class="wabo-tb-btn wabo-tb-new" data-wabo-act="newchat">${waboIco('newchat')}<span>${escHtml(wt('btnNewChat'))}</span></button>
+        <button type="button" class="wabo-tb-btn ${currentView === 'chat' && harnessPrefs.inspectorOpen && harnessPrefs.inspectorTab === 'tools' ? 'active' : ''}" data-wabo-act="toolsDrawer">
+          ${waboIco('plugin')}<span>${escHtml(wt('btnPlugins'))}</span><span class="wabo-mini-cnt">${allToolsCount}</span>
+        </button>
+        <button type="button" class="wabo-tb-btn ${currentView === 'chat' && harnessPrefs.inspectorOpen && harnessPrefs.inspectorTab === 'trace' ? 'active' : ''}" data-wabo-act="traceDrawer">
+          ${waboIco('inspector')}<span>${escHtml(wt('btnTrace'))}</span>
+        </button>
+        <button type="button" class="wabo-tb-btn ${currentView === 'skills' ? 'active' : ''}" data-wabo-act="skills">${waboIco('skills')}<span>${escHtml(wt('btnSkills'))}</span></button>
+        <button type="button" class="wabo-tb-btn ${currentView === 'providers' ? 'active' : ''}" data-wabo-act="providers">${waboIco('providers')}<span>${escHtml(wt('btnProviders'))}</span></button>
+        <button type="button" class="wabo-tb-btn wabo-tb-new" data-wabo-act="newchat">${waboIco('newchat')}<span>${escHtml(wt('btnNewChat'))}</span></button>
       </div>
     `;
 
+    tb.querySelector('[data-wabo-act="toggleSidebar"]').onclick = () => {
+      if (currentView !== 'chat') currentView = 'chat';
+      else harnessPrefs.sidebarOpen = !harnessPrefs.sidebarOpen;
+      saveHarnessPrefs();
+      renderWindow();
+    };
+    tb.querySelectorAll('[data-wabo-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        harnessPrefs.operatingMode = btn.dataset.waboMode;
+        currentSession.mode = harnessPrefs.operatingMode;
+        saveHarnessPrefs();
+        if (currentView !== 'chat') currentView = 'chat';
+        renderWindow();
+      };
+    });
+    tb.querySelector('[data-wabo-act="toolsDrawer"]').onclick = () => {
+      currentView = 'chat';
+      if (harnessPrefs.inspectorOpen && harnessPrefs.inspectorTab === 'tools') harnessPrefs.inspectorOpen = false;
+      else { harnessPrefs.inspectorOpen = true; harnessPrefs.inspectorTab = 'tools'; }
+      saveHarnessPrefs();
+      renderWindow();
+    };
+    tb.querySelector('[data-wabo-act="traceDrawer"]').onclick = () => {
+      currentView = 'chat';
+      if (harnessPrefs.inspectorOpen && harnessPrefs.inspectorTab === 'trace') harnessPrefs.inspectorOpen = false;
+      else { harnessPrefs.inspectorOpen = true; harnessPrefs.inspectorTab = 'trace'; }
+      saveHarnessPrefs();
+      renderWindow();
+    };
     tb.querySelector('[data-wabo-act="providers"]').onclick = () => {
       currentView = currentView === 'providers' ? 'chat' : 'providers';
       editingProviderId = providerStore.activeProviderId;
@@ -2033,16 +2377,357 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       currentView = currentView === 'skills' ? 'chat' : 'skills';
       renderWindow();
     };
-    tb.querySelector('[data-wabo-act="sessions"]').onclick = () => {
-      currentView = currentView === 'sessions' ? 'chat' : 'sessions';
-      renderWindow();
-    };
     tb.querySelector('[data-wabo-act="newchat"]').onclick = () => {
-      currentSession = { id: 'wabo-' + Date.now(), title: 'New Chat', messages: [], updatedAt: Date.now() };
+      currentSession = makeBlankSession();
       expandedFoldGroups.clear();
+      selectedTraceCallId = null;
+      sessionAutoApproveMutating = false;
       currentView = 'chat';
       renderWindow();
     };
+  }
+
+  function renderSessionRail() {
+    if (!winEl) return;
+    const rail = winEl.querySelector('[data-wabo="sessionRail"]');
+    if (!rail) return;
+
+    const merged = [...cachedSessionsList];
+    if (!merged.some((s) => s.id === currentSession.id)) {
+      merged.unshift(currentSession);
+    }
+    const q = sessionSearchQuery.trim().toLowerCase();
+    const filtered = q
+      ? merged.filter((s) => String(s.title || s.id).toLowerCase().includes(q))
+      : merged;
+
+    rail.innerHTML = `
+      <div class="wabo-rail-top">
+        <input class="wabo-input wabo-rail-search" data-wabo="railSearch" value="${escHtml(sessionSearchQuery)}" placeholder="${escHtml(wt('sessionsSearchPh'))}" />
+      </div>
+      <div class="wabo-rail-list">
+        ${filtered.length === 0 ? `<div class="wabo-empty">${escHtml(wt('sessionsEmpty'))}</div>` : filtered.map((s) => {
+          const isCur = s.id === currentSession.id;
+          const st = getSessionStats(isCur ? currentSession : s);
+          const isRun = isCur && agentBusy;
+          return `
+            <div class="wabo-rail-item ${isCur ? 'active' : ''}" data-rail-sid="${escHtml(s.id)}">
+              <span class="wabo-rail-dot ${isRun ? 'running' : (st.turns > 0 ? 'ready' : '')}"></span>
+              <div class="wabo-rail-meta">
+                <div class="wabo-rail-title">${escHtml((isCur ? currentSession.title : s.title) || 'New Session')}</div>
+                <div class="wabo-rail-sub">${escHtml((s.mode || 'standard').toUpperCase())} · ${st.turns}T · ${st.calls}C</div>
+              </div>
+              ${!isCur ? `<button type="button" class="wabo-rail-del" data-rail-del="${escHtml(s.id)}" title="${escHtml(wt('provDelete'))}">×</button>` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    const searchInp = rail.querySelector('[data-wabo="railSearch"]');
+    if (searchInp) {
+      searchInp.oninput = (e) => {
+        sessionSearchQuery = e.target.value;
+        renderSessionRail();
+        const again = winEl.querySelector('[data-wabo="railSearch"]');
+        if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+      };
+    }
+    rail.querySelectorAll('[data-rail-sid]').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest('[data-rail-del]')) return;
+        const sid = row.dataset.railSid;
+        if (sid === currentSession.id) return;
+        const found = cachedSessionsList.find((x) => x.id === sid);
+        if (found) {
+          currentSession = found;
+          if (!Array.isArray(currentSession.goals)) currentSession.goals = [];
+          selectedTraceCallId = null;
+          renderWindow();
+        }
+      };
+    });
+    rail.querySelectorAll('[data-rail-del]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.railDel;
+        if (window.__wasmanyFS) await window.__wasmanyFS.osDelete(`${SESSIONS_DIR}/${sid}.json`);
+        await refreshSessionsCache();
+        renderSessionRail();
+      };
+    });
+  }
+
+  function renderGoalsHud() {
+    if (!winEl) return;
+    const hud = winEl.querySelector('[data-wabo="goalsHud"]');
+    if (!hud) return;
+    const goals = Array.isArray(currentSession.goals) ? currentSession.goals : [];
+    const showHud = harnessPrefs.operatingMode === 'ptc' || goals.length > 0;
+    if (!showHud) {
+      hud.style.display = 'none';
+      hud.innerHTML = '';
+      return;
+    }
+    hud.style.display = 'flex';
+    const doneCnt = goals.filter((g) => g.status === 'completed').length;
+    const pct = goals.length ? Math.round((doneCnt / goals.length) * 100) : 0;
+
+    hud.innerHTML = `
+      <div class="wabo-goals-hdr">
+        <button type="button" class="wabo-goals-toggle" data-wabo="toggleGoals">
+          <span class="wabo-fold-caret">${goalsExpanded ? '▾' : '▸'}</span>
+          ${waboIco('goal')}
+          <span class="wabo-goals-lbl">${escHtml(wt('goalsTitle'))}</span>
+          <span class="wabo-mini-cnt">${doneCnt}/${goals.length}</span>
+        </button>
+        <div class="wabo-goals-prog"><div class="wabo-goals-prog-fill" style="width:${pct}%"></div></div>
+        ${goals.length > 0 ? `<button type="button" class="wabo-goals-clear" data-wabo="clearGoals" title="Clear">×</button>` : ''}
+      </div>
+      ${goalsExpanded ? `
+        <div class="wabo-goals-body">
+          ${goals.length === 0 ? `<div class="wabo-goals-empty">${escHtml(wt('goalsEmpty'))}</div>` : goals.map((g, idx) => `
+            <button type="button" class="wabo-goal-row is-${escHtml(g.status || 'pending')}" data-goal-idx="${idx}">
+              <span class="wabo-goal-check">${g.status === 'completed' ? '✓' : (g.status === 'in_progress' ? '●' : '○')}</span>
+              <span class="wabo-goal-txt">${escHtml(g.title)}</span>
+              <span class="wabo-goal-tag">${escHtml(g.status || 'pending')}</span>
+            </button>
+          `).join('')}
+          <div class="wabo-goal-add-row">
+            <input class="wabo-input wabo-goal-inp" data-wabo="addGoalInp" placeholder="${escHtml(wt('goalsAddPh'))}" />
+            <button type="button" class="wabo-btn" data-wabo="addGoalBtn">+</button>
+          </div>
+        </div>
+      ` : ''}
+    `;
+
+    hud.querySelector('[data-wabo="toggleGoals"]').onclick = () => {
+      goalsExpanded = !goalsExpanded;
+      renderGoalsHud();
+    };
+    const clr = hud.querySelector('[data-wabo="clearGoals"]');
+    if (clr) {
+      clr.onclick = () => {
+        currentSession.goals = [];
+        saveCurrentSession();
+        renderGoalsHud();
+      };
+    }
+    hud.querySelectorAll('[data-goal-idx]').forEach((row) => {
+      row.onclick = () => {
+        const g = currentSession.goals[Number(row.dataset.goalIdx)];
+        if (!g) return;
+        const order = ['pending', 'in_progress', 'completed'];
+        g.status = order[(order.indexOf(g.status) + 1) % order.length];
+        saveCurrentSession();
+        renderGoalsHud();
+      };
+    });
+    const addInp = hud.querySelector('[data-wabo="addGoalInp"]');
+    const addBtn = hud.querySelector('[data-wabo="addGoalBtn"]');
+    const doAddGoal = () => {
+      const v = (addInp && addInp.value || '').trim();
+      if (!v) return;
+      if (!Array.isArray(currentSession.goals)) currentSession.goals = [];
+      currentSession.goals.push({ id: 'g' + (currentSession.goals.length + 1), title: v, status: 'pending' });
+      addInp.value = '';
+      saveCurrentSession();
+      renderGoalsHud();
+    };
+    if (addBtn) addBtn.onclick = doAddGoal;
+    if (addInp) addInp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); doAddGoal(); } };
+  }
+
+  function renderInspectorDrawer() {
+    if (!winEl) return;
+    const drawer = winEl.querySelector('[data-wabo="inspectorDrawer"]');
+    if (!drawer) return;
+    if (!harnessPrefs.inspectorOpen) {
+      drawer.style.display = 'none';
+      drawer.innerHTML = '';
+      return;
+    }
+    drawer.style.display = 'flex';
+
+    const toolCalls = currentSession.messages.filter((m) => m.role === 'tool');
+    const q = traceSearchQuery.trim().toLowerCase();
+    const filteredCalls = q
+      ? toolCalls.filter((m) => `${m.toolName} ${JSON.stringify(m.toolArgs || {})} ${m.content || ''}`.toLowerCase().includes(q))
+      : toolCalls;
+
+    let selected = toolCalls.find((m) => m.toolCallId === selectedTraceCallId) || filteredCalls[filteredCalls.length - 1] || null;
+    if (selected) selectedTraceCallId = selected.toolCallId;
+
+    const allTools = getAllTools();
+    const disabledSet = new Set(harnessPrefs.disabledTools || []);
+
+    let bodyHtml = '';
+    if (harnessPrefs.inspectorTab === 'trace') {
+      const selectedSchema = selected ? (getToolByName(selected.toolName)?.parameters || {}) : {};
+      let prettyRes = '';
+      if (selected && selected.content) {
+        try { prettyRes = JSON.stringify(JSON.parse(selected.content), null, 2); }
+        catch (_) { prettyRes = String(selected.content); }
+      }
+      const dTab = harnessPrefs.traceDetailTab || 'payload';
+      bodyHtml = `
+        <div class="wabo-insp-search-row">
+          <input class="wabo-input" data-wabo="traceSearch" value="${escHtml(traceSearchQuery)}" placeholder="Search tool calls…" />
+        </div>
+        <div class="wabo-trace-call-list">
+          ${filteredCalls.length === 0 ? `<div class="wabo-empty">${escHtml(wt('traceEmpty'))}</div>` : filteredCalls.map((tc, idx) => `
+            <button type="button" class="wabo-trace-row ${selected && selected.toolCallId === tc.toolCallId ? 'active' : ''}" data-pick-trace="${escHtml(tc.toolCallId)}">
+              <span class="wabo-trace-idx">#${idx + 1}</span>
+              <span class="wabo-trace-fn">${escHtml(tc.toolName)}</span>
+              <span class="wabo-trace-dur">${fmtDuration(tc.durationMs)}</span>
+              <span class="wabo-fold-status ${tc.toolStatus === 'error' ? 'failed' : (tc.toolStatus === 'done' ? 'done' : 'running')}">${tc.toolStatus === 'error' ? '✕' : (tc.toolStatus === 'done' ? '✓' : '⋯')}</span>
+            </button>
+          `).join('')}
+        </div>
+        ${selected ? `
+          <div class="wabo-trace-detail">
+            <div class="wabo-trace-tabs">
+              ${[
+                ['summary', wt('tabSummary')],
+                ['payload', wt('tabPayload')],
+                ['result', wt('tabResult')],
+                ['schema', wt('tabSchema')],
+                ['timing', wt('tabTiming')],
+              ].map(([id, lbl]) => `<button type="button" class="wabo-trace-tab ${dTab === id ? 'active' : ''}" data-trace-dtab="${id}">${escHtml(lbl)}</button>`).join('')}
+            </div>
+            <div class="wabo-trace-pane">
+              ${dTab === 'summary' ? `
+                <div class="wabo-kv"><span>Tool</span><code>${escHtml(selected.toolName)}</code></div>
+                <div class="wabo-kv"><span>Status</span><b>${escHtml(selected.toolStatus)}</b></div>
+                <div class="wabo-kv"><span>Duration</span><b>${fmtDuration(selected.durationMs)}</b></div>
+                <div class="wabo-kv"><span>Payload Size</span><b>${JSON.stringify(selected.toolArgs || {}).length} B</b></div>
+                <div class="wabo-kv"><span>Result Size</span><b>${(selected.content || '').length} B</b></div>
+                ${selected.diff ? `<pre class="wabo-diff-pre">${escHtml(selected.diff.preview)}</pre>` : ''}
+              ` : ''}
+              ${dTab === 'payload' ? `<pre class="wabo-pre wabo-insp-pre"><code>${escHtml(JSON.stringify(selected.toolArgs || {}, null, 2))}</code></pre>` : ''}
+              ${dTab === 'result' ? `<pre class="wabo-pre wabo-insp-pre"><code>${escHtml(prettyRes.slice(0, 8000))}</code></pre>` : ''}
+              ${dTab === 'schema' ? `<pre class="wabo-pre wabo-insp-pre"><code>${escHtml(JSON.stringify(selectedSchema, null, 2))}</code></pre>` : ''}
+              ${dTab === 'timing' ? `
+                <div class="wabo-kv"><span>Started</span><b>${selected.startedAt ? new Date(selected.startedAt).toLocaleTimeString() : '—'}</b></div>
+                <div class="wabo-kv"><span>Elapsed</span><b>${fmtDuration(selected.durationMs)}</b></div>
+                <div class="wabo-timing-bar"><div class="wabo-timing-fill" style="width:${Math.min(100, Math.max(8, Math.round((selected.durationMs || 10) / 10)))}%"></div></div>
+              ` : ''}
+            </div>
+          </div>
+        ` : ''}
+      `;
+    } else {
+      bodyHtml = `
+        <div class="wabo-tools-hdr-bar">
+          <span class="wabo-sec-lbl">${allTools.length - disabledSet.size}/${allTools.length} active</span>
+          <button type="button" class="wabo-btn primary wabo-btn-xs" data-wabo="openPluginCreator">${escHtml(wt('pluginCreateBtn'))}</button>
+        </div>
+        ${pluginCreatorOpen ? `
+          <div class="wabo-plugin-creator">
+            <input class="wabo-input" id="waboNewPlugName" placeholder="plugin_name (e.g. tailnet_ping)" />
+            <input class="wabo-input" id="waboNewPlugDesc" placeholder="Description (what this plugin does)" />
+            <input class="wabo-input" id="waboNewPlugCmd" placeholder="Bash command (e.g. ls -la /Shared {{arg}})" />
+            <div class="wabo-q-foot">
+              <button type="button" class="wabo-btn ghost wabo-btn-xs" data-wabo="cancelPlug">Cancel</button>
+              <button type="button" class="wabo-btn primary wabo-btn-xs" data-wabo="savePlug">Install Plugin</button>
+            </div>
+          </div>
+        ` : ''}
+        <div class="wabo-tools-list">
+          ${allTools.map((t) => {
+            const enabled = !disabledSet.has(t.name);
+            return `
+              <div class="wabo-tool-reg-card ${enabled ? '' : 'is-disabled'}">
+                <div class="wabo-tool-reg-top">
+                  <span class="wabo-tool-ico">${toolIconByCategory(t.category, t.name)}</span>
+                  <code class="wabo-tool-reg-name">${escHtml(t.name)}</code>
+                  ${t.isPlugin ? `<span class="wabo-plug-badge">PLUGIN</span>` : `<span class="wabo-cat-badge">${escHtml(t.category || 'core')}</span>`}
+                  <input type="checkbox" class="wabo-tool-chk" data-toggle-tool="${escHtml(t.name)}" ${enabled ? 'checked' : ''} />
+                </div>
+                <div class="wabo-tool-reg-desc">${escHtml(t.description)}</div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    drawer.innerHTML = `
+      <div class="wabo-insp-hdr">
+        <div class="wabo-insp-tabs">
+          <button type="button" class="wabo-insp-tab ${harnessPrefs.inspectorTab === 'trace' ? 'active' : ''}" data-insp-tab="trace">${escHtml(wt('tabTrace'))} (${toolCalls.length})</button>
+          <button type="button" class="wabo-insp-tab ${harnessPrefs.inspectorTab === 'tools' ? 'active' : ''}" data-insp-tab="tools">${escHtml(wt('tabTools'))} (${allTools.length})</button>
+        </div>
+        <button type="button" class="wabo-insp-close" data-wabo="closeInspector" title="Close">${waboIco('close')}</button>
+      </div>
+      <div class="wabo-insp-body">${bodyHtml}</div>
+    `;
+
+    drawer.querySelector('[data-wabo="closeInspector"]').onclick = () => {
+      harnessPrefs.inspectorOpen = false;
+      saveHarnessPrefs();
+      renderToolbar();
+      renderInspectorDrawer();
+    };
+    drawer.querySelectorAll('[data-insp-tab]').forEach((b) => {
+      b.onclick = () => {
+        harnessPrefs.inspectorTab = b.dataset.inspTab;
+        saveHarnessPrefs();
+        renderToolbar();
+        renderInspectorDrawer();
+      };
+    });
+    const tsInp = drawer.querySelector('[data-wabo="traceSearch"]');
+    if (tsInp) {
+      tsInp.oninput = (e) => {
+        traceSearchQuery = e.target.value;
+        renderInspectorDrawer();
+        const again = winEl.querySelector('[data-wabo="traceSearch"]');
+        if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+      };
+    }
+    drawer.querySelectorAll('[data-pick-trace]').forEach((b) => {
+      b.onclick = () => {
+        selectedTraceCallId = b.dataset.pickTrace;
+        renderInspectorDrawer();
+      };
+    });
+    drawer.querySelectorAll('[data-trace-dtab]').forEach((b) => {
+      b.onclick = () => {
+        harnessPrefs.traceDetailTab = b.dataset.traceDtab;
+        saveHarnessPrefs();
+        renderInspectorDrawer();
+      };
+    });
+    drawer.querySelectorAll('[data-toggle-tool]').forEach((chk) => {
+      chk.onchange = () => {
+        const tname = chk.dataset.toggleTool;
+        const set = new Set(harnessPrefs.disabledTools || []);
+        if (chk.checked) set.delete(tname);
+        else set.add(tname);
+        harnessPrefs.disabledTools = [...set];
+        saveHarnessPrefs();
+        renderInspectorDrawer();
+      };
+    });
+    const openPlugBtn = drawer.querySelector('[data-wabo="openPluginCreator"]');
+    if (openPlugBtn) openPlugBtn.onclick = () => { pluginCreatorOpen = !pluginCreatorOpen; renderInspectorDrawer(); };
+    const cancelPlugBtn = drawer.querySelector('[data-wabo="cancelPlug"]');
+    if (cancelPlugBtn) cancelPlugBtn.onclick = () => { pluginCreatorOpen = false; renderInspectorDrawer(); };
+    const savePlugBtn = drawer.querySelector('[data-wabo="savePlug"]');
+    if (savePlugBtn) {
+      savePlugBtn.onclick = async () => {
+        const name = (drawer.querySelector('#waboNewPlugName')?.value || '').trim();
+        const description = (drawer.querySelector('#waboNewPlugDesc')?.value || '').trim();
+        const commandTemplate = (drawer.querySelector('#waboNewPlugCmd')?.value || '').trim();
+        if (!name || !commandTemplate) return;
+        const reg = getToolByName('register_plugin');
+        if (reg) await reg.run({ name, description: description || name, commandTemplate });
+        pluginCreatorOpen = false;
+        renderToolbar();
+        renderInspectorDrawer();
+      };
+    }
   }
 
   function renderQuestionCardHtml(m) {
@@ -2094,7 +2779,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     }).join('');
     return `
       <div class="wabo-q-wizard" data-qid="${escHtml(tcid)}">
-        <div class="wabo-q-hdr"><span class="wabo-q-badge">?</span><span>Wabo Question</span></div>
+        <div class="wabo-q-hdr"><span class="wabo-q-badge">?</span><span>Wabo Intervention</span></div>
         ${qsHtml}
         <div class="wabo-q-foot">
           <button type="button" class="wabo-btn ghost" data-q-skip="${escHtml(tcid)}">Skip</button>
@@ -2104,6 +2789,35 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     `;
   }
 
+  function renderToolApprovalCardHtml(m) {
+    const argPreview = JSON.stringify(m.toolArgs || {}, null, 2).slice(0, 360);
+    return `
+      <div class="wabo-approval-card">
+        <div class="wabo-approval-hdr">
+          ${waboIco('shield')}
+          <span>${escHtml(wt('toolWait'))}: <code>${escHtml(m.toolName)}</code></span>
+        </div>
+        <pre class="wabo-pre"><code>${escHtml(argPreview)}</code></pre>
+        <div class="wabo-q-foot">
+          <button type="button" class="wabo-btn danger" data-approve-id="${escHtml(m.toolCallId)}" data-approve-act="deny">${escHtml(wt('denyTool'))}</button>
+          <button type="button" class="wabo-btn" data-approve-id="${escHtml(m.toolCallId)}" data-approve-act="session">${escHtml(wt('approveSession'))}</button>
+          <button type="button" class="wabo-btn primary" data-approve-id="${escHtml(m.toolCallId)}" data-approve-act="once">${escHtml(wt('approveOnce'))}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function formatCompactToolArg(toolName, args) {
+    if (!args || typeof args !== 'object') return '';
+    if (args.command) return `$ ${String(args.command).slice(0, 68)}`;
+    if (args.path) return `${args.op ? args.op + ' ' : ''}${args.path}`;
+    if (args.query || args.url) return String(args.query || args.url).slice(0, 64);
+    if (args.action) return `${args.action}${args.target ? ' ' + args.target : ''}${args.text ? ' "' + args.text + '"' : ''}`;
+    if (args.op && Array.isArray(args.goals)) return `${args.op} (${args.goals.length} goals)`;
+    const s = JSON.stringify(args);
+    return s === '{}' ? '' : s.slice(0, 64);
+  }
+
   function bindChatMessageEvents(listEl) {
     listEl.querySelectorAll('[data-fold-toggle]').forEach((btn) => {
       btn.onclick = () => {
@@ -2111,6 +2825,43 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         if (expandedFoldGroups.has(key)) expandedFoldGroups.delete(key);
         else expandedFoldGroups.add(key);
         renderChatMessages();
+      };
+    });
+    listEl.querySelectorAll('[data-inspect-call]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        selectedTraceCallId = btn.dataset.inspectCall;
+        harnessPrefs.inspectorOpen = true;
+        harnessPrefs.inspectorTab = 'trace';
+        saveHarnessPrefs();
+        renderToolbar();
+        renderInspectorDrawer();
+      };
+    });
+    listEl.querySelectorAll('[data-approve-id]').forEach((btn) => {
+      btn.onclick = () => {
+        const fn = pendingApprovalResolvers.get(btn.dataset.approveId);
+        if (fn) fn(btn.dataset.approveAct);
+      };
+    });
+    listEl.querySelectorAll('[data-copy-code]').forEach((btn) => {
+      btn.onclick = () => {
+        const codeEl = btn.closest('.wabo-code-wrap')?.querySelector('code');
+        if (!codeEl) return;
+        navigator.clipboard?.writeText(codeEl.textContent || '').catch(() => {});
+        btn.textContent = 'Copied ✓';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+      };
+    });
+    listEl.querySelectorAll('[data-copy-msg]').forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.copyMsg);
+        const m = currentSession.messages[idx];
+        if (m && m.content) {
+          navigator.clipboard?.writeText(m.content).catch(() => {});
+          btn.textContent = '✓';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+        }
       };
     });
     listEl.querySelectorAll('[data-q-opt]').forEach((btn) => {
@@ -2175,6 +2926,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     if (!winEl) return;
     const listEl = winEl.querySelector('[data-wabo="msgList"]');
     if (!listEl) return;
+    renderGoalsHud();
+
     if (currentSession.messages.length === 0) {
       listEl.innerHTML = `
         <div class="wabo-welcome">
@@ -2182,21 +2935,34 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
           <div class="wabo-welcome-title">${escHtml(wt('welcomeTitle'))}</div>
           <div class="wabo-welcome-desc">${escHtml(wt('welcomeDesc'))}</div>
           <div class="wabo-chips">
-            <button class="wabo-chip" data-chip="debug">${escHtml(wt('chipDebug'))}</button>
-            <button class="wabo-chip" data-chip="os">${escHtml(wt('chipOS'))}</button>
-            <button class="wabo-chip" data-chip="skills">${escHtml(wt('chipSkills'))}</button>
-            <button class="wabo-chip" data-chip="fs">${escHtml(wt('chipFS'))}</button>
+            <button class="wabo-chip" data-chip="debug">${waboIco('tool')}<span>${escHtml(wt('chipDebug'))}</span></button>
+            <button class="wabo-chip" data-chip="os">${waboIco('terminal')}<span>${escHtml(wt('chipOS'))}</span></button>
+            <button class="wabo-chip" data-chip="ptc">${waboIco('goal')}<span>${escHtml(wt('chipPTC'))}</span></button>
+            <button class="wabo-chip" data-chip="creator">${waboIco('plugin')}<span>${escHtml(wt('chipCreator'))}</span></button>
           </div>
         </div>
       `;
-      const chipPrompts = {
-        debug: '/debug',
-        os: '请调用 os_get_state 检查当前 WasmAny OS 的运行状态、已安装应用与窗口布局，并给出简明摘要。',
-        skills: '请列出 ~/.agents/AGENTS.md 与 ~/.agents/skills 下已加载的所有技能，并说明它们的能力。',
-        fs: '请用 run_bash 测试在 ~/wabo-selftest 下执行 mkdir -p、touch、flock -x 锁测试与 stat，然后清理临时目录并汇报结果。',
+      const chipActions = {
+        debug: () => runAgentTurn('/debug', makeUIHooks()),
+        os: () => runAgentTurn('@os @tailscale 请巡检当前 WasmAny OS 的运行态、窗口布局与 Tailscale 网络状态并输出精炼摘要。', makeUIHooks()),
+        ptc: () => {
+          harnessPrefs.operatingMode = 'ptc';
+          currentSession.mode = 'ptc';
+          saveHarnessPrefs();
+          renderWindow();
+          runAgentTurn('请先用 manage_goals 拆解 3 个校验步骤，然后在 ~/wabo-selftest 下测试 mkdir、文件写入与 flock -x 锁，完成后清理临时目录并逐项更新目标状态。', makeUIHooks());
+        },
+        creator: () => {
+          harnessPrefs.operatingMode = 'creator';
+          harnessPrefs.inspectorOpen = true;
+          harnessPrefs.inspectorTab = 'tools';
+          pluginCreatorOpen = true;
+          saveHarnessPrefs();
+          renderWindow();
+        },
       };
       listEl.querySelectorAll('[data-chip]').forEach((btn) => {
-        btn.onclick = () => runAgentTurn(chipPrompts[btn.dataset.chip], makeUIHooks());
+        btn.onclick = () => { const fn = chipActions[btn.dataset.chip]; if (fn) fn(); };
       });
       return;
     }
@@ -2207,7 +2973,15 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     while (i < msgs.length) {
       const m = msgs[i];
       if (m.role === 'user') {
-        htmlParts.push(`<div class="wabo-msg wabo-msg-user"><div class="wabo-bubble wabo-bubble-user">${escHtml(m.content).replace(/\n/g, '<br/>')}</div></div>`);
+        const ctxBadges = Array.isArray(m.contexts) && m.contexts.length
+          ? `<div class="wabo-user-ctx-row">${m.contexts.map((t) => `<span class="wabo-ctx-tag">${escHtml(t)}</span>`).join('')}</div>`
+          : '';
+        htmlParts.push(`<div class="wabo-msg wabo-msg-user">${ctxBadges}<div class="wabo-bubble wabo-bubble-user">${escHtml(m.content).replace(/\n/g, '<br/>')}</div></div>`);
+        i++;
+        continue;
+      }
+      if (m.role === 'tool' && m.toolStatus === 'awaiting_approval') {
+        htmlParts.push(renderToolApprovalCardHtml(m));
         i++;
         continue;
       }
@@ -2221,60 +2995,52 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const groupItems = [];
         while (i < msgs.length) {
           const cur = msgs[i];
-          if (cur.role === 'tool' && cur.toolName !== 'ask_question' && !cur.questionData) {
+          if (cur.role === 'tool' && cur.toolStatus !== 'awaiting_approval' && cur.toolName !== 'ask_question' && !cur.questionData) {
             groupItems.push(cur);
             i++;
           } else if (cur.role === 'assistant' && !cur.content && !cur.streaming && cur.toolCalls && cur.toolCalls.length > 0) {
-            if (cur.thinking) groupItems.push({ role: 'thought', content: cur.thinking });
+            if (cur.thinking) groupItems.push({ role: 'thought', content: cur.thinking, durationMs: cur.thinkDurationMs });
             i++;
           } else {
             break;
           }
         }
         const foldKey = `fg-${groupStart}-${groupItems[0].toolCallId || groupStart}`;
-        const expanded = expandedFoldGroups.has(foldKey);
         const tools = groupItems.filter((x) => x.role === 'tool');
         const hasRunning = tools.some((x) => x.toolStatus === 'running');
         const hasFailed = tools.some((x) => x.toolStatus === 'error');
-        const lastTool = tools[tools.length - 1];
+        // Default-expand single or active tool trajectories in Harness style unless user folded
+        const expanded = expandedFoldGroups.has(foldKey) || tools.length <= 3 || hasRunning || hasFailed;
         const totalMs = tools.reduce((acc, x) => acc + (x.durationMs || 0), 0);
-        const leadTxt = hasRunning ? wt('runningTool') : (tools.length === 1 ? tools[0].toolName : `${tools.length} tools`);
-        const detailTxt = lastTool
-          ? `${tools.length > 1 ? lastTool.toolName + ' · ' : ''}${totalMs > 0 ? (totalMs >= 1000 ? (totalMs / 1000).toFixed(1) + 's' : totalMs + 'ms') : ''}`
-          : '';
+        const leadTxt = hasRunning ? wt('runningTool') : `${tools.length} tool call${tools.length > 1 ? 's' : ''}`;
+        const detailTxt = tools.map((t) => t.toolName).slice(0, 3).join(' → ') + (tools.length > 3 ? ' …' : '');
         const statusCls = hasFailed ? 'failed' : (hasRunning ? 'running' : 'done');
         const statusGlyph = hasFailed ? '✕' : (hasRunning ? '⋯' : '✓');
 
         const innerHtml = expanded ? `
-          <div class="wabo-fold-body">
+          <div class="wabo-traj-list">
             ${groupItems.map((it) => {
               if (it.role === 'thought') {
-                return `<div class="wabo-fold-thought">${escHtml(it.content).slice(0, 500)}</div>`;
+                return `<div class="wabo-fold-thought">${waboIco('brain')}<span>${escHtml(it.content).slice(0, 420)}</span></div>`;
               }
               const bCls = it.toolStatus === 'error' ? 'err' : (it.toolStatus === 'done' ? 'ok' : 'run');
-              const bTxt = it.toolStatus === 'error' ? wt('toolErr') : (it.toolStatus === 'done' ? wt('toolDone') : wt('runningTool'));
-              const argStr = JSON.stringify(it.toolArgs || {});
-              const outPreview = String(it.content || '').slice(0, 1200);
+              const compactArg = formatCompactToolArg(it.toolName, it.toolArgs);
+              const diffChip = it.diff && (it.diff.added || it.diff.removed)
+                ? `<span class="wabo-diff-chip"><b class="add">+${it.diff.added}</b> <b class="rem">−${it.diff.removed}</b></span>`
+                : '';
               return `
-                <details class="wabo-tool-card">
-                  <summary class="wabo-tool-sum">
-                    <span class="wabo-tool-ico">${waboIco('tool')}</span>
-                    <span class="wabo-tool-name">${escHtml(it.toolName || 'tool')}</span>
-                    <span class="wabo-tool-args">${escHtml(argStr.slice(0, 72))}</span>
-                    <span class="wabo-tool-badge ${bCls}">${escHtml(bTxt)}</span>
-                  </summary>
-                  <div class="wabo-tool-body">
-                    <div class="wabo-tool-sec">Args</div>
-                    <pre class="wabo-pre"><code>${escHtml(JSON.stringify(it.toolArgs || {}, null, 2))}</code></pre>
-                    <div class="wabo-tool-sec">Result</div>
-                    <pre class="wabo-pre"><code>${escHtml(outPreview)}</code></pre>
-                  </div>
-                </details>
+                <div class="wabo-traj-row" data-inspect-call="${escHtml(it.toolCallId)}">
+                  <span class="wabo-traj-pill">TOOL</span>
+                  <span class="wabo-tool-ico">${toolIconByCategory(it.toolCategory, it.toolName)}</span>
+                  <code class="wabo-traj-name">${escHtml(it.toolName || 'tool')}</code>
+                  <span class="wabo-traj-arg">${escHtml(compactArg)}</span>
+                  ${diffChip}
+                  <span class="wabo-traj-time">${it.durationMs ? fmtDuration(it.durationMs) : ''}</span>
+                  <span class="wabo-tool-badge ${bCls}">${it.toolStatus === 'error' ? '✕' : (it.toolStatus === 'done' ? '✓' : '⋯')}</span>
+                </div>
+                ${it.diff && it.diff.preview ? `<pre class="wabo-diff-pre">${escHtml(it.diff.preview)}</pre>` : ''}
               `;
             }).join('')}
-            <div class="wabo-fold-foot">
-              <button type="button" class="wabo-fold-collapse-btn" data-fold-toggle="${escHtml(foldKey)}">Collapse</button>
-            </div>
           </div>
         ` : '';
 
@@ -2284,6 +3050,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
               <span class="wabo-fold-caret">${expanded ? '▾' : '▸'}</span>
               <span class="wabo-fold-lead">${escHtml(leadTxt)}</span>
               <span class="wabo-fold-detail">${escHtml(detailTxt)}</span>
+              ${totalMs > 0 ? `<span class="wabo-traj-time">${fmtDuration(totalMs)}</span>` : ''}
               <span class="wabo-fold-status ${statusCls}">${statusGlyph}</span>
             </button>
             ${innerHtml}
@@ -2291,20 +3058,72 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         `);
         continue;
       }
+
+      const thinkLabel = m.streaming && !m.content
+        ? wt('thinking')
+        : `${wt('thoughtDone')} ${fmtDuration(m.thinkDurationMs || 800)}`;
       const thinkHtml = m.thinking
-        ? `<details class="wabo-think"><summary>${escHtml(wt('thinking'))}</summary><div class="wabo-think-body">${escHtml(m.thinking).replace(/\n/g, '<br/>')}</div></details>`
+        ? `
+          <details class="wabo-think" ${m.streaming && !m.content ? 'open' : ''}>
+            <summary>${waboIco('brain')}<span>${escHtml(thinkLabel)}</span></summary>
+            <div class="wabo-think-body">${escHtml(m.thinking).replace(/\n/g, '<br/>')}</div>
+          </details>
+        `
         : '';
       const bodyHtml = m.content
         ? renderMarkdown(m.content)
-        : (m.streaming ? `<span class="wabo-typing">${escHtml(wt('thinking'))}</span>` : '');
+        : (m.streaming && !m.thinking ? `<span class="wabo-typing">${escHtml(wt('thinking'))}</span>` : '');
       if (thinkHtml || bodyHtml) {
-        htmlParts.push(`<div class="wabo-msg wabo-msg-ai"><div class="wabo-bubble wabo-bubble-ai">${thinkHtml}${bodyHtml}</div></div>`);
+        const footerAct = (!m.streaming && m.content)
+          ? `<div class="wabo-msg-actions"><button type="button" class="wabo-msg-act-btn" data-copy-msg="${i}">Copy</button>${m.durationMs ? `<span>${fmtDuration(m.durationMs)}</span>` : ''}</div>`
+          : '';
+        htmlParts.push(`<div class="wabo-msg wabo-msg-ai"><div class="wabo-bubble wabo-bubble-ai">${thinkHtml}${bodyHtml}</div>${footerAct}</div>`);
       }
       i++;
     }
     listEl.innerHTML = htmlParts.join('');
     bindChatMessageEvents(listEl);
     listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function renderContextChipsBar(container) {
+    if (!container) return;
+    container.innerHTML = `
+      ${attachedContexts.map((id) => {
+        const cp = CONTEXT_PROVIDERS.find((x) => x.id === id);
+        return cp ? `<span class="wabo-ctx-pill">${escHtml(cp.tag)}<button type="button" data-rm-ctx="${escHtml(id)}">×</button></span>` : '';
+      }).join('')}
+      <button type="button" class="wabo-ctx-add-btn" data-wabo="ctxMenuBtn">${escHtml(wt('ctxAdd'))}</button>
+    `;
+    container.querySelectorAll('[data-rm-ctx]').forEach((b) => {
+      b.onclick = () => {
+        attachedContexts = attachedContexts.filter((x) => x !== b.dataset.rmCtx);
+        renderContextChipsBar(container);
+      };
+    });
+    const menuBtn = container.querySelector('[data-wabo="ctxMenuBtn"]');
+    if (menuBtn) {
+      menuBtn.onclick = () => {
+        const pop = winEl && winEl.querySelector('[data-wabo="ctxPop"]');
+        if (!pop) return;
+        if (pop.style.display === 'flex') { pop.style.display = 'none'; return; }
+        pop.innerHTML = CONTEXT_PROVIDERS.map((cp) => `
+          <button type="button" class="wabo-slash-item" data-pick-ctx="${escHtml(cp.id)}">
+            <span class="wabo-slash-cmd">${escHtml(cp.tag)}</span>
+            <span class="wabo-slash-desc">${escHtml(cp.label)} — ${escHtml(cp.desc)}</span>
+          </button>
+        `).join('');
+        pop.style.display = 'flex';
+        pop.querySelectorAll('[data-pick-ctx]').forEach((item) => {
+          item.onclick = () => {
+            const cid = item.dataset.pickCtx;
+            if (!attachedContexts.includes(cid)) attachedContexts.push(cid);
+            pop.style.display = 'none';
+            renderContextChipsBar(container);
+          };
+        });
+      };
+    }
   }
 
   function renderChatView(body) {
@@ -2319,38 +3138,56 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     ).join('');
 
     body.innerHTML = `
-      ${needsKey ? `
-        <div class="wabo-key-banner">
-          <div class="wabo-key-banner-txt"><span class="wabo-key-banner-ico">${waboIco('key')}</span><span>${escHtml(wt('needKeyBanner'))}</span></div>
-          <div class="wabo-key-banner-row">
-            <input class="wabo-input" type="password" data-wabo="quickKey" placeholder="${escHtml(wt('keyPh'))}" />
-            <button class="wabo-btn primary" data-wabo="saveQuickKey">${escHtml(wt('btnSaveKey'))}</button>
-            <button class="wabo-btn ghost" data-wabo="openMoreProv">${escHtml(wt('btnMoreProviders'))}</button>
-          </div>
-        </div>
-      ` : ''}
-      <div class="wabo-msg-list" data-wabo="msgList"></div>
-      <div class="wabo-composer">
-        <div class="wabo-slash-pop" data-wabo="slashPop" style="display:none;"></div>
-        <div class="wabo-composer-box">
-          <textarea class="wabo-composer-input" data-wabo="promptInput" rows="1" placeholder="${escHtml(wt('inputPh'))}"></textarea>
-          <div class="wabo-composer-footer">
-            <div class="wabo-composer-meta">
-              <button type="button" class="wabo-composer-icon-btn" data-wabo="slashBtn" title="Slash Commands">/</button>
-              <select class="wabo-sel wabo-sel-compact" data-wabo-act="selProv" title="Provider">${provOpts}</select>
-              <select class="wabo-sel wabo-sel-compact" data-wabo-act="selModel" title="Model">${modelOpts}</select>
+      <div class="wabo-workbench">
+        <aside class="wabo-rail" data-wabo="sessionRail" style="${harnessPrefs.sidebarOpen ? '' : 'display:none;'}"></aside>
+        <section class="wabo-stage">
+          ${needsKey ? `
+            <div class="wabo-key-banner">
+              <div class="wabo-key-banner-txt"><span class="wabo-key-banner-ico">${waboIco('key')}</span><span>${escHtml(wt('needKeyBanner'))}</span></div>
+              <div class="wabo-key-banner-row">
+                <input class="wabo-input" type="password" data-wabo="quickKey" placeholder="${escHtml(wt('keyPh'))}" />
+                <button class="wabo-btn primary" data-wabo="saveQuickKey">${escHtml(wt('btnSaveKey'))}</button>
+                <button class="wabo-btn ghost" data-wabo="openMoreProv">${escHtml(wt('btnMoreProviders'))}</button>
+              </div>
             </div>
-            <div class="wabo-composer-acts">
-              <span class="wabo-key-hint">Enter ↵</span>
-              ${agentBusy
-                ? `<button type="button" class="wabo-send-btn stop" data-wabo="stopBtn" title="${escHtml(wt('btnStop'))}">${waboIco('stop')}</button>`
-                : `<button type="button" class="wabo-send-btn" data-wabo="sendBtn" title="${escHtml(wt('btnSend'))}">${waboIco('send')}</button>`
-              }
+          ` : ''}
+          <div class="wabo-goals-hud" data-wabo="goalsHud" style="display:none;"></div>
+          <div class="wabo-msg-list" data-wabo="msgList"></div>
+          <div class="wabo-composer">
+            <div class="wabo-slash-pop" data-wabo="slashPop" style="display:none;"></div>
+            <div class="wabo-slash-pop" data-wabo="ctxPop" style="display:none;"></div>
+            <div class="wabo-composer-box">
+              <div class="wabo-ctx-bar" data-wabo="ctxBar"></div>
+              <textarea class="wabo-composer-input" data-wabo="promptInput" rows="1" placeholder="${escHtml(wt('inputPh'))}"></textarea>
+              <div class="wabo-composer-footer">
+                <div class="wabo-composer-meta">
+                  <button type="button" class="wabo-composer-icon-btn" data-wabo="slashBtn" title="Slash Commands">/</button>
+                  <select class="wabo-sel wabo-sel-compact" data-wabo-act="selProv" title="Provider">${provOpts}</select>
+                  <select class="wabo-sel wabo-sel-compact" data-wabo-act="selModel" title="Model">${modelOpts}</select>
+                  <select class="wabo-sel wabo-sel-compact wabo-perm-sel" data-wabo-act="selPerm" title="Permission Policy">
+                    <option value="auto" ${harnessPrefs.permissionMode === 'auto' ? 'selected' : ''}>⚡ ${escHtml(wt('permAuto'))}</option>
+                    <option value="ask" ${harnessPrefs.permissionMode === 'ask' ? 'selected' : ''}>🛡 ${escHtml(wt('permAsk'))}</option>
+                    <option value="readonly" ${harnessPrefs.permissionMode === 'readonly' ? 'selected' : ''}>👁 ${escHtml(wt('permRead'))}</option>
+                  </select>
+                </div>
+                <div class="wabo-composer-acts">
+                  <span class="wabo-key-hint">Enter ↵</span>
+                  ${agentBusy
+                    ? `<button type="button" class="wabo-send-btn stop" data-wabo="stopBtn" title="${escHtml(wt('btnStop'))}">${waboIco('stop')}</button>`
+                    : `<button type="button" class="wabo-send-btn" data-wabo="sendBtn" title="${escHtml(wt('btnSend'))}">${waboIco('send')}</button>`
+                  }
+                </div>
+              </div>
             </div>
           </div>
-        </div>
+        </section>
+        <aside class="wabo-inspector" data-wabo="inspectorDrawer" style="${harnessPrefs.inspectorOpen ? '' : 'display:none;'}"></aside>
       </div>
     `;
+
+    renderSessionRail();
+    renderContextChipsBar(body.querySelector('[data-wabo="ctxBar"]'));
+    renderInspectorDrawer();
 
     body.querySelector('[data-wabo-act="selProv"]').onchange = (e) => {
       providerStore.activeProviderId = e.target.value;
@@ -2363,6 +3200,11 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       providerStore.activeModel = e.target.value;
       saveProviderStore();
       renderToolbar();
+    };
+    body.querySelector('[data-wabo-act="selPerm"]').onchange = (e) => {
+      harnessPrefs.permissionMode = e.target.value;
+      sessionAutoApproveMutating = false;
+      saveHarnessPrefs();
     };
 
     if (needsKey) {
@@ -2386,42 +3228,77 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
 
     const ta = body.querySelector('[data-wabo="promptInput"]');
     const slashPop = body.querySelector('[data-wabo="slashPop"]');
+    const ctxPop = body.querySelector('[data-wabo="ctxPop"]');
     const slashBtn = body.querySelector('[data-wabo="slashBtn"]');
     const autoResize = () => {
       ta.style.height = 'auto';
-      ta.style.height = Math.min(140, Math.max(38, ta.scrollHeight)) + 'px';
+      ta.style.height = Math.min(150, Math.max(38, ta.scrollHeight)) + 'px';
     };
-    const updateSlashPop = () => {
+
+    const updateAutocompletes = () => {
       const v = ta.value;
-      if (!v.startsWith('/') || v.includes(' ')) {
-        slashPop.style.display = 'none';
+      if (v.startsWith('/') && !v.includes(' ')) {
+        ctxPop.style.display = 'none';
+        const q = v.toLowerCase();
+        const hits = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+        if (!hits.length) { slashPop.style.display = 'none'; return; }
+        slashPop.innerHTML = hits.map((c) => `
+          <button type="button" class="wabo-slash-item" data-pick-slash="${escHtml(c.cmd)}">
+            <span class="wabo-slash-cmd">${escHtml(c.cmd)}</span>
+            <span class="wabo-slash-desc">${escHtml(c.desc)}</span>
+          </button>
+        `).join('');
+        slashPop.style.display = 'flex';
+        slashPop.querySelectorAll('[data-pick-slash]').forEach((b) => {
+          b.onclick = () => {
+            const picked = b.dataset.pickSlash;
+            slashPop.style.display = 'none';
+            if (picked === '/mode' || picked === '/goal') {
+              ta.value = picked + ' ';
+              ta.focus();
+            } else {
+              ta.value = picked;
+              doSend();
+            }
+          };
+        });
         return;
       }
-      const q = v.toLowerCase();
-      const hits = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
-      if (!hits.length) { slashPop.style.display = 'none'; return; }
-      slashPop.innerHTML = hits.map((c) => `
-        <button type="button" class="wabo-slash-item" data-pick-slash="${escHtml(c.cmd)}">
-          <span class="wabo-slash-cmd">${escHtml(c.cmd)}</span>
-          <span class="wabo-slash-desc">${escHtml(c.desc)}</span>
-        </button>
-      `).join('');
-      slashPop.style.display = 'flex';
-      slashPop.querySelectorAll('[data-pick-slash]').forEach((b) => {
-        b.onclick = () => {
-          ta.value = b.dataset.pickSlash;
-          slashPop.style.display = 'none';
-          doSend();
-        };
-      });
+      slashPop.style.display = 'none';
+      const atMatch = /(?:^|\s)@([a-z]*)$/i.exec(v);
+      if (atMatch) {
+        const q = atMatch[1].toLowerCase();
+        const hits = CONTEXT_PROVIDERS.filter((cp) => cp.id.startsWith(q));
+        if (!hits.length) { ctxPop.style.display = 'none'; return; }
+        ctxPop.innerHTML = hits.map((cp) => `
+          <button type="button" class="wabo-slash-item" data-pick-inline-ctx="${escHtml(cp.id)}">
+            <span class="wabo-slash-cmd">${escHtml(cp.tag)}</span>
+            <span class="wabo-slash-desc">${escHtml(cp.label)} — ${escHtml(cp.desc)}</span>
+          </button>
+        `).join('');
+        ctxPop.style.display = 'flex';
+        ctxPop.querySelectorAll('[data-pick-inline-ctx]').forEach((b) => {
+          b.onclick = () => {
+            const cid = b.dataset.pickInlineCtx;
+            if (!attachedContexts.includes(cid)) attachedContexts.push(cid);
+            ta.value = v.replace(/@([a-z]*)$/i, '').trimEnd() + (v.trim() ? ' ' : '');
+            ctxPop.style.display = 'none';
+            renderContextChipsBar(body.querySelector('[data-wabo="ctxBar"]'));
+            ta.focus();
+          };
+        });
+      } else {
+        ctxPop.style.display = 'none';
+      }
     };
+
     slashBtn.onclick = () => {
       if (slashPop.style.display === 'flex') { slashPop.style.display = 'none'; return; }
       ta.value = '/';
       ta.focus();
-      updateSlashPop();
+      updateAutocompletes();
     };
-    ta.addEventListener('input', () => { autoResize(); updateSlashPop(); });
+    ta.addEventListener('input', () => { autoResize(); updateAutocompletes(); });
 
     let imeComposing = false;
     ta.addEventListener('compositionstart', () => { imeComposing = true; });
@@ -2432,12 +3309,13 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       if (!val) return;
       ta.value = '';
       slashPop.style.display = 'none';
+      ctxPop.style.display = 'none';
       autoResize();
       runAgentTurn(val, makeUIHooks());
     };
     ta.onkeydown = (e) => {
       if (e.isComposing || e.keyCode === 229 || imeComposing) return;
-      if (e.key === 'Escape') { slashPop.style.display = 'none'; return; }
+      if (e.key === 'Escape') { slashPop.style.display = 'none'; ctxPop.style.display = 'none'; return; }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         doSend();
@@ -2468,7 +3346,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     body.innerHTML = `
       <div class="wabo-pane-hdr">
         <button class="wabo-btn ghost wabo-back-btn" data-wabo-p="back">${waboIco('back')}<span>${escHtml(wt('provBack'))}</span></button>
-        <span class="wabo-pane-title">${escHtml(wt('btnProviders'))}</span>
+        <span class="wabo-pane-title">${escHtml(wt('provTitle'))}</span>
         <span class="wabo-pane-spacer"></span>
         <button class="wabo-btn primary" data-wabo-p="addCustom">${waboIco('newchat')}<span>${escHtml(wt('provAddCustom'))}</span></button>
       </div>
@@ -2566,12 +3444,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
       el.onclick = () => { editingProviderId = el.dataset.editPid; provTestResult = ''; renderProvidersView(body); };
     });
     const toggleEl = body.querySelector('[data-wabo-p="togglePresets"]');
-    if (toggleEl) {
-      toggleEl.onclick = () => {
-        presetPanelOpen = !presetPanelOpen;
-        renderProvidersView(body);
-      };
-    }
+    if (toggleEl) toggleEl.onclick = () => { presetPanelOpen = !presetPanelOpen; renderProvidersView(body); };
     const searchEl = body.querySelector('[data-wabo-p="search"]');
     if (searchEl) {
       searchEl.oninput = (e) => {
@@ -2597,10 +3470,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     });
 
     const readFormInto = (target) => {
-      const gv = (sel, fallback) => {
-        const el = body.querySelector(sel);
-        return el ? el.value : fallback;
-      };
+      const gv = (sel, fallback) => { const el = body.querySelector(sel); return el ? el.value : fallback; };
       target.name = (gv('#waboProvName', '') || '').trim() || target.name;
       target.protocol = gv('#waboProvProto', target.protocol || 'openai');
       target.baseUrl = (gv('#waboProvUrl', '') || '').trim();
@@ -2612,12 +3482,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
 
     const saveBtn = body.querySelector('[data-wabo-p="save"]');
     if (saveBtn && editing) {
-      saveBtn.onclick = () => {
-        readFormInto(editing);
-        saveProviderStore();
-        provTestResult = '✓ Saved.';
-        renderProvidersView(body);
-      };
+      saveBtn.onclick = () => { readFormInto(editing); saveProviderStore(); provTestResult = '✓ Saved.'; renderProvidersView(body); };
     }
     const useBtn = body.querySelector('[data-wabo-p="use"]');
     if (useBtn && editing) {
@@ -2655,9 +3520,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
           const hdrs = editing.protocol === 'anthropic'
             ? { 'x-api-key': editing.apiKey || '', 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
             : (editing.apiKey ? { Authorization: `Bearer ${editing.apiKey}` } : {});
-          const payload = editing.protocol === 'anthropic'
-            ? { model: editing.models[0], max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] }
-            : { model: editing.models[0], max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
+          const payload = { model: editing.models[0], max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
           const r = await fetchLLMWithRoute(editing, url, hdrs, payload);
           const txt = await r.text().catch(() => '');
           provTestResult = r.ok ? `✓ Connected (HTTP ${r.status})` : `✗ HTTP ${r.status}: ${txt.slice(0, 160)}`;
@@ -2672,6 +3535,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
   async function renderSkillsView(body) {
     const agentsMd = await readAgentsMd();
     const skills = await listSkills();
+    await reloadDynamicPlugins();
     if (!winEl || currentView !== 'skills') return;
     body.innerHTML = `
       <div class="wabo-pane-hdr">
@@ -2701,6 +3565,19 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
             <div class="wabo-skill-desc">${escHtml(sk.description)}</div>
           </div>
         `).join('') : `<div class="wabo-empty">—</div>`}
+        <div class="wabo-sec-lbl">${escHtml(wt('pluginsListTitle'))} · ${dynamicPlugins.length}</div>
+        ${dynamicPlugins.length ? dynamicPlugins.map((pl) => `
+          <div class="wabo-skill-card">
+            <div class="wabo-skill-hdr">
+              <div class="wabo-skill-info">
+                <strong class="wabo-skill-name">${waboIco('plugin')}<span>${escHtml(pl.name)}</span></strong>
+                <span class="wabo-skill-path">${escHtml(pl.commandTemplate)}</span>
+              </div>
+              <button class="wabo-btn" data-edit-file="${escHtml(pl.path)}">${escHtml(wt('skillsEditBtn'))}</button>
+            </div>
+            <div class="wabo-skill-desc">${escHtml(pl.description)}</div>
+          </div>
+        `).join('') : `<div class="wabo-empty">—</div>`}
       </div>
     `;
     body.querySelector('[data-wabo-s="back"]').onclick = () => { currentView = 'chat'; renderWindow(); };
@@ -2711,46 +3588,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
         const fsApi = window.__wasmanyFS;
         if (!fsApi || !fsApi.openFileViewer) return;
         const bytes = await fsApi.osReadFile(p);
-        if (bytes) {
-          fsApi.openFileViewer({ name: p.split('/').pop(), path: p, bytes, scope: { type: 'shared', path: p } });
-        }
-      };
-    });
-  }
-
-  async function renderSessionsView(body) {
-    const sessions = await listSavedSessions();
-    if (!winEl || currentView !== 'sessions') return;
-    body.innerHTML = `
-      <div class="wabo-pane-hdr">
-        <button class="wabo-btn ghost wabo-back-btn" data-wabo-h="back">${waboIco('back')}<span>${escHtml(wt('provBack'))}</span></button>
-        <span class="wabo-pane-title">${escHtml(wt('btnSessions'))} · ${sessions.length}</span>
-      </div>
-      <div class="wabo-skills-wrap">
-        ${sessions.length === 0 ? `<div class="wabo-empty">${escHtml(wt('sessionsEmpty'))}</div>` : sessions.map((s) => `
-          <div class="wabo-skill-card wabo-sess-row" data-open-sid="${escHtml(s.id)}">
-            <div class="wabo-sess-info">
-              <strong class="wabo-skill-name">${escHtml(s.title || s.id)}</strong>
-              <div class="wabo-sess-meta">${(s.messages || []).length} msgs · ${new Date(s.updatedAt || Date.now()).toLocaleString()}</div>
-            </div>
-            <button class="wabo-btn danger" data-del-sid="${escHtml(s.id)}" title="${escHtml(wt('provDelete'))}">${waboIco('close')}</button>
-          </div>
-        `).join('')}
-      </div>
-    `;
-    body.querySelector('[data-wabo-h="back"]').onclick = () => { currentView = 'chat'; renderWindow(); };
-    body.querySelectorAll('[data-open-sid]').forEach((row) => {
-      row.onclick = (e) => {
-        if (e.target.closest('[data-del-sid]')) return;
-        const found = sessions.find((x) => x.id === row.dataset.openSid);
-        if (found) { currentSession = found; currentView = 'chat'; renderWindow(); }
-      };
-    });
-    body.querySelectorAll('[data-del-sid]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        if (window.__wasmanyFS) await window.__wasmanyFS.osDelete(`${SESSIONS_DIR}/${btn.dataset.delSid}.json`);
-        renderSessionsView(body);
+        if (bytes) fsApi.openFileViewer({ name: p.split('/').pop(), path: p, bytes, scope: { type: 'shared', path: p } });
       };
     });
   }
@@ -2762,7 +3600,6 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     if (!body) return;
     if (currentView === 'providers') renderProvidersView(body);
     else if (currentView === 'skills') renderSkillsView(body);
-    else if (currentView === 'sessions') renderSessionsView(body);
     else renderChatView(body);
   }
 
@@ -2770,19 +3607,52 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     window.__wasmanyI18n.onLangChange(() => { if (winEl) renderWindow(); });
   }
 
-  // Seed ~/.agents on OS boot
-  setTimeout(() => { ensureAgentsHome().catch(() => {}); }, 200);
+  setTimeout(() => { ensureAgentsHome().then(() => refreshSessionsCache()).catch(() => {}); }, 200);
 
   window.__wasmanyAgent = {
     name: 'Wabo',
     open,
-    debugInstance: (instanceId) => open({
-      prompt: `/debug ${instanceId || ''}`.trim(),
-    }),
+    debugInstance: (instanceId) => open({ prompt: `/debug ${instanceId || ''}`.trim() }),
     runPrompt: (text) => {
       if (!winEl) open({});
       return runAgentTurn(text, makeUIHooks());
     },
+    getMode: () => harnessPrefs.operatingMode,
+    setMode: (m) => {
+      if (['standard', 'ptc', 'minimal', 'creator'].includes(m)) {
+        harnessPrefs.operatingMode = m;
+        currentSession.mode = m;
+        saveHarnessPrefs();
+        if (winEl) renderWindow();
+      }
+    },
+    getPermissionMode: () => harnessPrefs.permissionMode,
+    setPermissionMode: (p) => {
+      if (['auto', 'ask', 'readonly'].includes(p)) {
+        harnessPrefs.permissionMode = p;
+        saveHarnessPrefs();
+        if (winEl) renderWindow();
+      }
+    },
+    getGoals: () => JSON.parse(JSON.stringify(currentSession.goals || [])),
+    setGoals: (goals) => {
+      currentSession.goals = Array.isArray(goals) ? goals : [];
+      if (winEl) renderWindow();
+    },
+    attachContext: (id) => {
+      if (CONTEXT_PROVIDERS.some((x) => x.id === id) && !attachedContexts.includes(id)) {
+        attachedContexts.push(id);
+        if (winEl) renderWindow();
+      }
+    },
+    openInspector: (tab = 'trace', callId = null) => {
+      harnessPrefs.inspectorOpen = true;
+      harnessPrefs.inspectorTab = tab;
+      if (callId) selectedTraceCallId = callId;
+      saveHarnessPrefs();
+      if (winEl) renderWindow();
+    },
+    getCurrentSession: () => currentSession,
     getProviders: () => JSON.parse(JSON.stringify(providerStore)),
     setProviders: (next) => {
       if (next && Array.isArray(next.providers) && next.providers.length) {
@@ -2795,9 +3665,9 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox 1.37 / B
     ensureAgentsHome,
     listSkills,
     readAgentsMd,
-    listTools: () => WABO_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+    listTools: () => getAllTools().map((t) => ({ name: t.name, category: t.category, mutating: !!t.mutating, description: t.description })),
     executeTool: async (name, args) => {
-      const t = TOOL_MAP.get(name);
+      const t = getToolByName(name);
       if (!t) throw new Error('Unknown tool: ' + name);
       return await t.run(args || {});
     },

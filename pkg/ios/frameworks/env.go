@@ -2,19 +2,25 @@ package frameworks
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guestcookie"
 	"github.com/felix021/wasmany/pkg/gpu"
 	"github.com/felix021/wasmany/pkg/hwsim"
 	"github.com/felix021/wasmany/pkg/ios/objc"
+	"github.com/felix021/wasmany/pkg/netbus"
+	"github.com/felix021/wasmany/pkg/preferences"
 )
 
 type HTTPResponse struct {
 	StatusCode int
 	Headers    map[string]string
+	SetCookies []string
+	URL        string
 	Body       []byte
 	Err        error
 }
@@ -22,33 +28,50 @@ type HTTPResponse struct {
 type HTTPFetchFunc func(method, url string, headers map[string]string, body []byte) HTTPResponse
 
 type Env struct {
-	RT             *objc.Runtime
-	VFS            *VFS
-	HTTPFetch      HTTPFetchFunc
-	BundleID       string
-	AppName        string
-	ExecutableName string
-	AppVersion     string
-	BuildNumber    string
-	ProcessArgs    []string
+	RT          *objc.Runtime
+	VFS         *VFS
+	closeSQLite func()
+	HTTPFetch   HTTPFetchFunc
+	// DisableAutomaticCookies is set by transports that cannot safely bind
+	// redirects and response headers to the guest's URL.
+	DisableAutomaticCookies bool
+	localCookies            guestcookie.Jar
+	BundleID                string
+	AppName                 string
+	ExecutableName          string
+	AppVersion              string
+	BuildNumber             string
+	ProcessArgs             []string
 
 	// Shared runtime state
-	UserDefaults   map[string]any
-	Clipboard      string
-	Notifications  map[string][]notifObserver
-	App            uint64
-	AppDelegate    uint64
-	KeyWindow      uint64
-	RootVC         uint64
-	PresentedVC    uint64
-	ActiveAlert    uint64
-	ActivePlayer   uint64
-	ActiveVideoURL string
-	VideoEnded     bool
-	ActiveWebView  uint64
-	ActiveWebURL   string
-	ActiveWebHTML  string
-	ActiveWebBase  string
+	UserDefaults       map[string]any
+	registeredDefaults map[string]uint64
+	SavePreferences    preferences.Save
+	Clipboard          string
+	Notifications      map[string][]notifObserver
+	App                uint64
+	AppDelegate        uint64
+	appState           uint64
+	windowScene        uint64
+	sceneDelegate      uint64
+	KeyWindow          uint64
+	firstResponder     uint64
+	RootVC             uint64
+	PresentedVC        uint64
+	ActiveAlert        uint64
+	alertSerial        uint64
+	OnAwaitAlert       func()
+	ActivePlayer       uint64
+	ActiveVideoURL     string
+	VideoEnded         bool
+	ActiveWebView      uint64
+	ActiveWebURL       string
+	ActiveWebHTML      string
+	ActiveWebBase      string
+
+	navigationMemory     navigationMemory
+	windowVisible        bool
+	controllerTransition bool
 
 	// UI events callback (for Wasm browser bridge)
 	OnUIUpdate  func()
@@ -80,6 +103,8 @@ type Env struct {
 	GLKViews      map[uint64]*glkViewData
 	LastVSyncSec  float64
 
+	activeViewTouches map[int32]activeViewTouch
+
 	// Hardware & Sensor Simulator
 	HW         *hwsim.State
 	motionMgrs []*iosMotionState
@@ -92,15 +117,29 @@ type Env struct {
 	errnoAddr uint64
 	tlsMap    map[uint64]uint64
 
+	// POSIX FDs & Darwin BSD Networking
+	NetDialer    netbus.Dialer
+	posixMu      sync.Mutex
+	posixFDs     map[int32]*darwinFD
+	nextPosixFD  int32
+	dnsMu        sync.Mutex
+	dnsHostIP    map[string]uint32
+	dnsIPHost    map[uint32]string
+	nextSynthIP  uint32
+	activeNetOps int32
+
 	// Queues & dispatch
-	MainQueueAddr uint64
-	NextQueueID   uint64
-	Timers        []*NSTimerData
-	PumpThreads   func(maxRounds int)
-	RunLoopReady  func()
+	MainQueueAddr     uint64
+	NextQueueID       uint64
+	Timers            []*NSTimerData
+	PumpThreads       func(maxRounds int) bool
+	ParkCurrentWorker func(cond uint64)
+	WakeWorkers       func(cond uint64, all bool)
+	RunLoopReady      func()
 }
 
 type NSTimerData struct {
+	due      time.Time
 	Ptr      uint64
 	Interval float64
 	Repeats  bool
@@ -127,6 +166,16 @@ type openFile struct {
 	Closed bool
 }
 
+func stripURLFetchRedirectCookies(next *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	// Headers were chosen for the original URL only. A redirect can
+	// change the cookie's path, scheme, or host scope.
+	next.Header.Del("Cookie")
+	return nil
+}
+
 func DefaultHTTPFetch(method, url string, headers map[string]string, body []byte) HTTPResponse {
 	if method == "" {
 		method = "GET"
@@ -142,7 +191,7 @@ func DefaultHTTPFetch(method, url string, headers map[string]string, body []byte
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: 120 * time.Second, CheckRedirect: stripURLFetchRedirectCookies}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HTTPResponse{Err: err}
@@ -158,6 +207,8 @@ func DefaultHTTPFetch(method, url string, headers map[string]string, body []byte
 	return HTTPResponse{
 		StatusCode: resp.StatusCode,
 		Headers:    hdrs,
+		SetCookies: resp.Header.Values("Set-Cookie"),
+		URL:        resp.Request.URL.String(),
 		Body:       b,
 		Err:        err,
 	}
@@ -221,6 +272,7 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 	e.RegisterGLESAndDisplay()
 	e.RegisterMetal()
 	e.RegisterHardwareAndSensors()
+	rt.OnAttachImage = e.RegisterGuestPluginBridges
 	return e
 }
 
@@ -245,15 +297,53 @@ func (e *Env) fireTimer(td *NSTimerData) {
 	}
 }
 
-func (e *Env) TickTimers() {
-	list := append([]*NSTimerData(nil), e.Timers...)
-	for _, td := range list {
-		if td.Valid && td.Interval <= 10.0 {
-			e.fireTimer(td)
+func (e *Env) scheduleTimer(td *NSTimerData, now time.Time) {
+	if !td.Valid || !td.due.IsZero() {
+		return
+	}
+	td.due = now.Add(td.period())
+	e.Timers = append(e.Timers, td)
+}
+
+func (td *NSTimerData) period() time.Duration {
+	if td.Interval >= float64(1<<63-1)/float64(time.Second) {
+		return 1<<63 - 1
+	}
+	return max(time.Millisecond, time.Duration(td.Interval*float64(time.Second)))
+}
+
+func (e *Env) TickTimers() { e.tickTimers(time.Now()) }
+
+func (e *Env) tickTimers(now time.Time) {
+	worked := false
+	// Callbacks may invalidate a later timer or append a new one. Only visit
+	// the original set, then compact the live list including new additions.
+	for _, td := range e.Timers {
+		if !td.Valid || now.Before(td.due) {
+			continue
+		}
+		if td.Repeats {
+			period := td.period()
+			td.due = now.Add(period - now.Sub(td.due)%period)
+		}
+		e.fireTimer(td)
+		worked = true
+	}
+	live := e.Timers[:0]
+	for _, td := range e.Timers {
+		if td.Valid {
+			live = append(live, td)
 		}
 	}
-	e.RT.DrainQueues(2000)
-	if e.OnUIUpdate != nil {
+	clear(e.Timers[len(live):])
+	e.Timers = live
+	if e.PumpThreads != nil && e.PumpThreads(2) {
+		worked = true
+	}
+	if e.RT.DrainQueues(2000) > 0 {
+		worked = true
+	}
+	if worked && e.OnUIUpdate != nil {
 		e.OnUIUpdate()
 	}
 }

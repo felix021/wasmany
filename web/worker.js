@@ -6,6 +6,57 @@
 
 let readyPromise = null;
 let loadedPlatform = '';
+let activeGo = null;
+let goExited = false;
+let goFatalReason = '';
+let goExitRejectors = new Set();
+
+function formatGoFatalError() {
+  if (goFatalReason) {
+    return 'Go Wasm runtime terminated: ' + goFatalReason;
+  }
+  return 'Go Wasm runtime exited unexpectedly (possible OOM exceeding 2 GB 32-bit Wasm limit)';
+}
+
+function notifyGoRuntimeExited(extraMsg) {
+  if (goExited) return;
+  if (extraMsg && !goFatalReason) {
+    goFatalReason = String(extraMsg);
+  }
+  goExited = true;
+  const err = new Error(formatGoFatalError());
+  // Go callbacks cannot resolve after exit. Let the host reject every
+  // pending RPC and stop its timers, even when no call is being watched.
+  self.postMessage({ type: 'runtimeExit', error: err.message });
+  for (const rej of goExitRejectors) {
+    try { rej(err); } catch (_) {}
+  }
+  goExitRejectors.clear();
+}
+
+async function guardGoCall(promiseOrVal) {
+  if (goExited || (activeGo && activeGo.exited)) {
+    notifyGoRuntimeExited();
+    throw new Error(formatGoFatalError());
+  }
+  if (!promiseOrVal || typeof promiseOrVal.then !== 'function') {
+    if (goExited || (activeGo && activeGo.exited)) {
+      notifyGoRuntimeExited();
+      throw new Error(formatGoFatalError());
+    }
+    return promiseOrVal;
+  }
+  let cancelWatch = null;
+  const watch = new Promise((_, reject) => {
+    cancelWatch = () => goExitRejectors.delete(reject);
+    goExitRejectors.add(reject);
+  });
+  try {
+    return await Promise.race([promiseOrVal, watch]);
+  } finally {
+    if (cancelWatch) cancelWatch();
+  }
+}
 let gpuGL = null;
 let gpu2D = null;
 let gpuMode = 'none'; // 'offscreen' | 'fallback'
@@ -179,6 +230,33 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
       base + 'gpu-canvas2d.js',
     ];
     importScripts(...scripts);
+    // Hook wasm_exec.js fs.writeSync so Go runtime fatal errors / panics / OOM stack headers
+    // are captured and surfaced directly in WasmAny logs instead of generic 'reading exports'.
+    if (globalThis.fs && typeof globalThis.fs.writeSync === 'function' && !globalThis.fs.__wasmanyHooked) {
+      const origWriteSync = globalThis.fs.writeSync.bind(globalThis.fs);
+      const dec = new TextDecoder('utf-8');
+      let stderrBuf = '';
+      globalThis.fs.writeSync = (fd, buf) => {
+        try {
+          if (fd === 1 || fd === 2) {
+            stderrBuf += dec.decode(buf, { stream: true });
+            let nl;
+            while ((nl = stderrBuf.indexOf('\n')) >= 0) {
+              const line = stderrBuf.slice(0, nl).replace(/\r$/, '');
+              stderrBuf = stderrBuf.slice(nl + 1);
+              if (/^(fatal error:|panic:|runtime: out of memory|runtime: cannot allocate memory)/i.test(line)) {
+                if (!goFatalReason) goFatalReason = line;
+                self.postMessage({ type: 'log', line: '[go-fatal] ' + line });
+              } else if (goFatalReason && line.trim()) {
+                self.postMessage({ type: 'log', line: '[go-fatal] ' + line });
+              }
+            }
+          }
+        } catch (_) {}
+        return origWriteSync(fd, buf);
+      };
+      globalThis.fs.__wasmanyHooked = true;
+    }
     if (plat !== 'ios') {
       try {
         importScripts(base + 'dalvik-engine.js');
@@ -344,7 +422,7 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
       return res;
     };
 
-    const targetWasm = plat ? ('wasmany-' + plat + '.wasm') : 'wasmany.wasm';
+    const targetWasm = (plat === 'ios' || plat === 'android') ? ('wasmany-' + plat + '.wasm') : 'wasmany.wasm';
     const loadMainWasm = async (go) => {
       const label = 'Loading WasmAny ' + (plat || 'unified') + ' runtime…';
       const onProg = (loaded, total) => {
@@ -373,6 +451,9 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
     const dMode = dalvikMode || 'dbt';
     postBootStatus('Loading WasmAny ' + (plat || 'unified') + ' runtime…');
     const go = new Go();
+    activeGo = go;
+    goExited = false;
+    goFatalReason = '';
 
     // Fetch sql.js (.wasm.gz), platform-split Go Wasm (.wasm.gz), and C++ DBT cores concurrently to minimize cold-boot time.
     const sqlPromise = loadWasmResource('sql-wasm.wasm', null)
@@ -439,11 +520,19 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
     }
     postBootStatus('Mounting app package…');
 
-    // Start Go runtime loop (non-blocking)
+    // Start Go runtime loop (non-blocking) and detect fatal wasmExit / OOM immediately
+    const origExit = typeof go.exit === 'function' ? go.exit.bind(go) : null;
+    if (origExit) {
+      go.exit = (code) => {
+        origExit(code);
+        const detail = goFatalReason ? `${goFatalReason} (code=${code})` : `exit code ${code}`;
+        notifyGoRuntimeExited(detail);
+      };
+    }
     go.run(result.instance).then(() => {
-      self.postMessage({ type: 'log', line: '[worker-error] Go Wasm runtime exited unexpectedly (possible panic or OOM)' });
+      notifyGoRuntimeExited();
     }).catch((err) => {
-      self.postMessage({ type: 'log', line: '[worker-error] Go runtime exited: ' + String(err) });
+      notifyGoRuntimeExited(String((err && err.message) || err));
     });
 
     // Wait briefly for globalThis.WasmAny registration
@@ -458,6 +547,38 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
     throw err;
   });
   return readyPromise;
+}
+
+// Keep the original request body in the worker for 307/308. A redirect
+// must never switch listeners or escape to the host's network stack.
+async function readLocalHTTP({url, method = 'GET', headersJSON, body, redirect}) {
+  let target = new URL(url);
+  const origin = target.origin;
+  for (let hops = 0; ; hops++) {
+    const res = await WasmAny.readLocalHTTP(target.href, method, headersJSON || '', body);
+    if (!res) return null;
+    res.url = target.href;
+    res.redirected = hops !== 0;
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    const location = JSON.parse(res.headersJSON)?.Location;
+    if (location == null) return res;
+    if (redirect === 'manual') return { manual: true };
+    if (redirect === 'error' || hops >= 20) throw new TypeError('Local redirect rejected');
+    target = new URL(location, target);
+    if (target.protocol !== 'http:' || target.origin !== origin || target.username || target.password) {
+      throw new TypeError('Cross-origin local redirect');
+    }
+    if ((res.status === 303 && method !== 'HEAD' && method !== 'GET') ||
+        ((res.status === 301 || res.status === 302) && method === 'POST')) {
+      method = 'GET';
+      body = null;
+      const headers = new Headers(JSON.parse(headersJSON || '{}'));
+      for (const name of ['content-type', 'content-encoding', 'content-language', 'content-location']) {
+        headers.delete(name);
+      }
+      headersJSON = JSON.stringify(Object.fromEntries(headers));
+    }
+  }
 }
 
 self.onmessage = async (ev) => {
@@ -481,7 +602,31 @@ self.onmessage = async (ev) => {
       const splits = Array.isArray(msg.splits)
         ? msg.splits.map((s) => ({ name: String(s.name || ''), bytes: new Uint8Array(s.buf) }))
         : [];
+      let changes = [];
+      const flushFiles = () => {
+        if (!changes.length) return;
+        self.postMessage({ type: 'vfsChanges', changes }, changes.filter(c => c.bytes).map(c => c.bytes.buffer));
+        changes = [];
+      };
+      let edits = [];
+      const flushPreferences = () => {
+        if (!edits.length) return;
+        self.postMessage({ type: 'preferences', edits });
+        edits = [];
+      };
       const opts = Object.assign({}, msg.options || {}, {
+        loadFiles: msg.options?.loadFiles ? (info, done) => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = e => {
+            port1.close();
+            done(e.data);
+          };
+          self.postMessage({ type: 'loadFiles', info }, [port2]);
+        } : undefined,
+        savePreferences: msg.options?.persistPreferences ? raw => {
+          edits.push(raw);
+          if (edits.length === 1) queueMicrotask(flushPreferences);
+        } : undefined,
         fileName: msg.fileName || '',
         surfaceWidth: msg.surfaceWidth || 760,
         surfaceHeight: msg.surfaceHeight || 1448,
@@ -490,20 +635,21 @@ self.onmessage = async (ev) => {
         screenScale: msg.screenScale || 0,
         splits,
         onLog: (line) => self.postMessage({ type: 'log', line: String(line) }),
-        onUIUpdate: (snapJSON) => self.postMessage({ type: 'ui', snapshot: snapJSON }),
+        onUIUpdate: (snapJSON) => {
+          flushFiles();
+          flushPreferences();
+          self.postMessage({ type: 'ui', snapshot: snapJSON });
+        },
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),
-        onEvalJS: (script) => self.postMessage({ type: 'evalJs', script: String(script) }),
-        onNeedVSync: () => self.postMessage({ type: 'needVSync' }),
+        onEvalJS: (script, viewId, revision, request) => self.postMessage({ type: 'evalJs', script: String(script), viewId, revision, request }),
+        onNeedVSync: delayMs => self.postMessage({ type: 'needVSync', delayMs }),
         onVFSChange: (op, path, u8) => {
-          if (u8 && u8.byteLength) {
-            const copy = new Uint8Array(u8);
-            self.postMessage({ type: 'vfsChange', op: String(op), path: String(path), buf: copy.buffer }, [copy.buffer]);
-          } else {
-            self.postMessage({ type: 'vfsChange', op: String(op), path: String(path), buf: null });
-          }
+          // Go allocates a fresh JS Uint8Array per write. Transfer it once.
+          changes.push({ op, path, bytes: u8 });
+          if (changes.length === 1) queueMicrotask(flushFiles);
         },
       });
-      const snapJSON = await WasmAny.boot(bytes, opts);
+      const snapJSON = await guardGoCall(WasmAny.boot(bytes, opts));
       if (globalThis.__wasmanyDalvik && typeof globalThis.__wasmanyDalvik.stats === 'function') {
         const ds = globalThis.__wasmanyDalvik.stats();
         self.postMessage({
@@ -515,18 +661,41 @@ self.onmessage = async (ev) => {
       return;
     }
 
+    if (goExited || (activeGo && activeGo.exited)) {
+      throw new Error(formatGoFatalError());
+    }
     if (!globalThis.WasmAny) {
       throw new Error('Runtime not booted');
     }
 
     switch (cmd) {
+      case 'saveActivityState': {
+        const data = await WasmAny.saveActivityState();
+        self.postMessage({ type: 'resp', reqId, ok: true, data }, [data.buffer]);
+        break;
+      }
+      case 'scrollViewBy': {
+        const snap = await WasmAny.scrollViewBy(msg.id, msg.dx, msg.dy);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'scrollIOSView': {
+        const snap = await WasmAny.scrollIOSView(msg.id, msg.x, msg.y);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'scrollTable': {
+        const snap = await WasmAny.scrollTable(msg.id, msg.y);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
       case 'tapView': {
-        const snap = await WasmAny.tapView(msg.id);
+        const snap = await WasmAny.tapView(msg.id, msg.path);
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
       case 'setViewText': {
-        const snap = WasmAny.setViewText ? await WasmAny.setViewText(msg.id, msg.text || '') : null;
+        const snap = WasmAny.setViewText ? await WasmAny.setViewText(msg.id, msg.text || '', msg.rowToken, msg.phase) : null;
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
@@ -536,7 +705,7 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'tapDialog': {
-        const snap = await WasmAny.tapDialog(msg.index, msg.inputText || '');
+        const snap = await WasmAny.tapDialog(msg.index, msg.inputText, msg.dialogId, msg.inputs);
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
@@ -550,14 +719,40 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
+      case 'navigateBack': {
+        const snap = await WasmAny.navigateBack();
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
       case 'dismissOverlay': {
         const snap = await WasmAny.dismissOverlay();
+        self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'setBackgrounded': {
+        const snap = await WasmAny.setBackgrounded(!!msg.hidden, msg.edits);
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }
       case 'tickTimers': {
         const snap = await WasmAny.tickTimers();
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
+        break;
+      }
+      case 'readLocalHTTP': {
+        const res = await readLocalHTTP(msg);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: res }, res?.bytes ? [res.bytes.buffer] : []);
+        break;
+      }
+      case 'readWebResource': {
+        const res = await WasmAny.readWebResource(msg.viewId, msg.revision, msg.url, msg.method || 'GET', msg.headersJSON || '', msg.allowCookies !== false);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: res }, res ? [res.bytes.buffer] : []);
+        break;
+      }
+      case 'readWebAsset': {
+        const bytes = WasmAny.readWebAsset(msg.url);
+        self.postMessage({ type: 'resp', reqId, ok: true, data: bytes?.buffer || null },
+          bytes ? [bytes.buffer] : []);
         break;
       }
       case 'readVfsFile': {
@@ -601,8 +796,13 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: 'resp', reqId, ok: true, data: res });
         break;
       }
+      case 'webEvaluationResult': {
+        const data = await WasmAny.webEvaluationResult(msg.viewId, msg.revision, msg.request, msg.value);
+        self.postMessage({ type: 'resp', reqId, ok: true, data });
+        break;
+      }
       case 'webCallJSInterface': {
-        const res = await WasmAny.webCallJSInterface(msg.iface || '', msg.method || '', msg.argsJSON || '[]');
+        const res = await WasmAny.webCallJSInterface(msg.iface || '', msg.method || '', msg.argsJSON || '[]', msg.viewId, msg.revision);
         self.postMessage({ type: 'resp', reqId, ok: true, data: res });
         break;
       }
@@ -631,10 +831,11 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'vsync': {
+        let data = null;
         if (WasmAny.onVSync) {
-          await WasmAny.onVSync(msg.ts || performance.now());
+          data = await WasmAny.onVSync(msg.ts || performance.now(), !!msg.javaFrame);
         }
-        self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        self.postMessage({ type: 'resp', reqId, ok: true, data });
         break;
       }
       case 'touch': {
@@ -645,10 +846,9 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'key': {
-        if (WasmAny.sendKey) {
-          WasmAny.sendKey(msg.action | 0, msg.keyCode | 0);
-        }
-        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: null });
+        const snap = WasmAny.sendKey && WasmAny.sendKey(msg.action | 0, msg.keyCode | 0,
+          msg.metaState | 0, msg.repeatCount | 0, !!msg.snapshot);
+        if (reqId) self.postMessage({ type: 'resp', reqId, ok: true, data: await snap });
         break;
       }
       case 'resize':
@@ -718,7 +918,7 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'harmonyAction': {
-        const snap = WasmAny.harmonyAction ? await WasmAny.harmonyAction(msg.action || '', msg.value || '') : WasmAny.getUI();
+        const snap = WasmAny.harmonyAction ? await WasmAny.harmonyAction(msg.action || '', msg.value || '', msg.edits || []) : WasmAny.getUI();
         self.postMessage({ type: 'resp', reqId, ok: true, data: snap });
         break;
       }

@@ -1,4 +1,4 @@
-//go:build !js
+//go:build !js && cgo
 
 package rt
 
@@ -18,37 +18,75 @@ import "C"
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"unsafe"
 )
 
 type nativeSQLiteDB struct {
-	mu sync.Mutex
-	db *C.sqlite3
+	mu   sync.Mutex
+	db   *C.sqlite3
+	vfs  *VFS
+	path string
+	host string
 }
 
-var (
-	nativeDBsMu sync.Mutex
-	nativeDBs   = make(map[string]*nativeSQLiteDB)
-)
-
 func (e *Env) openSQLiteBackend(guestPath string) (sqlDBHandle, bool, error) {
-	hp := e.VFS.HostPath(guestPath)
-	nativeDBsMu.Lock()
-	defer nativeDBsMu.Unlock()
-	if existing, ok := nativeDBs[hp]; ok {
-		return existing, false, nil
+	host := sqliteMemoryPath
+	isNew := true
+	if guestPath != sqliteMemoryPath {
+		if e.VFS.RootDir == "" {
+			return nil, false, fmt.Errorf("native file SQLite requires a VFS root")
+		}
+		host = e.VFS.HostPath(guestPath)
+		if info, err := os.Stat(host); err == nil {
+			isNew = info.Size() == 0
+		} else if os.IsNotExist(err) {
+			if data, ok := e.VFS.ReadFileView(guestPath); ok && len(data) != 0 {
+				if err := os.WriteFile(host, data, 0600); err != nil {
+					return nil, false, err
+				}
+				isNew = false
+			}
+		} else {
+			return nil, false, err
+		}
 	}
-	cpath := C.CString(hp)
+	cpath := C.CString(host)
 	defer C.free(unsafe.Pointer(cpath))
 	var db *C.sqlite3
 	rc := C.sqlite3_open(cpath, &db)
 	if rc != C.SQLITE_OK {
-		return nil, false, fmt.Errorf("sqlite3_open(%s): rc=%d", hp, int(rc))
+		msg := C.GoString(C.sqlite3_errmsg(db))
+		if db != nil {
+			C.sqlite3_close(db)
+		}
+		return nil, false, fmt.Errorf("open SQLite database: %s (%d)", msg, int(rc))
 	}
 	ndb := &nativeSQLiteDB{db: db}
-	nativeDBs[hp] = ndb
-	return ndb, true, nil
+	if guestPath != sqliteMemoryPath {
+		ndb.vfs, ndb.path, ndb.host = e.VFS, guestPath, host
+		e.VFS.RegisterSyncer(guestPath, ndb.sync)
+	}
+	return ndb, isNew, nil
+}
+
+func (n *nativeSQLiteDB) sync() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.db != nil && C.sqlite3_get_autocommit(n.db) != 0 {
+		// Merge committed WAL pages before exposing a standalone image.
+		var log, checkpointed C.int
+		if C.sqlite3_wal_checkpoint_v2(n.db, nil, C.SQLITE_CHECKPOINT_PASSIVE, &log, &checkpointed) == C.SQLITE_OK && log == checkpointed {
+			n.refreshVFS()
+		}
+	}
+}
+
+func (n *nativeSQLiteDB) refreshVFS() {
+	if data, err := os.ReadFile(n.host); err == nil {
+		n.vfs.setFileView(n.path, data, false)
+	}
 }
 
 func bindNativeArgs(stmt *C.sqlite3_stmt, args []any) {
@@ -71,7 +109,7 @@ func bindNativeArgs(stmt *C.sqlite3_stmt, args []any) {
 			C.free(unsafe.Pointer(cs))
 		case []byte:
 			if len(x) == 0 {
-				C.sqlite3_bind_null(stmt, idx)
+				C.sqlite3_bind_zeroblob(stmt, idx, 0)
 			} else {
 				C.bind_blob_copy(stmt, idx, unsafe.Pointer(&x[0]), C.int(len(x)))
 			}
@@ -87,17 +125,30 @@ func bindNativeArgs(stmt *C.sqlite3_stmt, args []any) {
 func (n *nativeSQLiteDB) Exec(sqlStr string, args []any) (int64, int64, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.db == nil {
+		return 0, -1, errSQLiteClosed
+	}
 	csql := C.CString(sqlStr)
 	defer C.free(unsafe.Pointer(csql))
 	var stmt *C.sqlite3_stmt
 	if rc := C.sqlite3_prepare_v2(n.db, csql, -1, &stmt, nil); rc != C.SQLITE_OK {
-		return 0, -1, fmt.Errorf("sqlite prepare: %s (sql=%s)", C.GoString(C.sqlite3_errmsg(n.db)), sqlStr)
+		return 0, -1, fmt.Errorf("sqlite prepare: %s", C.GoString(C.sqlite3_errmsg(n.db)))
 	}
-	defer C.sqlite3_finalize(stmt)
+	if stmt == nil {
+		return 0, -1, nil
+	}
 	bindNativeArgs(stmt, args)
 	rc := C.sqlite3_step(stmt)
-	if rc != C.SQLITE_DONE && rc != C.SQLITE_ROW {
-		return 0, -1, fmt.Errorf("sqlite step: %s (sql=%s)", C.GoString(C.sqlite3_errmsg(n.db)), sqlStr)
+	for rc == C.SQLITE_ROW {
+		rc = C.sqlite3_step(stmt)
+	}
+	if rc != C.SQLITE_DONE {
+		err := fmt.Errorf("sqlite step: %s", C.GoString(C.sqlite3_errmsg(n.db)))
+		C.sqlite3_finalize(stmt)
+		return 0, -1, err
+	}
+	if rc := C.sqlite3_finalize(stmt); rc != C.SQLITE_OK {
+		return 0, -1, fmt.Errorf("sqlite finalize: %s", C.GoString(C.sqlite3_errmsg(n.db)))
 	}
 	return int64(C.sqlite3_changes(n.db)), int64(C.sqlite3_last_insert_rowid(n.db)), nil
 }
@@ -105,11 +156,17 @@ func (n *nativeSQLiteDB) Exec(sqlStr string, args []any) (int64, int64, error) {
 func (n *nativeSQLiteDB) Query(sqlStr string, args []any) (*sqlQueryResult, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.db == nil {
+		return nil, errSQLiteClosed
+	}
 	csql := C.CString(sqlStr)
 	defer C.free(unsafe.Pointer(csql))
 	var stmt *C.sqlite3_stmt
 	if rc := C.sqlite3_prepare_v2(n.db, csql, -1, &stmt, nil); rc != C.SQLITE_OK {
 		return nil, fmt.Errorf("sqlite prepare: %s (sql=%s)", C.GoString(C.sqlite3_errmsg(n.db)), sqlStr)
+	}
+	if stmt == nil {
+		return &sqlQueryResult{}, nil
 	}
 	defer C.sqlite3_finalize(stmt)
 	bindNativeArgs(stmt, args)
@@ -160,4 +217,19 @@ func (n *nativeSQLiteDB) Query(sqlStr string, args []any) (*sqlQueryResult, erro
 	return &sqlQueryResult{Columns: cols, Rows: rows}, nil
 }
 
-func (n *nativeSQLiteDB) Close() error { return nil }
+func (n *nativeSQLiteDB) Close() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.db == nil {
+		return nil
+	}
+	if rc := C.sqlite3_close(n.db); rc != C.SQLITE_OK {
+		return fmt.Errorf("close SQLite database: %s", C.GoString(C.sqlite3_errmsg(n.db)))
+	}
+	n.db = nil
+	if n.vfs != nil {
+		n.vfs.UnregisterSyncer(n.path)
+		n.refreshVFS()
+	}
+	return nil
+}

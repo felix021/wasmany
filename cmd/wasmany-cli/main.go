@@ -58,6 +58,7 @@ func main() {
 	appPath := flag.String("app", "", "Path to .ipa, .apk, .aab, .hap/.hpa, x86/x86_64 ELF, or Win32/Win64 .exe")
 	splitsArg := flag.String("splits", "", "Optional comma-separated split .apk paths")
 	procArgs := flag.String("args", "", "Optional space-separated process arguments for Linux / Windows executables")
+	imports := flag.Bool("harmony-imports", false, "Report ARM64 library and symbol coverage for a Harmony package without booting")
 	dumpUI := flag.Bool("ui", false, "Print full UI JSON snapshot after boot")
 	dumpVFS := flag.Bool("vfs", false, "List VFS files and sizes after boot")
 	traceExc := flag.Bool("trace-exc", false, "Log caught Dalvik exceptions")
@@ -152,6 +153,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *imports {
+		if platform != "harmony" {
+			fmt.Fprintln(os.Stderr, "-harmony-imports requires a Harmony package")
+			os.Exit(2)
+		}
+		report, err := harmony.InspectNativeImports(pkgBytes)
+		if err == nil {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			err = enc.Encode(report)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "inspect Harmony native imports: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	var extraArgs []string
 	if strings.TrimSpace(*procArgs) != "" {
 		extraArgs = strings.Fields(*procArgs)
@@ -220,8 +239,8 @@ func main() {
 			os.Exit(1)
 		}
 		ui := rt.ExportUI()
-		fmt.Printf("[wasmany-cli] Booted HarmonyOS %s %s (%s, %s, %d Panda classes, %d pages)\n",
-			strings.ToUpper(ui.PackageFormat), ui.BundleName, ui.AppName, ui.ArkVMVersion, ui.ABCClassCount, len(ui.Pages))
+		fmt.Printf("[wasmany-cli] HarmonyOS %s %s (%s, %s, %d Panda classes, %d pages, mode=%s)\n",
+			strings.ToUpper(ui.PackageFormat), ui.BundleName, ui.AppName, ui.ArkVMVersion, ui.ABCClassCount, len(ui.Pages), ui.RenderMode)
 		if *dumpUI {
 			ui.IconDataURI = ""
 			b, _ := json.MarshalIndent(ui, "", "  ")
@@ -269,6 +288,14 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("[wasmany-cli] Booted iOS app %s (%d classes, %d ARM64 steps)\n", execName, len(rt.Classes), rt.CPU.Steps)
+		if env.RunLoopReady != nil {
+			env.RunLoopReady()
+		}
+		deadline := time.Now().Add(time.Duration(*waitMs) * time.Millisecond)
+		for time.Now().Before(deadline) {
+			time.Sleep(min(30*time.Millisecond, time.Until(deadline)))
+			env.TickTimers()
+		}
 		if *dumpVFS {
 			for p, data := range vfs.SnapshotFiles() {
 				fmt.Printf("[vfs] %s (%d bytes)\n", p, len(data))
@@ -291,7 +318,7 @@ func main() {
 		}
 		vfs := androidrt.NewVFS(vfsRoot)
 		env := androidrt.NewEnv(v, vfs)
-		natRT := elfjni.New(v, env)
+		natRT := elfjni.NewLazy(v, env)
 		natRT.NetDialer = elfjni.DirectNetDialer{}
 		env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
 			return elfjni.DirectNetDialer{}.DialTCP(host, port)

@@ -1,11 +1,9 @@
 package rt
 
 import (
-	"archive/zip"
 	"bytes"
 	"fmt"
-	"io"
-	"sort"
+	"path"
 	"strings"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
@@ -21,16 +19,8 @@ func extractByteBufferRaw(obj *vm.Object) []byte {
 	if b, ok := obj.Data.([]byte); ok && len(b) > 0 {
 		return b
 	}
-	if tb, ok := obj.Data.(*nioTypedBuf); ok && tb != nil && len(tb.raw) > 0 {
-		start := tb.pos * tb.elemSz
-		end := tb.lim * tb.elemSz
-		if end <= 0 || end > len(tb.raw) {
-			end = len(tb.raw)
-		}
-		if start < 0 || start >= end {
-			start = 0
-		}
-		return tb.raw[start:end]
+	if raw, pos, lim, ok := nioByteBuffer(obj); ok {
+		return raw[*pos:*lim]
 	}
 	if arr := obj.GetField("hb").Ref; arr != nil && len(arr.Bytes()) > 0 {
 		return arr.Bytes()
@@ -41,26 +31,22 @@ func extractByteBufferRaw(obj *vm.Object) []byte {
 // LoadDynamicDexBytes parses raw DEX bytes (or a ZIP/APK/JAR containing classes*.dex)
 // and loads all newly discovered classes live into the Dalvik VM.
 func (e *Env) LoadDynamicDexBytes(label string, raw []byte) int {
-	return e.loadDynamicDexInternal(label, raw, nil)
+	return e.loadDynamicDexInternal(label, raw, nil, nil)
 }
 
 // LoadDynamicDexBytesLive parses raw DEX bytes and attaches liveBacking so that in-place
 // native code_item decryption in guest memory is observed immediately on method execution.
 func (e *Env) LoadDynamicDexBytesLive(label string, liveBacking []byte) int {
-	return e.loadDynamicDexInternal(label, liveBacking, liveBacking)
+	return e.loadDynamicDexInternal(label, liveBacking, liveBacking, nil)
 }
 
-func (e *Env) loadDynamicDexInternal(label string, raw []byte, liveBacking []byte) int {
+func (e *Env) loadDynamicDexInternal(label string, raw []byte, liveBacking []byte, definitions map[string]struct{}) int {
 	if len(raw) < 32 {
 		return 0
 	}
-	// Copy header/metadata for safe parsing while optionally keeping liveBacking for code_item refresh.
-	copied := make([]byte, len(raw))
-	copy(copied, raw)
-
-	// Direct DEX magic ("dex\n035\0".."dex\n041\0")
-	if len(copied) >= 112 && copied[0] == 'd' && copied[1] == 'e' && copied[2] == 'x' && copied[3] == '\n' {
-		before := len(e.VM.Classes)
+	// Copy raw DEX metadata while optionally retaining live code backing.
+	if len(raw) >= 112 && bytes.HasPrefix(raw, []byte("dex\n")) {
+		copied := bytes.Clone(raw)
 		var df *dex.File
 		var err error
 		func() {
@@ -78,50 +64,85 @@ func (e *Env) loadDynamicDexInternal(label string, raw []byte, liveBacking []byt
 		if len(liveBacking) >= len(copied) {
 			df.LiveBacking = liveBacking
 		}
-		e.VM.LoadDex(df)
-		added := len(e.VM.Classes) - before
-		firstCls := ""
-		if len(df.Classes) > 0 {
-			firstCls = df.Classes[0].Descriptor
+		// LoadDex consumes the parsed class definitions after registering them.
+		count := len(df.Classes)
+		first := ""
+		if count != 0 {
+			first = df.Classes[0].Descriptor
 		}
-		e.VM.Log("[dex-dynamic] Loaded %s (%dB, %d classes, first=%s, +%d new, total=%d)", label, len(copied), len(df.Classes), firstCls, added, len(e.VM.Classes))
-		return len(df.Classes)
-	}
-
-	// ZIP / APK / JAR archive containing classes*.dex
-	if len(copied) >= 4 && copied[0] == 'P' && copied[1] == 'K' {
-		zr, err := zip.NewReader(bytes.NewReader(copied), int64(len(copied)))
-		if err != nil {
-			return 0
-		}
-		var names []string
-		files := map[string][]byte{}
-		for _, f := range zr.File {
-			if strings.HasSuffix(f.Name, ".dex") {
-				rc, oerr := f.Open()
-				if oerr != nil {
-					continue
-				}
-				b, _ := io.ReadAll(rc)
-				rc.Close()
-				names = append(names, f.Name)
-				files[f.Name] = b
+		if definitions != nil {
+			for _, cls := range df.Classes {
+				definitions[cls.Descriptor] = struct{}{}
 			}
 		}
-		sort.Strings(names)
-		total := 0
-		for _, n := range names {
-			total += e.LoadDynamicDexBytes(label+":"+n, files[n])
+		e.VM.LoadDex(df)
+		e.VM.Log("[dex-dynamic] Loaded %s (%dB, %d classes, first=%s)", label, len(copied), count, first)
+		return count
+	}
+
+	if len(raw) <= maxDexPathBytes && bytes.HasPrefix(raw, []byte("PK")) {
+		files, err := parseDexClassPathFile(label, raw)
+		if err != nil {
+			e.VM.Log("[dex-dynamic] parse %s err: %v", label, err)
+			return 0
 		}
+		total := 0
+		for _, file := range files {
+			total += len(file.Classes)
+			if definitions != nil {
+				for _, cls := range file.Classes {
+					definitions[cls.Descriptor] = struct{}{}
+				}
+			}
+		}
+		e.VM.BatchLoadDex(files)
 		return total
 	}
 	return 0
 }
 
+// Context, PackageManager and ActivityThread share one ApplicationInfo. Refresh
+// these objects in place after parsing the manifest, before running guest code.
+func (e *Env) refreshMountedApplication() {
+	v := e.VM
+	app := e.LoadedApk.GetField("mApplicationInfo").Ref
+	pkg := vm.RefVal(v.NewString(e.PkgName))
+	app.SetField("packageName", pkg)
+	app.SetField("processName", pkg)
+	app.SetField("className", vm.RefVal(v.NewString(e.AppClassName)))
+	app.SetField("uid", vm.IntVal(10214))
+	app.SetField("targetSdkVersion", vm.IntVal(34))
+	app.SetField("minSdkVersion", vm.IntVal(24))
+	app.SetField("enabled", vm.BoolVal(true))
+	app.SetField("dataDir", vm.RefVal(v.NewString(e.VFS.DataDir)))
+	app.SetField("nativeLibraryDir", vm.RefVal(v.NewString("/data/app/"+e.PkgName+"/lib/arm64")))
+	app.SetField("primaryCpuAbi", vm.RefVal(v.NewString("arm64-v8a")))
+	apkPath := "/data/app/" + e.PkgName + "/base.apk"
+	source := vm.RefVal(v.NewString(apkPath))
+	app.SetField("sourceDir", source)
+	app.SetField("publicSourceDir", source)
+	var splits *vm.Object
+	if len(e.SplitAPKPaths) > 0 {
+		splits = v.NewArray("[Ljava/lang/String;", len(e.SplitAPKPaths))
+		for i, p := range e.SplitAPKPaths {
+			splits.Refs()[i] = v.NewString(p)
+		}
+	}
+	app.SetField("splitSourceDirs", vm.RefVal(splits))
+	app.SetField("splitPublicSourceDirs", vm.RefVal(splits))
+	loader := e.LoadedApk.GetField("mClassLoader").Ref
+	base := loader.GetField("pathList").Ref.GetField("dexElements").Ref.Refs()[0]
+	file := v.NewObjectWithData("Ljava/io/File;", apkPath)
+	file.SetField("path", source)
+	base.SetField("path", vm.RefVal(file))
+	base.SetField("file", vm.RefVal(file))
+	base.GetField("dexFile").Ref.SetField("mFileName", source)
+}
+
 // registerActivityThreadAndDexLoaders registers standard Android ActivityThread, ContextImpl,
 // and dalvik.system.* dynamic DEX loading classes (InMemoryDexClassLoader, DexClassLoader,
 // PathClassLoader, BaseDexClassLoader, DexPathList, DexFile) wired directly to VM.LoadDex.
-func (e *Env) registerActivityThreadAndDexLoaders() {
+func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 	v := e.VM
 
 	// android.app.ContextImpl (extends android.content.Context so getPackageManager, getFilesDir, etc. work)
@@ -157,13 +178,6 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 
 	actThread := v.NewObject("Landroid/app/ActivityThread;")
 	loadedApk := v.NewObject("Landroid/app/LoadedApk;")
-	appInfoObj := v.NewObject("Landroid/content/pm/ApplicationInfo;")
-	appInfoObj.SetField("packageName", vm.RefVal(v.NewString(e.PkgName)))
-	appInfoObj.SetField("className", vm.RefVal(v.NewString(e.AppClassName)))
-	appInfoObj.SetField("dataDir", vm.RefVal(v.NewString("/data/user/0/"+e.PkgName)))
-	appInfoObj.SetField("sourceDir", vm.RefVal(v.NewString("/data/app/"+e.PkgName+"/base.apk")))
-	appInfoObj.SetField("publicSourceDir", vm.RefVal(v.NewString("/data/app/"+e.PkgName+"/base.apk")))
-	appInfoObj.SetField("nativeLibraryDir", vm.RefVal(v.NewString("/data/app/"+e.PkgName+"/lib/arm64")))
 	loadedApk.SetField("mApplicationInfo", vm.RefVal(appInfoObj))
 	appBind := v.NewObject("Landroid/app/ActivityThread$AppBindData;")
 	appBind.SetField("info", vm.RefVal(loadedApk))
@@ -254,10 +268,12 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 		return el
 	}
 	dynSeq := 0
+	type dexFileDefinitions map[string]struct{}
 	loadFromBufferObj := func(bb *vm.Object) *vm.Object {
 		dynSeq++
 		raw := extractByteBufferRaw(bb)
-		dfObj := v.NewObject("Ldalvik/system/DexFile;")
+		definitions := make(dexFileDefinitions)
+		dfObj := v.NewObjectWithData("Ldalvik/system/DexFile;", definitions)
 		var dexAddr, dexSize uint64
 		if bb != nil {
 			dexAddr = uint64(bb.GetField("_addr").Long())
@@ -275,54 +291,169 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 		}
 		dfObj.SetField("mCookie", vm.RefVal(cookie))
 		if len(raw) > 0 {
-			e.LoadDynamicDexBytes(fmt.Sprintf("inmem_%d.dex", dynSeq), raw)
+			e.loadDynamicDexInternal(fmt.Sprintf("inmem_%d.dex", dynSeq), raw, nil, definitions)
 		}
 		return dfObj
 	}
-	loadFromPath := func(p string) *vm.Object {
-		dfObj := v.NewObject("Ldalvik/system/DexFile;")
-		if p == "" || e.VFS == nil {
-			return dfObj
+	type classPathDefinitions map[string]*vm.Class
+	fileOwners := make(map[*vm.Class]*vm.Object)
+	// The app loader exists before MountAPK establishes the package name.
+	appCL := v.NewObject("Ldalvik/system/PathClassLoader;")
+	loadFromPath := func(p string, owner *vm.Object) (*vm.Object, error) {
+		data, err := readVFSClassPathFile(e.VFS, p)
+		if err != nil {
+			return nil, err
 		}
-		for _, part := range strings.Split(p, ":") {
-			part = strings.TrimSpace(part)
-			if part == "" {
+		files, err := parseDexClassPathFile(p, data)
+		if err != nil {
+			return nil, err
+		}
+		definitions := make(classPathDefinitions)
+		for _, cls := range v.LoadDexClasspath(files) {
+			definitions[cls.Descriptor] = cls
+			fileOwners[cls] = owner
+		}
+		df := v.NewObjectWithData("Ldalvik/system/DexFile;", definitions)
+		df.SetField("mFileName", vm.RefVal(v.NewString(p)))
+		return df, nil
+	}
+	dexPathError := func(p string, err error) *vm.Object {
+		return v.NewThrowable("Ljava/io/IOException;", fmt.Sprintf("%s: %v", p, err))
+	}
+	makeFileElement := func(p string, df *vm.Object) *vm.Object {
+		el := makeDexElem(df)
+		file := v.NewObjectWithData("Ljava/io/File;", p)
+		file.SetField("path", vm.RefVal(v.NewString(p)))
+		el.SetField("path", vm.RefVal(file))
+		el.SetField("file", vm.RefVal(file))
+		return el
+	}
+	lookupDexFile := func(df *vm.Object, desc string) *vm.Class {
+		if df == nil {
+			return nil
+		}
+		switch definitions := df.Data.(type) {
+		case classPathDefinitions:
+			return definitions[desc]
+		case dexFileDefinitions:
+			if _, ok := definitions[desc]; !ok {
+				return nil
+			}
+		}
+		cls := v.FindDefinedClass(desc)
+		if df.Data == nil {
+			if owner, owned := fileOwners[cls]; owned && owner != appCL {
+				return nil
+			}
+		}
+		return cls
+	}
+	libraryPath := func(self *vm.Object) string {
+		if self == appCL {
+			return "/data/app/" + e.PkgName + "/lib/arm64"
+		}
+		return v.GoString(self.GetField("_librarySearchPath").Ref)
+	}
+	const baseLoader = "Ldalvik/system/BaseDexClassLoader;"
+	v.RegisterNative(baseLoader, "getLdLibraryPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(libraryPath(self))), nil
+	})
+	v.RegisterNative(baseLoader, "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "libname is null")
+		}
+		name := v.GoString(args[0].Ref)
+		if e.VFS == nil || strings.ContainsAny(name, "/\x00") {
+			return vm.NullVal(), nil
+		}
+		for dir := range strings.SplitSeq(libraryPath(self), ":") {
+			if dir == "" {
 				continue
 			}
-			if data, ok := e.VFS.ReadFile(part); ok && len(data) > 0 {
-				e.LoadDynamicDexBytes(part, data)
+			file := path.Join(dir, "lib"+name+".so")
+			if exists, isDir := e.VFS.Exists(file); exists && !isDir {
+				return vm.RefVal(v.NewString(file)), nil
 			}
 		}
-		return dfObj
+		return vm.NullVal(), nil
+	})
+	setLibraryPath := func(self *vm.Object, args []vm.Val, index int) {
+		// Short overloads end with the parent ClassLoader, without a search path.
+		if len(args) > index+1 {
+			self.SetField("_librarySearchPath", args[index])
+		}
 	}
-
-	// Ensure ClassLoader.pathList is always populated for reflective dexElements injection
-	v.RegisterNative("Ldalvik/system/BaseDexClassLoader;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		var elems []*vm.Object
-		if len(args) > 0 && args[0].Ref != nil && args[0].Ref.Class.Descriptor == "Ljava/lang/String;" {
-			elems = append(elems, makeDexElem(loadFromPath(v.GoString(args[0].Ref))))
+	for class, index := range map[string]int{baseLoader: 2, "Ldalvik/system/PathClassLoader;": 1, "Ldalvik/system/DexClassLoader;": 2} {
+		v.RegisterNative(class, "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if len(args) == 0 || args[0].Ref == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "dexPath")
+			}
+			var elems, failures []*vm.Object
+			for p := range strings.SplitSeq(v.GoString(args[0].Ref), ":") {
+				if p == "" {
+					continue
+				}
+				if e.VFS != nil {
+					p = e.VFS.Norm(p)
+				}
+				df, err := loadFromPath(p, self)
+				if err != nil {
+					failures = append(failures, dexPathError(p, err))
+					continue
+				}
+				elems = append(elems, makeFileElement(p, df))
+			}
+			pl := makePathList(elems)
+			if len(failures) != 0 {
+				arr := v.NewArray("[Ljava/io/IOException;", len(failures))
+				copy(arr.Refs(), failures)
+				pl.SetField("dexElementsSuppressedExceptions", vm.RefVal(arr))
+			}
+			self.SetField("pathList", vm.RefVal(pl))
+			setLibraryPath(self, args, index)
+			self.SetField(javaClassParent, args[len(args)-1])
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative(baseLoader, "findClass", javaClassLookupDesc, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "class name")
 		}
-		self.SetField("pathList", vm.RefVal(makePathList(elems)))
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ldalvik/system/PathClassLoader;", "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ldalvik/system/PathClassLoader;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		var elems []*vm.Object
-		if len(args) > 0 && args[0].Ref != nil {
-			elems = append(elems, makeDexElem(loadFromPath(v.GoString(args[0].Ref))))
+		name := v.GoString(args[0].Ref)
+		desc := javaClassDescriptor(name, false)
+		if self == appCL {
+			cls := v.FindDefinedClass(desc)
+			if owner, owned := fileOwners[cls]; cls != nil && (!owned || owner == appCL) {
+				return vm.RefVal(v.ClassObject(cls)), nil
+			}
 		}
-		self.SetField("pathList", vm.RefVal(makePathList(elems)))
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Ldalvik/system/DexClassLoader;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		var elems []*vm.Object
-		if len(args) > 0 && args[0].Ref != nil {
-			elems = append(elems, makeDexElem(loadFromPath(v.GoString(args[0].Ref))))
+		pl := self.GetField("pathList").Ref
+		if pl != nil {
+			if elements := pl.GetField("dexElements").Ref; elements != nil {
+				for _, element := range elements.Refs() {
+					if element == nil {
+						continue
+					}
+					df := element.GetField("dexFile").Ref
+					if df == nil || df.Data == nil {
+						continue
+					}
+					if cls := lookupDexFile(df, desc); cls != nil {
+						if owner, owned := fileOwners[cls]; owned && owner == nil {
+							fileOwners[cls] = self
+						}
+						return vm.RefVal(v.ClassObject(cls)), nil
+					}
+				}
+			}
 		}
-		self.SetField("pathList", vm.RefVal(makePathList(elems)))
-		return vm.NullVal(), nil
+		missing := classLookupMissing(v, name)
+		if pl != nil {
+			if failed := pl.GetField("dexElementsSuppressedExceptions").Ref; failed != nil && len(failed.Refs()) != 0 {
+				missing.SetField("cause", vm.RefVal(failed.Refs()[0]))
+			}
+		}
+		return vm.NullVal(), missing
 	})
 	v.RegisterNative("Ldalvik/system/InMemoryDexClassLoader;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var elems []*vm.Object
@@ -337,6 +468,10 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 			} else {
 				elems = append(elems, makeDexElem(loadFromBufferObj(arg0)))
 			}
+		}
+		setLibraryPath(self, args, 1)
+		if len(args) > 0 {
+			self.SetField(javaClassParent, args[len(args)-1])
 		}
 		self.SetField("pathList", vm.RefVal(makePathList(elems)))
 		return vm.NullVal(), nil
@@ -354,16 +489,29 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 		copy(arr.Refs(), elems)
 		return vm.RefVal(arr), nil
 	})
-	v.RegisterNative("Ldalvik/system/DexPathList;", "makeDexElements", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ldalvik/system/DexPathList;", "makeDexElements", "", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var elems []*vm.Object
 		if len(args) > 0 && args[0].Ref != nil {
-			if list, ok := args[0].Ref.Data.([]*vm.Object); ok {
-				for _, fObj := range list {
-					if fObj != nil {
-						if fp, ok2 := fObj.Data.(string); ok2 && fp != "" {
-							elems = append(elems, makeDexElem(loadFromPath(fp)))
-						}
-					}
+			files, ok := args[0].Ref.Data.([]*vm.Object)
+			if !ok {
+				files = e.ReadJavaList(args[0].Ref)
+			}
+			for _, file := range files {
+				if file == nil {
+					continue
+				}
+				p, _ := file.Data.(string)
+				if p == "" {
+					p = v.GoString(file.GetField("path").Ref)
+				}
+				if e.VFS != nil {
+					p = e.VFS.Norm(p)
+				}
+				df, err := loadFromPath(p, nil)
+				if err == nil {
+					elems = append(elems, makeFileElement(p, df))
+				} else if len(args) > 2 && args[2].Ref != nil {
+					v.CallVirtual(args[2].Ref, "add", "(Ljava/lang/Object;)Z", vm.RefVal(dexPathError(p, err)))
 				}
 			}
 		}
@@ -380,26 +528,40 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ldalvik/system/DexFile;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if len(args) > 0 && args[0].Ref != nil {
-			if args[0].Ref.Class.Descriptor == "Ljava/lang/String;" {
-				loadFromPath(v.GoString(args[0].Ref))
-			} else if fp, ok := args[0].Ref.Data.(string); ok {
-				loadFromPath(fp)
-			}
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "dex file")
 		}
+		p, _ := args[0].Ref.Data.(string)
+		if p == "" {
+			p = v.GoString(args[0].Ref.GetField("path").Ref)
+		}
+		df, err := loadFromPath(p, nil)
+		if err != nil {
+			return vm.NullVal(), dexPathError(p, err)
+		}
+		self.Data = df.Data
+		self.SetField("mFileName", df.GetField("mFileName"))
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Ldalvik/system/DexFile;", "loadDex", "(Ljava/lang/String;Ljava/lang/String;I)Ldalvik/system/DexFile;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		p := ""
-		if len(args) > 0 && args[0].Ref != nil {
-			p = v.GoString(args[0].Ref)
+	v.RegisterNative("Ldalvik/system/DexFile;", "loadDex", "(Ljava/lang/String;Ljava/lang/String;I)Ldalvik/system/DexFile;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "dex file")
 		}
-		return vm.RefVal(loadFromPath(p)), nil
+		p := v.GoString(args[0].Ref)
+		df, err := loadFromPath(p, nil)
+		if err != nil {
+			return vm.NullVal(), dexPathError(p, err)
+		}
+		return vm.RefVal(df), nil
 	})
 	v.RegisterNative("Ldalvik/system/DexFile;", "loadClass", "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if len(args) > 0 && args[0].Ref != nil {
+		if args[0].Ref != nil {
 			name := v.GoString(args[0].Ref)
-			cls := v.ResolveClass(vm.ClassNameToDescriptor(name))
+			desc := javaClassDescriptor(strings.ReplaceAll(name, "/", "."), false)
+			cls := lookupDexFile(self, desc)
+			if owner, ok := fileOwners[cls]; ok && owner == nil && args[1].Ref != nil {
+				fileOwners[cls] = args[1].Ref
+			}
 			return vm.RefVal(v.ClassObject(cls)), nil
 		}
 		return vm.NullVal(), nil
@@ -410,27 +572,26 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 
 	// Upgrade the default app ClassLoader to a real PathClassLoader with pathList.dexElements
 	// pointing at /data/app/<pkg>/base.apk (matches Android ART PathClassLoader layout).
-	apkPath := "/data/app/" + e.PkgName + "/base.apk"
-	apkFileObj := v.NewObjectWithData("Ljava/io/File;", apkPath)
-	apkFileObj.SetField("path", vm.RefVal(v.NewString(apkPath)))
 	baseDexFile := v.NewObject("Ldalvik/system/DexFile;")
-	baseDexFile.SetField("mFileName", vm.RefVal(v.NewString(apkPath)))
 	cookieArr := v.NewArray("[J", 2)
 	cookieArr.Ints()[0] = 0x7f80210000
 	cookieArr.Ints()[1] = 0x7f80211000
 	baseDexFile.SetField("mCookie", vm.RefVal(cookieArr))
 	baseElem := makeDexElem(baseDexFile)
-	baseElem.SetField("path", vm.RefVal(apkFileObj))
-	baseElem.SetField("file", vm.RefVal(apkFileObj))
-	appCL := v.NewObject("Ldalvik/system/PathClassLoader;")
 	appCL.SetField("pathList", vm.RefVal(makePathList([]*vm.Object{baseElem})))
 	v.RegisterNative("Ljava/lang/Class;", "getClassLoader", "()Ljava/lang/ClassLoader;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cls, _ := self.Data.(*vm.Class); cls != nil {
+			if owner, ok := fileOwners[cls]; ok {
+				return vm.RefVal(owner), nil
+			}
+		}
 		return vm.RefVal(appCL), nil
 	})
 	v.RegisterNative("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(appCL), nil
 	})
 	loadedApk.SetField("mClassLoader", vm.RefVal(appCL))
+	e.refreshMountedApplication()
 
 	// dalvik.system.VMRuntime (used by hidden-API / ART inspection utilities)
 	v.RegisterHostClass("Ldalvik/system/VMRuntime;", "Ljava/lang/Object;")
@@ -447,9 +608,7 @@ func (e *Env) registerActivityThreadAndDexLoaders() {
 	v.RegisterNative("Ldalvik/system/VMRuntime;", "vmInstructionSet", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString("arm64")), nil
 	})
-	v.RegisterNative("Landroid/content/Context;", "bindService", "(Landroid/content/Intent;Landroid/content/ServiceConnection;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(false), nil
-	})
+	e.registerLocalServices()
 	v.RegisterNative("Landroid/content/Context;", "deleteDatabase", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(true), nil
 	})

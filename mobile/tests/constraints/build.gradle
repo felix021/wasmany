@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' version '8.10.1' }
+
+android {
+    namespace 'org.example.constraints'
+    compileSdk 35
+    defaultConfig {
+        minSdk 26
+        targetSdk 35
+    }
+}
+
+dependencies {
+    if (project.hasProperty('localLibs')) {
+        implementation fileTree(dir: project.localLibs, include: ['*.aar', '*.jar'])
+    } else {
+        implementation 'androidx.constraintlayout:constraintlayout:2.1.0'
+    }
+}

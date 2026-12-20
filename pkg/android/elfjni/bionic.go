@@ -12,12 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
-	"github.com/felix021/wasmany/pkg/ios/mem"
 )
 
 const (
@@ -28,11 +27,13 @@ const (
 	errEAGAIN       = 11
 	errENOMEM       = 12
 	errEACCES       = 13
+	errEFAULT       = 14
 	errEEXIST       = 17
 	errENOTDIR      = 20
 	errEISDIR       = 21
 	errEINVAL       = 22
 	errENOSYS       = 38
+	errEOVERFLOW    = 75
 	errETIMEDOUT    = 110
 	errECONNREFUSED = 111
 )
@@ -50,12 +51,31 @@ func (r *Runtime) regSym(name string, fn TrapFunc) {
 	r.trapMu.Unlock()
 }
 
+// Leaf handlers cannot call Java, guest code, or application callbacks.
+// Only reentrant handlers need goroutine-local CPU tracking for nested JNI.
+func (r *Runtime) regLeaf(name string, fn TrapFunc) {
+	r.regSym(name, fn)
+	r.trapMu.Lock()
+	if r.leafTraps == nil {
+		r.leafTraps = make(map[uint64]bool)
+	}
+	r.leafTraps[r.symTramp[name]] = true
+	r.trapMu.Unlock()
+}
+
 func (r *Runtime) allocFD(f *VFSFile) int32 {
 	r.fdMu.Lock()
-	defer r.fdMu.Unlock()
+	if r.isClosed() {
+		r.fdMu.Unlock()
+		if f.Sock != nil {
+			f.Sock.Close()
+		}
+		return -1
+	}
 	fd := r.nextFD
 	r.nextFD++
 	r.fds[fd] = f
+	r.fdMu.Unlock()
 	return fd
 }
 
@@ -81,21 +101,21 @@ func (r *Runtime) initBionic() {
 	r.looperAddr = r.Mem.Calloc(1, 64)
 
 	// ---- Memory allocation ----
-	r.regSym("malloc", func(cpu *arm64.CPU) error {
+	r.regLeaf("malloc", func(cpu *arm64.CPU) error {
 		cpu.X[0] = r.Mem.Malloc(cpu.X[0])
 		return nil
 	})
-	r.regSym("calloc", func(cpu *arm64.CPU) error {
+	r.regLeaf("calloc", func(cpu *arm64.CPU) error {
 		cpu.X[0] = r.Mem.Calloc(cpu.X[0], cpu.X[1])
 		return nil
 	})
-	r.regSym("realloc", func(cpu *arm64.CPU) error {
+	r.regLeaf("realloc", func(cpu *arm64.CPU) error {
 		cpu.X[0] = r.Mem.Realloc(cpu.X[0], cpu.X[1])
 		return nil
 	})
 	logBadFree := func(cpu *arm64.CPU) {
 		ptr := cpu.X[0]
-		if ptr == 0 || r.Mem.IsAlloc(ptr) {
+		if !r.dbgTrace || ptr == 0 || r.Mem.IsAlloc(ptr) {
 			return
 		}
 		base, _, name, inReg := r.Mem.ContainInfo(ptr)
@@ -153,106 +173,35 @@ func (r *Runtime) initBionic() {
 		return nil
 	})
 	r.regSym("mmap", func(cpu *arm64.CPU) error {
-		reqAddr := cpu.X[0]
-		length := cpu.X[1]
-		prot := uint32(cpu.X[2])
-		flags := uint32(cpu.X[3])
-		fd := int32(cpu.X[4])
-		offset := int64(cpu.X[5])
-		if length == 0 {
-			r.setErrno(cpu, errEINVAL)
+		address, errno := r.guestMmap(cpu.X[0], cpu.X[1], uint32(cpu.X[2]), uint32(cpu.X[3]), int32(cpu.X[4]), int64(cpu.X[5]))
+		cpu.X[0] = address
+		if errno != 0 {
+			r.setErrno(cpu, errno)
 			cpu.X[0] = ^uint64(0)
-			return nil
 		}
-		alignedLen := (length + 4095) &^ 4095
-		var aligned uint64
-		// Virtual-only reservation for PROT_NONE or huge anonymous address cages (e.g. Dart VM / V8 4-8 GB heap cages).
-		// Sub-ranges are committed on demand via MAP_FIXED mmap or mprotect(PROT_READ|PROT_WRITE).
-		if fd < 0 && (prot == 0 || alignedLen > 64<<20) {
-			if (flags&0x10) != 0 && reqAddr != 0 {
-				aligned = reqAddr
-			} else {
-				aligned = r.Mem.ReserveVirtual(alignedLen)
-			}
-			cpu.X[0] = aligned
-			return nil
-		}
-		if (flags&0x10) != 0 && reqAddr != 0 { // MAP_FIXED
-			if dst, ok := r.Mem.Slice(reqAddr, length); ok {
-				for i := range dst {
-					dst[i] = 0
-				}
-				aligned = reqAddr
-			} else {
-				start := reqAddr &^ 4095
-				end := (reqAddr + length + 4095) &^ 4095
-				r.Mem.MapExact(start, make([]byte, end-start), "mmap-fixed")
-				aligned = reqAddr
-			}
-		} else {
-			raw := r.Mem.Calloc(1, alignedLen+4096)
-			if raw == 0 {
-				r.setErrno(cpu, errENOMEM)
-				cpu.X[0] = ^uint64(0)
-				return nil
-			}
-			aligned = (raw + 4095) &^ 4095
-		}
-		if fd >= 0 {
-			if f := r.getFD(fd); f != nil {
-				f.mu.Lock()
-				if offset >= 0 && offset < int64(len(f.Data)) {
-					n := uint64(len(f.Data)) - uint64(offset)
-					if n > length {
-						n = length
-					}
-					if dst, ok := r.Mem.Slice(aligned, n); ok {
-						copy(dst, f.Data[offset:offset+int64(n)])
-					}
-				}
-				f.mu.Unlock()
-			}
-		}
-		cpu.X[0] = aligned
 		return nil
 	})
 	r.regSym("mprotect", func(cpu *arm64.CPU) error {
-		addr, length, prot := cpu.X[0], cpu.X[1], uint32(cpu.X[2])
-		if (prot&3) != 0 && length > 0 && length <= 64<<20 {
-			r.Mem.EnsureMapped(addr, length)
-		}
-		if (prot & 2) != 0 { // PROT_WRITE
-			r.Mem.SetWritable(addr, length)
-		}
+		r.guestMprotect(cpu.X[0], cpu.X[1], uint32(cpu.X[2]))
 		cpu.X[0] = 0
 		return nil
 	})
 	r.regSym("munmap", func(cpu *arm64.CPU) error {
-		r.Mem.Unmap(cpu.X[0])
+		errno := r.guestMunmap(cpu.X[0], cpu.X[1])
 		cpu.X[0] = 0
+		if errno != 0 {
+			r.setErrno(cpu, errno)
+			cpu.X[0] = ^uint64(0)
+		}
 		return nil
 	})
 	r.regSym("mremap", func(cpu *arm64.CPU) error {
-		oldAddr, oldSz, newSz := cpu.X[0], cpu.X[1], cpu.X[2]
-		if newSz == 0 {
-			r.setErrno(cpu, errEINVAL)
+		address, errno := r.guestMremap(cpu.X[0], cpu.X[1], cpu.X[2])
+		cpu.X[0] = address
+		if errno != 0 {
+			r.setErrno(cpu, errno)
 			cpu.X[0] = ^uint64(0)
-			return nil
 		}
-		raw := r.Mem.Calloc(1, newSz+4096)
-		aligned := (raw + 4095) &^ 4095
-		cp := oldSz
-		if newSz < cp {
-			cp = newSz
-		}
-		if oldAddr != 0 && cp > 0 {
-			if src, ok := r.Mem.Slice(oldAddr, cp); ok {
-				if dst, ok2 := r.Mem.Slice(aligned, cp); ok2 {
-					copy(dst, src)
-				}
-			}
-		}
-		cpu.X[0] = aligned
 		return nil
 	})
 	r.regSym("madvise", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
@@ -305,9 +254,9 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	}
-	r.regSym("memcpy", memcpyFn)
-	r.regSym("memmove", memcpyFn)
-	r.regSym("memset", func(cpu *arm64.CPU) error {
+	r.regLeaf("memcpy", memcpyFn)
+	r.regLeaf("memmove", memcpyFn)
+	r.regLeaf("memset", func(cpu *arm64.CPU) error {
 		dst, val, n := cpu.X[0], byte(cpu.X[1]), cpu.X[2]
 		if n > 0 {
 			if ds, ok := r.Mem.Slice(dst, n); ok {
@@ -319,7 +268,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regSym("memcmp", func(cpu *arm64.CPU) error {
+	r.regLeaf("memcmp", func(cpu *arm64.CPU) error {
 		a, b, n := cpu.X[0], cpu.X[1], cpu.X[2]
 		as, ok1 := r.Mem.Slice(a, n)
 		bs, ok2 := r.Mem.Slice(b, n)
@@ -338,7 +287,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("memchr", func(cpu *arm64.CPU) error {
+	r.regLeaf("memchr", func(cpu *arm64.CPU) error {
 		ptr, c, n := cpu.X[0], byte(cpu.X[1]), cpu.X[2]
 		if sl, ok := r.Mem.Slice(ptr, n); ok {
 			for i, b := range sl {
@@ -351,12 +300,12 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("strlen", func(cpu *arm64.CPU) error {
+	r.regLeaf("strlen", func(cpu *arm64.CPU) error {
 		s := r.Mem.ReadCString(cpu.X[0])
 		cpu.X[0] = uint64(len(s))
 		return nil
 	})
-	r.regSym("strchr", func(cpu *arm64.CPU) error {
+	r.regLeaf("strchr", func(cpu *arm64.CPU) error {
 		addr := cpu.X[0]
 		target := byte(cpu.X[1])
 		s := r.Mem.ReadCString(addr)
@@ -371,7 +320,7 @@ func (r *Runtime) initBionic() {
 		}
 		return nil
 	})
-	r.regSym("strrchr", func(cpu *arm64.CPU) error {
+	r.regLeaf("strrchr", func(cpu *arm64.CPU) error {
 		addr := cpu.X[0]
 		target := byte(cpu.X[1])
 		s := r.Mem.ReadCString(addr)
@@ -403,7 +352,7 @@ func (r *Runtime) initBionic() {
 	})
 	// Standard <ctype.h> character classification & conversion
 	regCtype := func(name string, fn func(byte) bool) {
-		r.regSym(name, func(cpu *arm64.CPU) error {
+		r.regLeaf(name, func(cpu *arm64.CPU) error {
 			c := int32(cpu.X[0])
 			if c >= 0 && c <= 0xff && fn(byte(c)) {
 				cpu.X[0] = 1
@@ -425,7 +374,7 @@ func (r *Runtime) initBionic() {
 	regCtype("ispunct", func(c byte) bool {
 		return c >= 0x21 && c <= 0x7e && !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
 	})
-	r.regSym("tolower", func(cpu *arm64.CPU) error {
+	r.regLeaf("tolower", func(cpu *arm64.CPU) error {
 		c := int32(cpu.X[0])
 		if c >= 'A' && c <= 'Z' {
 			c += 32
@@ -433,7 +382,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = uint64(uint32(c))
 		return nil
 	})
-	r.regSym("toupper", func(cpu *arm64.CPU) error {
+	r.regLeaf("toupper", func(cpu *arm64.CPU) error {
 		c := int32(cpu.X[0])
 		if c >= 'a' && c <= 'z' {
 			c -= 32
@@ -568,14 +517,14 @@ func (r *Runtime) initBionic() {
 	r.regSym("longjmp", doLongjmp)
 	r.regSym("_longjmp", doLongjmp)
 	r.regSym("siglongjmp", doLongjmp)
-	r.regSym("strcpy", func(cpu *arm64.CPU) error {
+	r.regLeaf("strcpy", func(cpu *arm64.CPU) error {
 		dst, src := cpu.X[0], cpu.X[1]
 		s := r.Mem.ReadCString(src)
 		_ = r.Mem.WriteBytes(dst, append([]byte(s), 0))
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regSym("strncpy", func(cpu *arm64.CPU) error {
+	r.regLeaf("strncpy", func(cpu *arm64.CPU) error {
 		dst, src, n := cpu.X[0], cpu.X[1], int(cpu.X[2])
 		s := r.Mem.ReadCString(src)
 		out := make([]byte, n)
@@ -584,7 +533,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regSym("strncat", func(cpu *arm64.CPU) error {
+	r.regLeaf("strncat", func(cpu *arm64.CPU) error {
 		dst, src, n := cpu.X[0], cpu.X[1], int(cpu.X[2])
 		ds := r.Mem.ReadCString(dst)
 		ss := r.Mem.ReadCString(src)
@@ -607,8 +556,9 @@ func (r *Runtime) initBionic() {
 			flags = 0x241 // O_WRONLY|O_CREAT|O_TRUNC
 		} else if strings.Contains(mode, "a") {
 			flags = 0x441 // O_WRONLY|O_CREAT|O_APPEND
-		} else if strings.Contains(mode, "+") {
-			flags = 2 // O_RDWR
+		}
+		if strings.Contains(mode, "+") {
+			flags = flags&^3 | 2 // O_RDWR
 		}
 		if p == "/dev/urandom" || p == "/dev/random" {
 			fd := r.allocFD(&VFSFile{Path: p, Kind: "urandom", Flags: flags})
@@ -639,6 +589,10 @@ func (r *Runtime) initBionic() {
 				data = existing
 			} else if existing, ok := r.Env.VFS.ReadFile(np); ok {
 				data = existing
+			} else if flags&0x40 == 0 {
+				r.setErrno(cpu, errENOENT)
+				cpu.X[0] = 0
+				return nil
 			} else {
 				_ = r.Env.VFS.WriteFile(np, []byte{})
 				data = []byte{}
@@ -662,22 +616,48 @@ func (r *Runtime) initBionic() {
 		fd := int32(r.Mem.Read32(fp))
 		return fd, r.getFD(fd)
 	}
+	// All stdio writers share append semantics, permission checks and growth.
+	writeStream := func(cpu *arm64.CPU, fp uint64, data []byte) bool {
+		_, f := getFILE(fp)
+		if f == nil {
+			r.setErrno(cpu, errEBADF)
+			return false
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.Kind == "devnull" || f.Kind == "stdout" || f.Kind == "stderr" {
+			return true
+		}
+		if f.Flags&3 == 0 {
+			r.setErrno(cpu, errEBADF)
+			r.Mem.Write32(fp+8, 1)
+			return false
+		}
+		pos := f.Offset
+		if f.Flags&0x400 != 0 {
+			pos = int64(len(f.Data))
+		}
+		// A sparse seek must not turn into an unbounded host allocation.
+		if pos < 0 || pos > max(int64(len(f.Data)), 256<<20)-int64(len(data)) {
+			r.setErrno(cpu, errEOVERFLOW)
+			r.Mem.Write32(fp+8, 1)
+			return false
+		}
+		end := pos + int64(len(data))
+		if end > int64(len(f.Data)) {
+			f.Data = append(f.Data, make([]byte, end-int64(len(f.Data)))...)
+		}
+		copy(f.Data[pos:end], data)
+		f.Offset = end
+		return true
+	}
 	r.regSym("fputc", func(cpu *arm64.CPU) error {
 		ch := byte(cpu.X[0])
-		_, f := getFILE(cpu.X[1])
-		if f != nil && f.Kind != "devnull" && f.Kind != "stdout" && f.Kind != "stderr" {
-			f.mu.Lock()
-			end := int(f.Offset) + 1
-			if end > len(f.Data) {
-				grown := make([]byte, end)
-				copy(grown, f.Data)
-				f.Data = grown
-			}
-			f.Data[f.Offset] = ch
-			f.Offset = int64(end)
-			f.mu.Unlock()
+		if writeStream(cpu, cpu.X[1], []byte{ch}) {
+			cpu.X[0] = uint64(ch)
+		} else {
+			cpu.X[0] = ^uint64(0)
 		}
-		cpu.X[0] = uint64(ch)
 		return nil
 	})
 	r.regSym("mbtowc", func(cpu *arm64.CPU) error {
@@ -718,104 +698,133 @@ func (r *Runtime) initBionic() {
 				_ = r.Env.VFS.WriteFile(p, d)
 			}
 			r.CloseFD(fd)
+			if fp := cpu.X[0]; fp-r.sFAddr >= 512 {
+				r.Mem.Free(fp)
+			}
 		}
 		cpu.X[0] = 0
 		return nil
 	})
 	r.regSym("fwrite", func(cpu *arm64.CPU) error {
 		ptr, size, nmemb, fp := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
-		_, f := getFILE(fp)
-		total := size * nmemb
-		if f != nil && total > 0 {
-			if sl, ok := r.Mem.Slice(ptr, total); ok {
-				f.mu.Lock()
-				end := int(f.Offset) + len(sl)
-				if end > len(f.Data) {
-					grown := make([]byte, end)
-					copy(grown, f.Data)
-					f.Data = grown
-				}
-				copy(f.Data[int(f.Offset):], sl)
-				f.Offset = int64(end)
-				f.mu.Unlock()
-				// Stdio buffers writes in memory; flush happens on fflush/fclose.
-			}
+		cpu.X[0] = 0
+		if size == 0 || nmemb == 0 {
+			return nil
 		}
-		cpu.X[0] = nmemb
+		if nmemb > math.MaxUint64/size {
+			r.setErrno(cpu, errEOVERFLOW)
+			r.Mem.Write32(fp+8, 1)
+			return nil
+		}
+		data, ok := r.Mem.Slice(ptr, size*nmemb)
+		if !ok {
+			data = r.Mem.ReadBytes(ptr, size*nmemb)
+		}
+		if data == nil {
+			r.setErrno(cpu, errEFAULT)
+			r.Mem.Write32(fp+8, 1)
+		} else if writeStream(cpu, fp, data) {
+			cpu.X[0] = nmemb
+		}
 		return nil
 	})
-	r.regSym("fread", func(cpu *arm64.CPU) error {
+	// FILE stores its fd, EOF indicator and error indicator at +0, +4 and +8.
+	read := func(cpu *arm64.CPU) error {
 		ptr, size, nmemb, fp := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
-		_, f := getFILE(fp)
-		if f == nil || size == 0 || nmemb == 0 {
-			cpu.X[0] = 0
+		cpu.X[0] = 0
+		if size == 0 || nmemb == 0 {
 			return nil
 		}
-		if f.Kind == "devnull" {
-			r.Mem.Write32(fp+4, 1) // eof
-			cpu.X[0] = 0
-			return nil
-		}
-		if f.Kind == "urandom" {
-			total := size * nmemb
-			if total > 1<<20 {
-				total = 1 << 20
-			}
-			buf := make([]byte, total)
-			_, _ = rand.Read(buf)
-			_ = r.Mem.WriteBytes(ptr, buf)
-			cpu.X[0] = total / size
-			return nil
-		}
-		f.mu.Lock()
-		avail := int64(len(f.Data)) - f.Offset
-		if avail <= 0 {
-			f.mu.Unlock()
-			r.Mem.Write32(fp+4, 1) // eof
-			cpu.X[0] = 0
-			return nil
-		}
-		want := int64(size * nmemb)
-		if want > avail {
-			want = avail
-		}
-		items := want / int64(size)
-		nbytes := items * int64(size)
-		if nbytes > 0 {
-			_ = r.Mem.WriteBytes(ptr, f.Data[f.Offset:f.Offset+nbytes])
-			f.Offset += nbytes
-		}
-		f.mu.Unlock()
-		cpu.X[0] = uint64(items)
-		return nil
-	})
-	r.regSym("fseek", func(cpu *arm64.CPU) error {
-		fp, off, whence := cpu.X[0], int64(cpu.X[1]), int32(cpu.X[2])
 		_, f := getFILE(fp)
 		if f == nil {
-			cpu.X[0] = ^uint64(0)
+			r.setErrno(cpu, errEBADF)
 			return nil
 		}
 		f.mu.Lock()
-		var np int64
+		defer f.mu.Unlock()
+		if f.Flags&3 == 1 {
+			r.Mem.Write32(fp+8, 1)
+			r.setErrno(cpu, errEBADF)
+			return nil
+		}
+		if nmemb > math.MaxUint64/size {
+			r.Mem.Write32(fp+8, 1)
+			r.setErrno(cpu, errEOVERFLOW)
+			return nil
+		}
+		total := size * nmemb
+		if f.Kind == "urandom" {
+			n := min(total, 1<<20)
+			buf := make([]byte, n)
+			_, _ = rand.Read(buf)
+			if r.Mem.WriteBytes(ptr, buf) {
+				cpu.X[0] = n / size
+			} else {
+				r.Mem.Write32(fp+8, 1)
+				r.setErrno(cpu, errEFAULT)
+			}
+			return nil
+		}
+		// A partial final item still consumes its bytes. Only complete items
+		// count toward fread's return value. An exact read does not set EOF.
+		avail := int64(len(f.Data)) - f.Offset
+		if avail <= 0 || f.Kind == "devnull" {
+			r.Mem.Write32(fp+4, 1)
+			return nil
+		}
+		n := int64(min(total, uint64(avail)))
+		if !r.Mem.WriteBytes(ptr, f.Data[f.Offset:f.Offset+n]) {
+			r.Mem.Write32(fp+8, 1)
+			r.setErrno(cpu, errEFAULT)
+			return nil
+		}
+		f.Offset += n
+		if uint64(n) < total {
+			r.Mem.Write32(fp+4, 1)
+		}
+		cpu.X[0] = uint64(n) / size
+		return nil
+	}
+	r.regLeaf("fread", read)
+	r.regLeaf("fread_unlocked", read)
+	seek := func(cpu *arm64.CPU) error {
+		fp, off, whence := cpu.X[0], int64(cpu.X[1]), int32(cpu.X[2])
+		_, f := getFILE(fp)
+		cpu.X[0] = ^uint64(0)
+		if f == nil {
+			r.setErrno(cpu, errEBADF)
+			return nil
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var base int64
 		switch whence {
-		case 0: // SEEK_SET
-			np = off
-		case 1: // SEEK_CUR
-			np = f.Offset + off
-		case 2: // SEEK_END
-			np = int64(len(f.Data)) + off
+		case 0:
+		case 1:
+			base = f.Offset
+		case 2:
+			base = int64(len(f.Data))
+		default:
+			r.setErrno(cpu, errEINVAL)
+			return nil
 		}
-		if np < 0 {
-			np = 0
+		if off < -base {
+			r.setErrno(cpu, errEINVAL)
+			return nil
 		}
-		f.Offset = np
-		f.mu.Unlock()
+		if off > math.MaxInt64-base {
+			r.setErrno(cpu, errEOVERFLOW)
+			return nil
+		}
+		f.Offset = base + off
 		r.Mem.Write32(fp+4, 0)
 		cpu.X[0] = 0
 		return nil
-	})
-	r.regSym("ftell", func(cpu *arm64.CPU) error {
+	}
+	for _, name := range []string{"fseek", "fseeko", "fseeko64"} {
+		r.regLeaf(name, seek)
+	}
+	tell := func(cpu *arm64.CPU) error {
 		_, f := getFILE(cpu.X[0])
 		if f == nil {
 			cpu.X[0] = ^uint64(0)
@@ -826,17 +835,20 @@ func (r *Runtime) initBionic() {
 		f.mu.Unlock()
 		cpu.X[0] = uint64(pos)
 		return nil
-	})
+	}
+	for _, name := range []string{"ftell", "ftello", "ftello64"} {
+		r.regLeaf(name, tell)
+	}
 	r.regSym("rewind", func(cpu *arm64.CPU) error {
 		if _, f := getFILE(cpu.X[0]); f != nil {
 			f.mu.Lock()
 			f.Offset = 0
+			r.Mem.Write64(cpu.X[0]+4, 0)
 			f.mu.Unlock()
-			r.Mem.Write32(cpu.X[0]+4, 0)
 		}
 		return nil
 	})
-	r.regSym("fgets", func(cpu *arm64.CPU) error {
+	fgetsImpl := func(cpu *arm64.CPU) error {
 		buf, size, fp := cpu.X[0], int(int32(cpu.X[1])), cpu.X[2]
 		_, f := getFILE(fp)
 		if f == nil || size <= 1 {
@@ -868,23 +880,16 @@ func (r *Runtime) initBionic() {
 		_ = r.Mem.WriteBytes(buf, out)
 		cpu.X[0] = buf
 		return nil
-	})
+	}
+	r.regSym("fgets", fgetsImpl)
+	r.regSym("__fgets_chk", fgetsImpl)
 	r.regSym("fputs", func(cpu *arm64.CPU) error {
 		s := r.Mem.ReadCString(cpu.X[0])
-		_, f := getFILE(cpu.X[1])
-		if f != nil && len(s) > 0 {
-			f.mu.Lock()
-			end := int(f.Offset) + len(s)
-			if end > len(f.Data) {
-				grown := make([]byte, end)
-				copy(grown, f.Data)
-				f.Data = grown
-			}
-			copy(f.Data[int(f.Offset):], []byte(s))
-			f.Offset = int64(end)
-			f.mu.Unlock()
+		if writeStream(cpu, cpu.X[1], []byte(s)) {
+			cpu.X[0] = uint64(len(s))
+		} else {
+			cpu.X[0] = ^uint64(0)
 		}
-		cpu.X[0] = uint64(len(s))
 		return nil
 	})
 	r.regSym("fflush", func(cpu *arm64.CPU) error {
@@ -907,7 +912,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("feof", func(cpu *arm64.CPU) error {
+	r.regLeaf("feof", func(cpu *arm64.CPU) error {
 		if cpu.X[0] == 0 {
 			cpu.X[0] = 1
 			return nil
@@ -915,7 +920,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = uint64(r.Mem.Read32(cpu.X[0] + 4))
 		return nil
 	})
-	r.regSym("ferror", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regLeaf("ferror", func(cpu *arm64.CPU) error { cpu.X[0] = uint64(r.Mem.Read32(cpu.X[0] + 8)); return nil })
 	r.regSym("fileno", func(cpu *arm64.CPU) error {
 		fd, _ := getFILE(cpu.X[0])
 		cpu.X[0] = uint64(int64(fd))
@@ -1317,7 +1322,12 @@ func (r *Runtime) initBionic() {
 		}
 		return nil
 	})
-	r.regSym("__cxa_thread_atexit_impl", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("__cxa_thread_atexit_impl", func(cpu *arm64.CPU) error {
+		ts := r.threadOf(cpu)
+		ts.exitFns = append(ts.exitFns, threadDestructor{cpu.X[0], cpu.X[1]})
+		cpu.X[0] = 0
+		return nil
+	})
 	r.regSym("wmemchr", func(cpu *arm64.CPU) error {
 		ptr, wc, n := cpu.X[0], uint32(cpu.X[1]), cpu.X[2]
 		for i := uint64(0); i < n; i++ {
@@ -1340,20 +1350,6 @@ func (r *Runtime) initBionic() {
 	})
 	r.regSym("setlocale", func(cpu *arm64.CPU) error {
 		cpu.X[0] = r.allocCStringCached("C")
-		return nil
-	})
-	r.regSym("fseeko", func(cpu *arm64.CPU) error {
-		if fn := r.traps[r.symTramp["fseek"]]; fn != nil {
-			return fn(cpu)
-		}
-		cpu.X[0] = 0
-		return nil
-	})
-	r.regSym("ftello", func(cpu *arm64.CPU) error {
-		if fn := r.traps[r.symTramp["ftell"]]; fn != nil {
-			return fn(cpu)
-		}
-		cpu.X[0] = 0
 		return nil
 	})
 	parseIntStr := func(cpu *arm64.CPU, unsigned bool) error {
@@ -1506,13 +1502,13 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("strcmp", func(cpu *arm64.CPU) error {
+	r.regLeaf("strcmp", func(cpu *arm64.CPU) error {
 		a := r.Mem.ReadCString(cpu.X[0])
 		b := r.Mem.ReadCString(cpu.X[1])
 		cpu.X[0] = uint64(int64(strings.Compare(a, b)))
 		return nil
 	})
-	r.regSym("strncmp", func(cpu *arm64.CPU) error {
+	r.regLeaf("strncmp", func(cpu *arm64.CPU) error {
 		n := int(cpu.X[2])
 		a := r.Mem.ReadCString(cpu.X[0])
 		b := r.Mem.ReadCString(cpu.X[1])
@@ -1712,8 +1708,7 @@ func (r *Runtime) initBionic() {
 	r.regSym("vasprintf", func(cpu *arm64.CPU) error {
 		outPtr := cpu.X[0]
 		s := formatPrintfArgs(r.Mem.ReadCString(cpu.X[1]), makeVAListReader(cpu.X[2]))
-		buf := r.Mem.Malloc(uint64(len(s) + 1))
-		_ = r.Mem.WriteBytes(buf, append([]byte(s), 0))
+		buf := r.Mem.DupCString(s)
 		if outPtr != 0 {
 			r.Mem.Write64(outPtr, buf)
 		}
@@ -1787,13 +1782,13 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regSym("strcasecmp", func(cpu *arm64.CPU) error {
+	r.regLeaf("strcasecmp", func(cpu *arm64.CPU) error {
 		a := strings.ToLower(r.Mem.ReadCString(cpu.X[0]))
 		b := strings.ToLower(r.Mem.ReadCString(cpu.X[1]))
 		cpu.X[0] = uint64(int64(strings.Compare(a, b)))
 		return nil
 	})
-	r.regSym("strncasecmp", func(cpu *arm64.CPU) error {
+	r.regLeaf("strncasecmp", func(cpu *arm64.CPU) error {
 		n := int(cpu.X[2])
 		a := strings.ToLower(r.Mem.ReadCString(cpu.X[0]))
 		b := strings.ToLower(r.Mem.ReadCString(cpu.X[1]))
@@ -1806,7 +1801,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = uint64(int64(strings.Compare(a, b)))
 		return nil
 	})
-	r.regSym("strcat", func(cpu *arm64.CPU) error {
+	r.regLeaf("strcat", func(cpu *arm64.CPU) error {
 		dst, src := cpu.X[0], cpu.X[1]
 		cur := r.Mem.ReadCString(dst)
 		add := r.Mem.ReadCString(src)
@@ -2010,25 +2005,22 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = uint64(len(s))
 		return nil
 	})
-	r.regSym("strdup", func(cpu *arm64.CPU) error {
+	r.regLeaf("strdup", func(cpu *arm64.CPU) error {
 		if cpu.X[0] == 0 {
 			cpu.X[0] = 0
 			return nil
 		}
 		s := r.Mem.ReadCString(cpu.X[0])
-		cpu.X[0] = r.Mem.AllocCString(s)
+		cpu.X[0] = r.Mem.DupCString(s)
 		return nil
 	})
-	r.regSym("strndup", func(cpu *arm64.CPU) error {
+	r.regLeaf("strndup", func(cpu *arm64.CPU) error {
 		if cpu.X[0] == 0 {
 			cpu.X[0] = 0
 			return nil
 		}
-		s := r.Mem.ReadCString(cpu.X[0])
-		if n := int(cpu.X[1]); n >= 0 && len(s) > n {
-			s = s[:n]
-		}
-		cpu.X[0] = r.Mem.AllocCString(s)
+		s := r.Mem.ReadCStringN(cpu.X[0], cpu.X[1])
+		cpu.X[0] = r.Mem.DupCString(s)
 		return nil
 	})
 	r.regSym("sleep", func(cpu *arm64.CPU) error {
@@ -2038,10 +2030,7 @@ func (r *Runtime) initBionic() {
 			if d > 5*time.Second {
 				d = 5 * time.Second
 			}
-			select {
-			case <-time.After(d):
-			case <-r.closedCh:
-			}
+			guesttime.Sleep(d, r.closedCh)
 		}
 		cpu.X[0] = 0
 		return nil
@@ -2053,12 +2042,12 @@ func (r *Runtime) initBionic() {
 			if d > 50*time.Millisecond {
 				d = 50 * time.Millisecond
 			}
-			time.Sleep(d)
+			guesttime.Sleep(d, r.closedCh)
 		}
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("strstr", func(cpu *arm64.CPU) error {
+	r.regLeaf("strstr", func(cpu *arm64.CPU) error {
 		hay := r.Mem.ReadCString(cpu.X[0])
 		ndl := r.Mem.ReadCString(cpu.X[1])
 		if ndl == "" {
@@ -2630,7 +2619,10 @@ func (r *Runtime) initBionic() {
 		if cb != 0 {
 			kPtr := r.Mem.AllocCString(k)
 			vPtr := r.Mem.AllocCString(val)
-			_, _ = cpu.Call(cb, cookie, kPtr, vPtr, 1)
+			_, err := cpu.Call(cb, cookie, kPtr, vPtr, 1)
+			if err != nil {
+				return err
+			}
 		}
 		cpu.X[0] = 0
 		return nil
@@ -2722,10 +2714,7 @@ func (r *Runtime) initBionic() {
 				d = 100 * time.Millisecond
 			}
 			if d > 0 {
-				select {
-				case <-time.After(d):
-				case <-r.closedCh:
-				}
+				guesttime.Sleep(d, r.closedCh)
 			}
 		} else {
 			runtime.Gosched()
@@ -2743,10 +2732,7 @@ func (r *Runtime) initBionic() {
 				d = 100 * time.Millisecond
 			}
 			if d > 0 {
-				select {
-				case <-time.After(d):
-				case <-r.closedCh:
-				}
+				guesttime.Sleep(d, r.closedCh)
 			}
 		} else {
 			runtime.Gosched()
@@ -2989,26 +2975,16 @@ func (r *Runtime) initBionic() {
 		return fmt.Errorf("native assert failed: %s:%d %s: %s", file, line, fn, expr)
 	})
 
-	// ---- Math (libm) ----
-	r.regSym("pow", func(cpu *arm64.CPU) error {
-		cpu.SetD(0, math.Pow(cpu.GetD(0), cpu.GetD(1)))
-		return nil
-	})
-	r.regSym("log", func(cpu *arm64.CPU) error {
-		cpu.SetD(0, math.Log(cpu.GetD(0)))
-		return nil
-	})
-	r.regSym("log10", func(cpu *arm64.CPU) error {
-		cpu.SetD(0, math.Log10(cpu.GetD(0)))
-		return nil
-	})
-
 	// ---- Real Concurrent Pthreads ----
 	r.regSym("pthread_key_create", func(cpu *arm64.CPU) error {
 		keyPtr := cpu.X[0]
 		r.thMu.Lock()
 		k := r.nextPthKey
 		r.nextPthKey++
+		if r.pthDestructors == nil {
+			r.pthDestructors = make(map[uint32]uint64)
+		}
+		r.pthDestructors[k] = cpu.X[1]
 		r.thMu.Unlock()
 		if keyPtr != 0 {
 			r.Mem.Write32(keyPtr, k)
@@ -3019,6 +2995,12 @@ func (r *Runtime) initBionic() {
 	r.regSym("pthread_key_delete", func(cpu *arm64.CPU) error {
 		k := uint32(cpu.X[0])
 		r.thMu.Lock()
+		if _, ok := r.pthDestructors[k]; !ok {
+			r.thMu.Unlock()
+			cpu.X[0] = errEINVAL
+			return nil
+		}
+		delete(r.pthDestructors, k)
 		for _, ts := range r.threads {
 			delete(ts.pthKeys, k)
 		}
@@ -3031,8 +3013,9 @@ func (r *Runtime) initBionic() {
 		k := uint32(cpu.X[0])
 		r.thMu.Lock()
 		v := ts.pthKeys[k]
+		_, valid := r.pthDestructors[k]
 		r.thMu.Unlock()
-		if v == 0 && k < 120 {
+		if valid && v == 0 && k < 120 {
 			tls := cpu.TLSAddr
 			if tls == 0 {
 				tls = r.Mem.TLSAddr()
@@ -3049,6 +3032,11 @@ func (r *Runtime) initBionic() {
 		k := uint32(cpu.X[0])
 		val := cpu.X[1]
 		r.thMu.Lock()
+		if _, ok := r.pthDestructors[k]; !ok {
+			r.thMu.Unlock()
+			cpu.X[0] = errEINVAL
+			return nil
+		}
 		ts.pthKeys[k] = val
 		r.thMu.Unlock()
 		// Mirror pthread TLS slot into Bionic TPIDR_EL0 slot table so runtimes
@@ -3065,64 +3053,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("pthread_getattr_np", func(cpu *arm64.CPU) error {
-		tid := cpu.X[0]
-		attrPtr := cpu.X[1]
-		r.thMu.Lock()
-		ts := r.threads[tid]
-		r.thMu.Unlock()
-		if ts == nil {
-			ts = r.threadOf(cpu)
-		}
-		sb, ss := ts.stackBase, ts.stackSize
-		if sb == 0 || ss == 0 {
-			sb, ss = mem.StackBase, mem.StackSize
-		}
-		if attrPtr != 0 {
-			r.Mem.Write64(attrPtr+8, sb)
-			r.Mem.Write64(attrPtr+16, ss)
-		}
-		cpu.X[0] = 0
-		return nil
-	})
-	r.regSym("pthread_attr_getstack", func(cpu *arm64.CPU) error {
-		attrPtr, baseOut, sizeOut := cpu.X[0], cpu.X[1], cpu.X[2]
-		var sb, ss uint64
-		if attrPtr != 0 {
-			sb = r.Mem.Read64(attrPtr + 8)
-			ss = r.Mem.Read64(attrPtr + 16)
-		}
-		if sb == 0 || ss == 0 {
-			ts := r.threadOf(cpu)
-			sb, ss = ts.stackBase, ts.stackSize
-			if sb == 0 || ss == 0 {
-				sb, ss = mem.StackBase, mem.StackSize
-			}
-		}
-		if baseOut != 0 {
-			r.Mem.Write64(baseOut, sb)
-		}
-		if sizeOut != 0 {
-			r.Mem.Write64(sizeOut, ss)
-		}
-		cpu.X[0] = 0
-		return nil
-	})
-	r.regSym("pthread_attr_getstacksize", func(cpu *arm64.CPU) error {
-		attrPtr, sizeOut := cpu.X[0], cpu.X[1]
-		var ss uint64
-		if attrPtr != 0 {
-			ss = r.Mem.Read64(attrPtr + 16)
-		}
-		if ss == 0 {
-			ss = mem.StackSize
-		}
-		if sizeOut != 0 {
-			r.Mem.Write64(sizeOut, ss)
-		}
-		cpu.X[0] = 0
-		return nil
-	})
+	r.initPthreadAttrs()
 	r.regSym("wait", func(cpu *arm64.CPU) error {
 		r.setErrno(cpu, 10) // ECHILD
 		cpu.X[0] = ^uint64(0)
@@ -3154,8 +3085,7 @@ func (r *Runtime) initBionic() {
 			return v
 		}
 		s := formatPrintfArgs(r.Mem.ReadCString(fmtPtr), nextGP)
-		buf := r.Mem.Calloc(1, uint64(len(s)+1))
-		r.Mem.WriteBytes(buf, append([]byte(s), 0))
+		buf := r.Mem.DupCString(s)
 		if outPtr != 0 {
 			r.Mem.Write64(outPtr, buf)
 		}
@@ -3219,33 +3149,7 @@ func (r *Runtime) initBionic() {
 		return nil
 	})
 
-	r.regSym("pthread_once", func(cpu *arm64.CPU) error {
-		oncePtr, initFn := cpu.X[0], cpu.X[1]
-		r.pthOnceMu.Lock()
-		ch, exists := r.pthOnce[oncePtr]
-		if !exists {
-			ch = make(chan struct{})
-			r.pthOnce[oncePtr] = ch
-			r.pthOnceMu.Unlock()
-			var callErr error
-			if initFn != 0 {
-				_, callErr = cpu.Call(initFn)
-			}
-			close(ch)
-			if callErr != nil {
-				return callErr
-			}
-			cpu.X[0] = 0
-			return nil
-		}
-		r.pthOnceMu.Unlock()
-		select {
-		case <-ch:
-		case <-r.closedCh:
-		}
-		cpu.X[0] = 0
-		return nil
-	})
+	r.regSym("pthread_once", r.pthreadOnce)
 	type pthRWState struct {
 		mu     sync.RWMutex
 		wrMu   sync.Mutex
@@ -3315,8 +3219,6 @@ func (r *Runtime) initBionic() {
 		return nil
 	})
 	for _, m := range []string{
-		"pthread_attr_init", "pthread_attr_destroy", "pthread_attr_setstacksize", "pthread_attr_setdetachstate",
-		"pthread_detach",
 		"fchown", "fchmod", "chown", "chmod",
 	} {
 		r.regSym(m, func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
@@ -3367,87 +3269,13 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = pw
 		return nil
 	})
+	r.registerPthreadCleanup()
 	r.regSym("pthread_exit", func(cpu *arm64.CPU) error {
-		cpu.X[30] = mem.SentinelRet
-		return nil
+		return r.requestPthreadExit(cpu, cpu.X[0], true)
 	})
-	r.regSym("pthread_join", func(cpu *arm64.CPU) error {
-		tid := cpu.X[0]
-		retPtr := cpu.X[1]
-		r.thMu.Lock()
-		ts := r.threads[tid]
-		r.thMu.Unlock()
-		if ts != nil {
-			select {
-			case <-ts.doneCh:
-				if retPtr != 0 {
-					r.Mem.Write64(retPtr, ts.retVal)
-				}
-			case <-r.closedCh:
-			}
-		}
-		cpu.X[0] = 0
-		return nil
-	})
-	r.regSym("pthread_create", func(cpu *arm64.CPU) error {
-		tidPtr, startFn, arg := cpu.X[0], cpu.X[2], cpu.X[3]
-		r.thMu.Lock()
-		tid := r.nextTid
-		r.nextTid++
-		ts := &threadState{
-			tid:       tid,
-			errnoAddr: r.Mem.Calloc(1, 16),
-			pthKeys:   make(map[uint32]uint64),
-			doneCh:    make(chan struct{}),
-		}
-		r.threads[tid] = ts
-		r.thMu.Unlock()
-		if tidPtr != 0 {
-			r.Mem.Write64(tidPtr, tid)
-		}
-
-		// Allocate dedicated 512 KiB guest stack (isolated from heap) + 4 KiB TLS for this pthread
-		const thStackSize = 512 * 1024
-		stackBase := r.Mem.AllocThreadStack(thStackSize)
-		tlsBase := r.Mem.Calloc(1, 4096)
-
-		thCPU := arm64.New(r.Mem, r.onTrap)
-		thCPU.OnSVC = r.handleLinuxSVC
-		thCPU.SP = (stackBase + thStackSize - 64) &^ 15
-		thCPU.TLSAddr = tlsBase + 0x100
-		thCPU.ThreadID = tid
-		ts.cpu = thCPU
-		ts.stackBase = stackBase
-		ts.stackSize = thStackSize
-		thCPU.MaxSteps = 0 // long-lived worker / event-loop thread
-
-		r.log("[elf] pthread_create(fn=0x%x, arg=0x%x) -> tid=%d", startFn, arg, tid)
-		go func() {
-			defer func() {
-				atomic.AddUint64(&r.totalSteps, thCPU.Steps)
-				close(ts.doneCh)
-			}()
-			ret, err := thCPU.Call(startFn, arg)
-			ts.retVal = ret
-			if err != nil {
-				select {
-				case <-r.closedCh:
-				default:
-					_, regs := r.Mem.SnapshotRegions()
-					x0 := thCPU.X[0]
-					x8 := thCPU.X[8]
-					x19 := thCPU.X[19]
-					vptr := r.Mem.Read64(x0)
-					vptr19 := r.Mem.Read64(x19)
-					r.log("[elf-thread %d] exit err: %v (regions=%d X0=0x%x [X0]=0x%x X8=0x%x X19=0x%x [X19]=0x%x X20=0x%x X29=0x%x)",
-						tid, err, len(regs), x0, vptr, x8, x19, vptr19, thCPU.X[20], thCPU.X[29])
-				}
-			}
-		}()
-		runtime.Gosched()
-		cpu.X[0] = 0
-		return nil
-	})
+	r.regSym("pthread_join", r.pthreadJoin)
+	r.regSym("pthread_detach", r.pthreadDetach)
+	r.regSym("pthread_create", r.pthreadCreate)
 
 	// ---- Real Linux Futex + Syscall dispatcher (AArch64) ----
 	r.regSym("syscall", func(cpu *arm64.CPU) error {
@@ -3535,7 +3363,13 @@ func (r *Runtime) initBionic() {
 
 	// ---- Android NDK (ALooper & AConfiguration) ----
 	threadLooperAddr := func(cpu *arm64.CPU) uint64 {
-		return r.looperAddr + cpu.ThreadID*16
+		addr := r.looperAddr + cpu.ThreadID*16
+		r.looperMu.Lock()
+		if r.looperWake[addr] == nil {
+			r.looperWake[addr] = make(chan struct{}, 1)
+		}
+		r.looperMu.Unlock()
+		return addr
 	}
 	r.regSym("ALooper_prepare", func(cpu *arm64.CPU) error { cpu.X[0] = threadLooperAddr(cpu); return nil })
 	r.regSym("ALooper_forThread", func(cpu *arm64.CPU) error { cpu.X[0] = threadLooperAddr(cpu); return nil })
@@ -3564,6 +3398,9 @@ func (r *Runtime) initBionic() {
 	pollLooper := func(cpu *arm64.CPU) error {
 		myLooper := threadLooperAddr(cpu)
 		timeoutMs := int32(cpu.X[0])
+		if timeoutMs != 0 && r.YieldLooper != nil && r.booted.Load() {
+			defer r.YieldLooper()
+		}
 		outFdPtr := cpu.X[1]
 		outEventsPtr := cpu.X[2]
 		outDataPtr := cpu.X[3]
@@ -3572,8 +3409,10 @@ func (r *Runtime) initBionic() {
 			deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 		}
 		for {
+			ioCh := r.ioNotifyCh() // subscribe before checking readiness
 			// Check watched ALooper FDs belonging to this thread's ALooper
 			r.looperMu.Lock()
+			wake := r.looperWake[myLooper]
 			watches := make([]looperWatch, 0, len(r.looperFds))
 			for _, w := range r.looperFds {
 				if w.looper == myLooper {
@@ -3619,7 +3458,12 @@ func (r *Runtime) initBionic() {
 				return nil
 			}
 			if timeoutMs == 0 {
-				cpu.X[0] = ^uint64(2) // ALOOPER_POLL_TIMEOUT (-3)
+				select {
+				case <-wake:
+					cpu.X[0] = ^uint64(0)
+				default:
+					cpu.X[0] = ^uint64(2) // ALOOPER_POLL_TIMEOUT (-3)
+				}
 				return nil
 			}
 			var timerCh <-chan time.Time
@@ -3631,9 +3475,9 @@ func (r *Runtime) initBionic() {
 				}
 				timerCh = time.After(rem)
 			}
-			ioCh := r.ioNotifyCh()
+
 			select {
-			case <-r.looperWakeCh:
+			case <-wake:
 				cpu.X[0] = ^uint64(0) // ALOOPER_POLL_WAKE (-1)
 				return nil
 			case <-ioCh:
@@ -3649,11 +3493,14 @@ func (r *Runtime) initBionic() {
 	r.regSym("ALooper_pollOnce", pollLooper)
 	r.regSym("ALooper_pollAll", pollLooper)
 	r.regSym("ALooper_wake", func(cpu *arm64.CPU) error {
+		// Wake only the addressed looper. Several requests before its next
+		// poll coalesce, like the native wake event counter.
+		r.looperMu.Lock()
 		select {
-		case r.looperWakeCh <- struct{}{}:
+		case r.looperWake[cpu.X[0]] <- struct{}{}:
 		default:
 		}
-		r.signalIO()
+		r.looperMu.Unlock()
 		return nil
 	})
 	r.regSym("AConfiguration_new", func(cpu *arm64.CPU) error {
@@ -3680,7 +3527,7 @@ func (r *Runtime) initBionic() {
 
 // PumpALooper runs any readable ALooper callback non-blockingly on the main CPU.
 func (r *Runtime) PumpALooper() {
-	if !r.mainCPUMu.TryLock() {
+	if !r.Initialized() || r.isClosed() || !r.mainCPUMu.TryLock() {
 		return
 	}
 	defer r.mainCPUMu.Unlock()
@@ -3871,6 +3718,7 @@ func (r *Runtime) initBionicFS() {
 			return nil
 		case "pipe_r":
 			for {
+				ch := r.ioNotifyCh() // subscribe before checking readiness
 				f.mu.Lock()
 				if len(f.Buf) > 0 {
 					k := uint64(len(f.Buf))
@@ -3897,7 +3745,7 @@ func (r *Runtime) initBionicFS() {
 					cpu.X[0] = ^uint64(0)
 					return nil
 				}
-				ch := r.ioNotifyCh()
+
 				select {
 				case <-ch:
 				case <-r.closedCh:
@@ -3907,6 +3755,7 @@ func (r *Runtime) initBionicFS() {
 			}
 		case "eventfd":
 			for {
+				ch := r.ioNotifyCh() // subscribe before checking readiness
 				f.mu.Lock()
 				if f.EvVal > 0 {
 					if n >= 8 {
@@ -3928,7 +3777,7 @@ func (r *Runtime) initBionicFS() {
 					cpu.X[0] = ^uint64(0)
 					return nil
 				}
-				ch := r.ioNotifyCh()
+
 				select {
 				case <-ch:
 				case <-r.closedCh:
@@ -4434,7 +4283,7 @@ func (r *Runtime) initBionicFS() {
 		p := normPath(r.Mem.ReadCString(cpu.X[0]))
 		dst := cpu.X[1]
 		if dst == 0 {
-			dst = r.Mem.AllocCString(p)
+			dst = r.Mem.DupCString(p)
 		} else {
 			_ = r.Mem.WriteBytes(dst, append([]byte(p), 0))
 		}
@@ -4716,6 +4565,7 @@ func (r *Runtime) initBionicFS() {
 			delete(ep.EpollMap, fd)
 		}
 		ep.mu.Unlock()
+		r.signalIO()
 		cpu.X[0] = 0
 		return nil
 	})
@@ -4788,6 +4638,7 @@ func (r *Runtime) initBionicFS() {
 			deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 		}
 		for {
+			ch := r.ioNotifyCh() // subscribe before checking readiness
 			ep.mu.Lock()
 			snapshot := make(map[int32]epollEntry, len(ep.EpollMap))
 			for k, v := range ep.EpollMap {
@@ -4821,7 +4672,7 @@ func (r *Runtime) initBionicFS() {
 				}
 				timerCh = time.After(rem)
 			}
-			ch := r.ioNotifyCh()
+
 			select {
 			case <-ch:
 			case <-timerCh:
@@ -4843,6 +4694,7 @@ func (r *Runtime) initBionicFS() {
 			deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 		}
 		for {
+			ch := r.ioNotifyCh() // subscribe before checking readiness
 			ready := 0
 			for i := 0; i < nfds; i++ {
 				off := fdsPtr + uint64(i)*8
@@ -4867,7 +4719,7 @@ func (r *Runtime) initBionicFS() {
 				}
 				timerCh = time.After(rem)
 			}
-			ch := r.ioNotifyCh()
+
 			select {
 			case <-ch:
 			case <-timerCh:
@@ -4948,7 +4800,7 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regSym("strcspn", func(cpu *arm64.CPU) error {
+	r.regLeaf("strcspn", func(cpu *arm64.CPU) error {
 		s := r.Mem.ReadCString(cpu.X[0])
 		rej := r.Mem.ReadCString(cpu.X[1])
 		idx := strings.IndexAny(s, rej)
@@ -4958,7 +4810,7 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = uint64(idx)
 		return nil
 	})
-	r.regSym("strspn", func(cpu *arm64.CPU) error {
+	r.regLeaf("strspn", func(cpu *arm64.CPU) error {
 		s := r.Mem.ReadCString(cpu.X[0])
 		acc := r.Mem.ReadCString(cpu.X[1])
 		n := 0
@@ -4966,11 +4818,6 @@ func (r *Runtime) initBionicFS() {
 			n++
 		}
 		cpu.X[0] = uint64(n)
-		return nil
-	})
-	r.regSym("log2f", func(cpu *arm64.CPU) error {
-		f := math.Float32frombits(uint32(cpu.V[0][0]))
-		cpu.V[0][0] = uint64(math.Float32bits(float32(math.Log2(float64(f)))))
 		return nil
 	})
 	r.regSym("qsort", func(cpu *arm64.CPU) error {
@@ -4990,7 +4837,10 @@ func (r *Runtime) initBionicFS() {
 				j := i
 				for j >= gap {
 					res, err := cpu.Call(cmp, base+(j-gap)*size, scratch)
-					if err != nil || int32(res) <= 0 {
+					if err != nil {
+						return err
+					}
+					if int32(res) <= 0 {
 						break
 					}
 					if s, ok := r.Mem.Slice(base+(j-gap)*size, size); ok {

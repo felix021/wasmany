@@ -28,15 +28,6 @@ type CADisplayLinkData struct {
 	FPS      int64
 }
 
-type uiTouchData struct {
-	X, Y      float64
-	PrevX     float64
-	PrevY     float64
-	Phase     int64 // 0=Began, 1=Moved, 2=Stationary, 3=Ended, 4=Cancelled
-	TapCount  int64
-	Timestamp float64
-}
-
 type glkViewData struct {
 	Delegate uint64
 	Context  uint64
@@ -70,45 +61,6 @@ func (e *Env) TickVSync(tsMs float64) {
 	}
 
 	e.RT.DrainQueues(512)
-}
-
-// DispatchTouch delivers a browser pointer event to iOS UIResponder touch handlers.
-func (e *Env) DispatchTouch(action, pointerID int32, x, y float32) {
-	phase := int64(0)
-	sel := "touchesBegan:withEvent:"
-	switch action {
-	case 0:
-		phase, sel = 0, "touchesBegan:withEvent:"
-	case 2:
-		phase, sel = 1, "touchesMoved:withEvent:"
-	case 1:
-		phase, sel = 3, "touchesEnded:withEvent:"
-	case 3:
-		phase, sel = 4, "touchesCancelled:withEvent:"
-	}
-	td := &uiTouchData{
-		X:         float64(x),
-		Y:         float64(y),
-		Phase:     phase,
-		TapCount:  1,
-		Timestamp: e.LastVSyncSec,
-	}
-	touchObj := e.RT.AllocHostObj("UITouch", td)
-	touchSet := e.RT.AllocHostObj("NSSet", []uint64{touchObj})
-	evObj := e.RT.AllocHostObj("UIEvent", touchSet)
-
-	// Prefer active MTKView / GLKView / RootVC
-	targets := []uint64{e.ActiveMTKView, e.ActiveGLKView, e.RootVC}
-	for _, tgt := range targets {
-		if tgt == 0 {
-			continue
-		}
-		cls := e.RT.GetObjectClass(tgt)
-		if cls != nil && e.RT.LookupMethod(cls, sel) != nil {
-			e.RT.CallObjC(tgt, sel, touchSet, evObj)
-			return
-		}
-	}
 }
 
 func (e *Env) RegisterGLESAndDisplay() {
@@ -175,50 +127,7 @@ func (e *Env) RegisterGLESAndDisplay() {
 		}
 	})
 
-	// ---- UITouch & UIEvent ----
-	rt.RegisterHostClass("UITouch", "NSObject")
-	rt.RegisterHostClass("UIEvent", "NSObject")
-	rt.AddMethod("UITouch", "locationInView:", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if td, ok := ho.Data.(*uiTouchData); ok && td != nil {
-				rt.CPU.SetD(0, td.X)
-				rt.CPU.SetD(1, td.Y)
-				return
-			}
-		}
-		rt.CPU.SetD(0, 0)
-		rt.CPU.SetD(1, 0)
-	})
-	rt.AddMethod("UITouch", "previousLocationInView:", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if td, ok := ho.Data.(*uiTouchData); ok && td != nil {
-				rt.CPU.SetD(0, td.PrevX)
-				rt.CPU.SetD(1, td.PrevY)
-				return
-			}
-		}
-		rt.CPU.SetD(0, 0)
-		rt.CPU.SetD(1, 0)
-	})
-	rt.AddMethod("UITouch", "phase", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if td, ok := ho.Data.(*uiTouchData); ok && td != nil {
-				rt.CPU.X[0] = uint64(td.Phase)
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.AddMethod("UITouch", "tapCount", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 1 })
-	rt.AddMethod("UIEvent", "allTouches", func(rt *objc.Runtime, self uint64, sel string) {
-		if ho := rt.GetHostObj(self); ho != nil {
-			if s, ok := ho.Data.(uint64); ok {
-				rt.CPU.X[0] = s
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
+	e.registerTouchObjects()
 
 	// ---- EAGLContext, CAEAGLLayer, GLKView ----
 	rt.RegisterHostClass("CAEAGLLayer", "CALayer")

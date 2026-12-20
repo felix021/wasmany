@@ -1,0 +1,6 @@
+@import url(../main.css);
+#status {
+  padding-left: 19px;
+  background-image: url("../../img/mark (1).svg?v=2#icon");
+  --sample: "url(not-a-file.svg)";
+}

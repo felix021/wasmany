@@ -1,0 +1,2 @@
+@import /* relative to this sheet */ "nested/layout.css" screen;
+#status { color: rgb(37, 72, 110); }

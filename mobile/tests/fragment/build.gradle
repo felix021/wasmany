@@ -1,0 +1,31 @@
+plugins { id 'com.android.application' version '8.10.1' }
+
+android {
+    namespace 'org.example.fragment'
+    compileSdk 35
+    defaultConfig {
+        minSdk 26
+        targetSdk 35
+    }
+}
+
+if (project.hasProperty('fixtureOut')) layout.buildDirectory.set(file(project.fixtureOut))
+
+dependencies {
+    if (project.hasProperty('localLibs')) {
+        implementation fileTree(dir: project.localLibs, include: ['*.aar', '*.jar'])
+    } else {
+        implementation 'androidx.fragment:fragment:1.3.6'
+        implementation 'androidx.activity:activity:1.6.0'
+        implementation 'androidx.core:core:1.9.0'
+        implementation 'androidx.appcompat:appcompat:1.6.1'
+    }
+}
+
+// Use one AndroidX-compatible Kotlin version for the transitive runtime.
+configurations.configureEach {
+    resolutionStrategy.force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.0',
+            'org.jetbrains.kotlin:kotlin-stdlib-common:1.9.0',
+            'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.0',
+            'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.0', 'androidx.annotation:annotation:1.3.0'
+}

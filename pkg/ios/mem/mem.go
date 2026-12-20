@@ -1,6 +1,7 @@
 package mem
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"sync"
@@ -47,12 +48,16 @@ type Memory struct {
 	regionGen  atomic.Uint32
 	heap       *Region
 	heapData   []byte
+	segments   *heapSegments
+	heapTails  []heapTail
+	heapMapMu  sync.RWMutex
 	stack      *Region
 	stackData  []byte
-	image      *Region
+	image      atomic.Pointer[Region]
 	heapPtr    uint64
 	largePtr   uint64
 	thStackPtr uint64
+	freeStacks map[uint64][]uint64
 	allocs     map[uint64]uint64   // ptr -> aligned size
 	freeList   map[uint64][]uint64 // aligned size -> reusable ptrs
 	tls        *Region
@@ -68,26 +73,40 @@ type Memory struct {
 }
 
 func New() *Memory {
+	m := new64(HeapSize, StackSize)
+	m.Map(ObjCClsBase, make([]byte, ObjCClsSize), "objc_host_cls")
+	return m
+}
+
+// NewModule reserves a small single-thread address space for native plugins.
+func NewModule() *Memory { return new64(2<<20, 2<<20) }
+
+func new64(heapSize, stackSize uint64) *Memory {
 	m := &Memory{
 		allocs:    make(map[uint64]uint64),
 		freeList:  make(map[uint64][]uint64),
 		cstrPool:  make(map[string]uint64),
 		heapBase:  HeapBase,
-		heapSize:  HeapSize,
+		heapSize:  heapSize,
 		largeBase: LargeBase,
 		stackBase: StackBase,
-		stackSize: StackSize,
+		stackSize: stackSize,
 		tlsBase:   TLSBase,
 	}
-	m.heap = m.Map(HeapBase, make([]byte, HeapSize), "heap")
+	if heapSize == HeapSize {
+		m.segments = new(heapSegments)
+		m.heap = m.commitHeapSegment(0)
+	} else {
+		m.heap = m.Map(HeapBase, make([]byte, heapSize), "heap")
+	}
 	m.heapData = m.heap.Data
 	m.heapPtr = HeapBase + 0x1000
 	m.largePtr = LargeBase
-	m.stack = m.Map(StackBase, make([]byte, StackSize), "stack")
+	m.stack = m.Map(StackBase, make([]byte, stackSize), "stack")
 	m.stackData = m.stack.Data
 	m.thStackPtr = StackBase + 0x10000 // leave 64 KiB guard at bottom of StackBase
 	m.tls = m.Map(TLSBase, make([]byte, TLSSize), "tls")
-	m.Map(ObjCClsBase, make([]byte, ObjCClsSize), "objc_host_cls")
+
 	return m
 }
 
@@ -119,18 +138,27 @@ func New32() *Memory {
 func (m *Memory) Is32Bit() bool { return m.is32 }
 
 // SetNoReuse disables recycling of freed small heap blocks (diagnostic quarantine).
-func (m *Memory) SetNoReuse(v bool) { m.noReuse = v }
+func (m *Memory) SetNoReuse(v bool) {
+	m.mu.Lock()
+	m.noReuse = v
+	m.mu.Unlock()
+}
+
+// addRegionLocked preserves earlier region snapshots for CPUs already running.
+func (m *Memory) addRegionLocked(r *Region) {
+	next := make([]*Region, len(m.Regions)+1)
+	copy(next, m.Regions)
+	next[len(m.Regions)] = r
+	m.Regions = next
+}
 
 func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := &Region{Start: start, Data: data, Name: name}
-	next := make([]*Region, len(m.Regions)+1)
-	copy(next, m.Regions)
-	next[len(m.Regions)] = r
-	m.Regions = next
-	if (start == ImageBase || start == 0x400000 || start == 0x08048000 || start == 0x140000000) && m.image == nil {
-		m.image = r
+	m.addRegionLocked(r)
+	if (start == ImageBase || start == 0x400000 || start == 0x08048000 || start == 0x140000000) && m.image.Load() == nil {
+		m.image.Store(r)
 	}
 	m.regionGen.Add(1)
 	return r
@@ -159,10 +187,19 @@ func (m *Memory) StackTop() uint64 {
 // 4 MiB main-thread stack) with a 64 KiB guard gap, keeping thread stacks completely
 // separate from malloc/free heap memory while still hitting the C++ fast stack path.
 func (m *Memory) AllocThreadStack(size uint64) uint64 {
+	if size == 0 || size > 256<<20 {
+		return 0
+	}
 	aligned := (size + 0xfff) &^ 0xfff
 	const guard uint64 = 0x10000
 	const mainReserve uint64 = 4 * 1024 * 1024
 	m.mu.Lock()
+	if pool := m.freeStacks[aligned]; len(pool) > 0 {
+		base := pool[len(pool)-1]
+		m.freeStacks[aligned] = pool[:len(pool)-1]
+		m.mu.Unlock()
+		return base
+	}
 	if m.thStackPtr+aligned+guard <= m.stackBase+m.stackSize-mainReserve {
 		base := m.thStackPtr
 		m.thStackPtr += aligned + guard
@@ -171,6 +208,22 @@ func (m *Memory) AllocThreadStack(size uint64) uint64 {
 	}
 	m.mu.Unlock()
 	return m.Malloc(aligned)
+}
+
+// FreeThreadStack returns a completed thread's dedicated stack to its size
+// class. Stacks allocated beyond the reserved stack region belong to the heap.
+func (m *Memory) FreeThreadStack(base, size uint64) {
+	if base-m.stackBase >= m.stackSize {
+		m.Free(base)
+		return
+	}
+	aligned := (size + 0xfff) &^ 0xfff
+	m.mu.Lock()
+	if m.freeStacks == nil {
+		m.freeStacks = make(map[uint64][]uint64)
+	}
+	m.freeStacks[aligned] = append(m.freeStacks[aligned], base)
+	m.mu.Unlock()
 }
 
 func (m *Memory) TLSAddr() uint64 {
@@ -184,64 +237,98 @@ func (m *Memory) Malloc(size uint64) uint64 {
 // MallocAlign allocates size bytes aligned to align (power of two, >= 16).
 // The returned pointer is registered in allocs so Free/Realloc work on it directly.
 func (m *Memory) MallocAlign(size, align uint64) uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if size == 0 {
 		size = 16
 	}
 	if size > 256<<20 {
 		return 0
 	}
-	if align < 16 {
-		align = 16
-	}
+	align = max(align, 16)
 	if align&(align-1) != 0 || align > 1<<20 {
 		return 0
 	}
 	aligned := (size + 15) &^ 15
-	if align <= 16 {
+	m.mu.Lock()
+	ptr, ready := m.mallocLocked(aligned, align, false)
+	m.mu.Unlock()
+	if ready {
+		return ptr
+	}
+
+	// Grow only between native execution quanta. Take the locks in the same
+	// order as the native bridge, which holds the heap map before taking a
+	// snapshot under mu. Another allocator can finish while we wait.
+	m.heapMapMu.Lock()
+	m.mu.Lock()
+	ptr, _ = m.mallocLocked(aligned, align, true)
+	m.mu.Unlock()
+	m.heapMapMu.Unlock()
+	return ptr
+}
+
+func (m *Memory) mallocLocked(aligned, align uint64, grow bool) (uint64, bool) {
+	if align == 16 && !m.noReuse {
 		if bucket := m.freeList[aligned]; len(bucket) > 0 {
 			ptr := bucket[len(bucket)-1]
 			m.freeList[aligned] = bucket[:len(bucket)-1]
 			m.allocs[ptr] = aligned
-			return ptr
+			return ptr, true
 		}
 	}
-	if aligned >= 1<<20 || align > 4096 || m.heapPtr+aligned+align > m.heapBase+m.heapSize {
-		// Allocate large or overflow buffers as independent reclaimable regions.
-		// Place the Region at the aligned guest address so Free/Unmap match immediately.
-		pageLen := (aligned + align + 4095) &^ 4095
-		ptr := (m.largePtr + align - 1) &^ (align - 1)
-		m.largePtr = ptr + pageLen + 0x1000
-		next := make([]*Region, len(m.Regions)+1)
-		copy(next, m.Regions)
-		next[len(m.Regions)] = &Region{
-			Start: ptr,
-			Data:  make([]byte, pageLen),
-			Name:  "large-alloc",
-		}
-		m.Regions = next
-		m.regionGen.Add(1)
-		sz := aligned
-		if sz > uint64(len(next[len(next)-1].Data)) {
-			sz = uint64(len(next[len(next)-1].Data))
-		}
-		m.allocs[ptr] = sz
-		return ptr
+	ptr := (m.heapPtr + align - 1) &^ (align - 1)
+	heapEnd := m.heapBase + m.heapSize
+	if aligned >= 1<<20 || align > 4096 || (m.segments == nil && m.heapPtr+aligned+align > heapEnd) {
+		return m.allocLargeLocked(aligned, align), true
 	}
-	if align > 16 {
-		m.heapPtr = (m.heapPtr + align - 1) &^ (align - 1)
+	if m.segments != nil {
+		// Never return a block split across backing slices. Try the unused
+		// tails of older segments when the current one is too short.
+		currentEnd := min(heapEnd, m.heapPtr+HeapSegmentSize-(m.heapPtr-m.heapBase)%HeapSegmentSize)
+		advance := ptr+aligned > currentEnd
+		if advance {
+			if tail := m.allocHeapTail(aligned, align); tail != 0 {
+				m.allocs[tail] = aligned
+				return tail, true
+			}
+			ptr = currentEnd
+			if ptr+aligned > heapEnd {
+				return m.allocLargeLocked(aligned, align), true
+			}
+		}
+		index := (ptr - m.heapBase) / HeapSegmentSize
+		if m.segments[index].Load() == nil {
+			if !grow {
+				return 0, false
+			}
+			m.commitHeapSegment(index)
+		}
+		if advance {
+			m.heapTails = append(m.heapTails, heapTail{m.heapPtr, currentEnd})
+		}
 	}
-	ptr := m.heapPtr
-	m.heapPtr += aligned
+	m.heapPtr = ptr + aligned
+	m.allocs[ptr] = aligned
+	return ptr, true
+}
+
+func (m *Memory) allocLargeLocked(aligned, align uint64) uint64 {
+	// Large and overflow buffers remain independently reclaimable.
+	pageLen := (aligned + align + 4095) &^ 4095
+	ptr := (m.largePtr + align - 1) &^ (align - 1)
+	m.largePtr = ptr + pageLen + 0x1000
+	m.addRegionLocked(&Region{Start: ptr, Data: make([]byte, pageLen), Name: "large-alloc"})
+	m.regionGen.Add(1)
 	m.allocs[ptr] = aligned
 	return ptr
 }
 
 func (m *Memory) Calloc(count, size uint64) uint64 {
+	if size != 0 && count > ^uint64(0)/size {
+		return 0
+	}
 	total := count * size
 	ptr := m.Malloc(total)
-	if total > 0 {
+	if ptr != 0 && total > 0 {
 		if sl, ok := m.Slice(ptr, total); ok {
 			clear(sl)
 		}
@@ -349,7 +436,22 @@ func (m *Memory) EnsureMapped(addr, size uint64) bool {
 	}
 	start := addr &^ 4095
 	end := (addr + size + 4095) &^ 4095
+	if end <= start {
+		return false
+	}
+	inHeap := m.segments != nil && start < m.heapBase+m.heapSize && end > m.heapBase
+	if inHeap {
+		m.heapMapMu.Lock()
+		defer m.heapMapMu.Unlock()
+	}
 	m.mu.Lock()
+	if inHeap {
+		m.commitHeapRange(start, end)
+		if start >= m.heapBase && end <= m.heapBase+m.heapSize {
+			m.mu.Unlock()
+			return true
+		}
+	}
 	type span struct{ s, e uint64 }
 	occ := make([]span, 0, 8)
 	for _, r := range m.Regions {
@@ -412,21 +514,52 @@ func (m *Memory) EnsureMapped(addr, size uint64) bool {
 }
 
 // MapExact maps [start, start+len(data)) replacing any overlapping regions
-// (splitting/truncating them as needed) — POSIX MAP_FIXED semantics.
+// (splitting/truncating them as needed) — POSIX MAP_FIXED semantics. In the
+// segmented heap it replaces bytes in place to keep borrowed slices valid.
+// It returns nil when the resulting mapping has multiple backing buffers.
 func (m *Memory) MapExact(start uint64, data []byte, name string) *Region {
+	end := start + uint64(len(data))
+	if end < start {
+		return nil
+	}
+	heapEnd := m.heapBase + m.heapSize
+	if m.segments == nil || end <= m.heapBase || start >= heapEnd || len(data) == 0 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.mapExactLocked(start, data, name)
+	}
+
+	m.heapMapMu.Lock()
+	defer m.heapMapMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	heapStart, heapStop := max(start, m.heapBase), min(end, heapEnd)
+	m.commitHeapRange(heapStart, heapStop)
+	m.copyHeap(heapStart, data[heapStart-start:heapStop-start], true)
+	if start < heapStart {
+		m.mapExactLocked(start, data[:heapStart-start], name)
+	}
+	if heapStop < end {
+		m.mapExactLocked(heapStop, data[heapStop-start:], name)
+	}
+	if start == heapStart && end == heapStop {
+		if part, ok := m.Slice(start, uint64(len(data))); ok {
+			return &Region{Start: start, Data: part, Name: name}
+		}
+	}
+	return nil
+}
+
+func (m *Memory) mapExactLocked(start uint64, data []byte, name string) *Region {
 	end := start + uint64(len(data))
 	r := &Region{Start: start, Data: data, Name: name}
 	out := make([]*Region, 0, len(m.Regions)+2)
-	changed := false
 	for _, ex := range m.Regions {
 		exEnd := ex.Start + uint64(len(ex.Data))
 		if exEnd <= start || ex.Start >= end {
 			out = append(out, ex)
 			continue
 		}
-		changed = true
 		if ex.Start < start {
 			out = append(out, &Region{Start: ex.Start, Data: ex.Data[:start-ex.Start], Name: ex.Name, ROEnd: minU64(ex.ROEnd, start-ex.Start)})
 		}
@@ -441,9 +574,7 @@ func (m *Memory) MapExact(start uint64, data []byte, name string) *Region {
 	}
 	out = append(out, r)
 	m.Regions = out
-	if changed || true {
-		m.regionGen.Add(1)
-	}
+	m.regionGen.Add(1)
 	return r
 }
 
@@ -473,6 +604,25 @@ func (m *Memory) Unmap(ptr uint64) {
 	m.mu.Unlock()
 }
 
+// DupCString returns a writable NUL-terminated copy owned by the caller.
+func (m *Memory) DupCString(s string) uint64 {
+	size := uint64(len(s)) + 1
+	p := m.Malloc(size)
+	if p == 0 {
+		return 0
+	}
+	dst, ok := m.Slice(p, size)
+	if !ok {
+		m.Free(p)
+		return 0
+	}
+	copy(dst, s)
+	dst[len(s)] = 0
+	return p
+}
+
+// AllocCString interns immutable strings for the lifetime of this Memory.
+// Use DupCString for APIs that transfer ownership to guest code.
 func (m *Memory) AllocCString(s string) uint64 {
 	m.mu.Lock()
 	if p, ok := m.cstrPool[s]; ok {
@@ -480,9 +630,16 @@ func (m *Memory) AllocCString(s string) uint64 {
 		return p
 	}
 	m.mu.Unlock()
-	p := m.Malloc(uint64(len(s) + 1))
-	m.WriteBytes(p, append([]byte(s), 0))
+	p := m.DupCString(s)
+	if p == 0 {
+		return 0
+	}
 	m.mu.Lock()
+	if prev, ok := m.cstrPool[s]; ok {
+		m.mu.Unlock()
+		m.Free(p)
+		return prev
+	}
 	m.cstrPool[s] = p
 	m.mu.Unlock()
 	return p
@@ -490,11 +647,17 @@ func (m *Memory) AllocCString(s string) uint64 {
 
 func (m *Memory) find(addr uint64) (*Region, uint64) {
 	// Fast path for image, heap, stack (ordered by instruction-fetch & data frequency)
-	if img := m.image; img != nil && addr >= img.Start && addr < img.Start+uint64(len(img.Data)) {
+	if img := m.image.Load(); img != nil && addr >= img.Start && addr < img.Start+uint64(len(img.Data)) {
 		return img, addr - img.Start
 	}
-	if addr >= m.heapBase && addr < m.heapBase+m.heapSize {
-		return m.heap, addr - m.heapBase
+	if off := addr - m.heapBase; off < m.heapSize {
+		if off < uint64(len(m.heapData)) {
+			return m.heap, off
+		}
+		if r := m.segments[off/HeapSegmentSize].Load(); r != nil {
+			return r, addr - r.Start
+		}
+		return nil, 0
 	}
 	if addr >= m.stackBase && addr < m.stackBase+m.stackSize {
 		return m.stack, addr - m.stackBase
@@ -512,7 +675,7 @@ func (m *Memory) find(addr uint64) (*Region, uint64) {
 
 // CodeRegion returns the primary executable image region (if mapped at ImageBase) for fast instruction fetch.
 func (m *Memory) CodeRegion() (uint64, []byte) {
-	if img := m.image; img != nil {
+	if img := m.image.Load(); img != nil {
 		return img.Start, img.Data
 	}
 	return 0, nil
@@ -520,10 +683,39 @@ func (m *Memory) CodeRegion() (uint64, []byte) {
 
 // CodeROEnd returns the read-only byte limit of the primary executable image region.
 func (m *Memory) CodeROEnd() uint64 {
-	if img := m.image; img != nil {
+	if img := m.image.Load(); img != nil {
 		return img.ROEnd
 	}
 	return 0
+}
+
+// SetReadOnlyPrefix sets the protection for a mapped region. Publish a new
+// descriptor so CPUs holding an earlier snapshot keep valid metadata.
+func (m *Memory) SetReadOnlyPrefix(region *Region, size uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, r := range m.Regions {
+		if r == region {
+			end := min(size, uint64(len(r.Data)))
+			if r.ROEnd != end {
+				next := make([]*Region, len(m.Regions))
+				copy(next, m.Regions)
+				m.replaceRegionProtection(next, i, end)
+				m.Regions = next
+				m.regionGen.Add(1)
+			}
+			return
+		}
+	}
+}
+
+func (m *Memory) replaceRegionProtection(regions []*Region, i int, readOnlyEnd uint64) {
+	r := regions[i]
+	replacement := &Region{Start: r.Start, Data: r.Data, Name: r.Name, ROEnd: readOnlyEnd}
+	regions[i] = replacement
+	if m.image.Load() == r {
+		m.image.Store(replacement)
+	}
 }
 
 // SetWritable lifts read-only protection (ROEnd) for any mapped region overlapping [addr, addr+length).
@@ -535,29 +727,37 @@ func (m *Memory) SetWritable(addr, length uint64) {
 	end := addr + length
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, r := range m.Regions {
-		if r.ROEnd == 0 {
+	var next []*Region
+	for i, r := range m.Regions {
+		if r.ROEnd == 0 || end <= r.Start || addr >= r.Start+r.ROEnd {
 			continue
 		}
-		rStart := r.Start
-		rROEnd := r.Start + r.ROEnd
-		if end > rStart && addr < rROEnd {
-			if addr <= rStart {
-				r.ROEnd = 0
-			} else if off := addr - rStart; off < r.ROEnd {
-				r.ROEnd = off
-			}
-			m.regionGen.Add(1)
+		if next == nil {
+			next = make([]*Region, len(m.Regions))
+			copy(next, m.Regions)
 		}
+		var readOnlyEnd uint64
+		if addr > r.Start {
+			readOnlyEnd = addr - r.Start
+		}
+		m.replaceRegionProtection(next, i, readOnlyEnd)
+	}
+	if next != nil {
+		m.Regions = next
+		m.regionGen.Add(1)
 	}
 }
 
+// HeapData returns the fixed hot prefix of the heap. Cold segments appear in
+// SnapshotRegions; the returned slice remains valid when the heap grows.
 func (m *Memory) HeapData() []byte  { return m.heapData }
 func (m *Memory) StackData() []byte { return m.stackData }
 
+// Slice borrows a contiguous backing buffer. Malloc allocations always fit
+// in one buffer. Use ReadBytes or WriteBytes for ranges spanning segments.
 func (m *Memory) Slice(addr, size uint64) ([]byte, bool) {
 	r, off := m.find(addr)
-	if r == nil || off+size > uint64(len(r.Data)) {
+	if r == nil || size > uint64(len(r.Data))-off {
 		return nil, false
 	}
 	return r.Data[off : off+size], true
@@ -565,44 +765,83 @@ func (m *Memory) Slice(addr, size uint64) ([]byte, bool) {
 
 func (m *Memory) ReadBytes(addr, size uint64) []byte {
 	sl, ok := m.Slice(addr, size)
-	if !ok {
+	if ok {
+		return bytes.Clone(sl)
+	}
+	if !m.heapMapped(addr, size) {
 		return nil
 	}
 	out := make([]byte, size)
-	copy(out, sl)
+	m.copyHeap(addr, out, false)
 	return out
 }
 
 func (m *Memory) WriteBytes(addr uint64, b []byte) bool {
 	r, off := m.find(addr)
-	if r == nil || off+uint64(len(b)) > uint64(len(r.Data)) {
+	if r == nil || off < r.ROEnd {
 		return false
 	}
-	if r.ROEnd > 0 && off < r.ROEnd {
+	if uint64(len(b)) <= uint64(len(r.Data))-off {
+		copy(r.Data[off:], b)
+		return true
+	}
+	if !m.heapMapped(addr, uint64(len(b))) {
 		return false
 	}
-	copy(r.Data[off:off+uint64(len(b))], b)
+	m.copyHeap(addr, b, true)
 	return true
 }
 
 func (m *Memory) ReadCString(addr uint64) string {
-	if addr == 0 {
-		return ""
+	return m.ReadCStringN(addr, math.MaxUint64)
+}
+
+// ReadCStringN stops at the first NUL or after limit bytes, even across heap segments.
+func (m *Memory) ReadCStringN(addr, limit uint64) string {
+	b, _ := m.CStringBytes(addr, limit)
+	return string(b)
+}
+
+// CStringBytes borrows a read-only view up to limit or the first NUL.
+// Only strings spanning heap segments need a copy. The result reports
+// whether a terminator was found, for callers that need its address.
+func (m *Memory) CStringBytes(addr, limit uint64) ([]byte, bool) {
+	if addr == 0 || limit == 0 {
+		return nil, false
 	}
 	r, off := m.find(addr)
 	if r == nil {
-		return ""
+		return nil, false
 	}
-	end := off
-	limit := uint64(len(r.Data))
-	for end < limit && r.Data[end] != 0 {
-		end++
+	part := r.Data[off:][:min(limit, uint64(len(r.Data))-off)]
+	if end := bytes.IndexByte(part, 0); end >= 0 {
+		return part[:end:end], true
 	}
-	return string(r.Data[off:end])
+	terminated := false
+	total := uint64(len(part))
+	if m.segments != nil && addr-m.heapBase < m.heapSize {
+		for next := addr + total; total < limit && next-m.heapBase < m.heapSize; next = addr + total {
+			r := m.segments[(next-m.heapBase)/HeapSegmentSize].Load()
+			if r == nil {
+				break
+			}
+			chunk := r.Data[:min(limit-total, uint64(len(r.Data)))]
+			if end := bytes.IndexByte(chunk, 0); end >= 0 {
+				terminated = true
+				total += uint64(end)
+				break
+			}
+			total += uint64(len(chunk))
+		}
+	}
+	if total == uint64(len(part)) {
+		return part[:len(part):len(part)], terminated
+	}
+	return m.ReadBytes(addr, total), terminated
 }
 
 func (m *Memory) Read8(addr uint64) uint8 {
-	if off := addr - m.heapBase; off < m.heapSize {
+	if off := addr - m.heapBase; off < uint64(len(m.heapData)) {
 		return m.heapData[off]
 	}
 	if off := addr - m.stackBase; off < m.stackSize {
@@ -616,45 +855,60 @@ func (m *Memory) Read8(addr uint64) uint8 {
 }
 
 func (m *Memory) Read16(addr uint64) uint16 {
-	if off := addr - m.heapBase; off <= m.heapSize-2 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-2 {
 		return binary.LittleEndian.Uint16(m.heapData[off : off+2])
 	}
 	if off := addr - m.stackBase; off <= m.stackSize-2 {
 		return binary.LittleEndian.Uint16(m.stackData[off : off+2])
 	}
 	r, off := m.find(addr)
-	if r == nil || off+2 > uint64(len(r.Data)) {
+	if r == nil {
 		return 0
 	}
-	return binary.LittleEndian.Uint16(r.Data[off : off+2])
+	if off+2 <= uint64(len(r.Data)) {
+		return binary.LittleEndian.Uint16(r.Data[off : off+2])
+	}
+	var buf [2]byte
+	m.readHeapSplit(addr, buf[:])
+	return binary.LittleEndian.Uint16(buf[:])
 }
 
 func (m *Memory) Read32(addr uint64) uint32 {
-	if off := addr - m.heapBase; off <= m.heapSize-4 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-4 {
 		return binary.LittleEndian.Uint32(m.heapData[off : off+4])
 	}
 	if off := addr - m.stackBase; off <= m.stackSize-4 {
 		return binary.LittleEndian.Uint32(m.stackData[off : off+4])
 	}
 	r, off := m.find(addr)
-	if r == nil || off+4 > uint64(len(r.Data)) {
+	if r == nil {
 		return 0
 	}
-	return binary.LittleEndian.Uint32(r.Data[off : off+4])
+	if off+4 <= uint64(len(r.Data)) {
+		return binary.LittleEndian.Uint32(r.Data[off : off+4])
+	}
+	var buf [4]byte
+	m.readHeapSplit(addr, buf[:])
+	return binary.LittleEndian.Uint32(buf[:])
 }
 
 func (m *Memory) Read64(addr uint64) uint64 {
-	if off := addr - m.heapBase; off <= m.heapSize-8 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-8 {
 		return binary.LittleEndian.Uint64(m.heapData[off : off+8])
 	}
 	if off := addr - m.stackBase; off <= m.stackSize-8 {
 		return binary.LittleEndian.Uint64(m.stackData[off : off+8])
 	}
 	r, off := m.find(addr)
-	if r == nil || off+8 > uint64(len(r.Data)) {
+	if r == nil {
 		return 0
 	}
-	return binary.LittleEndian.Uint64(r.Data[off : off+8])
+	if off+8 <= uint64(len(r.Data)) {
+		return binary.LittleEndian.Uint64(r.Data[off : off+8])
+	}
+	var buf [8]byte
+	m.readHeapSplit(addr, buf[:])
+	return binary.LittleEndian.Uint64(buf[:])
 }
 
 func (m *Memory) ReadF32(addr uint64) float32 {
@@ -666,7 +920,7 @@ func (m *Memory) ReadF64(addr uint64) float64 {
 }
 
 func (m *Memory) Write8(addr uint64, v uint8) {
-	if off := addr - m.heapBase; off < m.heapSize {
+	if off := addr - m.heapBase; off < uint64(len(m.heapData)) {
 		m.heapData[off] = v
 		return
 	}
@@ -681,7 +935,7 @@ func (m *Memory) Write8(addr uint64, v uint8) {
 }
 
 func (m *Memory) Write16(addr uint64, v uint16) {
-	if off := addr - m.heapBase; off <= m.heapSize-2 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-2 {
 		binary.LittleEndian.PutUint16(m.heapData[off:off+2], v)
 		return
 	}
@@ -690,13 +944,20 @@ func (m *Memory) Write16(addr uint64, v uint16) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+2 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
+	if r == nil || off < r.ROEnd {
+		return
+	}
+	if off+2 <= uint64(len(r.Data)) {
 		binary.LittleEndian.PutUint16(r.Data[off:off+2], v)
+	} else if m.heapMapped(addr, 2) {
+		var buf [2]byte
+		binary.LittleEndian.PutUint16(buf[:], v)
+		m.copyHeap(addr, buf[:], true)
 	}
 }
 
 func (m *Memory) Write32(addr uint64, v uint32) {
-	if off := addr - m.heapBase; off <= m.heapSize-4 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-4 {
 		binary.LittleEndian.PutUint32(m.heapData[off:off+4], v)
 		return
 	}
@@ -705,13 +966,20 @@ func (m *Memory) Write32(addr uint64, v uint32) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+4 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
+	if r == nil || off < r.ROEnd {
+		return
+	}
+	if off+4 <= uint64(len(r.Data)) {
 		binary.LittleEndian.PutUint32(r.Data[off:off+4], v)
+	} else if m.heapMapped(addr, 4) {
+		var buf [4]byte
+		binary.LittleEndian.PutUint32(buf[:], v)
+		m.copyHeap(addr, buf[:], true)
 	}
 }
 
 func (m *Memory) Write64(addr uint64, v uint64) {
-	if off := addr - m.heapBase; off <= m.heapSize-8 {
+	if off := addr - m.heapBase; off <= uint64(len(m.heapData))-8 {
 		binary.LittleEndian.PutUint64(m.heapData[off:off+8], v)
 		return
 	}
@@ -720,7 +988,14 @@ func (m *Memory) Write64(addr uint64, v uint64) {
 		return
 	}
 	r, off := m.find(addr)
-	if r != nil && off+8 <= uint64(len(r.Data)) && (r.ROEnd == 0 || off >= r.ROEnd) {
+	if r == nil || off < r.ROEnd {
+		return
+	}
+	if off+8 <= uint64(len(r.Data)) {
 		binary.LittleEndian.PutUint64(r.Data[off:off+8], v)
+	} else if m.heapMapped(addr, 8) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], v)
+		m.copyHeap(addr, buf[:], true)
 	}
 }

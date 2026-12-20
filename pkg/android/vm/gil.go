@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/felix021/wasmany/internal/guesttime"
 )
 
 type objMonitor struct {
@@ -46,6 +48,16 @@ func (v *VM) HasGIL() bool {
 	return atomic.LoadInt64(&v.gilOwner) == curGoroutineID()
 }
 
+// ExecutionTime is the cumulative time the guest has held the interpreter
+// lock. Call from the owning thread. Waiting to enter the VM, sleeping and
+// blocking operations that yield the lock do not advance this clock.
+func (v *VM) ExecutionTime() time.Duration {
+	if v.gilDepth == 0 {
+		return v.gilElapsed
+	}
+	return v.gilElapsed + time.Since(v.gilStart)
+}
+
 // LockGIL acquires the reentrant VM global interpreter lock so multiple Java threads
 // (goroutines) and JNI callbacks execute Dalvik bytecode without data races.
 func (v *VM) LockGIL() {
@@ -63,6 +75,7 @@ func (v *VM) LockGIL() {
 	atomic.AddInt32(&v.gilWaiters, -1)
 	atomic.StoreInt64(&v.gilOwner, gid)
 	v.gilDepth = 1
+	v.gilStart = time.Now()
 }
 
 // UnlockGIL releases one recursion level of the VM GIL.
@@ -76,6 +89,7 @@ func (v *VM) UnlockGIL() {
 	}
 	v.gilDepth--
 	if v.gilDepth <= 0 {
+		v.gilElapsed += time.Since(v.gilStart)
 		v.gilDepth = 0
 		atomic.StoreInt64(&v.gilOwner, 0)
 		v.gilMu.Unlock()
@@ -104,6 +118,7 @@ func (v *VM) YieldGIL(fn func()) {
 		atomic.AddInt32(&v.runnableBg, -1)
 	}
 	v.multiThreaded.Store(true)
+	v.gilElapsed += time.Since(v.gilStart)
 	v.gilDepth = 0
 	atomic.StoreInt64(&v.gilOwner, 0)
 	v.gilMu.Unlock()
@@ -116,6 +131,7 @@ func (v *VM) YieldGIL(fn func()) {
 		v.gilMu.Lock()
 		atomic.AddInt32(&v.gilWaiters, -1)
 		atomic.StoreInt64(&v.gilOwner, gid)
+		v.gilStart = time.Now()
 		v.gilDepth = depth
 		if v.OnYieldRestore != nil {
 			v.OnYieldRestore(saved)
@@ -163,13 +179,7 @@ func (v *VM) SleepGIL(ms int64) bool {
 	}
 	closed := false
 	v.YieldGIL(func() {
-		t := time.NewTimer(time.Duration(ms) * time.Millisecond)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-v.Done:
-			closed = true
-		}
+		closed = guesttime.Sleep(time.Duration(ms)*time.Millisecond, v.Done)
 	})
 	return closed
 }
@@ -285,6 +295,7 @@ func (v *VM) ReleaseMonitorsFor(gid int64) {
 		m.mu.Unlock()
 	}
 }
+
 // Returns true if woken because the VM was closed.
 func (v *VM) WaitMonitor(obj *Object, timeoutMs int64) bool {
 	if v == nil || obj == nil {

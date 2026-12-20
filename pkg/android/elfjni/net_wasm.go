@@ -493,6 +493,19 @@ func (c *wsStreamConn) Close() error {
 	return nil
 }
 
+// WebSocket errors can be followed by a close event after the dial
+// has already failed. Detach listeners before releasing Go callbacks.
+func releaseWSListeners(ws js.Value, open, msg, err, closeFn js.Func) {
+	ws.Call("removeEventListener", "open", open)
+	ws.Call("removeEventListener", "message", msg)
+	ws.Call("removeEventListener", "error", err)
+	ws.Call("removeEventListener", "close", closeFn)
+	open.Release()
+	msg.Release()
+	err.Release()
+	closeFn.Release()
+}
+
 func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 	// Loopback stays strictly inside the browser (intra-app or cross-worker BroadcastChannel).
 	if isLoopbackHost(host) {
@@ -514,10 +527,7 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 			sc.closed = true
 			sc.mu.Unlock()
 			close(sc.rxCh)
-			sc.onOpen.Release()
-			sc.onMsg.Release()
-			sc.onErr.Release()
-			sc.onClose.Release()
+			releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
 		})
 	}
 	opened := false
@@ -688,10 +698,7 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 	ws.Call("addEventListener", "close", u.onClose)
 
 	if err := <-openCh; err != nil {
-		u.onOpen.Release()
-		u.onMsg.Release()
-		u.onErr.Release()
-		u.onClose.Release()
+		releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
 		return err
 	}
 	u.mu.Lock()
@@ -755,10 +762,7 @@ func (u *wsUDPConn) Close() error {
 		close(u.rxCh)
 		if wsReady && !ws.IsUndefined() && !ws.IsNull() {
 			ws.Call("close")
-			u.onOpen.Release()
-			u.onMsg.Release()
-			u.onErr.Release()
-			u.onClose.Release()
+			releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
 		}
 	})
 	return nil

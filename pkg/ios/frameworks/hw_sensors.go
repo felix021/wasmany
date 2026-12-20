@@ -34,7 +34,8 @@ func (e *Env) RegisterHardwareAndSensors() {
 		rt.CPU.X[0] = rt.MakeNSString("iOS")
 	})
 	rt.AddMethod("UIDevice", "systemVersion", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = rt.MakeNSString(e.HW.GetConfig().Device.IOSVersion)
+		version, _ := e.systemVersion()
+		rt.CPU.X[0] = rt.MakeNSString(version)
 	})
 	rt.AddMethod("UIDevice", "model", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = rt.MakeNSString(e.HW.GetConfig().Device.IOSModel)

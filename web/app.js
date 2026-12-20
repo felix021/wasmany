@@ -808,8 +808,149 @@
     return authToken ? { Authorization: 'Bearer ' + authToken } : {};
   }
 
+  function localWebURL(raw) {
+    if (!/^https?:\/\//i.test(raw || '')) return false;
+    try {
+      const host = new URL(raw).hostname.replace(/\.$/, '');
+      return host === 'localhost' || host === '0.0.0.0' || host === '[::1]' ||
+        host === '[::]' || /^127\.\d+\.\d+\.\d+$/.test(host);
+    } catch { return false; }
+  }
+
+  // Use the same virtual origin and transport as fetch. Keep real XHRs for
+  // unrelated URLs so browser progress, CORS and streaming stay native.
+  function installWebXHR(w, base, intercept) {
+    const fetch = w.fetch.bind(w);
+    const invalid = () => new w.DOMException('Invalid request state', 'InvalidStateError');
+    w.XMLHttpRequest = class extends w.XMLHttpRequest {
+      #local;
+      open(method, path, async = true, ...args) {
+        const url = new URL(path, base);
+        const local = intercept(url);
+        if (!local && localWebURL(url.href)) throw new w.DOMException('Cross-origin local request', 'SecurityError');
+        if (local && !async) throw new w.DOMException('Synchronous guest request', 'NotSupportedError');
+        const old = this.#local;
+        if (old) {
+          clearTimeout(old.timer);
+          old.controller?.abort();
+          this.#local = null;
+        }
+        if (!local) return super.open(method, url.href, async, ...args);
+        // Native open validates the method and resets browser state. The
+        // placeholder is never sent. Only the worker reads the virtual URL.
+        const notify = super.readyState === 1 && old?.state !== 1;
+        this.#local = { url, method, state: 1, headers: new w.Headers() };
+        try {
+          super.open(method, 'about:blank', true);
+        } catch (err) {
+          this.#local = null;
+          throw err;
+        }
+        if (notify) this.dispatchEvent(new w.Event('readystatechange'));
+      }
+      get readyState() { return this.#local?.state ?? super.readyState; }
+      get responseURL() { return this.#local ? this.#local.result?.url || '' : super.responseURL; }
+      get status() { return this.#local ? this.#local.result?.status || 0 : super.status; }
+      get statusText() { return this.#local ? this.#local.result?.statusText || '' : super.statusText; }
+      get response() {
+        if (!this.#local) return super.response;
+        return this.#local.value ?? (this.responseType && this.responseType !== 'text' ? null : '');
+      }
+      get responseText() {
+        if (!this.#local) return super.responseText;
+        if (this.responseType && this.responseType !== 'text') throw invalid();
+        return this.response;
+      }
+      get responseXML() {
+        if (!this.#local) return super.responseXML;
+        if (this.responseType && this.responseType !== 'document') throw invalid();
+        return this.#local.xml || null;
+      }
+      setRequestHeader(name, value) {
+        const x = this.#local;
+        if (!x) return super.setRequestHeader(name, value);
+        if (x.state !== 1 || x.controller) throw invalid();
+        x.headers.append(name, value);
+      }
+      getResponseHeader(name) {
+        if (!this.#local) return super.getResponseHeader(name);
+        return this.#local.result?.headers.get(name) ?? null;
+      }
+      getAllResponseHeaders() {
+        if (!this.#local) return super.getAllResponseHeaders();
+        const headers = this.#local.result?.headers;
+        return headers ? Array.from(headers, ([k, v]) => k + ': ' + v + '\r\n').join('') : '';
+      }
+      #state(x, state) {
+        x.state = state;
+        this.dispatchEvent(new w.Event('readystatechange'));
+        return this.#local === x && x.state === state;
+      }
+      #finish(x, type, size = 0) {
+        clearTimeout(x.timer);
+        x.controller = null;
+        if (!this.#state(x, 4)) return;
+        const progress = { loaded: size, total: size, lengthComputable: type === 'load' };
+        this.dispatchEvent(new w.ProgressEvent(type, progress));
+        if (this.#local === x) this.dispatchEvent(new w.ProgressEvent('loadend', progress));
+      }
+      #cancel(x, type) {
+        x.controller?.abort();
+        x.result = x.value = x.xml = null;
+        if (x.controller) this.#finish(x, type);
+      }
+      abort() {
+        const x = this.#local;
+        if (!x) return super.abort();
+        this.#cancel(x, 'abort');
+        x.state = 0;
+      }
+      send(body = null) {
+        const x = this.#local;
+        if (!x) return super.send(body);
+        if (x.state !== 1 || x.controller) throw invalid();
+        x.controller = new w.AbortController();
+        const signal = x.controller.signal;
+        if (this.timeout) x.timer = setTimeout(() => this.#cancel(x, 'timeout'), this.timeout);
+        this.dispatchEvent(new w.ProgressEvent('loadstart'));
+        if (signal.aborted) return;
+        if (/^(GET|HEAD)$/i.test(x.method)) body = null;
+        fetch(x.url.href, { method: x.method, headers: x.headers, body, signal }).then(async result => {
+          if (signal.aborted) return;
+          x.result = result;
+          if (!this.#state(x, 2)) return;
+          const buffer = await result.arrayBuffer();
+          if (signal.aborted) return;
+          const mime = result.headers.get('content-type') || '';
+          if (this.responseType === 'arraybuffer') x.value = buffer;
+          else if (this.responseType === 'blob') x.value = new w.Blob([buffer], { type: mime });
+          else {
+            const text = new TextDecoder().decode(buffer);
+            if (this.responseType === 'json') {
+              try { x.value = w.JSON.parse(text); } catch { x.value = null; }
+            } else {
+              if (this.responseType === 'document' || (!this.responseType && /[/+]xml\b/i.test(mime))) {
+                x.xml = new w.DOMParser().parseFromString(text, /^text\/html/i.test(mime) ? 'text/html' : 'application/xml');
+              }
+              x.value = this.responseType === 'document' ? x.xml : text;
+            }
+          }
+          const size = buffer.byteLength;
+          if (size) {
+            if (!this.#state(x, 3)) return;
+            this.dispatchEvent(new w.ProgressEvent('progress', { loaded: size, total: size, lengthComputable: true }));
+          }
+          if (!signal.aborted) this.#finish(x, 'load', size);
+        }).catch(() => {
+          if (!signal.aborted) this.#cancel(x, 'error');
+        });
+      }
+    };
+  }
+
   function proxyURL(u) {
     if (!u) return '';
+    if (localWebURL(u)) return 'about:blank';
     if (u.startsWith(location.origin + '/') || u.startsWith('/') || u.startsWith('blob:') || u.startsWith('data:')) {
       return u;
     }
@@ -978,14 +1119,157 @@
     })();</script>`;
   }
 
-  function prepareIframeHTML(html, instanceId = 0, isSimBrowser = false, baseHref = '') {
+  // A MutationObserver runs after the browser has started fetching. Intercept
+  // assignments in this frame only, before exposing the URL to the loader.
+  function installWebElements(w, base, accepts, load, current, release) {
+    const state = new WeakMap();
+    let ordered = Promise.resolve();
+    const bind = (proto, attr, type) => {
+      const native = Object.getOwnPropertyDescriptor(proto, attr);
+      const { hasAttribute, getAttribute, setAttribute, removeAttribute, setAttributeNS, removeAttributeNS } = proto;
+      function assign(value) {
+        const raw = String(value);
+        let url;
+        try { url = new URL(raw, base); } catch { /* Let the browser handle malformed URLs. */ }
+        state.delete(this);
+        if (!url || (!accepts(url) && !localWebURL(url.href) && url.protocol !== 'file:')) {
+          native.set.call(this, raw);
+          return;
+        }
+        removeAttribute.call(this, attr);
+        const entry = { raw, href: url.href, pending: true };
+        state.set(this, entry);
+        const valid = () => current() && state.get(this) === entry;
+        const result = accepts(url)
+          ? load(url, type || (this.relList?.contains('stylesheet') ? 'text/css' : '')).catch(() => '')
+          : Promise.resolve('');
+        const apply = async () => {
+          const blob = await result;
+          if (!valid()) {
+            if (blob) release(blob);
+            return;
+          }
+          entry.pending = false;
+          if (!blob) {
+            this.dispatchEvent(new w.Event('error'));
+            return;
+          }
+          const done = () => {
+            this.removeEventListener('load', done);
+            this.removeEventListener('error', done);
+            release(blob);
+          };
+          this.addEventListener('load', done);
+          this.addEventListener('error', done);
+          native.set.call(this, blob);
+          return true;
+        };
+        // Fetch concurrently but submit non-async scripts to the HTML loader
+        // in order. Its script queue then handles execution and load events.
+        if (type && !this.async) ordered = entry.ready = ordered.then(apply, apply);
+        else entry.ready = apply();
+      }
+      Object.defineProperty(proto, attr, {
+        ...native, set: assign,
+        get() { return state.get(this)?.href ?? native.get.call(this); },
+      });
+      const match = name => String(name).toLowerCase() === attr;
+      const methods = {
+        hasAttribute(name) {
+          return (match(name) && state.has(this)) || hasAttribute.call(this, name);
+        },
+        getAttribute(name) {
+          if (match(name) && state.has(this)) return state.get(this).raw;
+          return getAttribute.call(this, name);
+        },
+        setAttribute(name, value) {
+          if (match(name)) return assign.call(this, value);
+          return setAttribute.call(this, name, value);
+        },
+        removeAttribute(name) {
+          if (match(name)) state.delete(this);
+          return removeAttribute.call(this, name);
+        },
+        setAttributeNS(ns, name, value) {
+          if (!ns && name === attr) return assign.call(this, value);
+          return setAttributeNS.call(this, ns, name, value);
+        },
+        removeAttributeNS(ns, name) {
+          if (!ns && name === attr) state.delete(this);
+          return removeAttributeNS.call(this, ns, name);
+        },
+      };
+      for (const [name, value] of Object.entries(methods)) {
+        Object.defineProperty(proto, name, { configurable: true, writable: true, value });
+      }
+    };
+    bind(w.HTMLScriptElement.prototype, 'src', 'text/javascript');
+    bind(w.HTMLLinkElement.prototype, 'href', '');
+    const image = w.HTMLImageElement.prototype;
+    bind(image, 'src', '');
+    const complete = Object.getOwnPropertyDescriptor(image, 'complete');
+    Object.defineProperty(image, 'complete', {
+      ...complete,
+      get() { return !state.get(this)?.pending && complete.get.call(this); },
+    });
+    const decode = image.decode;
+    if (decode) image.decode = async function () {
+      const entry = state.get(this);
+      if (entry && (!await entry.ready || state.get(this) !== entry || !current())) {
+        throw new w.DOMException('Image unavailable', 'EncodingError');
+      }
+      return decode.call(this);
+    };
+  }
+
+  // Tokenize just CSS resource references. Keep comments, string contents,
+  // import conditions and the rest of the stylesheet byte-for-byte intact.
+  async function rewriteAssetCSS(css, resolve) {
+    if (!/(?:\burl\(|@import\b)/i.test(css)) return css;
+    const tokens = /\/\*[\s\S]*?(?:\*\/|$)|\s+|@import\b|"(?:\\[\s\S]|[^"\\\n\r])*"|'(?:\\[\s\S]|[^'\\\n\r])*'|\burl\(\s*(?:"((?:\\[\s\S]|[^"\\\n\r])*)"|'((?:\\[\s\S]|[^'\\\n\r])*)'|((?:\\[\s\S]|[^()"'\\\s])*))\s*\)|[^\s"'@/u]+|./gi;
+    const parts = [];
+    const references = new Map();
+    let offset = 0, importing = false;
+    for (const match of css.matchAll(tokens)) {
+      const token = match[0];
+      if (token.startsWith('/*') || /^\s/.test(token)) continue;
+      const raw = match[1] ?? match[2] ?? match[3] ??
+        (importing && /^["']/.test(token) ? token.slice(1, -1) : null);
+      if (raw != null) {
+        const key = importing ? '@import ' + token : token;
+        if (references.has(key)) {
+          parts.push(css.slice(offset, match.index), references.get(key));
+          offset = match.index + token.length;
+          importing = false;
+          continue;
+        }
+        const path = raw.replace(/\\(?:([0-9a-f]{1,6})\s?|\r\n|([\s\S]))/gi, (_, hex, c) => {
+          if (!hex) return c && !/[\r\n\f]/.test(c) ? c : '';
+          const code = parseInt(hex, 16);
+          return String.fromCodePoint(code > 0 && code <= 0x10ffff ? code : 0xfffd);
+        });
+        if (path && !path.startsWith('#') && !/^(?:data|blob):/i.test(path)) {
+          const mapped = resolve(path, importing).then(url => url ? 'url("' + url + '")' : token);
+          references.set(key, mapped);
+          parts.push(css.slice(offset, match.index), mapped);
+          offset = match.index + token.length;
+        }
+      }
+      importing = token.toLowerCase() === '@import';
+    }
+    if (!parts.length) return css;
+    parts.push(css.slice(offset));
+    return (await Promise.all(parts)).join('');
+  }
+
+  function prepareIframeHTML(html, instanceId = 0, isSimBrowser = false, baseHref = '', init = '') {
     if (!html) return '';
     const guard = buildNavGuardScript(instanceId, isSimBrowser, baseHref);
     const themeShim = buildThemeShimScript(currentThemeMode());
     const vp = /<meta[^>]+viewport/i.test(html)
       ? ''
       : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">';
-    const inject = vp + themeShim + guard;
+    const inject = vp + themeShim + guard + init;
     if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + inject);
     if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + '<head>' + inject + '</head>');
     return inject + html;
@@ -993,6 +1277,9 @@
 
   let catalog = { apps: [], rewrites: [] };
   const instances = new Map();
+  document.addEventListener('visibilitychange', () => {
+    for (const app of instances.values()) app.syncVisibility();
+  });
   let nextInstId = 1;
 
   function applyI18n() {
@@ -1011,6 +1298,7 @@
     renderCatalogControls();
     for (const inst of instances.values()) {
       inst.refreshLabels();
+      if (inst.snapshot) inst.renderSnapshot(inst.snapshot);
     }
   }
 
@@ -1034,26 +1322,72 @@
     }
   }
 
+  const androidVisibleTags = new Set(['Button', 'EditText', 'ImageView', 'Switch', 'CheckBox', 'SeekBar', 'ProgressBar', 'SurfaceView', 'GLSurfaceView', 'VideoView']);
+  const iosVisibleClasses = new Set(['UIButton', 'UILabel', 'UIImageView', 'UITextField', 'UITextView', 'UISegmentedControl', 'MTKView', 'GLKView']);
+  const emptyWebDocument = /^(?:\s|<!--(?:[^-]|-(?!->))*-->|<!doctype\b[^>]*>|<\/?(?:html|head|body)(?=[\s/>])[^>]*>|<(?:base|meta)(?=[\s/>])[^>]*>|<title(?=[\s>])[^>]*>[^<]*<\/title\s*>)*$/i;
+
+  // Physical KeyboardEvent.code values match the Android hardware-key API.
+  // Text and IME composition travel through the editor's separate input path.
+  const androidKeyCodes = new Map(Object.entries({
+    ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
+    Comma: 55, Period: 56, AltLeft: 57, AltRight: 58, ShiftLeft: 59, ShiftRight: 60,
+    Tab: 61, Space: 62, Enter: 66, Backspace: 67, Backquote: 68, Minus: 69,
+    Equal: 70, BracketLeft: 71, BracketRight: 72, Backslash: 73, Semicolon: 74,
+    Quote: 75, Slash: 76, ContextMenu: 82, PageUp: 92, PageDown: 93,
+    Escape: 111, Delete: 112, ControlLeft: 113, ControlRight: 114, CapsLock: 115,
+    ScrollLock: 116, MetaLeft: 117, MetaRight: 118, PrintScreen: 120, Pause: 121,
+    Home: 122, End: 123, Insert: 124, NumLock: 143, NumpadDivide: 154,
+    NumpadMultiply: 155, NumpadSubtract: 156, NumpadAdd: 157, NumpadDecimal: 158,
+    NumpadComma: 159, NumpadEnter: 160, NumpadEqual: 161,
+  }));
+  for (let i = 0; i < 26; i++) androidKeyCodes.set('Key' + String.fromCharCode(65 + i), 29 + i);
+  for (let i = 0; i < 10; i++) {
+    androidKeyCodes.set('Digit' + i, 7 + i);
+    androidKeyCodes.set('Numpad' + i, 144 + i);
+  }
+  for (let i = 1; i <= 12; i++) androidKeyCodes.set('F' + i, 130 + i);
+
+  function androidMetaState(event, held) {
+    let meta = 0;
+    if (event.shiftKey) meta |= 1 | (held.has(59) ? 64 : 0) | (held.has(60) ? 128 : 0);
+    if (event.altKey) meta |= 2 | (held.has(57) ? 16 : 0) | (held.has(58) ? 32 : 0);
+    if (event.ctrlKey) meta |= 0x1000 | (held.has(113) ? 0x2000 : 0) | (held.has(114) ? 0x4000 : 0);
+    if (event.metaKey) meta |= 0x10000 | (held.has(117) ? 0x20000 : 0) | (held.has(118) ? 0x40000 : 0);
+    if (event.getModifierState('CapsLock')) meta |= 0x100000;
+    if (event.getModifierState('NumLock')) meta |= 0x200000;
+    if (event.getModifierState('ScrollLock')) meta |= 0x400000;
+    return meta;
+  }
+
   class AppInstance {
     constructor(spec) {
       this.id = nextInstId++;
       this.spec = spec;
       this.platform = spec.platform || '';
       this.worker = null;
+      this.minimized = false;
       this.reqSeq = 1;
       this.pending = new Map();
+      this.busyRequests = 0;
+      this.pointerCancels = new Set();
+      this.androidKeys = new Map();
       this.snapshot = null;
       this.logs = [];
       this.showConsole = false;
       this.videoBlobCache = new Map();
       this.lastRenderedWebKey = '';
+      this.inlineWebHTML = '';
       this.lastRenderedOverlayKey = '';
+      this.overlayHTML = '';
       this.lastSnapshotJSON = '';
       this.timerHandle = null;
       this.fullWebFrame = null;
       this.fullWebKey = '';
+      this.fullWebHTML = '';
       this.fullWebReady = false;
+      this.fullWebMountState = '';
       this.pendingEvalScripts = [];
+      this.pendingDocumentScripts = [];
       this.inFlightWebIpc = 0;
       this.simHistory = [];
       this.simHistIdx = -1;
@@ -1065,6 +1399,8 @@
       this.vsyncRAF = 0;
       this.vsyncActive = false;
       this.vsyncInFlight = false;
+      this.vsyncPending = false;
+      this.lastHarmonyFrame = -1;
       this.fallbackGL = null;
       this.fallback2D = null;
       this.audio = typeof WasmAnyAudio === 'function' ? new WasmAnyAudio() : null;
@@ -1101,6 +1437,7 @@
               <span class="device-title" data-role="title"></span>
             </div>
             <div class="os-win-controls">
+              <button class="os-win-btn" data-action="navigateBack" style="display:none;" title="Back (Esc)" aria-label="Back">←</button>
               <button class="os-win-btn" data-action="mute" style="display:none;" title="Mute / Unmute">🔊</button>
               <button class="os-win-btn" data-action="info">${INFO_ICON_SVG}</button>
               <button class="os-win-btn" data-action="settings">${SETTINGS_ICON_SVG}</button>
@@ -1195,6 +1532,33 @@
       this.elResW = card.querySelector('[data-role="resW"]');
       this.elResH = card.querySelector('[data-role="resH"]');
       this.btnResApply = card.querySelector('[data-action="resApply"]');
+      this.btnBack = card.querySelector('[data-action="navigateBack"]');
+      this.btnBack.onclick = async () => {
+        const worker = this.worker;
+        if (this.btnBack.disabled || !worker || this.backgrounded) return;
+        this.btnBack.disabled = true;
+        try {
+          if (this.snapshot?.harmony) {
+            await this.arkBack?.();
+            return;
+          }
+          if (this.nativeEdit) await this.nativeEdit;
+          if (worker !== this.worker || this.backgrounded || this.btnBack.style.display === 'none') return;
+          const sj = await this.callWorker('navigateBack');
+          if (worker === this.worker) this.applySnapshotJSON(sj);
+        } catch (error) {
+          if (worker === this.worker) this.appendLog('[navigateBack] ' + error);
+        } finally {
+          this.btnBack.disabled = false;
+        }
+      };
+      card.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !event.isComposing && !event.repeat &&
+            this.btnBack.style.display !== 'none' && this.elScreen.contains(event.target)) {
+          event.preventDefault();
+          this.btnBack.click();
+        }
+      });
       this.btnInfo = card.querySelector('[data-action="info"]');
       this.btnSettings = card.querySelector('[data-action="settings"]');
       this.btnRenameApp = card.querySelector('[data-action="renameApp"]');
@@ -1488,8 +1852,8 @@
       const wrap = this.elScreen.querySelector('.ios-stage-wrap');
       const stage = wrap && wrap.querySelector('.ios-stage');
       if (!wrap || !stage) return;
-      const screenW = this.elScreen.clientWidth;
-      const screenH = this.elScreen.clientHeight;
+      const screenW = wrap.parentElement.clientWidth;
+      const screenH = wrap.parentElement.clientHeight;
       if (screenW < 40 || screenH < 40) return;
       const designW = Number(stage.dataset.designW) || 390;
       const designH = Number(stage.dataset.designH) || 844;
@@ -1615,9 +1979,6 @@
         this.elCameraCutout.className = 'phone-punch';
       }
       if (this.openPopover === 'info') this.renderInfoPopover();
-      if (this.snapshot) {
-        this.renderSnapshot(this.snapshot);
-      }
       this.updateAnomalyUI();
     }
 
@@ -1695,50 +2056,83 @@
       }
     }
 
-    hasAndroidVisibleNode(node) {
-      if (!node || node.visibility === 8) return false;
+    hasWebViewContent(html, url, visibility) {
+      if (html?.trim()) return !emptyWebDocument.test(html);
+      const src = (url || '').trim();
+      if (/^(?:https?:\/\/[^/\s]+|\/)/i.test(src)) {
+        // URL-only network navigation can keep loading in the iframe without
+        // publishing any new snapshots. Give it room without counting it as content.
+        visibility.loading = true;
+        return false;
+      }
+      return /^(?:blob:\S+|data:[^,]*,.+)/is.test(src);
+    }
+
+    hasAndroidVisibleNode(node, visibility) {
+      if (!node || node.visibility === 8 || node.visibility === 4) return false;
       if (node.text && String(node.text).trim()) return true;
-      if (node.imageB64 || node.bgImage || node.srcImage || node.webHtml || node.webUrl) return true;
+      if (node.imageB64 || node.bgImage || node.srcImage ||
+          this.hasWebViewContent(node.webHtml, node.webUrl, visibility)) return true;
       const tag = node.tag || '';
       const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
-      const visibleTags = new Set(['Button', 'EditText', 'ImageView', 'Switch', 'CheckBox', 'SeekBar', 'ProgressBar', 'SurfaceView', 'GLSurfaceView', 'WebView', 'VideoView']);
-      if (visibleTags.has(shortTag) || shortTag.endsWith('Button') || shortTag.includes('EditText')) return true;
+      if (androidVisibleTags.has(shortTag) || shortTag.endsWith('Button') || shortTag.includes('EditText')) return true;
       for (const ch of node.children || []) {
-        if (this.hasAndroidVisibleNode(ch)) return true;
+        if (this.hasAndroidVisibleNode(ch, visibility)) return true;
       }
       return false;
     }
 
-    hasIOSVisibleNode(node) {
-      if (!node || node.hidden) return false;
+    hasIOSVisibleNode(node, visibility) {
+      if (!node || node.hidden || node.alpha === 0) return false;
       if ((node.text && String(node.text).trim()) || (node.title && String(node.title).trim())) return true;
-      if (node.imageB64 || node.webHtml || node.webUrl) return true;
-      const visibleCls = new Set(['UIButton', 'UILabel', 'UIImageView', 'UITextField', 'UITextView', 'UISegmentedControl', 'WKWebView', 'MTKView', 'GLKView']);
-      if (visibleCls.has(node.class)) return true;
+      if (node.imageB64 || this.hasWebViewContent(node.webHtml, node.webUrl, visibility)) return true;
+      if (iosVisibleClasses.has(node.class)) return true;
       for (const ch of node.children || []) {
-        if (this.hasIOSVisibleNode(ch)) return true;
+        if (this.hasIOSVisibleNode(ch, visibility)) return true;
       }
       return false;
+    }
+
+    classifySnapshotVisibility(snapshot, visibility) {
+      const platform = snapshot?.platform;
+      if (platform !== 'android' && platform !== 'ios') return;
+      const ui = snapshot[platform];
+      if (!ui) return;
+      const overlay = ui.overlay;
+      const web = ui.webView;
+      const iosNavigation = platform === 'ios' && (ui.tabBar?.items?.length ||
+        (!visibility.fullWebMount && !ui.navigationBarHidden && (ui.title?.trim() ||
+          ui.navigationButtons?.left?.length || ui.navigationButtons?.right?.length)));
+      if (ui.dialog || ui.alert || iosNavigation || overlay?.isModalSheet ||
+          (overlay?.videoUrl && !overlay.videoEnded) ||
+          this.hasWebViewContent(overlay?.webHtml, overlay?.webUrl, visibility)) {
+        visibility.visible = true;
+        return;
+      }
+      if (visibility.fullWebMount) {
+        visibility.visible = visibility.fullWebMount === 'content';
+        visibility.loading ||= visibility.fullWebMount === 'loading';
+        return;
+      }
+      visibility.visible = this.hasWebViewContent(web?.html, web?.url, visibility) ||
+        (platform === 'android'
+          ? this.hasAndroidVisibleNode(ui.root, visibility)
+          : this.hasIOSVisibleNode(ui.root, visibility));
+    }
+
+    snapshotVisibility() {
+      const snapshot = this.snapshot;
+      const fullWebMount = this.fullWebFrame?.isConnected ? this.fullWebMountState : '';
+      const cached = this.visibilityCache;
+      if (cached && cached.snapshot === snapshot && cached.fullWebMount === fullWebMount) return cached;
+      const visibility = { snapshot, fullWebMount, visible: false, loading: false };
+      this.classifySnapshotVisibility(snapshot, visibility);
+      this.visibilityCache = visibility;
+      return visibility;
     }
 
     hasVisibleUI() {
-      if (this.gpuActiveKind || this.fullWebFrame) return true;
-      if (this.elOverlay && this.elOverlay.style.display !== 'none' && this.elOverlay.childElementCount > 0) return true;
-      const s = this.snapshot;
-      if (!s) return false;
-      if (s.platform === 'android' && s.android) {
-        const ov = s.android.overlay;
-        if (ov && (ov.isModalSheet || (!ov.videoEnded && ov.videoUrl) || ov.webHtml || ov.webUrl)) return true;
-        if (s.android.webView && (s.android.webView.html || s.android.webView.url)) return true;
-        if (this.findAndroidInlineWeb(s.android.root)) return true;
-        return this.hasAndroidVisibleNode(s.android.root);
-      }
-      if (s.platform === 'ios' && s.ios) {
-        if (s.ios.overlay) return true;
-        if (this.findIOSInlineWeb(s.ios.root)) return true;
-        return this.hasIOSVisibleNode(s.ios.root);
-      }
-      return false;
+      return !!this.gpuActiveKind || this.snapshotVisibility().visible;
     }
 
     getTopUnimpl(limit = 25) {
@@ -1754,10 +2148,10 @@
         this.elAnomaly.style.display = 'none';
         return;
       }
-      const hasUI = this.hasVisibleUI();
+      const hasUIOrLoading = this.hasVisibleUI() || this.snapshotVisibility().loading;
       const fgExceptions = this.exceptions.filter((x) => !String(x.message || '').startsWith('[elf-thread '));
-      const hasExc = (hasUI ? fgExceptions.length > 0 : this.exceptions.length > 0) || !!this.bootError;
-      const isBlankAfterBoot = this.bootCompleted && !hasUI && (hasExc || allowBlankAlert);
+      const hasExc = (hasUIOrLoading ? fgExceptions.length > 0 : this.exceptions.length > 0) || !!this.bootError;
+      const isBlankAfterBoot = this.bootCompleted && !hasUIOrLoading && (hasExc || allowBlankAlert);
 
       // Hide while healthy or still booting without fatal error
       if (!this.bootError && !isBlankAfterBoot && !hasExc) {
@@ -1770,7 +2164,7 @@
       }
 
       const mode = (this.bootError || isBlankAfterBoot) ? 'card' : 'bar';
-      const activeExcs = (hasUI && fgExceptions.length > 0) ? fgExceptions : this.exceptions;
+      const activeExcs = (hasUIOrLoading && fgExceptions.length > 0) ? fgExceptions : this.exceptions;
       const firstErr = this.bootError || (activeExcs[0] ? activeExcs[0].message : '');
 
       if (mode === 'card') {
@@ -1951,38 +2345,107 @@
       window.open(url, '_blank', 'noopener,noreferrer');
     }
 
+    sendAndroidKey(action, keyCode, metaState, repeatCount, gpu) {
+      const worker = this.worker;
+      const payload = { action, keyCode, metaState, repeatCount };
+      if (gpu) {
+        worker.postMessage({ cmd: 'key', ...payload });
+        return;
+      }
+      return this.callWorker('key', { ...payload, snapshot: true }).then(sj => {
+        if (worker === this.worker && !this.backgrounded && sj) this.applySnapshotJSON(sj);
+      }).catch(error => {
+        if (worker === this.worker) this.appendLog('[key] ' + error);
+      });
+    }
+
+    releaseAndroidKeys() {
+      if (!this.androidKeys.size) return;
+      const pending = [];
+      if (this.worker) {
+        for (const keyCode of this.androidKeys.keys()) {
+          const task = this.sendAndroidKey(1, keyCode, 0, 0, this.gpuActiveKind);
+          if (task) pending.push(task);
+        }
+      }
+      this.androidKeys.clear();
+      if (pending.length) return Promise.all(pending);
+    }
+
+    handleKey(event) {
+      if (event.isComposing || event.keyCode === 229 || !this.worker || this.backgrounded) return;
+      const gpu = event.currentTarget === this.elGpuStage;
+      if (gpu && !this.gpuActiveKind) return;
+      const action = event.type === 'keydown' ? 0 : 1;
+      if (this.platform !== 'android') {
+        if (gpu) this.worker.postMessage({ cmd: 'key', action, keyCode: event.keyCode || 0 });
+        return;
+      }
+      if (!gpu) {
+        if (event.target !== this.elScreen && !event.target.closest('.and-root')) return;
+        if (event.target.closest('input,textarea,select,a,[contenteditable]')) return;
+        if (event.key === 'Escape' || event.key === 'Tab') return;
+        if ((event.key === 'Enter' || event.key === ' ') && event.target.closest('button,[role="button"]')) return;
+      }
+      const keyCode = androidKeyCodes.get(event.code);
+      if (!keyCode) return;
+      const held = this.androidKeys;
+      if (action && !held.has(keyCode)) return;
+      const repeat = !action && event.repeat ? (held.get(keyCode) || 0) + 1 : 0;
+      if (action) held.delete(keyCode);
+      else held.set(keyCode, repeat);
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) event.preventDefault();
+      this.sendAndroidKey(action, keyCode, androidMetaState(event, held), repeat, gpu);
+    }
+
     _bindGPUInput() {
       const stage = this.elGpuStage;
       if (!stage) return;
-      const sendPtr = (action, ev) => {
-        if (!this.worker || !this.gpuActiveKind) return;
-        if (this.audio) this.audio.ensureContext();
-        const rect = stage.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const x = ((ev.clientX - rect.left) / rect.width) * this.surfaceWidth;
-        const y = ((ev.clientY - rect.top) / rect.height) * this.surfaceHeight;
-        this.worker.postMessage({ cmd: 'touch', action, pointerId: ev.pointerId || 0, x, y });
+      const active = new Map();
+      const send = (action, ev) => {
+        const id = ev.pointerId;
+        const pointer = active.get(id);
+        if (!pointer) return;
+        // Minimized stages have no bounds. Cancel at the last known point.
+        if (action !== 3) {
+          const rect = stage.getBoundingClientRect();
+          if (rect.width && rect.height) {
+            pointer.x = (ev.clientX - rect.left) * this.surfaceWidth / rect.width;
+            pointer.y = (ev.clientY - rect.top) * this.surfaceHeight / rect.height;
+          }
+        }
+        if (action === 1 || action === 3) {
+          active.delete(id);
+          this.pointerCancels.delete(pointer.cancel);
+          if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id);
+        }
+        if (pointer.worker === this.worker) {
+          this.worker.postMessage({ cmd: 'touch', action, pointerId: id, x: pointer.x, y: pointer.y });
+        }
       };
-      stage.addEventListener('pointerdown', (ev) => {
+      stage.addEventListener('pointerdown', ev => {
+        if (!this.worker || !this.gpuActiveKind || this.backgrounded || active.has(ev.pointerId)) return;
+        if (this.audio) this.audio.ensureContext();
         stage.focus();
         try { stage.setPointerCapture(ev.pointerId); } catch (_) {}
-        sendPtr(0, ev); // ACTION_DOWN
+        const cancel = () => send(3, ev);
+        active.set(ev.pointerId, { worker: this.worker, x: 0, y: 0, cancel });
+        this.pointerCancels.add(cancel);
+        send(0, ev);
       });
-      stage.addEventListener('pointermove', (ev) => {
-        if (ev.buttons !== 0 || ev.pointerType === 'touch') sendPtr(2, ev); // ACTION_MOVE
-      });
-      stage.addEventListener('pointerup', (ev) => sendPtr(1, ev)); // ACTION_UP
-      stage.addEventListener('pointercancel', (ev) => sendPtr(3, ev)); // ACTION_CANCEL
-      stage.addEventListener('keydown', (ev) => {
-        if (ev.isComposing || ev.keyCode === 229) return;
-        if (!this.worker || !this.gpuActiveKind) return;
-        this.worker.postMessage({ cmd: 'key', action: 0, keyCode: ev.keyCode || 0 });
-      });
-      stage.addEventListener('keyup', (ev) => {
-        if (ev.isComposing || ev.keyCode === 229) return;
-        if (!this.worker || !this.gpuActiveKind) return;
-        this.worker.postMessage({ cmd: 'key', action: 1, keyCode: ev.keyCode || 0 });
-      });
+      stage.addEventListener('pointermove', ev => send(2, ev));
+      stage.addEventListener('pointerup', ev => send(1, ev));
+      stage.addEventListener('pointercancel', ev => send(3, ev));
+      stage.addEventListener('lostpointercapture', ev => send(3, ev));
+      for (const target of [stage, this.elScreen]) {
+        target.addEventListener('keydown', event => this.handleKey(event));
+        target.addEventListener('keyup', event => this.handleKey(event));
+        target.addEventListener('focusout', event => {
+          if (this.mountingNative || !this.androidKeys.size) return;
+          if (!target.contains(event.relatedTarget) ||
+              event.relatedTarget.closest('input,textarea,select,a,[contenteditable]')) this.releaseAndroidKeys();
+        });
+      }
     }
 
     _createGPUSurfaces() {
@@ -2045,7 +2508,115 @@
       this.elGpuHud.textContent = `${fps} · ${tag}${extra}`;
     }
 
+    _startTimerLoop() {
+      // ArkUI is event driven. Its WebApp variant owns its browser timers.
+      if (this.timerHandle || this.backgrounded || this.platform === 'harmony') return;
+      const worker = this.worker;
+      this.timerHandle = setInterval(() => {
+        const nonVsyncPending = this.pending.size - (this.vsyncInFlight ? 1 : 0);
+        if (worker === this.worker && !this.backgrounded && nonVsyncPending <= 0 && !this.fullWebFrame && !this.gpuActiveKind) {
+          this.callWorker('tickTimers').then(sj => {
+            if (worker === this.worker && !this.backgrounded) this.applySnapshotJSON(sj);
+          }).catch(() => {});
+        }
+      }, 2000);
+    }
+
+    // Captured pointers can survive a rerender. End them before suspending
+    // the guest, even if the browser never delivers pointerup or cancel.
+    cancelPointers() {
+      const pending = [];
+      for (const cancel of this.pointerCancels) {
+        const result = cancel();
+        if (result) pending.push(result);
+      }
+      this.pointerCancels.clear();
+      this.androidMotion = null;
+      return pending.length ? Promise.all(pending) : null;
+    }
+
+    syncVisibility() {
+      if (!this.bootCompleted || !this.worker || !['ios', 'android', 'harmony'].includes(this.platform)) return;
+      const hidden = this.minimized || document.hidden;
+      if (hidden === this.backgrounded) return;
+      this.backgrounded = hidden;
+      const worker = this.worker;
+      const cancelled = hidden && this.cancelPointers();
+      const released = hidden && this.releaseAndroidKeys();
+      if (hidden && this.timerHandle) {
+        clearInterval(this.timerHandle);
+        this.timerHandle = null;
+      }
+      if (hidden) this._armJavaFrame();
+      if (hidden && this.vsyncActive) {
+        this.resumeVSync = this.platform !== 'harmony';
+        this._stopVSyncLoop();
+      }
+      // ArkUI edits normally travel with the next user action. Commit the
+      // current draft before the guest's page-hide hooks run.
+      const edits = [];
+      if (hidden && this.platform === 'harmony') {
+        for (const input of this.elScreen.querySelectorAll('input.harmony-text-input')) {
+          if (input.value !== input.defaultValue) edits.push([input.dataset.action, input.value]);
+        }
+      }
+      const edit = this.nativeEdit;
+      const transition = this.visibilityUpdate.then(async () => {
+        if (cancelled) await cancelled;
+        if (released) await released;
+        if (edit) await edit.catch(() => {});
+        if (this.worker !== worker) return;
+        const sj = await this.callWorker('setBackgrounded', { hidden, edits });
+        if (this.worker !== worker || hidden || this.backgrounded || transition !== this.visibilityUpdate) return;
+        this.applySnapshotJSON(sj);
+        this.scheduleAndroidScroll();
+        this._startTimerLoop();
+        this._armJavaFrame();
+        if (this.resumeVSync) this._startVSyncLoop();
+      }).catch(err => {
+        if (this.worker === worker) this.appendLog('[visibility] ' + err);
+      });
+      this.visibilityUpdate = transition;
+    }
+
+    // Java Choreographer callbacks are one-shot. Keep delayed work asleep
+    // until its deadline and let an active surface loop drive its own frames.
+    _armJavaFrame() {
+      clearTimeout(this.javaFrameTimer);
+      cancelAnimationFrame(this.javaFrameRAF);
+      if (this.javaFrameDue == null || this.javaFrameBusy || !this.bootCompleted ||
+          this.backgrounded || this.vsyncActive || !this.worker) return;
+      const worker = this.worker;
+      const wait = this.javaFrameDue - performance.now();
+      if (wait > 0) {
+        this.javaFrameTimer = setTimeout(() => this._armJavaFrame(), Math.min(2147483647, Math.ceil(wait)));
+        return;
+      }
+      this.javaFrameRAF = requestAnimationFrame(async ts => {
+        if (this.worker !== worker || this.backgrounded || this.vsyncActive) return;
+        this.javaFrameDue = null;
+        this.javaFrameBusy = true;
+        try {
+          const snapshot = await this.callWorker('vsync', { ts, javaFrame: true });
+          if (snapshot && this.worker === worker && !this.backgrounded) this.applySnapshotJSON(snapshot);
+        } catch (error) {
+          if (this.worker === worker) this.appendLog('[frame] ' + error);
+        } finally {
+          if (this.worker === worker) {
+            this.javaFrameBusy = false;
+            this._armJavaFrame();
+          }
+        }
+      });
+    }
+
     _startVSyncLoop() {
+      if (this.platform === 'harmony' || this.snapshot?.harmony) {
+        this._requestHarmonyVSync();
+        return;
+      }
+      if (this.backgrounded) { this.resumeVSync = true; return; }
+      this.resumeVSync = false;
       if (this.vsyncActive) return;
       this.vsyncActive = true;
       const tick = (ts) => {
@@ -2060,9 +2631,44 @@
       this.vsyncRAF = requestAnimationFrame(tick);
     }
 
+    _requestHarmonyVSync() {
+      if (!this.worker || this.backgrounded) return;
+      this.vsyncPending = true;
+      if (!this.bootCompleted || this.vsyncRAF || this.vsyncInFlight) return;
+
+      const worker = this.worker;
+      this.vsyncActive = true;
+      this.vsyncRAF = requestAnimationFrame(ts => {
+        this.vsyncRAF = 0;
+        this.vsyncPending = false;
+        if (this.worker !== worker || this.backgrounded) {
+          this.vsyncActive = false;
+          return;
+        }
+        // Chromium can repeat a compositor timestamp under load. The
+        // guest accepts strictly increasing nanoseconds and still has
+        // its callback armed, so wait for a new frame before delivery.
+        const ns = Math.round(ts * 1e6);
+        if (ns <= this.lastHarmonyFrame) {
+          this._requestHarmonyVSync();
+          return;
+        }
+        this.lastHarmonyFrame = ns;
+        const request = this.callWorker('vsync', { ts });
+        this.vsyncInFlight = request;
+        request.catch(() => {}).finally(() => {
+          if (this.vsyncInFlight !== request) return;
+          this.vsyncInFlight = false;
+          this.vsyncActive = false;
+          if (this.vsyncPending) this._requestHarmonyVSync();
+        });
+      });
+    }
+
     _stopVSyncLoop() {
       this.vsyncActive = false;
       this.vsyncInFlight = false;
+      this.vsyncPending = false;
       if (this.vsyncRAF) { cancelAnimationFrame(this.vsyncRAF); this.vsyncRAF = 0; }
     }
 
@@ -2130,22 +2736,58 @@
           return reject(new Error('Worker not running'));
         }
         const reqId = this.reqSeq++;
-        this.pending.set(reqId, {
-          resolve: (v) => {
-            if (showBusy && this.elBusyBar && this.pending.size === 0) this.elBusyBar.classList.remove('active');
-            resolve(v);
-          },
-          reject: (e) => {
-            if (showBusy && this.elBusyBar && this.pending.size === 0) this.elBusyBar.classList.remove('active');
-            reject(e);
-          },
-        });
-        this.worker.postMessage(Object.assign({ reqId, cmd }, payload), transfers);
+        const finish = callback => value => {
+          this.pending.delete(reqId);
+          if (showBusy && this.elBusyBar) {
+            this.busyRequests--;
+            if (!this.busyRequests) this.elBusyBar.classList.remove('active');
+          }
+          callback(value);
+        };
+        if (showBusy && this.elBusyBar) this.busyRequests++;
+        const request = { resolve: finish(resolve), reject: finish(reject) };
+        this.pending.set(reqId, request);
+        try {
+          this.worker.postMessage(Object.assign({ reqId, cmd }, payload), transfers);
+        } catch (err) {
+          request.reject(err);
+        }
       });
     }
 
-    async start() {
+    // A process restart cancels outstanding taps. Keep both replies and
+    // cancellation errors scoped to the worker that received the event.
+    async dispatchViewAction(cmd, payload) {
+      const worker = this.worker;
+      if (!worker) return;
+      try {
+        const snapshot = await this.callWorker(cmd, payload);
+        if (this.worker === worker) this.applySnapshotJSON(snapshot);
+      } catch (error) {
+        if (this.worker === worker) throw error;
+      }
+    }
+
+    recreateProcess() {
+      if (this.recreating) return this.recreating;
+      this.recreating = this.saveAndRestart().finally(() => { this.recreating = null; });
+      return this.recreating;
+    }
+
+    async saveAndRestart() {
+      const worker = this.worker;
+      await this.visibilityUpdate;
+      if (worker !== this.worker) return;
+      if (this.nativeEdit) await this.nativeEdit;
+      if (worker !== this.worker) return;
+      const state = await this.callWorker('saveActivityState');
+      if (worker === this.worker) await this.start(state);
+    }
+
+    async start(activityState) {
       this.teardownWorker();
+      this.bootController = new AbortController();
+      const { signal } = this.bootController;
       this.logs = [];
       this.exceptions = [];
       this.unimplCounts = new Map();
@@ -2159,7 +2801,9 @@
       }
       this.elConsole.textContent = '';
       this.lastRenderedWebKey = '';
+      this.inlineWebHTML = '';
       this.lastRenderedOverlayKey = '';
+      this.overlayHTML = '';
       this.lastSnapshotJSON = '';
       this.elOverlay.style.display = 'none';
       this.elOverlay.innerHTML = '';
@@ -2171,20 +2815,43 @@
         if (!pkgBytes && this.spec.file) {
           this.elBootText.textContent = t('booting');
           pkgBytes = new Uint8Array(await this.spec.file.arrayBuffer());
+          // File.arrayBuffer cannot be cancelled on close or restart.
+          if (signal.aborted) return;
           this.spec.bytes = pkgBytes;
         } else if (!pkgBytes && this.spec.url) {
           this.elBootText.textContent = t('downloading') + ' ' + (this.spec.name || '');
-          const resp = await fetch(this.spec.url);
+          const resp = await fetch(this.spec.url, { signal });
           if (!resp.ok) throw new Error('HTTP ' + resp.status + ' loading ' + this.spec.url);
           pkgBytes = new Uint8Array(await resp.arrayBuffer());
+          if (signal.aborted) return;
           this.spec.bytes = pkgBytes;
         }
 
         this.elBootText.textContent = t('booting');
         const _wv = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
         this.worker = new Worker('./worker.js' + (_wv ? ('?v=' + encodeURIComponent(_wv)) : ''));
+        const worker = this.worker;
+        const installationId = this.spec.installationId;
         this.worker.onmessage = (ev) => {
+          if (signal.aborted) return;
           const msg = ev.data || {};
+          if (msg.type === 'runtimeExit') {
+            this.failWorker(msg.error);
+            return;
+          }
+          if (msg.type === 'loadFiles') {
+            const port = ev.ports[0];
+            window.__wasmanyFS.loadAppFiles(this, msg.info).then(entries => {
+              const buffers = new Set(entries.filter(e => e.bytes).map(e => e.bytes.buffer));
+              port.postMessage({ entries }, [...buffers]);
+            }).catch(err => port.postMessage({ error: String(err) })).finally(() => port.close());
+            return;
+          }
+          if (msg.type === 'preferences' && installationId) {
+            window.__wasmanyFS.savePreferences(installationId, msg.edits)
+              .catch(err => this.appendLog('[preferences] ' + err.message));
+            return;
+          }
           if (msg.type === 'bootStatus') {
           if (this.elBootText && msg.text) this.elBootText.textContent = msg.text;
           return;
@@ -2192,17 +2859,26 @@
         if (msg.type === 'log') {
             this.appendLog(msg.line);
           } else if (msg.type === 'ui') {
-            this.applySnapshotJSON(msg.snapshot);
+            // An edit also returns its snapshot. Avoid applying an older echo
+            // over newer keystrokes. Modal callbacks must remain responsive.
+            if (!this.nativeEdit || /"(dialog|alert)":\{/.test(msg.snapshot)) {
+              this.applySnapshotJSON(msg.snapshot);
+            }
           } else if (msg.type === 'openUrl') {
             this.requestOpenURL(msg.url, msg.source || 'native');
           } else if (msg.type === 'evalJs') {
-            this.handleEvalJS(msg.script);
+            this.handleEvalJS(msg.script, msg.viewId, msg.revision, msg.request);
           } else if (msg.type === 'gpuActivated') {
             this._activateGPU(msg.kind || 'webgl2');
           } else if (msg.type === 'gpuStats') {
             this._updateGPUHud(msg.stats);
           } else if (msg.type === 'needVSync') {
-            this._startVSyncLoop();
+            if (typeof msg.delayMs === 'number') {
+              this.javaFrameDue = msg.delayMs < 0 ? null : performance.now() + msg.delayMs;
+              this._armJavaFrame();
+            } else {
+              this._startVSyncLoop();
+            }
           } else if (msg.type === 'gpuGLBatch') {
             if (!this.fallbackGL && typeof WasmAnyWebGL2 === 'function') {
               try {
@@ -2236,6 +2912,9 @@
             if (this.audio && msg.buf) {
               this.audio.enqueuePCM16(msg.sampleRate, msg.channels, msg.buf);
             }
+          } else if (msg.type === 'vfsChanges') {
+            window.__wasmanyFS?.handleAppVFSChanges(this, msg.changes)
+              .catch(err => this.appendLog('[files] ' + err.message));
           } else if (msg.type === 'vfsChange') {
             if (window.__wasmanyFS) {
               window.__wasmanyFS.handleAppVFSChange(
@@ -2243,18 +2922,22 @@
                 msg.op,
                 msg.path,
                 msg.buf ? new Uint8Array(msg.buf) : null
-              );
+              ).catch(err => this.appendLog('[files] ' + err.message));
             }
           } else if (msg.type === 'resp') {
             const p = this.pending.get(msg.reqId);
             if (p) {
-              this.pending.delete(msg.reqId);
               if (msg.ok) p.resolve(msg.data);
               else p.reject(new Error(msg.error || 'Worker error'));
             }
           }
         };
-        this.worker.onerror = (err) => this.appendLog('[worker-error] ' + (err.message || err));
+        this.worker.onerror = event => {
+          if (signal.aborted) return;
+          const message = event.message || 'Worker script failed to load';
+          if (!this.bootCompleted) this.failWorker(message);
+          else this.appendLog('[worker-error] ' + message);
+        };
 
         const { offGL, off2D } = this._createGPUSurfaces();
         const rewrites = (catalog.rewrites || []).map((r) => ({
@@ -2279,6 +2962,8 @@
         if (offGL) transfers.push(offGL);
         if (off2D) transfers.push(off2D);
         const buildCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
+        const savedPreferences = installationId ? await window.__wasmanyFS.readPreferences(installationId) : '';
+        if (this.worker !== worker) return;
         const snapJSON = await this.callWorker(
           'boot',
           {
@@ -2301,13 +2986,20 @@
               authToken,
               processArgs,
               rewrites,
+              savedPreferences,
+              activityState,
+              loadFiles: !!window.__wasmanyFS?.loadAppFiles,
+              persistPreferences: !!installationId,
               prefsJSON: this.spec.prefs ? JSON.stringify(this.spec.prefs) : '',
             },
           },
           transfers
         );
 
-        this.applySnapshotJSON(snapJSON, true);
+        if (signal.aborted) return;
+        // Boot posts its final snapshot via onUIUpdate before resolving the RPC.
+        // Reuse that DOM when both deliveries are identical.
+        this.applySnapshotJSON(snapJSON);
         this.platform = this.snapshot.platform;
         const rawAppName = (this.snapshot.appName || '').trim();
         const looksGeneric = !rawAppName || rawAppName.includes('.') || /Activity$/i.test(rawAppName);
@@ -2318,6 +3010,9 @@
         this.elTitle.textContent = this.displayName;
         this.elTitle.title = this.snapshot.bundleId || this.spec.bundleId || this.spec.name || '';
         this.bootCompleted = true;
+        this.syncVisibility();
+        this._armJavaFrame();
+        if (this.platform === 'harmony' && this.vsyncPending) this._requestHarmonyVSync();
         this.refreshLabels();
         if (window.__wasmanyWM) {
           window.__wasmanyWM.updateWindowTitle('app-' + this.id, this.displayName, this.platform);
@@ -2328,7 +3023,7 @@
               bundleId: this.snapshot.bundleId || '',
               displayName: reportedName,
             }).then((updated) => {
-              if (updated && updated.appDir) {
+              if (!signal.aborted && updated && updated.appDir) {
                 this.spec.appDir = updated.appDir;
                 if (!this.spec.userRenamed && !this.spec.isClone) {
                   this.displayName = updated.name;
@@ -2343,19 +3038,14 @@
         this.elBootCover.style.display = 'none';
         this.updateAnomalyUI(false);
         this.blankCheckTimer = setTimeout(() => {
-          if (this.bootCompleted && !this.hasVisibleUI()) {
+          if (this.bootCompleted && !this.backgrounded && !this.hasVisibleUI()) {
             this.updateAnomalyUI(true);
           }
         }, 1200);
 
-        // Periodic lightweight timer tick (skips DOM redraw if UI unchanged)
-        this.timerHandle = setInterval(() => {
-          const nonVsyncPending = this.pending.size - (this.vsyncInFlight ? 1 : 0);
-          if (this.worker && nonVsyncPending <= 0 && !this.fullWebFrame && !this.gpuActiveKind) {
-            this.callWorker('tickTimers').then((sj) => this.applySnapshotJSON(sj)).catch(() => {});
-          }
-        }, 2000);
+        this._startTimerLoop();
       } catch (err) {
+        if (signal.aborted) return;
         this.bootError = String((err && err.message) || err);
         this.elBootCover.style.display = 'none';
         this.elBootText.textContent = 'Error: ' + this.bootError;
@@ -2364,20 +3054,54 @@
       }
     }
 
-    teardownWorker() {
+    failWorker(message) {
+      this.bootCompleted = false;
+      this.bootError = message;
+      this.teardownWorker(new Error(message));
+      this.elBootCover.style.display = 'none';
+      this.elDialog.style.display = 'none';
+      this.elOverlay.style.display = 'none';
+      this.elScreen.replaceChildren();
+      this.appendLog('[worker-error] ' + message);
+      this.updateAnomalyUI(true);
+    }
+
+    teardownWorker(reason = new Error('Worker terminated')) {
+      this.cancelPointers();
+      this.androidKeys.clear();
+      clearTimeout(this.javaFrameTimer);
+      cancelAnimationFrame(this.javaFrameRAF);
+      this.javaFrameDue = null;
+      this.javaFrameBusy = false;
+      this.releaseWebAssets(true);
+      this.bootController?.abort();
+      this.bootController = null;
+      this.backgrounded = false;
+      this.resumeVSync = false;
+      this.visibilityUpdate = Promise.resolve();
+      if (this.scrollFrame) {
+        cancelAnimationFrame(this.scrollFrame);
+        this.scrollFrame = 0;
+      }
+      this.androidMotion = null;
+      this.renderDialog(null);
+      this.nativeEdit = null;
+      this.arkBack = null;
+      this.arkListPatch = null;
+      this.btnBack.style.display = 'none';
       this._stopVSyncLoop();
       if (this._resizeTimer) { clearTimeout(this._resizeTimer); this._resizeTimer = null; }
       if (this.blankCheckTimer) { clearTimeout(this.blankCheckTimer); this.blankCheckTimer = null; }
       if (this.timerHandle) { clearInterval(this.timerHandle); this.timerHandle = null; }
       if (this.worker) { this.worker.terminate(); this.worker = null; }
-      for (const p of this.pending.values()) p.reject(new Error('Worker terminated'));
+      for (const p of this.pending.values()) p.reject(reason);
       this.pending.clear();
       for (const u of this.videoBlobCache.values()) URL.revokeObjectURL(u);
       this.videoBlobCache.clear();
-      this.fullWebFrame = null;
+      this.clearFullWebView();
       this.fullWebKey = '';
-      this.fullWebReady = false;
       this.pendingEvalScripts = [];
+      this.pendingDocumentScripts = [];
       this.inFlightWebIpc = 0;
       this.gpuActiveKind = '';
       this.fallbackGL = null;
@@ -2405,60 +3129,288 @@
       return null;
     }
 
-    applySnapshotJSON(sj, force = false) {
+    applySnapshotJSON(sj, force = false, editor = null) {
       if (!sj || sj === '{}') return;
-      if (!force && sj === this.lastSnapshotJSON) return;
+      // Resuming delivers a fresh snapshot. A dialog can block the very
+      // callback we are waiting on and must remain available to the user.
+      if (this.backgrounded && !/"(dialog|alert)":\{/.test(sj)) return;
+      // Scrollers request another frame only while computeScroll is pending.
+      // Even identical snapshots must advance a delayed first frame.
+      if (!force && !editor && sj === this.lastSnapshotJSON) {
+        this.scheduleAndroidScroll();
+        return;
+      }
       try {
+        const next = JSON.parse(sj);
+        if (editor?.isConnected && this.isEditorEcho(next, editor)) {
+          this.lastSnapshotJSON = sj;
+          this.snapshot = next;
+          this.scheduleAndroidScroll();
+          return;
+        }
+        // A timer can publish the new scroll position before the RPC resolves.
+        // Route either delivery through the same in-flight scroll update.
+        if (!force && this.iosScrollUpdates?.size) {
+          for (const apply of this.iosScrollUpdates) {
+            if (apply(next)) {
+              this.lastSnapshotJSON = sj;
+              this.snapshot = next;
+              return;
+            }
+          }
+        }
         this.lastSnapshotJSON = sj;
-        this.snapshot = JSON.parse(sj);
+        this.snapshot = next;
         this.renderSnapshot(this.snapshot);
+        this.scheduleAndroidScroll();
       } catch (_) {}
+    }
+
+    scheduleAndroidScroll() {
+      if (this.backgrounded || !this.snapshot?.android?.scrollPending || this.scrollFrame || !this.worker) return;
+      const worker = this.worker;
+      this.scrollFrame = requestAnimationFrame(async () => {
+        if (this.backgrounded || this.worker !== worker || !this.snapshot?.android?.scrollPending) {
+          this.scrollFrame = 0;
+          return;
+        }
+        try {
+          const sj = await this.callWorker('tickTimers');
+          this.scrollFrame = 0;
+          if (this.worker === worker) this.applySnapshotJSON(sj);
+        } catch {
+          this.scrollFrame = 0;
+        }
+      });
     }
 
     renderSnapshot(us) {
       if (!us) return;
       if (us.platform === 'ios' && us.ios) this.renderIOSNative(us.ios);
       else if (us.platform === 'android' && us.android) this.renderAndroidNative(us.android);
+      this.releaseWebAssets(false);
       if (this.bootCompleted) this.updateAnomalyUI(false);
     }
 
+    // An accepted keystroke normally changes nothing outside its field.
+    // Keep the browser's selection, undo stack and pending click intact.
+    isEditorEcho(next, editor) {
+      const ios = next.platform === 'ios';
+      const id = Number(editor.dataset.viewId);
+      let matches = false;
+      const outside = snapshot => JSON.stringify(snapshot, (_, node) => {
+        if (!node || (ios ? node.ptr : node.id) !== id) return node;
+        const { text, focused, ...rest } = node;
+        matches = (text || '') === editor.value &&
+          (!ios || !!focused === (document.activeElement === editor));
+        return rest;
+      });
+      return outside(this.snapshot) === outside(next) && matches;
+    }
+
+    // Keep the DOM editor and its selection alive across guest status updates.
+    // The row token distinguishes two bindings of the same Android view.
+    bindNativeEditor(input, node, ios) {
+      const worker = this.worker;
+      const id = ios ? node.ptr : node.id;
+      input.dataset.viewId = String(id);
+      const send = phase => {
+        if (this.worker !== worker || this.mountingNative || !input.isConnected) return;
+        const rowToken = Number(input.closest('[data-row-token]')?.dataset.rowToken || 0);
+        const edit = this.callWorker('setViewText', { id, text: input.value, phase, rowToken });
+        this.nativeEdit = edit;
+        edit.then(sj => {
+          if (this.nativeEdit !== edit) return;
+          this.nativeEdit = null;
+          this.applySnapshotJSON(sj, false, input);
+        }).catch(error => {
+          if (this.nativeEdit === edit) this.nativeEdit = null;
+          if (this.worker === worker) this.appendLog('[setViewText] ' + error);
+        });
+      };
+      let last = input.value;
+      const commit = () => {
+        if (last === input.value) return;
+        last = input.value;
+        send('change');
+      };
+      input.oncompositionstart = () => { input.composing = true; };
+      input.oncompositionend = () => { input.composing = false; commit(); };
+      input.oninput = event => { if (!input.composing && !event.isComposing) commit(); };
+      input.onchange = commit;
+      if (ios) {
+        input.onfocus = () => send('focus');
+        input.onblur = () => { commit(); send('blur'); };
+        input.onkeydown = event => {
+          if (event.key === 'Enter' && !event.isComposing && !input.composing) {
+            event.preventDefault();
+            commit();
+            send('return');
+          }
+        };
+      }
+    }
+
+    mountNativeScreen(root, ios) {
+      const active = document.activeElement;
+      const refocus = !ios && this.elScreen.contains(active) && active !== this.elScreen;
+      const editing = this.elScreen.contains(active) && active.matches('input[data-view-id]');
+      const focused = ios ? root.querySelector('input[data-focused]') : null;
+      let input = focused;
+      if (editing && !ios) {
+        input = root.querySelector('input[data-view-id="' + active.dataset.viewId + '"]');
+        const token = el => el.closest('[data-row-token]')?.dataset.rowToken;
+        if (input && token(input) !== token(active)) input = null;
+      }
+      if (input?.closest('[inert]')) input = null;
+      const keep = editing && input && input.dataset.viewId === active.dataset.viewId;
+      const selection = keep && active.value === input.value
+        ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+      this.mountingNative = true;
+      try {
+        this.elScreen.replaceChildren(root);
+        if (input) {
+          input.focus({ preventScroll: true });
+          if (selection) input.setSelectionRange(...selection);
+        } else if (refocus) {
+          this.elScreen.focus({ preventScroll: true });
+        }
+      } finally {
+        this.mountingNative = false;
+      }
+    }
+
     // ==================== Native iOS UIKit Renderer ====================
+    iosBarButton(item) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ios-btn';
+      button.textContent = item.title;
+      button.disabled = item.enabled === false;
+      button.dataset.barItem = String(item.ptr);
+      // A blur can redraw the entire controller before click fires. Commit
+      // editing at activation, then check the item still exists in the new bar.
+      button.onpointerdown = event => {
+        if (event.button === 0 && this.elScreen.contains(document.activeElement) &&
+            document.activeElement.matches('.ios-input')) event.preventDefault();
+      };
+      button.onclick = async event => {
+        const worker = this.worker;
+        if (!worker || this.backgrounded || !button.isConnected || button.disabled) return;
+        const keyboard = event.detail === 0;
+        const active = document.activeElement;
+        if (this.elScreen.contains(active) && active.matches('.ios-input')) active.blur();
+        button.disabled = true;
+        try {
+          if (this.nativeEdit) await this.nativeEdit;
+          if (worker !== this.worker || this.backgrounded) return;
+          const current = this.elScreen.querySelector('[data-bar-item="' + item.ptr + '"]');
+          if (!current || (current !== button && current.disabled)) return;
+          const sj = await this.callWorker('tapView', { id: item.ptr });
+          if (worker !== this.worker) return;
+          this.applySnapshotJSON(sj);
+        } catch (error) {
+          if (worker === this.worker) this.appendLog('[navigation] ' + error);
+        } finally {
+          button.disabled = false;
+          if (keyboard && worker === this.worker && !this.backgrounded && document.activeElement === document.body) {
+            this.elScreen.querySelector('[data-bar-item="' + item.ptr + '"]')?.focus({ preventScroll: true });
+          }
+        }
+      };
+      return button;
+    }
+
+    iosTabBar(tabs) {
+      if (!tabs?.items?.length) return null;
+      const bar = document.createElement('div');
+      bar.className = 'ios-tab-bar';
+      bar.setAttribute('role', 'tablist');
+      tabs.items.forEach((item, index) => {
+        const button = this.iosBarButton(item);
+        const selected = index === tabs.selectedIndex;
+        button.setAttribute('role', 'tab');
+        button.setAttribute('aria-selected', String(selected));
+        button.tabIndex = selected ? 0 : -1;
+        const label = document.createElement('span');
+        label.className = 'ios-tab-label';
+        label.textContent = item.title || String(index + 1);
+        button.replaceChildren(label);
+        if (item.badge != null && item.badge !== '') {
+          const badge = document.createElement('span');
+          badge.className = 'ios-tab-badge';
+          badge.textContent = item.badge;
+          button.setAttribute('aria-label', label.textContent);
+          button.setAttribute('aria-description', String(item.badge));
+          button.appendChild(badge);
+        }
+        bar.appendChild(button);
+      });
+      if (!bar.querySelector('button:enabled[tabindex="0"]')) {
+        const first = bar.querySelector('button:enabled');
+        if (first) first.tabIndex = 0;
+      }
+      bar.onkeydown = event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const buttons = Array.from(bar.querySelectorAll('button:enabled'));
+        const i = buttons.indexOf(event.target);
+        if (i < 0) return;
+        event.preventDefault();
+        const n = buttons.length;
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? n - 1 :
+          (i + (event.key === 'ArrowRight' ? 1 : -1) + n) % n;
+        buttons.forEach((button, j) => { button.tabIndex = j === index ? 0 : -1; });
+        buttons[index].focus();
+      };
+      return bar;
+    }
+
     renderIOSNative(snap) {
+      const tabBar = this.iosTabBar(snap.tabBar);
+      this.btnBack.style.display = snap.canGoBack && !snap.alert && !snap.overlay ? '' : 'none';
       if (snap.webView && (snap.webView.html || snap.webView.url)) {
         this.renderFullWebView(snap.webView);
+        this.elScreen.querySelector('.ios-tab-bar')?.remove();
+        if (tabBar) this.elScreen.appendChild(tabBar);
+        this.renderDialog(snap.alert);
+        this.renderOverlay(snap.overlay);
         return;
       }
+      this.clearFullWebView();
       const inlineWeb = this.findIOSInlineWeb(snap.root);
       const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
       let preservedFrame = null;
-      if (webKey && webKey === this.lastRenderedWebKey) {
+      if (webKey && webKey === this.lastRenderedWebKey && this.inlineWebHTML === inlineWeb.webHtml) {
         preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
       }
 
       const rootW = (snap.root && snap.root.w > 0) ? snap.root.w : 390;
       const rootH = (snap.root && snap.root.h > 0) ? snap.root.h : 844;
+      let hasTransform = false;
       let maxContentRight = 0;
       let minContentLeft = Infinity;
       let maxContentBottom = 0;
       const measureContent = (node, absX, absY, depth) => {
         if (!node || node.hidden) return;
+        if (node.transform) hasTransform = true;
         const nx = absX + (node.x || 0);
         const ny = absY + (node.y || 0);
         const nw = node.w || 0;
         const nh = node.h || 0;
         const cls = node.class || 'UIView';
-        const isContainer = cls === 'UIWindow' || cls === 'UIView' || cls === 'UIScrollView';
+        const isContainer = cls === 'UIWindow' || cls === 'UIView' || node.scroll;
         if (depth >= 1 && nw > 0 && nh > 0 && (!isContainer || nw < rootW - 2)) {
           if (nx + nw > maxContentRight) maxContentRight = nx + nw;
           if (nx < minContentLeft) minContentLeft = nx;
           if (ny + nh > maxContentBottom) maxContentBottom = ny + nh;
         }
+        if (node.tableHeight != null || node.scroll) return;
         for (const ch of node.children || []) measureContent(ch, nx, ny, depth + 1);
       };
       if (snap.root) measureContent(snap.root, 0, 0, 0);
 
       let designW = rootW;
-      if (maxContentRight > 120) {
+      if (!tabBar && !hasTransform && maxContentRight > 120) {
         const symPad = (minContentLeft >= 0 && minContentLeft < 48) ? minContentLeft : 0;
         const inferredW = Math.round(maxContentRight + symPad);
         // If static-frame iOS app did not widen subviews after root view grew, scale from actual content width
@@ -2466,7 +3418,7 @@
           designW = inferredW;
         }
       }
-      const designH = Math.max(rootH, Math.ceil(maxContentBottom + 20));
+      const designH = tabBar ? Math.max(1, rootH - 49) : Math.max(rootH, Math.ceil(maxContentBottom + 20));
 
       const wrap = document.createElement('div');
       wrap.className = 'ios-stage-wrap';
@@ -2476,13 +3428,26 @@
       stage.dataset.designH = String(designH);
       stage.style.width = designW + 'px';
       stage.style.height = designH + 'px';
-      if (snap.title) {
-        const nav = document.createElement('div');
-        nav.style.cssText = 'position:absolute;left:0;right:0;top:0;height:48px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#0f172a;background:rgba(242,242,247,0.92);border-bottom:1px solid rgba(15,23,42,0.08);z-index:2;';
-        nav.textContent = snap.title;
+      if (!snap.navigationBarHidden && (snap.title || snap.navigationButtons)) {
+        const nav = document.createElement('nav');
+        nav.className = 'ios-navigation';
+        const buttons = side => {
+          const group = document.createElement('div');
+          group.className = 'ios-navigation-' + side;
+          for (const item of snap.navigationButtons?.[side] || []) {
+            group.appendChild(this.iosBarButton(item));
+          }
+          return group;
+        };
+        const title = document.createElement('div');
+        title.className = 'ios-navigation-title';
+        title.textContent = snap.title || '';
+        nav.append(buttons('left'), title, buttons('right'));
         stage.appendChild(nav);
       }
 
+      let modal;
+      const restoreScroll = [];
       const walk = (node, parentEl, ox, oy) => {
         if (!node || node.hidden) return;
         const x = (node.x || 0) - ox;
@@ -2492,14 +3457,22 @@
         const cls = node.class || 'UIView';
 
         let el;
-        if (cls === 'UIButton') {
+        if (node.textField || cls === 'UITextField') {
+          el = document.createElement('input');
+          el.className = 'ios-node ios-input';
+          el.type = node.secureTextEntry ? 'password' : 'text';
+          el.placeholder = node.placeholder || '';
+          el.disabled = node.enabled === false;
+          el.value = node.text || '';
+          if (node.focused) el.dataset.focused = 'true';
+          this.bindNativeEditor(el, node, true);
+        } else if (cls === 'UIButton') {
           el = document.createElement('button');
           el.className = 'ios-node ios-btn';
           el.textContent = node.title || node.text || '';
           el.disabled = node.enabled === false;
           el.onclick = async () => {
-            const sj = await this.callWorker('tapView', { id: node.ptr });
-            this.applySnapshotJSON(sj);
+            await this.dispatchViewAction('tapView', { id: node.ptr });
           };
         } else if (cls === 'UISegmentedControl') {
           el = document.createElement('div');
@@ -2509,8 +3482,7 @@
             b.textContent = label;
             if (idx === node.selectedSegment) b.className = 'active';
             b.onclick = async () => {
-              const sj = await this.callWorker('selectSegment', { id: node.ptr, index: idx });
-              this.applySnapshotJSON(sj);
+              await this.dispatchViewAction('selectSegment', { id: node.ptr, index: idx });
             };
             el.appendChild(b);
           });
@@ -2522,23 +3494,75 @@
             el.style.whiteSpace = cls === 'UITextView' ? 'pre-wrap' : 'pre-line';
             el.style.overflowY = cls === 'UITextView' ? 'auto' : 'hidden';
             el.style.wordBreak = 'break-word';
+            if (cls === 'UILabel') {
+              el.style.lineHeight = '1.25';
+              el.style.alignContent = 'safe center';
+              if (node.numLines === 1) {
+                el.style.whiteSpace = 'nowrap';
+                el.style.textOverflow = 'ellipsis';
+                el.style.overflow = 'hidden';
+              } else if (node.numLines > 1) {
+                el.style.display = '-webkit-box';
+                el.style.webkitBoxOrient = 'vertical';
+                el.style.webkitLineClamp = String(node.numLines);
+              }
+            }
           }
         }
 
+        if (snap.modalPtr && node.ptr === snap.modalPtr) modal = el;
         el.style.left = x + 'px';
         el.style.top = y + 'px';
         if (w > 0) el.style.width = w + 'px';
         if (h > 0) el.style.height = h + 'px';
+        if (node.transform?.length === 6 && node.transform.every(Number.isFinite)) {
+          el.style.transform = 'matrix(' + node.transform.join(',') + ')';
+          el.style.transformOrigin = '50% 50%';
+        }
+        if (node.touchEvents) {
+          el.style.touchAction = 'none';
+          el.addEventListener('pointerdown', ev => {
+            if (ev.button !== 0 || !this.worker || ev.target.closest('input,button,textarea,a')) return;
+            ev.stopPropagation();
+            const worker = this.worker, screen = this.elScreen;
+            // The guest can replace the whole stage in touchesBegan. Capture on
+            // the stable screen and keep coordinates in the original window.
+            const rect = stage.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
+            const sx = stage.offsetWidth / rect.width, sy = stage.offsetHeight / rect.height;
+            const listeners = new AbortController();
+            let last = ev;
+            const cancel = () => send(3, last);
+            const send = (action, e) => {
+              if (e.pointerId !== ev.pointerId) return;
+              last = e;
+              if (action === 1 || action === 3) {
+                listeners.abort();
+                this.pointerCancels.delete(cancel);
+                if (screen.hasPointerCapture(e.pointerId)) screen.releasePointerCapture(e.pointerId);
+              }
+              if (this.worker !== worker) return;
+              worker.postMessage({ cmd: 'touch', action, pointerId: e.pointerId,
+                x: (e.clientX - rect.left) * sx, y: (e.clientY - rect.top) * sy });
+            };
+            screen.setPointerCapture(ev.pointerId);
+            this.pointerCancels.add(cancel);
+            for (const [event, action] of [['pointermove', 2], ['pointerup', 1], ['pointercancel', 3], ['lostpointercapture', 3]]) {
+              screen.addEventListener(event, e => send(action, e), { signal: listeners.signal });
+            }
+            send(0, ev);
+          });
+        }
         if (node.bgColor) el.style.background = node.bgColor;
         if (node.textColor) el.style.color = node.textColor;
         if (node.fontSize) el.style.fontSize = node.fontSize + 'px';
-        if (node.fontWeight && node.fontWeight >= 0.2) el.style.fontWeight = '700';
+        if (node.fontWeight >= 100) el.style.fontWeight = String(node.fontWeight);
+        else if (node.fontWeight >= 0.2) el.style.fontWeight = '700';
         if (node.borderWidth && node.borderColor) el.style.border = `${node.borderWidth}px solid ${node.borderColor}`;
         if (node.textAlign === 1) el.style.textAlign = 'center';
         else if (node.textAlign === 2) el.style.textAlign = 'right';
         if (node.alpha !== undefined && node.alpha < 1) el.style.opacity = String(node.alpha);
         if (node.cornerRadius) el.style.borderRadius = node.cornerRadius + 'px';
-        if (cls === 'UIScrollView') { el.style.overflowY = 'auto'; el.style.overflowX = 'hidden'; }
         if (cls === 'UITextView') { el.style.padding = '8px'; el.style.fontFamily = 'var(--mono)'; }
 
         if (node.webHtml || node.webUrl) {
@@ -2550,82 +3574,614 @@
             const ifr = document.createElement('iframe');
             ifr.className = 'webview-frame';
             ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
-            if (node.webHtml) ifr.srcdoc = prepareIframeHTML(node.webHtml, this.id, false);
-            else if (node.webUrl) ifr.src = proxyURL(node.webUrl);
+            if (node.webHtml || localWebURL(node.webUrl)) this.setInlineWebHTML(ifr, node.webHtml, node.webUrl);
+            else if (node.webUrl && !/^file:/i.test(node.webUrl)) ifr.src = proxyURL(node.webUrl);
             el.appendChild(ifr);
           }
         }
 
+        if (node.tableRow) {
+          el.style.cursor = 'pointer';
+          if (!parentEl.classList.contains('ios-collection')) el.style.borderBottom = '1px solid rgba(128,128,128,.25)';
+          el.onclick = async event => {
+            if (event.target.closest('button, input, textarea, a')) return;
+            event.stopPropagation();
+            await this.dispatchViewAction('tapView', { id: node.ptr, path: node.tableRow });
+          };
+        }
+        if (node.tableHeight != null) {
+          el.classList.add('ios-table');
+          if (node.collection) el.classList.add('ios-collection');
+          const horizontal = node.tableHorizontal;
+          const scroll = horizontal ? 'scrollLeft' : 'scrollTop';
+          el.style.overflowY = horizontal ? 'hidden' : 'auto';
+          el.style.overflowX = horizontal ? 'auto' : 'hidden';
+          el.style.overflowAnchor = 'none';
+          const spacer = document.createElement('div');
+          spacer.style.height = horizontal ? '1px' : node.tableHeight + 'px';
+          if (horizontal) spacer.style.width = node.tableHeight + 'px';
+          el.appendChild(spacer);
+          // Preserve the scroll container while replacing its visible rows.
+          // Coalesce events during a Worker round trip to the latest position.
+          let sent = node.tableOffset || 0;
+          let pending = false;
+          const outsideTable = snapshot => JSON.stringify(snapshot, (key, value) => {
+            if (value?.ptr !== node.ptr) return value;
+            // A frame or style change still needs a full render.
+            const { children, tableHeight, tableOffset, ...container } = value;
+            return container;
+          });
+          const applyTable = next => {
+            if (!el.isConnected) return false;
+            const find = n => {
+              if (!n || n.ptr === node.ptr) return n;
+              for (const ch of n.children || []) {
+                const hit = find(ch);
+                if (hit) return hit;
+              }
+            };
+            const table = find(next.ios?.root);
+            if (!table || table.tableHorizontal !== horizontal || table.tableHeight == null ||
+                outsideTable(this.snapshot) !== outsideTable(next)) {
+              return false;
+            }
+            // Measurements can change both content length and the anchor.
+            // Keep any extra user movement while the Worker was busy.
+            const movement = el[scroll] - sent;
+            sent = table.tableOffset || 0;
+            spacer.style[horizontal ? 'width' : 'height'] = table.tableHeight + 'px';
+            el.replaceChildren(spacer);
+            el[scroll] = sent + movement;
+            if (!movement) sent = el[scroll];
+            for (const ch of table.children || []) walk(ch, el, 0, 0);
+            return true;
+          };
+          const update = async () => {
+            if (pending || !el.isConnected || Math.abs(el[scroll] - sent) < 0.5) return;
+            pending = true;
+            sent = el[scroll];
+            this.iosScrollUpdates ??= new Set();
+            this.iosScrollUpdates.add(applyTable);
+            try {
+              const sj = await this.callWorker('scrollTable', { id: node.ptr, y: sent });
+              if (el.isConnected) this.applySnapshotJSON(sj);
+            } catch (error) {
+              this.appendLog('[scrollTable] ' + error);
+            } finally {
+              this.iosScrollUpdates.delete(applyTable);
+              pending = false;
+              if (el.isConnected && Math.abs(el[scroll] - sent) >= 0.5) requestAnimationFrame(update);
+            }
+          };
+          el.onscroll = () => {
+            if (!pending) requestAnimationFrame(update);
+          };
+          if (sent) {
+            if (el.isConnected) el[scroll] = sent;
+            else restoreScroll.push(() => { el[scroll] = sent; });
+          }
+        }
         parentEl.appendChild(el);
+        if (node.scroll) {
+          const { min, max, offset, disabled } = node.scroll;
+          el.classList.add('ios-scroll');
+          el.style.overflow = disabled ? 'hidden' : 'auto';
+          el.style.scrollbarWidth = 'none';
+          el.style.overflowAnchor = 'none';
+          // UIKit can programmatically scroll beyond either content edge.
+          const origin = offset.map((value, axis) => Math.min(min[axis], value));
+          const end = offset.map((value, axis) => Math.max(max[axis], value));
+          const content = document.createElement('div');
+          content.style.position = 'relative';
+          content.style.overflow = 'clip';
+          content.style.width = end[0] - origin[0] + w + 'px';
+          content.style.height = end[1] - origin[1] + h + 'px';
+          el.appendChild(content);
+          for (const ch of node.children || []) walk(ch, content, ...origin);
+          let x, y, pending = false;
+          restoreScroll.push(() => {
+            el.scrollLeft = offset[0] - origin[0];
+            el.scrollTop = offset[1] - origin[1];
+            x = el.scrollLeft;
+            y = el.scrollTop;
+          });
+          if (!disabled) {
+            const withoutOffset = snapshot => JSON.stringify(snapshot, (key, value) => {
+              if (value?.ptr !== node.ptr || !value.scroll) return value;
+              const { offset, ...rest } = value.scroll;
+              return { ...value, scroll: rest };
+            });
+            const applyScroll = next => {
+              if (!el.isConnected || withoutOffset(this.snapshot) !== withoutOffset(next)) return false;
+              const find = view => {
+                if (!view || view.ptr === node.ptr) return view;
+                for (const child of view.children || []) {
+                  const found = find(child);
+                  if (found) return found;
+                }
+              };
+              const moved = find(next.ios?.root)?.scroll?.offset;
+              return moved?.[0] === x + origin[0] && moved[1] === y + origin[1] &&
+                moved.every((value, axis) => Math.min(min[axis], value) === origin[axis] &&
+                  Math.max(max[axis], value) === end[axis]);
+            };
+            const update = async () => {
+              if (pending || !el.isConnected || (el.scrollLeft === x && el.scrollTop === y)) return;
+              pending = true;
+              x = el.scrollLeft;
+              y = el.scrollTop;
+              this.iosScrollUpdates ??= new Set();
+              this.iosScrollUpdates.add(applyScroll);
+              try {
+                await this.dispatchViewAction('scrollIOSView', { id: node.ptr, x: x + origin[0], y: y + origin[1] });
+              } catch (error) {
+                if (el.isConnected) this.appendLog('[scrollIOSView] ' + error);
+              } finally {
+                this.iosScrollUpdates.delete(applyScroll);
+                pending = false;
+                if (el.isConnected && (el.scrollLeft !== x || el.scrollTop !== y)) requestAnimationFrame(update);
+              }
+            };
+            el.onscroll = () => requestAnimationFrame(update);
+          }
+          return;
+        }
         for (const ch of node.children || []) walk(ch, el, 0, 0);
       };
 
       if (snap.root) walk(snap.root, stage, 0, 0);
+      // Keep the underlying controller mounted but exclude its controls from
+      // keyboard focus and hit testing while presenting a native modal.
+      if (modal) {
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        for (let view = modal; view.parentElement && view.parentElement !== stage; view = view.parentElement) {
+          for (const sibling of view.parentElement.children) {
+            if (sibling !== view) sibling.inert = true;
+          }
+        }
+      }
       wrap.appendChild(stage);
-      this.elScreen.innerHTML = '';
-      this.elScreen.appendChild(wrap);
+      if (tabBar) {
+        const layout = document.createElement('div');
+        layout.className = 'ios-tab-layout';
+        const content = document.createElement('div');
+        content.className = 'ios-tab-content';
+        content.setAttribute('role', 'tabpanel');
+        content.appendChild(wrap);
+        layout.append(content, tabBar);
+        this.mountNativeScreen(layout, true);
+      } else {
+        this.mountNativeScreen(wrap, true);
+      }
+      for (const restore of restoreScroll) restore();
       this.lastRenderedWebKey = webKey;
+      this.inlineWebHTML = inlineWeb?.webHtml;
       this.fitIOSStageToScreen();
 
-      this.renderDialog(snap.alert ? {
-        title: snap.alert.title,
-        message: snap.alert.message,
-        hasInput: !!snap.alert.hasText,
-        multiline: !!snap.alert.multiline,
-        hint: snap.alert.prompt || '',
-        initialText: snap.alert.initialText || '',
-        actions: snap.alert.actions || [],
-      } : null);
+      this.renderDialog(snap.alert);
       this.renderOverlay(snap.overlay);
     }
 
     // ==================== Full-Bleed Interactive WebView App Shell (Tauri / Hybrid Android) ====================
-    hasNativeControls(node) {
-      if (!node) return false;
-      if (node.tag === 'Button' || (node.tag === 'TextView' && (node.clickable || (node.text && node.text.trim())))) {
+    needsAndroidLayout(node, active) {
+      if (!node || node.visibility === 8 || node.visibility === 4) return false;
+      // The most recently navigated WebView can have visible siblings.
+      // Promoting it to full screen would remove those documents.
+      if (node.webHtml || node.webUrl) return !!active.viewId && node.id !== active.viewId;
+      if (!active.jsInterfaces?.length && (node.tag === 'Button' || node.tag === 'EditText' ||
+          (node.tag === 'TextView' && (node.clickable || node.text?.trim())))) {
         return true;
       }
       for (const ch of node.children || []) {
-        if (this.hasNativeControls(ch)) return true;
+        if (this.needsAndroidLayout(ch, active)) return true;
       }
       return false;
     }
 
-    handleEvalJS(script) {
+    webDocumentReady(frame) {
+      if (!frame.isConnected || !frame.documentKey) return;
+      frame.documentReady = true;
+      const waiting = this.pendingDocumentScripts;
+      this.pendingDocumentScripts = waiting.filter(item => item.key !== frame.documentKey);
+      for (const item of waiting) {
+        if (item.key === frame.documentKey && frame.isConnected) this.evalInWebView(frame, item.script, item.reply);
+      }
+    }
+
+    handleEvalJS(script, viewId, revision, request) {
       if (!script) return;
       this.appendLog('[webview-eval] ' + script.slice(0, 140));
+      if (viewId && revision) {
+        const key = viewId + ':' + revision;
+        const reply = request ? { viewId, revision, request } : null;
+        for (const frame of this.elScreen.querySelectorAll('iframe')) {
+          if (frame.documentKey === key && frame.documentReady) {
+            this.evalInWebView(frame, script, reply);
+            return;
+          }
+        }
+        // Boot can emit a script before the corresponding UI snapshot.
+        // Never deliver it to another window or a later navigation.
+        if (this.pendingDocumentScripts.length >= 128) {
+          const dropped = this.pendingDocumentScripts.shift();
+          if (dropped.reply) this.sendWebValue(dropped.reply, 'null');
+        }
+        this.pendingDocumentScripts.push({ key, script, reply });
+        return;
+      }
       if (!this.fullWebReady || !this.fullWebFrame || !this.fullWebFrame.contentWindow) {
         this.pendingEvalScripts.push(script);
         return;
       }
-      this.evalInFullWebView(script);
+      this.evalInWebView(this.fullWebFrame, script);
     }
 
-    evalInFullWebView(script) {
+    sendWebValue(reply, value) {
+      this.callWorker('webEvaluationResult', { ...reply, value })
+        .catch(err => this.appendLog('[webview-reply] ' + err));
+    }
+
+    evalInWebView(frame, script, reply) {
+      let value = 'null';
       try {
-        const w = this.fullWebFrame && this.fullWebFrame.contentWindow;
+        const w = frame?.contentWindow;
         if (!w) return;
         if (script.includes('runCallback(') && this.inFlightWebIpc > 0) {
           this.inFlightWebIpc--;
         }
-        w.eval(script);
+        const result = w.eval(script);
+        if (reply) value = JSON.stringify(result) ?? 'null';
       } catch (err) {
         this.appendLog('[webview-eval-err] ' + String((err && err.message) || err));
+      } finally {
+        if (reply) this.sendWebValue(reply, value);
       }
     }
 
+    releaseWebAssets(all) {
+      if (!this.webAssets) return;
+      for (const [frame, urls] of this.webAssets) {
+        if (!all && frame.isConnected) continue;
+        delete frame.__wasmanyInstallAssetFetch;
+        for (const url of urls) URL.revokeObjectURL(url);
+        this.webAssets.delete(frame);
+      }
+    }
+
+    // Resolve packaged resources before inserting the document so parser-blocking
+    // scripts still execute in document order. Never map arbitrary guest files.
+    async prepareWebAssets(frame, html, base, page = null) {
+      const local = !page?.webIntercepted && localWebURL(base);
+      const origin = page?.webIntercepted || local ? new URL(base).origin : null;
+      const intercepted = url => origin && url.origin === origin && /^https?:$/.test(url.protocol);
+      const worker = this.worker;
+      const doc = document.implementation.createHTMLDocument('');
+      const urls = new Set();
+      this.webAssets ??= new Map();
+      for (const old of this.webAssets.get(frame) || []) URL.revokeObjectURL(old);
+      this.webAssets.set(frame, urls);
+      const types = { png: 'image/png', svg: 'image/svg+xml', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+        json: 'application/json', wasm: 'application/wasm', txt: 'text/plain', html: 'text/html',
+        xml: 'application/xml', mp3: 'audio/mpeg', mp4: 'video/mp4', mjs: 'text/javascript',
+        gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', css: 'text/css', js: 'text/javascript',
+        woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', avif: 'image/avif' };
+      const pending = new Map();
+      const imports = new Map();
+      const current = () => worker === this.worker && this.webAssets.get(frame) === urls;
+      // Two sheets can start loading concurrently. Break cycles before
+      // awaiting a shared promise, even when each sheet has a different root.
+      const reaches = (from, target, seen = new Set()) => {
+        if (from === target) return true;
+        if (seen.has(from)) return false;
+        seen.add(from);
+        for (const next of imports.get(from) || []) {
+          if (reaches(next, target, seen)) return true;
+        }
+        return false;
+      };
+      const assetType = url => types[url.pathname.split('.').pop().toLowerCase()] || 'application/octet-stream';
+      // Limit simultaneous decompressions. Release the slot before parsing
+      // child stylesheets, which may themselves need a slot.
+      let free = 8;
+      const waiting = [];
+      const read = async (url, request) => {
+        if (free) free--;
+        else await new Promise(resolve => waiting.push(resolve));
+        try {
+          if (!current()) return null;
+          request?.signal.throwIfAborted();
+          if (local) {
+            const body = request?.body ? new Uint8Array(await request.arrayBuffer()) : null;
+            if (!current()) return null;
+            request?.signal.throwIfAborted();
+            return await this.callWorker('readLocalHTTP', {
+              url, method: request?.method, body, redirect: request?.redirect,
+              headersJSON: request ? JSON.stringify(Object.fromEntries(request.headers)) : '',
+            }, body ? [body.buffer] : []);
+          }
+          if (origin) {
+            return await this.callWorker('readWebResource', {
+              viewId: page.viewId || page.id, revision: page.webRevision, url,
+              allowCookies: request?.credentials !== 'omit',
+              method: request?.method, headersJSON: request ? JSON.stringify(Object.fromEntries(request.headers)) : '',
+            });
+          }
+          return this.spec.bytes && window.__wasmanyFS?.readAPKWebAsset && typeof DecompressionStream === 'function'
+            ? await window.__wasmanyFS.readAPKWebAsset(this.spec, url)
+            : await this.callWorker('readWebAsset', { url });
+        } finally {
+          if (waiting.length) waiting.shift()();
+          else free++;
+        }
+      };
+      const resource = async (url, type, depth, dynamic = false) => {
+        if (!current()) return '';
+        const result = await read(url);
+        const bytes = origin ? (result?.status >= 200 && result.status < 300 ? result.bytes : null) : result;
+        if (!current()) return '';
+        if (!bytes) {
+          this.appendLog('[webview] Missing asset ' + url);
+          return dynamic ? '' : 'data:,';
+        }
+        if (origin && result.mime) type = result.mime.split(';')[0].trim().toLowerCase();
+        let data = bytes;
+        // Blob scripts do not inherit the response's charset. Decode only
+        // text used for rendering. fetch() still returns the original bytes.
+        const sheet = type === 'text/css';
+        const script = type === 'text/javascript' || type === 'application/javascript';
+        if (sheet || script) {
+          const charset = origin && /;\s*charset\s*=\s*["']?([^;"'\s]+)/i.exec(result.mime || '')?.[1];
+          let decoder;
+          if (charset) {
+            try { decoder = new TextDecoder(charset); } catch { /* Unknown label uses the document default. */ }
+          }
+          if (sheet || (decoder && decoder.encoding !== 'utf-8')) {
+            data = (decoder || new TextDecoder()).decode(bytes);
+          }
+        }
+        if (sheet) {
+          data = await rewriteAssetCSS(data, (path, sheet) =>
+            resolve(path, result.url || url, sheet ? 'text/css' : '', depth + 1, url));
+          if (!current()) return '';
+        }
+        const blob = URL.createObjectURL(new Blob([data], { type }));
+        urls.add(blob);
+        return blob;
+      };
+      const resolve = async (path, parent, type, depth = 0, owner = parent) => {
+        let url;
+        try { url = new URL(path, parent); } catch { return ''; }
+        if (origin ? !intercepted(url) :
+            url.protocol !== 'file:' || url.host || !url.pathname.startsWith('/android_asset/')) return '';
+        const hash = url.hash;
+        url.hash = '';
+        const href = url.href;
+        type ||= assetType(url);
+        if (type === 'text/css' && depth) {
+          if (depth > 32 || reaches(href, owner)) return 'data:text/css,';
+          if (!imports.has(owner)) imports.set(owner, new Set());
+          imports.get(owner).add(href);
+        }
+        const key = type + ' ' + href;
+        if (!pending.has(key)) pending.set(key, resource(href, type, depth));
+        const blob = await pending.get(key);
+        return blob ? blob + hash : '';
+      };
+      if (local && !html) {
+        const response = await read(base);
+        if (!current()) return null;
+        if (!response || response.status < 200 || response.status >= 300) {
+          throw new Error('Local document unavailable (' + (response?.status || 0) + ')');
+        }
+        html = new TextDecoder().decode(response.bytes);
+        base = response.url;
+      }
+      const documentURL = base;
+      doc.documentElement.innerHTML = html;
+      const baseTag = doc.querySelector('base[href]');
+      if (baseTag) {
+        try { base = new URL(baseTag.getAttribute('href'), base).href; } catch { /* Keep the document URL. */ }
+      }
+      // srcdoc and document.write otherwise resolve fetch('./...') against
+      // Studio's HTTP origin. Install before the first guest script executes.
+      frame.__wasmanyInstallAssetFetch = () => {
+        delete frame.__wasmanyInstallAssetFetch;
+        if (!current()) return;
+        const w = frame.contentWindow;
+        const original = w.fetch.bind(w);
+        const NativeRequest = w.Request;
+        w.Request = class Request extends NativeRequest {
+          constructor(input, init) {
+            super(input instanceof NativeRequest ? input : new URL(input, base).href, init);
+          }
+          clone() { return new w.Request(super.clone()); }
+        };
+        const describe = (response, properties) => Object.defineProperties(response, {
+          ...properties,
+          clone: { value() { return describe(w.Response.prototype.clone.call(this), properties); } },
+        });
+        w.fetch = async (input, init) => {
+          const url = new URL(input?.url ?? input, base);
+          if (origin ? !intercepted(url) : url.protocol !== 'file:') {
+            if (localWebURL(url.href)) throw new w.TypeError('Cross-origin local request');
+            return original(input, init);
+          }
+          if (!current()) throw new w.DOMException('Page closed', 'AbortError');
+          const request = new w.Request(input?.url ? input : url.href, init);
+          request.signal.throwIfAborted();
+          if (origin) {
+            url.hash = '';
+            let result;
+            try {
+              result = await read(url.href, request);
+            } catch (err) {
+              request.signal.throwIfAborted();
+              throw new w.TypeError(err.message);
+            }
+            request.signal.throwIfAborted();
+            if (!current()) throw new w.DOMException('Page closed', 'AbortError');
+            if (!result) return new w.Response(null, { status: 404 });
+            if (result.manual) {
+              return describe(w.Response.error(), { type: { value: 'opaqueredirect' } });
+            }
+            const headers = new w.Headers(JSON.parse(result.headersJSON) || {});
+            headers.delete('set-cookie');
+            headers.delete('set-cookie2');
+            if (result.mime && !headers.has('content-type')) headers.set('content-type', result.mime);
+            const empty = request.method === 'HEAD' || [204, 205, 304].includes(result.status);
+            const response = new w.Response(empty ? null : result.bytes, {
+              status: result.status, statusText: result.statusText || '', headers,
+            });
+            if (local) {
+              const finalURL = new URL(result.url);
+              finalURL.hash = '';
+              return describe(response, {
+                url: { value: finalURL.href }, redirected: { value: result.redirected },
+              });
+            }
+            return response;
+          }
+          if (url.host || !url.pathname.startsWith('/android_asset/')) return new w.Response(null, { status: 403 });
+          if (!['GET', 'HEAD'].includes(request.method)) return new w.Response(null, { status: 405 });
+          url.hash = '';
+          const bytes = await read(url.href);
+          request.signal.throwIfAborted();
+          if (!current()) throw new w.DOMException('Page closed', 'AbortError');
+          if (!bytes) return new w.Response(null, { status: 404 });
+          return new w.Response(request.method === 'HEAD' ? null : bytes, {
+            headers: { 'content-type': assetType(url), 'content-length': String(bytes.byteLength) },
+          });
+        };
+        installWebXHR(w, base, url => origin ? intercepted(url) : url.protocol === 'file:');
+        const accepts = url => origin ? intercepted(url) :
+          url.protocol === 'file:' && !url.host && url.pathname.startsWith('/android_asset/');
+        installWebElements(w, base, accepts, async (url, type) => {
+          const hash = url.hash;
+          url.hash = '';
+          const blob = await resource(url.href, type || assetType(url), 0, true);
+          return blob && blob + hash;
+        }, current, blob => {
+          const key = blob.split('#')[0];
+          if (urls.delete(key)) URL.revokeObjectURL(key);
+        });
+      };
+      const install = doc.createElement('script');
+      install.textContent = 'window.frameElement?.__wasmanyInstallAssetFetch?.();';
+      doc.head.prepend(install);
+      const inline = css => rewriteAssetCSS(css, (path, sheet) => resolve(path, base, sheet ? 'text/css' : ''));
+      await Promise.all([...doc.querySelectorAll('script[src], link[href], img[src], style, [style]')].map(async el => {
+        if (el.hasAttribute('style')) el.setAttribute('style', await inline(el.getAttribute('style')));
+        if (el.localName === 'style') {
+          el.textContent = await inline(el.textContent);
+          return;
+        }
+        const attr = el.localName === 'link' ? 'href' : 'src';
+        if (!el.hasAttribute(attr) || !['script', 'link', 'img'].includes(el.localName)) return;
+        const type = el.localName === 'script' ? 'text/javascript' :
+          el.relList?.contains('stylesheet') ? 'text/css' : '';
+        const mapped = await resolve(el.getAttribute(attr), base, type);
+        if (mapped) el.setAttribute(attr, mapped);
+      }));
+      if (!current()) return null;
+      return { documentURL, html: (/^\s*<!doctype html/i.test(html) ? '<!doctype html>' : '') + doc.documentElement.outerHTML };
+    }
+
+    installAndroidInterfaces(w, wv, current) {
+      const syncVals = wv.jsSyncValues || {};
+      const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
+      for (const ifaceName of jsIfaces) {
+        const cached = syncVals[ifaceName] || {};
+        const proxyObj = new Proxy({}, {
+          get: (_, prop) => {
+            if (typeof prop !== 'string') return undefined;
+            if (Object.prototype.hasOwnProperty.call(cached, prop)) {
+              return () => cached[prop];
+            }
+            return (...args) => {
+              if (!current()) return;
+              const strArgs = args.map((a) => (a === undefined || a === null ? '' : String(a)));
+              if (ifaceName === 'ipc' && prop === 'postMessage') {
+                this.inFlightWebIpc++;
+              }
+              this.appendLog(`[web-ipc] ${ifaceName}.${prop}`);
+              this.callWorker('webCallJSInterface', {
+                viewId: wv.viewId, revision: wv.webRevision,
+                iface: ifaceName,
+                method: prop,
+                argsJSON: JSON.stringify(strArgs),
+              }).catch((e) => {
+                if (ifaceName === 'ipc' && prop === 'postMessage' && this.inFlightWebIpc > 0) {
+                  this.inFlightWebIpc--;
+                }
+                this.appendLog(`[web-ipc-err] ${ifaceName}.${prop}: ${e.message || e}`);
+              });
+            };
+          },
+        });
+        try {
+          Object.defineProperty(w, ifaceName, { value: proxyObj, configurable: true, writable: true });
+        } catch (_) {
+          w[ifaceName] = proxyObj;
+        }
+      }
+    }
+
+    setInlineWebHTML(frame, html, url, page) {
+      const worker = this.worker;
+      const setDocument = source => {
+        if (worker !== this.worker) return;
+        if (page?.id && page.webRevision) {
+          frame.documentKey = page.id + ':' + page.webRevision;
+          frame.addEventListener('load', () => {
+            if (worker === this.worker && frame.contentDocument?.URL === 'about:srcdoc') this.webDocumentReady(frame);
+          });
+        }
+        let init = '';
+        if (page?.webBridge) {
+          const current = () => worker === this.worker && frame.isConnected;
+          frame.__wasmanyInstallInterfaces = () => {
+            if (current()) this.installAndroidInterfaces(frame.contentWindow, {
+              ...page.webBridge, viewId: page.id, webRevision: page.webRevision,
+            }, current);
+          };
+          init = '<script>window.frameElement?.__wasmanyInstallInterfaces?.();<\/script>';
+        }
+        frame.srcdoc = prepareIframeHTML(source, this.id, false, '', init);
+      };
+      if (localWebURL(url) || this.platform === 'android' && (page?.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(url))) {
+        this.prepareWebAssets(frame, html, url, page).then(prepared => {
+          if (prepared != null && frame.isConnected) setDocument(prepared.html);
+        }).catch(err => this.appendLog('[webview] ' + err.message));
+      } else {
+        setDocument(html);
+      }
+    }
+
+    clearFullWebView() {
+      if (!this.fullWebFrame) return;
+      this.fullWebFrame = null;
+      this.fullWebHTML = '';
+      this.fullWebReady = false;
+      this.fullWebMountState = '';
+      this.elScreen.classList.remove('screen-full-webview');
+    }
+
     renderFullWebView(wv) {
-      const key = `${wv.url || ''}|${(wv.html || '').length}`;
-      if (this.fullWebFrame && this.fullWebKey === key) {
+      const key = `${wv.viewId || 0}|${wv.webRevision || 0}|${wv.url || ''}|${(wv.html || '').length}`;
+      if (this.fullWebFrame?.isConnected && this.fullWebKey === key && this.fullWebHTML === wv.html) {
         return;
       }
       this.fullWebKey = key;
+      this.fullWebHTML = wv.html;
       this.fullWebReady = false;
+      this.fullWebMountState = 'loading';
       this.elScreen.innerHTML = '';
       this.elScreen.classList.add('screen-full-webview');
 
       const ifr = document.createElement('iframe');
       ifr.className = 'webview-full-frame';
+      if (wv.viewId && wv.webRevision) ifr.documentKey = wv.viewId + ':' + wv.webRevision;
       ifr.src = './webview-frame.html';
       this.fullWebFrame = ifr;
       this.elScreen.appendChild(ifr);
@@ -2637,7 +4193,6 @@
         urlPath = parsed.pathname + parsed.search + parsed.hash;
       } catch (_) {}
 
-      const syncVals = wv.jsSyncValues || {};
       const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
       const wkHandlers = Array.isArray(wv.messageHandlers) ? wv.messageHandlers : [];
       const wkUserScripts = Array.isArray(wv.userScripts) ? wv.userScripts : [];
@@ -2693,40 +4248,7 @@
       const installBridge = (w) => {
         if (!w) return;
         applyColorSchemeToFrameWindow(w, currentThemeMode());
-        // 1. Expose all @JavascriptInterface objects (sync getters from snapshot + async calls via Worker)
-        for (const ifaceName of jsIfaces) {
-          const cached = syncVals[ifaceName] || {};
-          const proxyObj = new Proxy({}, {
-            get(_, prop) {
-              if (typeof prop !== 'string') return undefined;
-              if (Object.prototype.hasOwnProperty.call(cached, prop)) {
-                return () => cached[prop];
-              }
-              return (...args) => {
-                const strArgs = args.map((a) => (a === undefined || a === null ? '' : String(a)));
-                if (ifaceName === 'ipc' && prop === 'postMessage') {
-                  self.inFlightWebIpc++;
-                }
-                self.appendLog(`[web-ipc] ${ifaceName}.${prop}(${(strArgs[0] || '').slice(0, 140)})`);
-                self.callWorker('webCallJSInterface', {
-                  iface: ifaceName,
-                  method: prop,
-                  argsJSON: JSON.stringify(strArgs),
-                }).catch((e) => {
-                  if (ifaceName === 'ipc' && prop === 'postMessage' && self.inFlightWebIpc > 0) {
-                    self.inFlightWebIpc--;
-                  }
-                  self.appendLog(`[web-ipc-err] ${ifaceName}.${prop}: ${e.message || e}`);
-                });
-              };
-            },
-          });
-          try {
-            Object.defineProperty(w, ifaceName, { value: proxyObj, configurable: true, writable: true });
-          } catch (_) {
-            w[ifaceName] = proxyObj;
-          }
-        }
+        this.installAndroidInterfaces(w, wv, () => this.fullWebFrame === ifr);
 
         // 1b. Expose iOS WKWebView window.webkit.messageHandlers.<name>.postMessage(body)
         if (wkHandlers.length > 0) {
@@ -2777,12 +4299,18 @@
               }
             }
             const bodyBase64 = await encodeBodyBase64(init && init.body);
-            const resJSON = await self.callWorker('webInterceptRequest', {
-              url: targetUrl,
-              method,
-              headersJSON: JSON.stringify(hdrObj),
-              bodyBase64,
-            });
+            self.inFlightWebIpc++;
+            let resJSON;
+            try {
+              resJSON = await self.callWorker('webInterceptRequest', {
+                url: targetUrl,
+                method,
+                headersJSON: JSON.stringify(hdrObj),
+                bodyBase64,
+              });
+            } finally {
+              if (self.inFlightWebIpc > 0) self.inFlightWebIpc--;
+            }
             const r = JSON.parse(resJSON || '{}');
             if (!r.handled) {
               return new Response('', { status: 404 });
@@ -2826,7 +4354,7 @@
           const activeHandles = new Map();
           w.setTimeout = (fn, delay, ...rest) => {
             const ms = Number(delay) || 0;
-            if (ms < 5000 || typeof fn !== 'function') {
+            if (ms < 2500 || typeof fn !== 'function') {
               return origSetTimeout(fn, delay, ...rest);
             }
             let waited = 0;
@@ -2879,13 +4407,23 @@
       };
 
       let mounted = false;
-      ifr.addEventListener('load', () => {
-        if (mounted) return;
+      ifr.addEventListener('load', async () => {
+        if (mounted || this.fullWebFrame !== ifr) return;
         mounted = true;
         try {
+          let html = wv.html || '';
+          if (localWebURL(baseURL) || this.platform === 'android' && (wv.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(baseURL))) {
+            const prepared = await this.prepareWebAssets(ifr, html, baseURL, wv);
+            html = prepared?.html;
+            if (prepared && prepared.documentURL !== baseURL) {
+              const final = new URL(prepared.documentURL);
+              urlPath = final.pathname + final.search + final.hash;
+            }
+          }
+          if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
           const w = ifr.contentWindow;
           const d = ifr.contentDocument;
-          if (!w || !d) return;
+          if (html == null || !w || !d) throw new Error('WebView document unavailable');
           const runUserScripts = (timing) => {
             for (const us of wkUserScripts) {
               if ((us.injectionTime || 0) !== timing || !us.source) continue;
@@ -2902,7 +4440,7 @@
             w.history.replaceState(null, '', urlPath);
           } catch (_) {}
           runUserScripts(0);
-          d.write(stripRestrictiveCSP(wv.html || ''));
+          d.write(stripRestrictiveCSP(html));
           d.close();
           try {
             w.history.replaceState(null, '', urlPath);
@@ -2910,39 +4448,233 @@
           installBridge(w);
           runUserScripts(1);
           this.fullWebReady = true;
+          this.webDocumentReady(ifr);
           this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
           const queued = this.pendingEvalScripts.splice(0);
           for (const sc of queued) {
-            this.evalInFullWebView(sc);
+            this.evalInWebView(ifr, sc);
           }
+          if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
+          // Check once after insertion. The asset bridge may be the only
+          // script in a successfully fetched, empty document.
+          const hasContent = this.hasWebViewContent(wv.html, '', {}) ||
+            d.body?.childElementCount || d.body?.textContent?.trim() ||
+            Array.from(d.scripts).some(script => {
+              const source = script.textContent?.trim();
+              return script.src || (source && source !== 'window.frameElement?.__wasmanyInstallAssetFetch?.();');
+            });
+          this.fullWebMountState = hasContent ? 'content' : 'empty';
+          if (this.bootCompleted) this.updateAnomalyUI(!hasContent);
         } catch (err) {
+          if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
+          this.fullWebReady = false;
+          this.fullWebMountState = 'failed';
           this.appendLog('[webview-mount-err] ' + String((err && err.message) || err));
         }
       });
     }
 
     // ==================== Native Android View Renderer ====================
+    bindAndroidScroll(el, node) {
+      const screen = this.elScreen;
+      const worker = this.worker;
+      const [width, height] = node.viewport;
+      el.dataset.scrollView = node.id;
+      el.style.touchAction = 'none';
+      el.style.userSelect = 'none';
+      // The Worker replaces the list on every frame. Accumulate motion on the
+      // instance so events arriving on a replacement element share one queue.
+      const move = (x, y) => {
+        if (worker !== this.worker) return;
+        let q = this.androidMotion;
+        if (!q || q.id !== node.id || q.worker !== worker) {
+          q = this.androidMotion = { id: node.id, worker, x: 0, y: 0, busy: false };
+        }
+        q.x += x;
+        q.y += y;
+        const schedule = () => {
+          if (q !== this.androidMotion || q.busy || (!Math.round(q.x) && !Math.round(q.y))) return;
+          q.busy = true;
+          requestAnimationFrame(async () => {
+            if (q !== this.androidMotion || worker !== this.worker) return;
+            const dx = Math.round(q.x), dy = Math.round(q.y);
+            q.x -= dx;
+            q.y -= dy;
+            try {
+              const sj = await this.callWorker('scrollViewBy', { id: node.id, dx, dy });
+              if (q === this.androidMotion && worker === this.worker) this.applySnapshotJSON(sj);
+            } catch (error) {
+              this.appendLog('[scrollViewBy] ' + error);
+            } finally {
+              q.busy = false;
+              schedule();
+            }
+          });
+        };
+        schedule();
+      };
+      el.addEventListener('wheel', e => {
+        if (e.ctrlKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = el.getBoundingClientRect();
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
+        move(e.deltaX * unit * width / rect.width, e.deltaY * unit * height / rect.height);
+      }, { passive: false });
+      el.addEventListener('pointerdown', down => {
+        if (!down.isPrimary || down.button !== 0) return;
+        down.stopPropagation();
+        let prev = down;
+        const rect = el.getBoundingClientRect();
+        const drag = e => {
+          if (e.pointerId !== down.pointerId) return;
+          if (prev === down) {
+            if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 5) return;
+            screen.setPointerCapture(e.pointerId);
+          }
+          move((prev.clientX - e.clientX) * width / rect.width, (prev.clientY - e.clientY) * height / rect.height);
+          prev = e;
+        };
+        const cancel = () => stop(down);
+        const stop = e => {
+          if (e.pointerId !== down.pointerId) return;
+          this.pointerCancels.delete(cancel);
+          if (screen.hasPointerCapture(down.pointerId)) screen.releasePointerCapture(down.pointerId);
+          document.removeEventListener('pointermove', drag);
+          document.removeEventListener('pointerup', stop);
+          document.removeEventListener('pointercancel', stop);
+        };
+        this.pointerCancels.add(cancel);
+        document.addEventListener('pointermove', drag);
+        document.addEventListener('pointerup', stop);
+        document.addEventListener('pointercancel', stop);
+      });
+    }
+
     renderAndroidNative(snap) {
+      this.elDialog.classList.toggle('and-dark', !!snap.darkMode);
+      this.btnBack.style.display = snap.canGoBack && !snap.dialog && !snap.overlay ? '' : 'none';
       if (snap.webView && snap.webView.html && !snap.overlay &&
-          ((snap.webView.jsInterfaces && snap.webView.jsInterfaces.length > 0) || !this.hasNativeControls(snap.root))) {
+          !this.needsAndroidLayout(snap.root, snap.webView)) {
         this.renderFullWebView(snap.webView);
         if (snap.toast) this.showToast(snap.toast);
         this.renderDialog(snap.dialog);
         return;
       }
-      this.elScreen.classList.remove('screen-full-webview');
+      this.clearFullWebView();
       const inlineWeb = this.findAndroidInlineWeb(snap.root);
-      const webKey = inlineWeb ? `and:${inlineWeb.id}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
+      const webKey = inlineWeb ? `and:${inlineWeb.id}:${inlineWeb.webRevision || 0}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
       let preservedFrame = null;
-      if (webKey && webKey === this.lastRenderedWebKey) {
+      if (webKey && webKey === this.lastRenderedWebKey && this.inlineWebHTML === inlineWeb.webHtml) {
         preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
       }
 
       const rootEl = document.createElement('div');
+      this.elScreen.tabIndex = -1;
       rootEl.className = 'and-root';
+      rootEl.classList.toggle('and-dark', !!snap.darkMode);
+
+      // A row may contain nested buttons or text fields. Dispatch only to
+      // the nearest interactive view and retain its binding across the RPC.
+      const rowToken = el => Number(el.closest('[data-row-token]')?.dataset.rowToken || 0);
+      rootEl.addEventListener('click', async event => {
+        const target = event.target.closest('[data-android-tap], input, textarea, a, button');
+        if (!target?.dataset.androidTap || target.getAttribute('aria-disabled') === 'true') return;
+        await this.dispatchViewAction('tapView', {
+          id: Number(target.dataset.androidTap),
+          path: rowToken(target),
+        });
+      });
+      rootEl.addEventListener('keydown', event => {
+        if (event.target.matches('[data-android-tap][role="button"]') &&
+            (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault();
+          if (!event.repeat) event.target.click();
+        }
+      });
 
       const walk = (node, parentEl) => {
-        if (!node || node.visibility === 8 || node.visibility === 4) return;
+        if (!node || node.visibility === 8) return;
+        const append = el => {
+          if (node.visibility === 4) el.style.visibility = 'hidden';
+          const layout = node.layout;
+          if (layout) {
+            // Match Android's 440 dpi DisplayMetrics.
+            const px = n => (n / 2.75) + 'px';
+            const edges = ([l, t, r, b]) => [t, r, b, l].map(px).join(' ');
+            el.style.boxSizing = 'border-box';
+            if (layout.padding.some(Boolean)) el.style.padding = edges(layout.padding);
+            if (layout.margin.some(Boolean)) el.style.margin = edges(layout.margin);
+            if (layout.width > 0) el.style.width = px(layout.width);
+            if (layout.height > 0) el.style.height = px(layout.height);
+            if ((layout.height === -1 && parentEl.classList.contains('and-ll-h')) ||
+                (layout.width === -1 && parentEl.classList.contains('and-ll-v'))) {
+              el.style.alignSelf = 'stretch';
+            }
+          }
+          if (node.weight > 0) {
+            const horizontal = parentEl.classList.contains('and-ll-h');
+            const base = horizontal ? layout?.width : layout?.height;
+            el.style.flex = node.weight + (base > 0 ? ' 1 auto' : ' 1 0px');
+            if (base === 0) {
+              el.style[horizontal ? 'minWidth' : 'minHeight'] = '0';
+              el.style[horizontal ? 'paddingInline' : 'paddingBlock'] = '0';
+            }
+          }
+          if (node.viewport) {
+            el.style.position = 'relative';
+            el.style.overflow = 'hidden';
+            if (!(layout?.width > 0)) el.style.width = '100%';
+            el.style.containerType = 'inline-size';
+            el.style.aspectRatio = node.viewport.join(' / ');
+            if (!node.frame && this.elScreen.clientHeight) el.style.maxHeight = this.elScreen.clientHeight + 'px';
+          }
+          if (node.frame && parentEl.dataset.viewport) {
+            const [pw, ph] = parentEl.dataset.viewport.split(',').map(Number);
+            const [x, y, w, h] = node.frame;
+            Object.assign(el.style, {
+              position: 'absolute', boxSizing: 'border-box', margin: '0',
+              left: (100 * x / pw) + '%', top: (100 * y / ph) + '%',
+              width: (100 * w / pw) + '%', height: (100 * h / ph) + '%',
+              minWidth: '0', minHeight: '0', overflow: 'hidden',
+            });
+            if (node.clip && w > 0 && h > 0) {
+              const [left, top, right, bottom] = node.clip;
+              el.style.clipPath = 'inset(' + [top / h, right / w, bottom / h, left / w]
+                .map(value => (100 * value) + '%').join(' ') + ')';
+            }
+            if (el.tagName === 'BUTTON') Object.assign(el.style, {
+              padding: '2px', whiteSpace: 'normal', overflowWrap: 'anywhere',
+              ...(shortTag === 'View' && !node.bgColor ? {
+                background: 'transparent', color: 'inherit', borderRadius: '0',
+                border: '1px solid #8882', fontWeight: 'normal',
+                fontSize: 'clamp(9px, ' + (10 * w / pw) + 'cqw, 14px)',
+              } : {}),
+            });
+          }
+          if (node.transform) {
+            const [opacity, x, y] = node.transform;
+            el.style.opacity = opacity;
+            const tx = node.frame ? (100 * x / node.frame[2]) + '%' : (x / 2.75) + 'px';
+            const ty = node.frame ? (100 * y / node.frame[3]) + '%' : (y / 2.75) + 'px';
+            el.style.transform = 'translate(' + tx + ',' + ty + ')';
+          }
+          if (node.rowToken) el.dataset.rowToken = String(node.rowToken);
+          if ((node.clickable && el.tagName !== 'INPUT') || el.tagName === 'BUTTON') {
+            el.dataset.androidTap = String(node.id);
+            if (el.tagName !== 'BUTTON') {
+              el.setAttribute('role', 'button');
+              if (node.enabled === false) el.setAttribute('aria-disabled', 'true');
+              else {
+                el.tabIndex = 0;
+                el.style.cursor = 'pointer';
+              }
+            }
+          }
+          if (node.viewport) el.dataset.viewport = node.viewport.join(',');
+          if (node.scrollable && node.viewport) this.bindAndroidScroll(el, node);
+          parentEl.appendChild(el);
+        };
         const tag = node.tag || 'View';
         const shortTag = tag.includes('.') ? tag.slice(tag.lastIndexOf('.') + 1) : tag;
         const rn = node.resName || '';
@@ -2957,23 +4689,29 @@
             const ifr = document.createElement('iframe');
             ifr.className = 'webview-frame';
             ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
-            if (node.webHtml) ifr.srcdoc = prepareIframeHTML(node.webHtml, this.id, false);
-            else if (node.webUrl) ifr.src = proxyURL(node.webUrl);
+            if (node.webHtml || localWebURL(node.webUrl)) {
+              const active = snap.webView;
+              const page = active?.viewId === node.id && active.jsInterfaces?.length
+                ? { ...node, webBridge: active } : node;
+              this.setInlineWebHTML(ifr, node.webHtml, node.webUrl, page);
+            }
+            else if (node.webUrl && !/^file:/i.test(node.webUrl)) ifr.src = proxyURL(node.webUrl);
             box.appendChild(ifr);
           }
-          parentEl.appendChild(box);
+          append(box);
           return;
         }
 
         const isEditText = shortTag.includes('EditText');
         const isImageView = shortTag.includes('ImageView') || shortTag.includes('ImageButton');
         const isButton = !isImageView && !isEditText && (shortTag === 'Button' || shortTag.endsWith('Button'));
-        const isTextView = !isEditText && !isButton && shortTag.includes('TextView');
+        // Custom TextView subclasses can have arbitrary (including minified) names.
+        const textLeaf = node.text && !node.children?.length && !isImageView;
+        const isTextView = !isEditText && !isButton && (shortTag.includes('TextView') || textLeaf);
 
         if (isEditText) {
           const inp = document.createElement('input');
           inp.className = 'and-input';
-          inp.dataset.viewId = String(node.id);
           const rnLow = rn.toLowerCase();
           const tagLow = shortTag.toLowerCase();
           inp.type = (rnLow.includes('pass') || rnLow.includes('pin') || tagLow.includes('secure')) ? 'password' : 'text';
@@ -2984,42 +4722,15 @@
           inp.style.padding = '10px 12px';
           inp.style.borderRadius = '8px';
           inp.style.border = '1px solid rgba(148,163,184,0.35)';
-          inp.style.background = 'rgba(255,255,255,0.92)';
-          inp.style.color = '#0f172a';
+          if (node.bgColor) inp.style.background = node.bgColor;
+          if (node.textColor) inp.style.color = node.textColor;
           inp.style.fontSize = '14px';
-          const syncText = async (refresh) => {
-            const val = inp.value;
-            const sj = await this.callWorker('setViewText', { id: node.id, text: val });
-            if (refresh && sj) {
-              const wasFocused = document.activeElement === inp;
-              const selStart = inp.selectionStart;
-              const selEnd = inp.selectionEnd;
-              this.applySnapshotJSON(sj);
-              if (wasFocused) {
-                const nextInp = this.screenEl.querySelector(`input[data-view-id="${node.id}"]`);
-                if (nextInp) {
-                  nextInp.focus();
-                  if (typeof selStart === 'number') {
-                    try { nextInp.setSelectionRange(selStart, selEnd ?? selStart); } catch {}
-                  }
-                }
-              }
-            }
-          };
-          let debounceTimer = null;
-          inp.oninput = () => {
-            if (debounceTimer) clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => syncText(true), 120);
-          };
-          inp.onchange = () => {
-            if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
-            syncText(true);
-          };
-          parentEl.appendChild(inp);
+          this.bindNativeEditor(inp, node, false);
+          append(inp);
           return;
         }
 
-        if (isImageView) {
+        if (isImageView && (node.srcImage || node.bgImage || !node.text)) {
           const imgSrc = node.srcImage || node.bgImage;
           if (!imgSrc) return;
           const img = document.createElement('img');
@@ -3030,18 +4741,11 @@
           img.style.objectFit = 'contain';
           img.style.display = 'block';
           img.style.margin = '0 auto';
-          if (node.clickable) {
-            img.style.cursor = 'pointer';
-            img.onclick = async () => {
-              const sj = await this.callWorker('tapView', { id: node.id });
-              this.applySnapshotJSON(sj);
-            };
-          }
-          parentEl.appendChild(img);
+          append(img);
           return;
         }
 
-        if (isButton || (isTextView && node.clickable)) {
+        if (isButton || ((isTextView || isImageView) && node.clickable && !node.rowToken)) {
           const el = document.createElement('button');
           const bgName = node.bgResName || '';
           const isChip = rn.startsWith('chip') || bgName.includes('chip');
@@ -3050,20 +4754,16 @@
           if (bgName.includes('selected')) el.classList.add('selected');
           el.textContent = (node.text || rn || 'Button').replace(/\uFFFD+/g, '').trim();
           el.disabled = node.enabled === false;
-          if (node.bgColor && !isChip && !isOutline) el.style.background = node.bgColor;
-          if (node.textColor && !isChip) el.style.color = node.textColor;
-          if (node.weight > 0) el.style.flex = '1';
-          el.onclick = async () => {
-            const sj = await this.callWorker('tapView', { id: node.id });
-            this.applySnapshotJSON(sj);
-          };
-          parentEl.appendChild(el);
+          if (node.bgColor) el.style.background = node.bgColor;
+          if (node.textColor) el.style.color = node.textColor;
+          append(el);
           return;
         }
 
-        if (isTextView) {
+        if (isTextView || (isImageView && node.text)) {
           if (!node.text && !node.bgImage && !node.bgColor) return;
           const el = document.createElement('div');
+          if (node.bgColor) el.style.backgroundColor = node.bgColor;
           if (rn === 'tvLog' || node.monospace) el.className = 'and-log';
           else {
             el.style.whiteSpace = 'pre-wrap';
@@ -3074,15 +4774,14 @@
             if (node.textColor) el.style.color = node.textColor;
           }
           el.textContent = node.text || '';
-          if (node.weight > 0) el.style.flex = '1';
-          parentEl.appendChild(el);
+          append(el);
           return;
         }
 
         const el = document.createElement('div');
         if (node.bgResName === 'primary') el.className = 'and-header ' + (node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v');
         else if (node.bgResName === 'bg_card') { el.className = 'and-card and-ll-v'; el.style.gap = '8px'; }
-        else if (shortTag.includes('LinearLayout')) { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = '6px'; }
+        else if (node.orientation || shortTag.includes('LinearLayout')) { el.className = node.orientation === 'horizontal' ? 'and-ll-h' : 'and-ll-v'; el.style.gap = node.layout || node.children?.some(ch => ch.layout) ? '0' : '6px'; }
         if (node.bgColor) el.style.backgroundColor = node.bgColor;
         if (node.bgImage) {
           el.style.backgroundImage = `url("${node.bgImage}")`;
@@ -3094,22 +4793,21 @@
           el.style.flex = '1';
           if (!node.bgColor) el.style.backgroundColor = '#ffffff';
         }
-        if (node.weight > 0) el.style.flex = '1';
         if (shortTag.includes('FrameLayout') || shortTag.includes('FitWindows') || shortTag === 'merge') {
           el.style.display = 'flex';
           el.style.flexDirection = 'column';
           el.style.flex = '1';
           el.style.width = '100%';
         }
-        parentEl.appendChild(el);
+        append(el);
         for (const ch of node.children || []) walk(ch, el);
       };
 
       rootEl.style.minHeight = '100%';
       if (snap.root) walk(snap.root, rootEl);
-      this.elScreen.innerHTML = '';
-      this.elScreen.appendChild(rootEl);
+      this.mountNativeScreen(rootEl, false);
       this.lastRenderedWebKey = webKey;
+      this.inlineWebHTML = inlineWeb?.webHtml;
 
       if (snap.toast) this.showToast(snap.toast);
       this.renderDialog(snap.dialog);
@@ -3118,54 +4816,86 @@
 
     // ==================== Dialog & Fullscreen Modal / Media Overlay ====================
     renderDialog(dl) {
+      if (!dl && !this.dialogKey) return;
+      this.elScreen.inert = !!dl;
       if (!dl) {
+        this.dialogKey = '';
         this.elDialog.style.display = 'none';
-        this.elDialog.innerHTML = '';
+        this.elDialog.replaceChildren();
         return;
       }
+      const fields = dl.inputs || (dl.hasInput || dl.hasText ? [dl] : []);
+      const actions = dl.actions || [];
+      const key = JSON.stringify([dl.dialogId, fields, actions, dl.actionStyles]);
+      const update = box => {
+        const title = box.querySelector('.dialog-title');
+        const message = box.querySelector('.dialog-msg');
+        const text = dl.message || dl.bodyText || '';
+        if (title.textContent !== (dl.title || '')) {
+          title.textContent = dl.title || '';
+          box.setAttribute('aria-label', title.textContent);
+        }
+        if (message.textContent !== text) message.textContent = text;
+        box.querySelectorAll('button').forEach((button, idx) => {
+          button.disabled = box.hasAttribute('aria-busy') || !!dl.disabled?.[idx];
+        });
+      };
+      if (key === this.dialogKey && this.elDialog.firstChild) {
+        update(this.elDialog.firstChild);
+        return;
+      }
+      this.dialogKey = key;
       this.elDialog.style.display = 'flex';
-      this.elDialog.innerHTML = '';
       const box = document.createElement('div');
       box.className = 'dialog-box';
-
-      if (dl.title) {
-        const h = document.createElement('div');
-        h.className = 'dialog-title';
-        h.textContent = dl.title;
-        box.appendChild(h);
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+      for (const cls of ['dialog-title', 'dialog-msg']) {
+        const line = document.createElement('div');
+        line.className = cls;
+        box.appendChild(line);
       }
-      const msgText = dl.message || dl.bodyText || '';
-      if (msgText) {
-        const m = document.createElement('div');
-        m.className = 'dialog-msg';
-        m.textContent = msgText;
-        box.appendChild(m);
-      }
-
-      let inputEl = null;
-      if (dl.hasInput) {
-        inputEl = document.createElement(dl.multiline ? 'textarea' : 'input');
-        inputEl.className = 'dialog-input';
-        if (dl.multiline) inputEl.rows = 6;
-        inputEl.placeholder = dl.hint || '';
-        inputEl.value = dl.initialText || '';
-        box.appendChild(inputEl);
-      }
+      const inputs = fields.map(field => {
+        const input = document.createElement(field.multiline ? 'textarea' : 'input');
+        input.className = 'dialog-input';
+        if (field.multiline) input.rows = 6;
+        if (field.secure) input.type = 'password';
+        input.placeholder = field.hint || field.prompt || '';
+        input.value = field.initialText || '';
+        box.appendChild(input);
+        return input;
+      });
 
       const actionsRow = document.createElement('div');
       actionsRow.className = 'dialog-actions';
-      (dl.actions || ['OK']).forEach((label, idx) => {
+      const worker = this.worker;
+      actions.forEach((label, idx) => {
         const b = document.createElement('button');
-        b.className = idx === (dl.actions.length - 1) ? 'and-btn' : 'and-chip';
+        const style = dl.actionStyles?.[idx];
+        b.className = (style ? style === 'default' : idx === actions.length - 1) ? 'and-btn' : 'and-chip';
+        if (style === 'destructive') b.classList.add('dialog-destructive');
         b.textContent = label;
         b.onclick = async () => {
-          const sj = await this.callWorker('tapDialog', { index: idx, inputText: inputEl ? inputEl.value : '' });
-          this.applySnapshotJSON(sj);
+          if (!box.isConnected || b.disabled || this.backgrounded || !worker || worker !== this.worker) return;
+          box.setAttribute('aria-busy', 'true');
+          for (const button of actionsRow.children) button.disabled = true;
+          try {
+            const sj = await this.callWorker('tapDialog', {
+              index: idx, dialogId: dl.dialogId, inputs: inputs.map(input => input.value),
+            });
+            if (worker === this.worker && box.isConnected) this.applySnapshotJSON(sj);
+          } catch (error) {
+            if (worker === this.worker) this.appendLog('[dialog] ' + error);
+          } finally {
+            box.removeAttribute('aria-busy');
+            if (box.isConnected) this.renderDialog(this.snapshot.android?.dialog || this.snapshot.ios?.alert);
+          }
         };
         actionsRow.appendChild(b);
       });
       box.appendChild(actionsRow);
-      this.elDialog.appendChild(box);
+      update(box);
+      this.elDialog.replaceChildren(box);
     }
 
     async closeOverlay() {
@@ -3178,6 +4908,7 @@
       if (!hasMediaOrWeb) {
         if (this.lastRenderedOverlayKey !== '') {
           this.lastRenderedOverlayKey = '';
+          this.overlayHTML = '';
           this.elOverlay.style.display = 'none';
           this.elOverlay.innerHTML = '';
         }
@@ -3207,7 +4938,8 @@
 
       const mode = (!ov.videoEnded && ov.videoUrl) ? 'video' : 'web';
       const key = `${mode}|${ov.videoUrl || ''}|${ov.webUrl || ''}|${(ov.webHtml || '').length}`;
-      if (key === this.lastRenderedOverlayKey) return;
+      if (key === this.lastRenderedOverlayKey && this.overlayHTML === ov.webHtml) return;
+      this.overlayHTML = ov.webHtml;
       this.lastRenderedOverlayKey = key;
 
       this.elOverlay.style.display = 'flex';
@@ -3247,8 +4979,9 @@
             moreMenu.style.display = 'none';
             const ifr = body.querySelector('iframe');
             if (ifr) {
-              if (ov.webHtml) ifr.srcdoc = prepareIframeHTML(ov.webHtml, this.id, false, ovUrl);
-              else if (ovUrl) ifr.src = proxyURL(ovUrl);
+              if (localWebURL(ovUrl)) this.setInlineWebHTML(ifr, ov.webHtml, ovUrl);
+              else if (ov.webHtml) ifr.srcdoc = prepareIframeHTML(ov.webHtml, this.id, false, ovUrl);
+              else if (ovUrl && !/^file:/i.test(ovUrl)) ifr.src = proxyURL(ovUrl);
             }
           };
           moreMenu.querySelector('[data-ovm="copy"]').onclick = (ev) => {
@@ -3377,7 +5110,12 @@
       } else {
         const html = ov.webHtml || '';
         const url = ov.webUrl || '';
-        if (url && /\.(png|jpe?g|gif|webp)(\?|$)/i.test(url)) {
+        if (localWebURL(url)) {
+          const ifr = document.createElement('iframe');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          body.appendChild(ifr);
+          this.setInlineWebHTML(ifr, html, url);
+        } else if (url && !/^file:/i.test(url) && /\.(png|jpe?g|gif|webp)(\?|$)/i.test(url)) {
           const img = document.createElement('img');
           img.src = proxyURL(url);
           img.alt = 'Preview';
@@ -3387,7 +5125,7 @@
           ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
           ifr.srcdoc = prepareIframeHTML(html, this.id, false);
           body.appendChild(ifr);
-        } else if (url) {
+        } else if (url && !/^file:/i.test(url)) {
           const ifr = document.createElement('iframe');
           ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
           ifr.src = proxyURL(url);
@@ -3564,6 +5302,13 @@
       this.elSimBody.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#64748b;font-size:12.5px;">${t('simBrowserLoading')}</div>`;
 
       try {
+        if (localWebURL(url)) {
+          const ifr = document.createElement('iframe');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          this.elSimBody.replaceChildren(ifr);
+          this.setInlineWebHTML(ifr, '', url);
+          return;
+        }
         const resp = await fetch(proxyURL(url), { headers: authHeaders() });
         const finalUrl = resp.headers.get('X-Final-URL') || url;
         const ct = (resp.headers.get('Content-Type') || '').toLowerCase();
@@ -3604,6 +5349,7 @@
 
   function addInstance(spec) {
     const inst = new AppInstance(spec);
+    window.__wasmanyStudio?.prepareInstance?.(inst);
     instances.set(inst.id, inst);
     document.getElementById('devicesGrid').appendChild(inst.el);
     inst.applyThemeToApp(currentThemeMode());
@@ -3621,6 +5367,7 @@
         minWidth: 290,
         minHeight: 360,
         onResize: (_w, _h, reason) => inst.handleWindowResize(reason),
+        onMinimize: hidden => { inst.minimized = hidden; inst.syncVisibility(); },
       });
       inst.handleWindowResize('init');
     }
@@ -4049,6 +5796,7 @@
       });
     }
 
+    const pendingLaunches = new Map();
     async function launchInstalledApp(meta) {
       if (!meta || !window.__wasmanyFS) return null;
       // If already running from this exact appDir, focus it!
@@ -4058,7 +5806,20 @@
           return inst;
         }
       }
-      const loaded = await window.__wasmanyFS.loadInstalledAppBytes(meta.appDir);
+      // Share the package read and the resulting Worker across rapid clicks.
+      const key = meta.id || meta.appDir;
+      if (pendingLaunches.has(key)) return pendingLaunches.get(key);
+      const launch = loadAndLaunch(meta.appDir);
+      pendingLaunches.set(key, launch);
+      try {
+        return await launch;
+      } finally {
+        pendingLaunches.delete(key);
+      }
+    }
+
+    async function loadAndLaunch(appDir) {
+      const loaded = await window.__wasmanyFS.loadInstalledAppBytes(appDir);
       if (!loaded) return null;
       return addInstance({
         name: loaded.meta.originalName || loaded.meta.name,
@@ -4067,6 +5828,7 @@
         bundleId: loaded.meta.bundleId || '',
         hash: loaded.meta.hash || '',
         appDir: loaded.meta.appDir,
+        installationId: loaded.meta.id,
         isClone: !!loaded.meta.isClone,
         userRenamed: !!loaded.meta.userRenamed,
         bytes: loaded.bytes,
@@ -4205,16 +5967,7 @@
           if (existing.length > 0) {
             const target = existing[0];
             const splitPayload = g.splits.map((s) => ({ name: s.file.name, bytes: s.bytes }));
-            const updated = await window.__wasmanyFS.mergeSplitsIntoApp(target.appDir, splitPayload);
-            if (updated) {
-              // If already running, restart it so newly merged native .so / resources take effect!
-              for (const inst of instances.values()) {
-                if (inst.spec && inst.spec.appDir === updated.appDir) {
-                  inst.destroy();
-                }
-              }
-              results.push(await launchInstalledApp(updated));
-            }
+            results.push(await mergeAndRestart(target, splitPayload));
           } else {
             const names = g.splits.map((s) => s.file.name).join(', ');
             alert(
@@ -4228,14 +5981,25 @@
       return results;
     }
 
+    async function mergeAndRestart(meta, splits) {
+      const updated = await window.__wasmanyFS.mergeSplitsIntoApp(meta.appDir, splits);
+      if (!updated) return null;
+      // Reload the complete set from storage, including previously installed splits.
+      const pending = pendingLaunches.get(meta.id || meta.appDir);
+      if (pending) await pending;
+      for (const inst of instances.values()) {
+        if (inst.spec.appDir === updated.appDir) removeInstance(inst.id);
+      }
+      return launchInstalledApp(updated);
+    }
+
     async function installSingleOrSplitGroup({ baseFile, baseBytes, platform, bundleId, splits }, opts = {}) {
       const hash = await window.__wasmanyFS.sha256Hex(baseBytes);
       const matches = await window.__wasmanyFS.findAppsByHash(hash);
       if (matches.length > 0) {
         const orig = matches[0];
         if (splits && splits.length > 0) {
-          const updated = await window.__wasmanyFS.mergeSplitsIntoApp(orig.appDir, splits);
-          return launchInstalledApp(updated || orig);
+          return mergeAndRestart(orig, splits);
         }
         const nextClone = await window.__wasmanyFS.nextCloneName(orig.name);
         const choice = opts.autoAction
@@ -5050,8 +6814,8 @@
 
   window.__wasmanyOpenLocalURL = (url, name) => {
     const fileName = String(name || 'app.apk');
-    const platform = fileName.toLowerCase().endsWith('.ipa') ? 'ios' : 'android';
-    addInstance({ name: fileName, platform, url: String(url) });
+    const platform = /\.(hap|hpa|app)$/i.test(fileName) ? 'harmony' : /\.ipa$/i.test(fileName) ? 'ios' : 'android';
+    window.__wasmanyStudio.addInstance({ name: fileName, platform, url: String(url) });
   };
 
   window.__wasmanyStudio = {
