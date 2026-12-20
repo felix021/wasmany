@@ -4,7 +4,7 @@ See the [mobile compatibility review](mobile-compatibility-review.md) for curren
 
 ## Completed Milestones
 
-### v0.7.0
+### v0.6.1
 
 - Wabo provides 21 tools, a collapsible list of 17 provider presets and a narrow-screen layout.
 - The Android runtime adds NIO buffers, charset conversion and Java service discovery across split APKs.

@@ -36,7 +36,7 @@ WasmAny runs unmodified mobile binaries (`.ipa` and `.apk`) directly inside a st
 | `cmd/wasmany-server` | Zero-dependency Go HTTP/WebSocket server: `.gz` passthrough, policy-enforced `/api/fetch` (HTTP) and `/api/net` (TCP+UDP), `/api/net-policy` |
 | `web/` | WasmAny OS desktop & Multi-App Studio frontend (`index.html`, `webview-frame.html`, `styles.css`, `app.js`, `worker.js`, `runtime/os-*.js`, `runtime/harmony-webapp.js`) |
 
-## Multi-Platform & OS Layers (v0.7.0)
+## Multi-Platform & OS Layers (v0.6.1)
 
 Beyond iOS/Android app compatibility:
 

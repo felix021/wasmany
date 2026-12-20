@@ -3468,7 +3468,7 @@ body.theme-light .os-cc-lang-btn.active { background: #2563eb; color: #ffffff; }
 body.theme-light .os-app-info-card { background: #ffffff; color: #0f172a; border-color: rgba(15, 23, 42, 0.16); }
 body.theme-light .os-app-info-grid > div { background: #f8fafc; }
 
-/* v0.7.0 UI & Interaction Polish: Smooth iframe drag/resize shield & crisp window focus */
+/* v0.6.1 UI & Interaction Polish: Smooth iframe drag/resize shield & crisp window focus */
 body.wm-pointer-active iframe,
 body.wm-pointer-active .webview-full-frame {
   pointer-events: none !important;

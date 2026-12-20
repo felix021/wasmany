@@ -1,6 +1,6 @@
-# Multi-Platform Runtimes & WasmAny OS (v0.7.0)
+# Multi-Platform Runtimes & WasmAny OS (v0.6.1)
 
-WasmAny v0.7.0 extends the browser runtime beyond iOS `.ipa` and Android `.apk` into a browser-native desktop OS and additional execution backends. All runtimes are written in pure Go / JavaScript (zero third-party Go modules) and execute inside the browser using WebAssembly or pure-JS guest engines.
+WasmAny v0.6.1 extends the browser runtime beyond iOS `.ipa` and Android `.apk` into a browser-native desktop OS and additional execution backends. All runtimes are written in pure Go / JavaScript (zero third-party Go modules) and execute inside the browser using WebAssembly or pure-JS guest engines.
 
 ## Supported Package Types
 
@@ -62,7 +62,7 @@ See [perf-vm-object-design.md](perf-vm-object-design.md) for benchmark details:
 
 ## Framework compatibility
 
-In v0.7.0 the HarmonyOS interpreter runs a subset of ABC instructions. Linux and iOS provide socket interfaces, and the browser uses a shared loopback bus for local traffic. Android reads Java service declarations from APKs and handles dialog clicks while the VM waits for a latch.
+In v0.6.1 the HarmonyOS interpreter runs a subset of ABC instructions. Linux and iOS provide socket interfaces, and the browser uses a shared loopback bus for local traffic. Android reads Java service declarations from APKs and handles dialog clicks while the VM waits for a latch.
 
 ### Earlier additions
 
