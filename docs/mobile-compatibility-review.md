@@ -1147,7 +1147,7 @@ Android 与 iOS 各应用实例使用独立内存存储，每个主机最多 128
 ```sh
 ANDROID_GUEST=webclient bash mobile/tests/layout/build.sh "$WASMANY_WEBCLIENT_APK"
 bash mobile/tests/ios-cookies/build.sh "$WASMANY_IOS_COOKIES_IPA"
-bash mobile/tests/arkslider/build.sh "$WASMANY_ARKSLIDER_HAP"
+bash mobile/tests/arkslider/build.sh "$(dirname "$WASMANY_ARKSLIDER_HAP")"  # 输出 arkslider.hap
 go test -race ./internal/guestcookie
 go test -v ./pkg/android/rt ./pkg/ios/frameworks ./pkg/harmony -run 'Test(WebCookie|SDKWebClientCookies|SDKIOSCookies|IOS.*Cookie|CompiledArkSlider)'
 go test ./internal/guestcookie -run '^$' -bench BenchmarkSessionHeader -benchmem -cpu 1 -count=3
