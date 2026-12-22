@@ -66,6 +66,11 @@ func (s *appSession) bootExtra(platform string, pkgBytes []byte, bopts bootOptio
 		s.appName = path.Base(fileName)
 		s.bundleID = "linux." + ui.Arch + "." + strings.ToLower(path.Base(fileName))
 		s.extra.linuxRT = rt
+		s.closeSQLite = func() {
+			if s.extra.linuxRT != nil {
+				s.extra.linuxRT.Close()
+			}
+		}
 		s.logLine(fmt.Sprintf("[linux] executed %s (%s, steps=%d, exit=%d)", s.appName, ui.Arch, ui.Steps, ui.ExitCode))
 		return nil
 

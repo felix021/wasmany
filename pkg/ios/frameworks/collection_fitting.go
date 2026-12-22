@@ -307,7 +307,8 @@ func (t *tableView) resetCollectionSizing(axis int) {
 		delta:    make(map[int]float64),
 	}
 	for section, end := range t.ends {
-		s.offsets.count += (end - t.start(section) + g.lanes - 1) / g.lanes
+		sec := g.sectionMetrics(section)
+		s.offsets.count += (end - t.start(section) + sec.lanes - 1) / sec.lanes
 		s.lineEnds = append(s.lineEnds, s.offsets.count)
 	}
 	g.self = s
@@ -320,14 +321,17 @@ func (t *tableView) firstInEstimatedLine(line int) int {
 		return t.total()
 	}
 	section := sort.SearchInts(s.lineEnds, line+1)
-	return t.start(section) + (line-s.lineInSection(section, 0))*g.lanes
+	sec := g.sectionMetrics(section)
+	return min(t.ends[section], t.start(section)+(line-s.lineInSection(section, 0))*sec.lanes)
 }
 
 func (t *tableView) estimatedLineBounds(line int) (float64, float64) {
 	g := t.grid
 	s := g.self
+	axis := t.axis()
 	section := sort.SearchInts(s.lineEnds, line+1)
-	origin := g.origins[section] + float64(line-s.lineInSection(section, 0))*s.offsets.estimate
+	sec := g.sectionMetrics(section)
+	origin := g.origins[section] + float64(line-s.lineInSection(section, 0))*(g.cellSize[axis]+sec.line)
 	e := s.extentOfLine(line)
 	return origin + e[0], origin + e[1] - g.line
 }
@@ -388,7 +392,18 @@ func (t *tableView) measureCollectionItems(e *Env, v *UIViewNode, first, end int
 		if !t.needsCollectionFit(e, s, i) {
 			continue
 		}
-		previous := s.size(i, g.cellSize)
+		section := sort.SearchInts(t.ends, i+1)
+		sec := g.sectionMetrics(section)
+		itemEstimate := g.cellSize
+		if len(g.sectionLayout) != 0 {
+			secAvail := max(1, g.viewport[1-axis]-sec.inset[axis]-sec.inset[axis+2])
+			baseEst := g.size[1-axis]
+			if validCollectionSize(g.estimate) {
+				baseEst = g.estimate[1-axis]
+			}
+			itemEstimate[1-axis] = min(baseEst, secAvail)
+		}
+		previous := s.size(i, itemEstimate)
 		ptr := t.bindCell(e, v, i, "collectionView:cellForItemAtIndexPath:", "UICollectionViewCell")
 		if t.grid != g {
 			return false
@@ -399,7 +414,7 @@ func (t *tableView) measureCollectionItems(e *Env, v *UIViewNode, first, end int
 		row := e.getView(ptr)
 		original := t.itemFrame(i, v.Frame[2])
 		frame := original
-		frame[2], frame[3] = g.cellSize[0], g.cellSize[1]
+		frame[2], frame[3] = itemEstimate[0], itemEstimate[1]
 		e.setListCellFrame(row, frame)
 		attrs := collectionAttributes{frame: frame, path: row.cell.path, axis: axis, alpha: 1}
 		method := e.RT.LookupMethod(e.RT.GetObjectClass(ptr), preferredAttributes)
@@ -418,21 +433,20 @@ func (t *tableView) measureCollectionItems(e *Env, v *UIViewNode, first, end int
 		row.cell.needsMeasure = false
 		size := [2]float64{frame[2], frame[3]}
 		if !validCollectionSize(size) {
-			size = g.cellSize
+			size = itemEstimate
 		}
-		size[1-axis] = min(size[1-axis], max(1, g.viewport[1-axis]-g.inset[axis]-g.inset[axis+2]))
+		size[1-axis] = min(size[1-axis], max(1, g.viewport[1-axis]-sec.inset[axis]-sec.inset[axis+2]))
 		s.sizes[i] = size
 		delete(s.invalid, i)
 		if size == previous {
 			continue
 		}
 		changed = true
-		if size[1-axis] != g.cellSize[1-axis] {
+		if size[1-axis] != itemEstimate[1-axis] {
 			s.wrap = true
 		}
 		if !s.wrap {
-			section := sort.SearchInts(t.ends, i+1)
-			line := s.lineInSection(section, (i-t.start(section))/g.lanes)
+			line := s.lineInSection(section, (i-t.start(section))/sec.lanes)
 			if n := len(dirtyLines); n == 0 || dirtyLines[n-1] != line {
 				dirtyLines = append(dirtyLines, line)
 			}

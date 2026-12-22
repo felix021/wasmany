@@ -32,6 +32,7 @@ func (e *Env) registerNavigationController() {
 			w, h, _ := e.screenSize()
 			rt.WriteRectRegs(0, 0, w, h)
 			nav.View = rt.CallObjC(rt.AllocHostObj("UIView", nil), "initWithFrame:")
+			e.getView(nav.View).OwnerVC = self
 			if top := nav.topChild(); top != 0 {
 				e.mountNavigationView(nav, top)
 			}
@@ -90,12 +91,27 @@ func (e *Env) registerNavigationController() {
 		nav := e.getVC(self)
 		if nav.navigationBar == 0 {
 			nav.navigationBar = rt.AllocHostObj("UINavigationBar", nil)
+			bar := e.getView(nav.navigationBar)
+			bar.OwnerVC = self
+			bar.Superview = nav.View
+			e.syncNavigationBarFrame(nav)
 		}
 		rt.CPU.X[0] = nav.navigationBar
 	})
 	for _, selector := range []string{"setNavigationBarHidden:", "setNavigationBarHidden:animated:"} {
 		rt.AddMethod(cls, selector, func(rt *objc.Runtime, self uint64, sel string) {
-			e.getVC(self).navigationBarHidden = rt.CPU.X[2] != 0
+			nav := e.getVC(self)
+			hidden := rt.CPU.X[2] != 0
+			if nav.navigationBarHidden == hidden {
+				return
+			}
+			nav.navigationBarHidden = hidden
+			e.syncNavigationBarFrame(nav)
+			if nav.View != 0 {
+				navView := e.getView(nav.View)
+				e.resizeControllerView(self, navView.Frame)
+				e.notifySafeAreaChanges(navView)
+			}
 		})
 	}
 	rt.AddMethod(cls, "isNavigationBarHidden", func(rt *objc.Runtime, self uint64, sel string) {
@@ -106,7 +122,9 @@ func (e *Env) registerNavigationController() {
 func (e *Env) mountNavigationView(nav *UIVCData, vc uint64) *UIViewNode {
 	view := e.RT.CallObjC(vc, "view")
 	v, container := e.getView(view), e.getView(nav.View)
-	e.resizeControllerView(vc, [4]float64{container.Bounds[0], container.Bounds[1], container.Frame[2], container.Frame[3]})
+	e.syncNavigationBarFrame(nav)
+	contentFrame := e.navigationContentFrame(nav, [4]float64{container.Bounds[0], container.Bounds[1], container.Frame[2], container.Frame[3]})
+	e.resizeControllerView(vc, contentFrame)
 	e.RT.CallObjC(nav.View, "addSubview:", view)
 	return v
 }
@@ -116,7 +134,10 @@ func (e *Env) resizeControllerView(vc uint64, frame [4]float64) {
 		v.Frame = frame
 		v.Bounds[2], v.Bounds[3] = frame[2], frame[3]
 		if e.isNavigationController(vc) {
-			e.resizeControllerView(e.getVC(vc).topChild(), [4]float64{v.Bounds[0], v.Bounds[1], frame[2], frame[3]})
+			nav := e.getVC(vc)
+			e.syncNavigationBarFrame(nav)
+			childFrame := e.navigationContentFrame(nav, [4]float64{v.Bounds[0], v.Bounds[1], frame[2], frame[3]})
+			e.resizeControllerView(nav.topChild(), childFrame)
 		} else if e.isTabBarController(vc) {
 			e.layoutTabContent(e.getVC(vc), frame)
 		}
@@ -128,6 +149,7 @@ func (e *Env) mountWindowController(window, vc uint64) {
 	view := e.RT.CallObjC(vc, "view")
 	e.resizeControllerView(vc, [4]float64{w.Bounds[0], w.Bounds[1], w.Frame[2], w.Frame[3]})
 	e.RT.CallObjC(window, "addSubview:", view)
+	e.notifySafeAreaChanges(w)
 }
 
 func (e *Env) replaceNavigationStack(owner uint64, stack []uint64, animated uint64) bool {
@@ -175,6 +197,7 @@ func (e *Env) replaceNavigationStack(owner uint64, stack []uint64, animated uint
 				}
 			}
 			e.mountNavigationView(nav, next)
+			e.notifySafeAreaChanges(e.getView(nav.View))
 			unlinkOld()
 		}
 		if nav.Appeared {

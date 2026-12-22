@@ -267,8 +267,13 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		mode := int32(cpu.X[1])
 		offset := int64(cpu.X[2])
 		length := int64(cpu.X[3])
-		if f == nil || offset < 0 || length < 0 {
+		if f == nil {
 			cpu.X[0] = negErr(eBADF)
+			return nil
+		}
+		const maxFallocateBytes = int64(256 << 20)
+		if offset < 0 || length < 0 || offset > maxFallocateBytes || length > maxFallocateBytes-offset {
+			cpu.X[0] = negErr(eINVAL)
 			return nil
 		}
 		if (mode & 0x01) == 0 { // FALLOC_FL_KEEP_SIZE not set

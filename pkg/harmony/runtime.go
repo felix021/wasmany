@@ -235,6 +235,9 @@ type Runtime struct {
 	arkSnapshot      *arkSnapshot
 
 	nativeSurfaces      map[uint64]*arkNativeSurface
+	imageReceivers      map[uint64]*arkImageReceiver
+	abcWatches          map[uintptr][]arkWatchEntry
+	abcObjectLinks      map[uintptr][]arkObjectObserver
 	nextNativeSurface   uint64
 	nextNativeBufferSeq uint32
 	nativeVSync         nativeVSyncState
@@ -308,8 +311,16 @@ func storedPackage(zr *zip.Reader, data []byte) []byte {
 	return nil
 }
 
-func readPackageEntry(f *zip.File, data []byte) ([]byte, error) {
+const (
+	maxHarmonyEntryBytes    = 64 << 20
+	maxHarmonyInnerHAPBytes = 128 << 20
+)
+
+func readPackageEntryBounded(f *zip.File, data []byte, maxBytes int64) ([]byte, error) {
 	if f.Method == zip.Store && data != nil {
+		if f.UncompressedSize64 > uint64(maxBytes) {
+			return nil, fmt.Errorf("harmony: zip entry %q exceeds %d byte limit", f.Name, maxBytes)
+		}
 		off, err := f.DataOffset()
 		if err != nil || off < 0 || off > int64(len(data)) || f.CompressedSize64 != f.UncompressedSize64 || f.CompressedSize64 > uint64(len(data))-uint64(off) {
 			return nil, zip.ErrFormat
@@ -326,7 +337,18 @@ func readPackageEntry(f *zip.File, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	b, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("harmony: zip entry %q exceeds %d byte limit", f.Name, maxBytes)
+	}
+	return b, nil
+}
+
+func readPackageEntry(f *zip.File, data []byte) ([]byte, error) {
+	return readPackageEntryBounded(f, data, maxHarmonyEntryBytes)
 }
 
 // NewRuntime can retain slices of data. Treat the package and Files as read-only.
@@ -354,7 +376,7 @@ func NewRuntime(data []byte, fileName string) (*Runtime, error) {
 		}
 		clean := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Name, "\\", "/")), "/")
 		if isOuterInnerHAP(clean) {
-			b, err := readPackageEntry(f, data)
+			b, err := readPackageEntryBounded(f, data, maxHarmonyInnerHAPBytes)
 			if err != nil {
 				continue
 			}

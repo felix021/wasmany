@@ -148,6 +148,9 @@ func (t *tableView) resetHeights(rt *objc.Runtime, ptr uint64) {
 // Keep the first visible row stationary as estimates above it are corrected.
 // At the bottom, measure backwards so the last row stays flush with the edge.
 func (t *tableView) measuredWindow(e *Env, v *UIViewNode, length float64) (int, int) {
+	if len(t.sectionBands) > 0 {
+		return t.sectionedMeasuredWindow(e, v, length)
+	}
 	h := t.heights
 	n := h.count
 	if t.offset > 0 && t.offset+length >= t.extent() {

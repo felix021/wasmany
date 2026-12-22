@@ -188,7 +188,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			for _, ti := range code.Tries {
 				if throwPC >= ti.StartAddr && throwPC < ti.StartAddr+uint32(ti.InsnCount) {
 					for _, h := range ti.Handlers {
-						catchCls := v.ResolveClass(h.Type)
+						catchCls := v.ResolveClassInScope(dc.classScope(), h.Type)
 						if exc.Class != nil && v.IsAssignableFrom(exc.Class, catchCls) {
 							if v.TraceExceptions && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
 								v.Log("[caught] %s in %s.%s@%d", v.FormatException(exc), m.Class.Descriptor, m.Name, throwPC)
@@ -757,7 +757,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			}
 			rf := &dc.fields[fIdx]
 			if rf.primSlot == -2 {
-				v.resolveDexInstanceField(dFile, fIdx, rf)
+				v.resolveDexInstanceFieldInScope(dFile, dc, fIdx, rf)
 			}
 			if op == 0x54 {
 				if rf.refSlot >= 0 {
@@ -796,7 +796,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			}
 			rf := &dc.fields[fIdx]
 			if rf.primSlot == -2 {
-				v.resolveDexInstanceField(dFile, fIdx, rf)
+				v.resolveDexInstanceFieldInScope(dFile, dc, fIdx, rf)
 			}
 			if op == 0x5b {
 				if rf.refSlot >= 0 {
@@ -819,7 +819,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			cell := rf.staticCell
 			if cell == nil {
 				var exc *Object
-				cell, exc = v.resolveDexStaticField(dFile, fIdx, rf)
+				cell, exc = v.resolveDexStaticFieldInScope(dFile, dc, fIdx, rf)
 				if exc != nil {
 					if handleExc(curPC, exc) {
 						continue
@@ -840,7 +840,7 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			cell := rf.staticCell
 			if cell == nil {
 				var exc *Object
-				cell, exc = v.resolveDexStaticField(dFile, fIdx, rf)
+				cell, exc = v.resolveDexStaticFieldInScope(dFile, dc, fIdx, rf)
 				if exc != nil {
 					if handleExc(curPC, exc) {
 						continue
@@ -979,6 +979,8 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			var exc *Object
 			if target.threadTrace {
 				res = v.threadStack(target, nil, nil, fa.methods)
+			} else if target.callerForName {
+				res, exc = v.callWithCaller(target, m, receiver, callArgs)
 			} else if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 && !v.TraceMethods {
 				res, exc = target.Native(v, receiver, callArgs)
 			} else {
@@ -1104,12 +1106,20 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 }
 
 func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolvedMethod, kind byte, receiver *Object) (*Method, *Object) {
+	var scope *ClassScope
+	var dc *dexCache
+	if caller != nil {
+		if caller.Class != nil {
+			scope = caller.Class.Scope
+		}
+		dc = caller.fastDexCache(v)
+	}
 	switch kind {
 	case 0x71: // static
 		gen := atomic.LoadUint32(&v.overrideGen)
 		target := rm.directTarget
 		if rm.overrideGen != gen || target == nil {
-			target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+			target = v.LookupDirectOrStaticInScope(scope, mid.Class, mid.Name, mid.Descriptor)
 			rm.directTarget = target
 			rm.overrideGen = gen
 		}
@@ -1122,7 +1132,7 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 			return target, nil
 		}
 		if rm.declClass == nil {
-			rm.declClass = v.ResolveClass(mid.Class)
+			rm.declClass = v.ResolveClassInScope(scope, mid.Class)
 		}
 		return nil, v.EnsureInit(rm.declClass)
 
@@ -1134,7 +1144,7 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 		if rm.overrideGen == gen && rm.directTarget != nil {
 			return rm.directTarget, nil
 		}
-		target := v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+		target := v.LookupDirectOrStaticInScope(scope, mid.Class, mid.Name, mid.Descriptor)
 		rm.directTarget = target
 		rm.overrideGen = gen
 		return target, nil
@@ -1147,7 +1157,7 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 		// starts at the caller's superclass. LookupVirtual already caches
 		// by that class, so leave the method ID's direct cache untouched.
 		if rm.declClass == nil {
-			rm.declClass = v.ResolveClass(mid.Class)
+			rm.declClass = v.ResolveClassInScope(scope, mid.Class)
 		}
 		var target *Method
 		midCls := rm.declClass
@@ -1170,7 +1180,7 @@ func (v *VM) resolveInvokeTarget(caller *Method, mid *dex.MethodID, rm *resolved
 		if receiver == nil {
 			return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "invoke "+mid.Class+"."+mid.Name+" on null")
 		}
-		return v.lookupVirtualCached(receiver.Class, mid, rm, kind == 0x72), nil
+		return v.lookupVirtualCached(dc, receiver.Class, mid, rm, kind == 0x72), nil
 	}
 }
 

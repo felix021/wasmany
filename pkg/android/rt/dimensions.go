@@ -112,7 +112,7 @@ func (e *Env) xmlLayoutParams(parent, child *ViewNode, attrs map[string]dex.XMLA
 	if !w && !h && child.Weight == 0 {
 		margin := false
 		for key := range attrs {
-			if strings.HasPrefix(key, "layout_margin") {
+			if strings.HasPrefix(key, "layout_") {
 				margin = true
 				break
 			}
@@ -137,7 +137,7 @@ func (e *Env) xmlLayoutParams(parent, child *ViewNode, attrs map[string]dex.XMLA
 		lp = e.layoutParamsForGroup(parent)
 	}
 	if parent != nil && parent.Tag == "RelativeLayout" {
-		for key := range verticalRules {
+		for key := range relativeRules {
 			if rule, ok := attrs[key]; ok {
 				lp.SetField(key, vm.IntVal(int32(rule.Data)))
 			}

@@ -11,6 +11,7 @@ import (
 const (
 	libcErrnoOffset     = 0x108
 	libcErrno           = mem.TLSBase + libcErrnoOffset
+	libcEBADF           = 9
 	libcENOMEM          = 12
 	libcEINVAL          = 22
 	libcAllocationEntry = 32

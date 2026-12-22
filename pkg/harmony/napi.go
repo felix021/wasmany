@@ -36,6 +36,7 @@ var napiCalls = map[string]bool{
 	"napi_get_element": true, "napi_set_element": true, "napi_throw_error": true, "napi_throw_type_error": true,
 	"napi_create_arraybuffer": true, "napi_get_arraybuffer_info": true, "napi_is_arraybuffer": true,
 	"napi_create_typedarray": true, "napi_get_typedarray_info": true, "napi_is_typedarray": true,
+	"napi_create_dataview": true, "napi_get_dataview_info": true, "napi_is_dataview": true,
 	"napi_create_bigint_int64": true, "napi_create_bigint_uint64": true, "napi_create_bigint_words": true,
 	"napi_get_value_bigint_int64": true, "napi_get_value_bigint_uint64": true, "napi_get_value_bigint_words": true,
 }
@@ -87,7 +88,8 @@ func (m *nativeModule) napi(name string, c *arm64.CPU) (uint64, error) {
 	v, valid := m.value(x[1])
 	switch name {
 	case "napi_create_arraybuffer", "napi_get_arraybuffer_info", "napi_is_arraybuffer",
-		"napi_create_typedarray", "napi_get_typedarray_info", "napi_is_typedarray":
+		"napi_create_typedarray", "napi_get_typedarray_info", "napi_is_typedarray",
+		"napi_create_dataview", "napi_get_dataview_info", "napi_is_dataview":
 		return m.napiBuffer(name, c, v, valid), nil
 	case "napi_create_bigint_int64", "napi_create_bigint_uint64", "napi_create_bigint_words",
 		"napi_get_value_bigint_int64", "napi_get_value_bigint_uint64", "napi_get_value_bigint_words":

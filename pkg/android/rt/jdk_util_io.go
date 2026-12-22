@@ -390,7 +390,8 @@ func (e *Env) ReadJavaList(o *vm.Object) []*vm.Object {
 		return cp
 	}
 	if tree := treeSetOf(o); tree != nil {
-		return tree.snapshot()
+		items, _ := tree.snapshot(e.VM)
+		return items
 	}
 	return nil
 }
@@ -565,7 +566,7 @@ func (e *Env) RegisterJDKUtilIO() {
 			return cp
 		}
 		if tree := treeSetOf(obj); tree != nil {
-			return tree.snapshot()
+			return func() []*vm.Object { items, _ := tree.snapshot(v); return items }()
 		}
 		return nil
 	}

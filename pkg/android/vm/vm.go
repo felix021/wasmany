@@ -158,6 +158,9 @@ type VM struct {
 	dexCacheMu sync.RWMutex
 	dexCaches  map[*dex.File]*dexCache
 
+	callerMu      sync.RWMutex
+	callerClasses map[int64]*Class
+
 	Steps           uint64
 	CppSteps        uint64
 	MaxSteps        uint64
@@ -727,7 +730,7 @@ func (v *VM) linkSuper(c *Class) {
 		return
 	}
 	if c.Super == nil {
-		sup := v.ResolveClass(c.SuperName)
+		sup := v.ResolveClassInScope(c.Scope, c.SuperName)
 		if sup != c {
 			c.Super = sup
 		}
@@ -834,7 +837,7 @@ func (v *VM) initializeClass(c *Class, attempt *classInitAttempt) *Object {
 				case string:
 					initVal = RefVal(v.NewString(sv))
 				case dex.TypeRef:
-					initVal = RefVal(v.ClassObject(v.ResolveClass(string(sv))))
+					initVal = RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, string(sv))))
 				default:
 					hasVal = false
 				}
@@ -867,8 +870,19 @@ func (v *VM) ClassObject(c *Class) *Object {
 	if c == nil {
 		return nil
 	}
+	if obj := c.classObjAt.Load(); obj != nil {
+		return obj
+	}
+	c.layoutMu.Lock()
+	if obj := c.classObjAt.Load(); obj != nil {
+		c.layoutMu.Unlock()
+		return obj
+	}
 	if c.ClassObj != nil {
-		return c.ClassObj
+		c.classObjAt.Store(c.ClassObj)
+		obj := c.ClassObj
+		c.layoutMu.Unlock()
+		return obj
 	}
 	clsCls := v.clsClass
 	if clsCls == nil {
@@ -877,6 +891,8 @@ func (v *VM) ClassObject(c *Class) *Object {
 	obj := v.allocObject(clsCls)
 	obj.Data = c
 	c.ClassObj = obj
+	c.classObjAt.Store(obj)
+	c.layoutMu.Unlock()
 	return obj
 }
 
@@ -1072,16 +1088,20 @@ func (v *VM) FormatException(exc *Object) string {
 	return sb.String()
 }
 
+func sameRuntimeType(a, b *Class) bool {
+	return a == b || (a.Scope == b.Scope && a.LoaderObject() == b.LoaderObject() && a.Descriptor == b.Descriptor)
+}
+
 func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 	if sub == nil || super == nil {
 		return false
 	}
-	if sub == super || sub.Descriptor == super.Descriptor || super.Descriptor == "Ljava/lang/Object;" {
+	if sameRuntimeType(sub, super) || super.Descriptor == "Ljava/lang/Object;" {
 		return true
 	}
 	if sub.IsArray {
 		if super.IsArray {
-			return v.IsAssignableFrom(v.ResolveClass(sub.ElemType), v.ResolveClass(super.ElemType))
+			return v.IsAssignableFrom(v.ResolveClassInScope(sub.Scope, sub.ElemType), v.ResolveClassInScope(super.Scope, super.ElemType))
 		}
 		return super.Descriptor == "Ljava/lang/Cloneable;" || super.Descriptor == "Ljava/io/Serializable;"
 	}
@@ -1126,7 +1146,7 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 			visited[vlen] = c
 			vlen++
 		}
-		if c == super || c.Descriptor == super.Descriptor {
+		if sameRuntimeType(c, super) {
 			return true
 		}
 		if len(c.Supers) == 0 {
@@ -1136,7 +1156,7 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 			return true
 		}
 		for _, iface := range c.Interfaces {
-			if walk(v.ResolveClass(iface)) {
+			if walk(v.ResolveClassInScope(c.Scope, iface)) {
 				return true
 			}
 		}
@@ -1294,7 +1314,7 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 		params, ret := ParseMethodParams(desc)
 		var ifaceMethod *Method
 		for _, iname := range cls.Interfaces {
-			ic := v.ResolveClass(iname)
+			ic := v.ResolveClassInScope(cls.Scope, iname)
 			if m, ok := ic.Methods[key]; ok {
 				ifaceMethod = m
 				break
@@ -1395,7 +1415,7 @@ func (v *VM) lookupVirtualUncached(cls *Class, name, desc, key string) *Method {
 			v.linkSuper(c)
 		}
 		for _, iname := range c.Interfaces {
-			ic := v.ResolveClass(iname)
+			ic := v.ResolveClassInScope(c.Scope, iname)
 			if m, ok := ic.Methods[key]; ok && (m.Code != nil || m.Native != nil) {
 				return m
 			}
@@ -1415,7 +1435,14 @@ func (v *VM) lookupVirtualUncached(cls *Class, name, desc, key string) *Method {
 }
 
 func (v *VM) LookupDirectOrStatic(classDesc, name, desc string) *Method {
-	cls := v.ResolveClass(classDesc)
+	return v.LookupDirectOrStaticInScope(nil, classDesc, name, desc)
+}
+
+func (v *VM) LookupDirectOrStaticInScope(scope *ClassScope, classDesc, name, desc string) *Method {
+	return v.LookupDirectOrStaticOfClass(v.ResolveClassInScope(scope, classDesc), name, desc)
+}
+
+func (v *VM) LookupDirectOrStaticOfClass(cls *Class, name, desc string) *Method {
 	if cls == nil {
 		return nil
 	}
@@ -1471,7 +1498,11 @@ func (v *VM) lookupDirectOrStaticUncached(cls *Class, name, desc, key string) *M
 }
 
 func (v *VM) ResolveInstanceFieldKey(classDesc, name string) string {
-	for c := v.ResolveClass(classDesc); c != nil; c = c.Super {
+	return v.ResolveInstanceFieldKeyOfClass(v.ResolveClass(classDesc), name)
+}
+
+func (v *VM) ResolveInstanceFieldKeyOfClass(cls *Class, name string) string {
+	for c := cls; c != nil; c = c.Super {
 		if f, ok := c.FieldDefs[name]; ok && (f.AccessFlags&dex.AccStatic) == 0 {
 			if !c.IsHost {
 				return c.Descriptor + "." + name
@@ -1483,7 +1514,13 @@ func (v *VM) ResolveInstanceFieldKey(classDesc, name string) string {
 }
 
 func (v *VM) GetStaticField(classDesc, name string) Val {
-	cls := v.ResolveClass(classDesc)
+	return v.GetStaticFieldOfClass(v.ResolveClass(classDesc), name)
+}
+
+func (v *VM) GetStaticFieldOfClass(cls *Class, name string) Val {
+	if cls == nil {
+		return NullVal()
+	}
 	if atomic.LoadInt32(&cls.InitState) != classInitialized && v.EnsureInit(cls) != nil {
 		return NullVal()
 	}
@@ -1502,7 +1539,13 @@ func (v *VM) GetStaticField(classDesc, name string) Val {
 }
 
 func (v *VM) SetStaticField(classDesc, name string, val Val) {
-	cls := v.ResolveClass(classDesc)
+	v.SetStaticFieldOfClass(v.ResolveClass(classDesc), name, val)
+}
+
+func (v *VM) SetStaticFieldOfClass(cls *Class, name string, val Val) {
+	if cls == nil {
+		return
+	}
 	if atomic.LoadInt32(&cls.InitState) != classInitialized && v.EnsureInit(cls) != nil {
 		return
 	}

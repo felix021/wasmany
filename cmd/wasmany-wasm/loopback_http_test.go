@@ -97,3 +97,31 @@ func TestBrowserFetchStringError(t *testing.T) {
 		t.Fatal("did not propagate rejected fetch")
 	}
 }
+
+func TestBrowserFetchBlocksRelativeAndSchemeRelativeBypass(t *testing.T) {
+	global := js.Global()
+	original := global.Get("fetch")
+	calls := 0
+	trap := js.FuncOf(func(this js.Value, args []js.Value) any {
+		calls++
+		return global.Get("Promise").Call("reject", global.Get("Error").New("unexpected host fetch"))
+	})
+	global.Set("fetch", trap)
+	defer func() {
+		global.Set("fetch", original)
+		trap.Release()
+		if calls != 0 {
+			t.Errorf("host fetch called %d times for blocked URLs", calls)
+		}
+	}()
+	for _, blocked := range []string{"/api/net-policy", "/api/fetch?url=http://127.0.0.1/", "file:///etc/passwd", "javascript:alert(1)"} {
+		if r := browserFetch(blocked, "GET", nil, nil, "https://example.invalid", "/api/fetch?url=", "secret", nil); r.err == nil {
+			t.Errorf("expected error for %q, got status=%d", blocked, r.statusCode)
+		}
+	}
+	// Scheme-relative loopback must route through loopbackHTTP, never host fetch.
+	r := browserFetch("//127.0.0.1:1/probe", "GET", nil, nil, "https://example.invalid", "/api/fetch?url=", "secret", nil)
+	if r.err == nil {
+		t.Fatalf("expected connection error on closed loopback port, got status=%d", r.statusCode)
+	}
+}

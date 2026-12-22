@@ -88,7 +88,13 @@ func (e *Env) readNibResource(name string, bundle uint64) []byte {
 		_, current := e.systemVersion()
 		var best iosVersion
 		var variant string
+		var keyedFallback string
 		for _, entry := range e.VFS.ListDir(file) {
+			if strings.HasPrefix(entry, "keyedobjects-") && strings.HasSuffix(entry, ".nib") {
+				if keyedFallback == "" || entry > keyedFallback {
+					keyedFallback = entry
+				}
+			}
 			base, ok := strings.CutPrefix(entry, "objects-")
 			if !ok || !strings.HasSuffix(base, "+.nib") {
 				continue
@@ -103,7 +109,10 @@ func (e *Env) readNibResource(name string, bundle uint64) []byte {
 				return data
 			}
 		}
-		for _, entry := range []string{"runtime.nib", "objects.nib"} {
+		for _, entry := range []string{"runtime.nib", "objects.nib", "keyedobjects.nib", keyedFallback} {
+			if entry == "" {
+				continue
+			}
 			if data, ok := e.VFS.ReadFile(path.Join(file, entry)); ok {
 				return data
 			}
@@ -250,7 +259,7 @@ func (n *nibInstance) decode(i int) uint64 {
 		ptr = rt.MakeNSString(string(obj.Value("NS.bytes").Data))
 	case "NSData", "NSMutableData":
 		ptr = e.MakeNSData(obj.Value("NS.bytes").Data)
-	case "NSArray", "NSMutableArray", "NSSet":
+	case "NSArray", "NSMutableArray", "NSSet", "NSMutableSet":
 		array := &nsArrayData{}
 		ptr = rt.AllocHostObj(class, array)
 		n.objects[i] = ptr

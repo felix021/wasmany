@@ -40,6 +40,8 @@ type UIViewNode struct {
 	disableMask     bool
 	preferred       [2]float64
 	contentLayout   viewLayoutContent
+	lastSafeInsets  scrollInsets
+	hasSafeInsets   bool
 	Ptr             uint64
 	ClassName       string
 	Frame           [4]float64 // x, y, w, h
@@ -99,8 +101,10 @@ type UIVCData struct {
 	Appeared            bool
 	navigationBar       uint64
 	navigationItem      uint64
-	navigationBarHidden bool
-	modalStyle          *int64
+	navigationBarHidden  bool
+	navBarOpaque         bool
+	additionalSafeInsets scrollInsets
+	modalStyle           *int64
 	presentationBase    uint64
 	presentationMedia   presentationState
 	// AlertController fields
@@ -237,6 +241,7 @@ func (e *Env) RegisterUIKit() {
 	rt.RegisterHostClass("UIStackView", "UIView")
 	rt.RegisterHostClass("UITableView", "UIScrollView")
 	rt.RegisterHostClass("UITableViewCell", "UIView")
+	rt.RegisterHostClass("UITableViewHeaderFooterView", "UIView")
 	rt.RegisterHostClass("UICollectionView", "UIScrollView")
 	rt.RegisterHostClass("UICollectionReusableView", "UIView")
 	rt.RegisterHostClass("UICollectionViewCell", "UICollectionReusableView")
@@ -1088,6 +1093,7 @@ func (e *Env) registerUIKitClasses() {
 		vn.Frame = [4]float64{x, y, w, h}
 		vn.preferred = [2]float64{w, h}
 		vn.Bounds[2], vn.Bounds[3] = w, h
+		e.notifySafeAreaChanges(vn)
 	})
 	rt.AddMethod("UIView", "frame", func(rt *objc.Runtime, self uint64, sel string) {
 		r := e.getView(self).visualFrame()
@@ -1100,6 +1106,7 @@ func (e *Env) registerUIKitClasses() {
 		vn.Frame[1] += (vn.Frame[3] - h) / 2
 		vn.Frame[2], vn.Frame[3] = w, h
 		vn.Bounds = [4]float64{x, y, w, h}
+		e.notifySafeAreaChanges(vn)
 	})
 	rt.AddMethod("UIView", "bounds", func(rt *objc.Runtime, self uint64, sel string) {
 		vn := e.getView(self)
@@ -1114,9 +1121,6 @@ func (e *Env) registerUIKitClasses() {
 		vn := e.getView(self)
 		vn.Frame[0] = rt.CPU.GetD(0) - vn.Frame[2]/2
 		vn.Frame[1] = rt.CPU.GetD(1) - vn.Frame[3]/2
-	})
-	rt.AddMethod("UIView", "safeAreaInsets", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.WriteRectRegs(47, 0, 34, 0)
 	})
 	rt.AddMethod("UIView", "setBackgroundColor:", func(rt *objc.Runtime, self uint64, sel string) {
 		e.getView(self).BgColor = e.getColor(rt.CPU.X[2])
@@ -1179,6 +1183,7 @@ func (e *Env) registerUIKitClasses() {
 		}
 		parent.Subviews = append(parent.Subviews, sub)
 		e.invalidateConstraints(parent)
+		e.notifySafeAreaChanges(child)
 	})
 	rt.AddMethod("UIView", "insertSubview:atIndex:", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CallObjC(self, "addSubview:", rt.CPU.X[2])
@@ -1332,7 +1337,9 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIActivityIndicatorView", "isAnimating", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
 	rt.AddMethod("UIView", "setNeedsLayout", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIView", "layoutIfNeeded", func(rt *objc.Runtime, self uint64, sel string) {
-		e.layoutTree(e.layoutRequestRoot(e.getView(self)))
+		v := e.getView(self)
+		e.layoutTree(e.layoutRequestRoot(v))
+		e.notifySafeAreaChanges(v)
 		rt.CallObjC(self, "layoutSubviews")
 	})
 	rt.AddMethod("UIView", "layoutSubviews", func(rt *objc.Runtime, self uint64, sel string) {})
@@ -1513,7 +1520,7 @@ func (e *Env) registerUIKitClasses() {
 	e.registerNavigationController()
 	e.registerNavigationItems()
 	e.registerTabBarController()
-	rt.AddMethod("UINavigationBar", "setTranslucent:", func(rt *objc.Runtime, self uint64, sel string) {})
+	e.registerSafeAreaMethods()
 
 	// UIAlertController / UIAlertAction
 	rt.AddClassMethod("UIAlertController", "alertControllerWithTitle:message:preferredStyle:", func(rt *objc.Runtime, self uint64, sel string) {
@@ -1807,6 +1814,7 @@ func (e *Env) SetLogicalViewport(w, h, scale float64, relayout bool) {
 		}
 		if view := e.getView(e.getVCView(root)); view != nil {
 			e.layoutTree(view)
+			e.notifySafeAreaChanges(view)
 		}
 		for i := len(chain) - 1; i >= 0; i-- {
 			if ptr := chain[i]; e.getVC(ptr).ViewLoaded {

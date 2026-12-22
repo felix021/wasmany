@@ -15,8 +15,10 @@ type tableCell struct {
 	customAppearance                      bool
 	needsMeasure                          bool
 	reuseID, content, label, detail, path uint64
+	bgView                                uint64
 	nib                                   uint64
 	style                                 uint64
+	internalKey                           string
 }
 type tableView struct {
 	display          collectionDisplayCallbacks
@@ -25,6 +27,17 @@ type tableView struct {
 	grid             *collectionGrid
 	supplementary    *collectionSupplementary
 	heights          *rowHeights
+	sectionBands     []tableSectionBand
+	hfClasses        map[string]*objc.Class
+	hfNibs           map[string]uint64
+	hfPool           map[string][]uint64
+	activeHeaders    map[int]uint64
+	activeFooters    map[int]uint64
+	style            uint64
+	secHeaderHeight  float64
+	secFooterHeight  float64
+	estHeaderHeight  float64
+	estFooterHeight  float64
 	estimate         float64
 	source, delegate uint64
 	height, offset   float64
@@ -42,7 +55,19 @@ type tableView struct {
 
 func (v *UIViewNode) tableData() *tableView {
 	if v.table == nil {
-		v.table = &tableView{height: -1, estimate: -1, dirty: true, classes: make(map[string]*objc.Class), pool: make(map[string][]uint64), rows: make(map[int]uint64), paths: make(map[tableIndex]uint64)}
+		v.table = &tableView{
+			height:          -1,
+			estimate:        -1,
+			secHeaderHeight: -1,
+			secFooterHeight: -1,
+			estHeaderHeight: -1,
+			estFooterHeight: -1,
+			dirty:           true,
+			classes:         make(map[string]*objc.Class),
+			pool:            make(map[string][]uint64),
+			rows:            make(map[int]uint64),
+			paths:           make(map[tableIndex]uint64),
+		}
 	}
 	return v.table
 }
@@ -134,6 +159,7 @@ func (e *Env) registerTableView() {
 	e.registerFlowLayout()
 	e.registerListMethods(false)
 	e.registerListMethods(true)
+	e.registerTableSectionMethods()
 }
 
 func (e *Env) registerListMethods(collection bool) {
@@ -181,7 +207,8 @@ func (e *Env) registerListMethods(collection bool) {
 	})
 	if !collection {
 		rt.AddMethod(table, "initWithFrame:style:", func(rt *objc.Runtime, self uint64, sel string) {
-			e.getView(self).tableData()
+			t := e.getView(self).tableData()
+			t.style = rt.CPU.X[2]
 			rt.CPU.X[0] = rt.CallObjC(self, "initWithFrame:")
 		})
 	}
@@ -641,6 +668,7 @@ func (e *Env) layoutTable(v *UIViewNode) {
 	t.dirty, t.reloadSections = false, nil
 	if reload {
 		t.recycleOutside(e, 0, 0)
+		t.recycleAllSectionViews(e, v.Ptr)
 		if s := t.supplementary; s != nil {
 			for key, ptr := range s.rows {
 				s.recycle(e, key, ptr)
@@ -687,6 +715,7 @@ func (e *Env) layoutTable(v *UIViewNode) {
 	if t.grid == nil && (reload || width != t.width) {
 		old := t.heights
 		t.resetHeights(rt, v.Ptr)
+		t.updateTableSectionBands(e, v)
 		if !reload && old != nil && t.heights != nil && t.offset > 0 {
 			// Preserve the row and the in-row offset when the viewport changes.
 			anchor := min(old.count-1, old.index(t.offset))
@@ -725,6 +754,8 @@ func (e *Env) layoutTable(v *UIViewNode) {
 	if !reload && !changed && t.first == first && t.end == end && t.width == width {
 		if grid != nil && (len(grid.sections) > 0 || t.supplementary != nil) {
 			e.layoutFlowSupplementary(v, false)
+		} else if grid == nil && len(t.sectionBands) > 0 {
+			e.layoutTableSectionViews(v, false)
 		}
 		return
 	}
@@ -755,6 +786,8 @@ func (e *Env) layoutTable(v *UIViewNode) {
 	}
 	if grid != nil && t.grid == grid && (len(grid.sections) > 0 || t.supplementary != nil) {
 		e.layoutFlowSupplementary(v, true)
+	} else if grid == nil && len(t.sectionBands) > 0 {
+		e.layoutTableSectionViews(v, true)
 	}
 }
 

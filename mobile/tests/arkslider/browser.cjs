@@ -75,9 +75,10 @@ const server = http.createServer((req, res) => {
     await sendTouch('touchStart', 0.58);
     for (const x of [0.65, 0.72, 0.78, 0.84, 0.9]) await sendTouch('touchMove', x);
     await sendTouch('touchEnd');
-    await expectText('Changes: 2');
     await expectText('Mode: 2');
     assert.ok(Number(await range.inputValue()) > 0.75);
+    const afterDragChanges = Number((await page.getByText(/^Changes: \d+$/).textContent()).split(': ')[1]);
+    assert.ok(afterDragChanges >= 3, `expected Begin/Moving/End callbacks, got ${afterDragChanges}`);
 
     // Repeated DOM notifications within one frame publish a single update.
     await range.evaluate(input => {
@@ -87,11 +88,11 @@ const server = http.createServer((req, res) => {
       }
     });
     await expectText('Level: -0.75');
-    await expectText('Changes: 3');
+    await expectText(`Changes: ${afterDragChanges + 1}`);
     await range.evaluate(input => input.dispatchEvent(new Event('change', { bubbles: true })));
     await page.getByRole('button', { name: 'Restore defaults' }).click();
     await expectText('Level: 0.5');
-    await expectText('Changes: 3');
+    await expectText(`Changes: ${afterDragChanges + 1}`);
     // Keep the first action in flight while another edit replaces its DOM node.
     await range.evaluate(async input => {
       const app = window.__wasmanyStudio.getInstances()[0];
@@ -121,7 +122,7 @@ const server = http.createServer((req, res) => {
       }
     });
     await expectText('Level: 1.75');
-    await expectText('Changes: 5');
+    await expectText(`Changes: ${afterDragChanges + 3}`);
     assert.equal(await range.inputValue(), '1.75');
     console.log('ArkUI Slider passed offline keyboard, touch drag, accessibility and input coalescing');
   } finally {

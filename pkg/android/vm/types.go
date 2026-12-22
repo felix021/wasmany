@@ -77,9 +77,10 @@ type Method struct {
 	ParsedAnnotations []dex.Annotation
 	ParamAnnotations  [][]dex.Annotation
 
-	canFastCall bool
-	threadTrace bool
-	execCount   uint32
+	canFastCall   bool
+	threadTrace   bool
+	callerForName bool
+	execCount     uint32
 	compiled    atomic.Pointer[compiledMethod]
 	tier2       atomic.Pointer[compiledMethod]
 	cachedVM    atomic.Pointer[VM]
@@ -88,6 +89,7 @@ type Method struct {
 
 func (m *Method) initFastMeta() {
 	m.threadTrace = m.Native != nil && m.Name == "getStackTrace" && m.Class != nil && m.Class.Descriptor == "Ljava/lang/Thread;" && m.Descriptor == "()[Ljava/lang/StackTraceElement;"
+	m.callerForName = m.Native != nil && m.Name == "forName" && m.Class != nil && m.Class.Descriptor == "Ljava/lang/Class;" && m.Descriptor == "(Ljava/lang/String;)Ljava/lang/Class;"
 	if len(m.Params) > 0 && m.ParamWordOffsets == nil {
 		offs := make([]uint8, len(m.Params))
 		w := uint8(0)
@@ -127,7 +129,12 @@ func (m *Method) fastDexCache(v *VM) *dexCache {
 			return dc
 		}
 	}
-	dc := v.getDexCache(m.Dex)
+	var dc *dexCache
+	if m.Class != nil && m.Class.Scope != nil {
+		dc = m.Class.Scope.getDexCache(m.Dex)
+	} else {
+		dc = v.getDexCache(m.Dex)
+	}
 	if m.cachedVM.Load() == nil && m.cachedVM.CompareAndSwap(nil, v) {
 		m.cachedDC.Store(dc)
 	}
@@ -308,6 +315,42 @@ type Class struct {
 	Methods    map[string]*Method
 	MethodList []*Method
 	ClassObj   *Object
+	classObjAt atomic.Pointer[Object]
+
+	Scope     *ClassScope
+	loaderMu  sync.RWMutex
+	loaderObj *Object
+	loaderSet bool
+}
+
+func (c *Class) SetLoader(loader *Object) {
+	if c == nil {
+		return
+	}
+	c.loaderMu.Lock()
+	c.loaderObj = loader
+	c.loaderSet = true
+	c.loaderMu.Unlock()
+}
+
+func (c *Class) HasLoader() bool {
+	if c == nil {
+		return false
+	}
+	c.loaderMu.RLock()
+	ok := c.loaderSet
+	c.loaderMu.RUnlock()
+	return ok
+}
+
+func (c *Class) LoaderObject() *Object {
+	if c == nil {
+		return nil
+	}
+	c.loaderMu.RLock()
+	o := c.loaderObj
+	c.loaderMu.RUnlock()
+	return o
 }
 
 func (c *Class) clearPtrCache() {

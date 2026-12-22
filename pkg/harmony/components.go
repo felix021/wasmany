@@ -50,6 +50,8 @@ func (ctx *pandaExecCtx) construct(constructor pandaVal, args []pandaVal, depth 
 			return pandaVal{kind: pvObj, s: "error", props: map[string]pandaVal{"name": {kind: pvStr, s: constructor.s}, "message": {kind: pvStr, s: message}}}
 		case "ArrayBuffer", "Uint8Array":
 			return ctx.newByteBuffer(constructor.s, args)
+		case "DataView":
+			return ctx.constructDataView(args)
 		case "XComponentController":
 			if len(args) == 0 {
 				return pandaVal{kind: pvObj, s: constructor.s, props: make(map[string]pandaVal), members: make(map[string]pandaVal)}
@@ -99,9 +101,12 @@ func (ctx *pandaExecCtx) construct(constructor pandaVal, args []pandaVal, depth 
 				}
 				return pandaVal{kind: pvObj, s: constructor.s, props: map[string]pandaVal{field: {kind: pvInt}}}
 			}
-		case "ObservedPropertySimplePU", "ObservedPropertyObjectPU", "SynchedPropertySimpleOneWayPU", "SynchedPropertyObjectOneWayPU":
-			if len(args) >= 3 {
-				return pandaVal{kind: pvObj, s: "property", props: map[string]pandaVal{"__value": args[0], "__key": args[2]}}
+		case "ObservedPropertySimplePU", "ObservedPropertyObjectPU",
+			"SynchedPropertySimpleOneWayPU", "SynchedPropertyObjectOneWayPU",
+			"SynchedPropertySimpleTwoWayPU", "SynchedPropertyObjectTwoWayPU",
+			"SynchedPropertyNesedObjectPU", "SynchedPropertyNestedObjectPU":
+			if len(args) >= 1 {
+				return newObservedPropertyWrapper(ctx.rt, constructor.s, args)
 			}
 		case "PanGestureOptions":
 			fields := make(map[string]pandaVal)

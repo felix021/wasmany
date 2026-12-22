@@ -12,7 +12,7 @@ func isPublicReflectConstructor(m *vm.Method) bool {
 	return m.AccessFlags&dex.AccPublic != 0 || (m.Class.IsHost && m.AccessFlags == 0)
 }
 
-func reflectConstructorArg(v *vm.VM, target string, arg *vm.Object) (vm.Val, bool) {
+func reflectConstructorArg(v *vm.VM, scope *vm.ClassScope, target string, arg *vm.Object) (vm.Val, bool) {
 	if len(target) != 1 {
 		if arg == nil {
 			return vm.NullVal(), true
@@ -25,7 +25,7 @@ func reflectConstructorArg(v *vm.VM, target string, arg *vm.Object) (vm.Val, boo
 		if len(actual) == 1 || len(expected) == 1 {
 			return vm.RefVal(arg), actual == expected
 		}
-		return vm.RefVal(arg), v.IsAssignableFrom(arg.Class, v.ResolveClass(target))
+		return vm.RefVal(arg), v.IsAssignableFrom(arg.Class, v.ResolveClassInScope(scope, target))
 	}
 	if arg == nil {
 		return vm.NullVal(), false

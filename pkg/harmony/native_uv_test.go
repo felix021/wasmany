@@ -37,8 +37,8 @@ func TestCompiledNativeUV(t *testing.T) {
 		t.Fatal(err)
 	}
 	so := rt.Files["libs/arm64-v8a/libuv_demo.so"]
-	bad := bytes.ReplaceAll(so, []byte("uv_async_send"), []byte("uv_poll_start"))
-	if _, err := linkNative(bad, maxNativeBytes); err == nil || !strings.Contains(err.Error(), "unavailable libuv.so symbol \"uv_poll_start\"") {
+	bad := bytes.ReplaceAll(so, []byte("uv_async_send"), []byte("uv_pipe_chmod"))
+	if _, err := linkNative(bad, maxNativeBytes); err == nil || !strings.Contains(err.Error(), "unavailable libuv.so symbol \"uv_pipe_chmod\"") {
 		t.Fatal("unsupported poll was not diagnosed", err)
 	}
 	bad = bytes.ReplaceAll(so, []byte("libuv.so"), []byte("libm.so\x00"))

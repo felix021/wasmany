@@ -1337,7 +1337,8 @@ func (c *GLESContext) DrawElementsInstanced(mode uint32, count int32, typ uint32
 }
 
 func (c *GLESContext) DrawRangeElements(mode, start, end uint32, count int32, typ uint32, indicesPtr uint64, mem GuestMemReader) {
-	if count <= 0 {
+	const maxDrawElements = 1 << 20
+	if count <= 0 || count > maxDrawElements {
 		return
 	}
 	c.mu.Lock()
@@ -1345,33 +1346,37 @@ func (c *GLESContext) DrawRangeElements(mode, start, end uint32, count int32, ty
 	vao := c.curVAO()
 	offset := uint32(indicesPtr)
 	restoredEBO := false
-	maxVert := int(end) + 1
-	if maxVert <= 0 {
-		maxVert = int(count)
+	maxVert := int(count)
+	if end < maxDrawElements {
+		if v := int(end) + 1; v > maxVert {
+			maxVert = v
+		}
 	}
 	if vao.eboID == 0 && indicesPtr != 0 && mem != nil {
 		idxSize := glTypeByteSize(typ)
 		byteLen := int(count) * idxSize
-		if data, err := mem.ReadBytes(indicesPtr, byteLen); err == nil {
-			if v := maxIndexFromSlice(data, typ, int(count)) + 1; v > maxVert {
-				maxVert = v
-			}
-			if !c.streamIBOInit {
-				c.streamIBOInit = true
-				c.w.Op(OpCreateBuffer)
+		if byteLen > 0 && byteLen <= 16<<20 {
+			if data, err := mem.ReadBytes(indicesPtr, byteLen); err == nil {
+				if v := maxIndexFromSlice(data, typ, int(count)) + 1; v > maxVert && v <= maxDrawElements {
+					maxVert = v
+				}
+				if !c.streamIBOInit {
+					c.streamIBOInit = true
+					c.w.Op(OpCreateBuffer)
+					c.w.U32(streamIBO)
+				}
+				c.w.Op(OpBindBuffer)
+				c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
 				c.w.U32(streamIBO)
+				c.w.Op(OpBufferData)
+				c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
+				c.w.U32(uint32(len(data)))
+				c.w.U32(GL_STREAM_DRAW)
+				c.w.U8(1)
+				c.w.Bytes(data)
+				offset = 0
+				restoredEBO = true
 			}
-			c.w.Op(OpBindBuffer)
-			c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
-			c.w.U32(streamIBO)
-			c.w.Op(OpBufferData)
-			c.w.U32(GL_ELEMENT_ARRAY_BUFFER)
-			c.w.U32(uint32(len(data)))
-			c.w.U32(GL_STREAM_DRAW)
-			c.w.U8(1)
-			c.w.Bytes(data)
-			offset = 0
-			restoredEBO = true
 		}
 	}
 	c.uploadClientAttribsLocked(maxVert, mem)
@@ -1708,11 +1713,14 @@ func (c *GLESContext) ClientWaitSync(sync uint32, flags uint32, timeout uint64) 
 func (c *GLESContext) WaitSync(sync uint32, flags uint32, timeout uint64) {}
 
 func (c *GLESContext) GetInternalformativ(target, internalformat, pname uint32) []int32 {
+	c.mu.Lock()
+	maxSamples := c.caps.MaxSamples
+	c.mu.Unlock()
 	switch pname {
 	case 0x9380: // GL_NUM_SAMPLE_COUNTS
 		return []int32{1}
 	case 0x80A9, GL_MAX_SAMPLES: // GL_SAMPLES / GL_MAX_SAMPLES
-		return []int32{c.caps.MaxSamples}
+		return []int32{maxSamples}
 	default:
 		return []int32{0}
 	}
@@ -1730,7 +1738,15 @@ func (c *GLESContext) InvalidateFramebuffer(target uint32, attachments []uint32)
 }
 
 func (c *GLESContext) InvalidateSubFramebuffer(target uint32, attachments []uint32, x, y, w, h int32) {
-	c.InvalidateFramebuffer(target, attachments)
+	if w <= 0 || h <= 0 {
+		return
+	}
+	c.mu.Lock()
+	fullCover := x <= 0 && y <= 0 && w >= c.viewport[2] && h >= c.viewport[3] && c.viewport[2] > 0 && c.viewport[3] > 0
+	c.mu.Unlock()
+	if fullCover {
+		c.InvalidateFramebuffer(target, attachments)
+	}
 }
 
 // ==================== Framebuffers & Renderbuffers ====================

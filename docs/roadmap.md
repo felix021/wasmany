@@ -4,6 +4,13 @@ See the [mobile compatibility review](mobile-compatibility-review.md) for curren
 
 ## Completed Milestones
 
+### v0.6.2
+
+- **Android**: per-`ClassLoader` class isolation (`ClassScope`), two-pass `RelativeLayout` (RTL/baseline/cycle breaking), `TreeSet` / `ConcurrentSkipListSet` range views, `SharedPreferences` XML import & change listeners, WebView HTML `<meta charset>` sniffing, and `glSamplerParameteriv` / `SYS_fallocate` / `LayoutIfNeeded` / `Intent.getPackage` fixes.
+- **iOS**: dynamic `safeAreaInsets` & `adjustedContentInset` across `UINavigationController` / `UITabBarController`, `UITableViewHeaderFooterView` section reuse, per-section `UICollectionViewFlowLayout` insets/spacing, `bplist00` `NSKeyedArchiver` nib decoding with DAG/depth bounds, Swift `Set`/`Array` bidirectional bridging, `NSEnumerator`, and ARM64 C++ SIMD rounding/accumulating right-shift parity.
+- **HarmonyOS**: `@Watch` & `@ObjectLink` reactivity, full `Slider` modes/vertical/reverse styling, N-API `DataView`, `libqos.so`, `libimage_ndk.z.so`, `librawfile` 32/64-bit virtual FDs, `libuv` timers & virtual-FD poll, plus bounded ZIP extraction and VSync/ImageNDK stability fixes.
+- **Security & Web Runtime**: RFC 6265 subdomain & `localhost` cookie jar, hardened loopback isolation (`*.localhost`, IPv4-mapped IPv6, scheme-relative & relative URLs), SQLite WAL salt-checked persistence & error-safe `finalize`, Wabo Agent RPC fixes, and DOM XSS removal in multi-platform headers.
+
 ### v0.6.1
 
 - Wabo provides 21 tools, a collapsible list of 17 provider presets and a narrow-screen layout.

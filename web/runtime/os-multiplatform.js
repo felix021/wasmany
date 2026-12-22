@@ -258,21 +258,32 @@
     const apiBadge = (snap.graphicsApi || snap.subsystem || 'win32').toUpperCase();
     const hdr = document.createElement('div');
     hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:7px 11px;background:linear-gradient(90deg,#0f172a,#1e293b);border-bottom:1px solid rgba(148,163,184,0.22);font-size:11.5px;flex-shrink:0;gap:8px;';
-    hdr.innerHTML = `
-      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
-        <span>🪟</span>
-        <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${snap.windowTitle || 'Windows App'}</strong>
-        <span style="font-size:10px;padding:1px 6px;border-radius:5px;background:rgba(56,189,248,0.2);color:#38bdf8;font-weight:800;">${(snap.arch || 'win64').toUpperCase()} · ${apiBadge}</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;color:#94a3b8;font-family:var(--mono,monospace);font-size:11px;">
-        <span>${snap.width || 640}×${snap.height || 480}</span>
-        <span>F:${snap.frameCount || 0}</span>
-        <button class="btn btn-sm win32-step-btn" style="font-size:10.5px;padding:2px 8px;">▶ Step Frame</button>
-      </div>
-    `;
-    hdr.querySelector('.win32-step-btn').onclick = () => {
+    const left = document.createElement('div');
+    left.style.cssText = 'display:flex;align-items:center;gap:7px;min-width:0;';
+    const winIcon = document.createElement('span');
+    winIcon.textContent = '🪟';
+    const titleEl = document.createElement('strong');
+    titleEl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    titleEl.textContent = snap.windowTitle || 'Windows App';
+    const badgeEl = document.createElement('span');
+    badgeEl.style.cssText = 'font-size:10px;padding:1px 6px;border-radius:5px;background:rgba(56,189,248,0.2);color:#38bdf8;font-weight:800;';
+    badgeEl.textContent = `${(snap.arch || 'win64').toUpperCase()} · ${apiBadge}`;
+    left.append(winIcon, titleEl, badgeEl);
+    const right = document.createElement('div');
+    right.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;color:#94a3b8;font-family:var(--mono,monospace);font-size:11px;';
+    const dimEl = document.createElement('span');
+    dimEl.textContent = `${Number(snap.width) || 640}×${Number(snap.height) || 480}`;
+    const frameEl = document.createElement('span');
+    frameEl.textContent = `F:${Number(snap.frameCount) || 0}`;
+    const stepBtn = document.createElement('button');
+    stepBtn.className = 'btn btn-sm win32-step-btn';
+    stepBtn.style.cssText = 'font-size:10.5px;padding:2px 8px;';
+    stepBtn.textContent = '▶ Step Frame';
+    stepBtn.onclick = () => {
       inst.callWorker('tickTimers').then((sj) => inst.applySnapshotJSON(sj, true)).catch(() => {});
     };
+    right.append(dimEl, frameEl, stepBtn);
+    hdr.append(left, right);
     wrap.appendChild(hdr);
 
     if (snap.subsystem === 'console') {
@@ -537,7 +548,8 @@
     const reuse = editor && snap.inputSession && editor.dataset.session === String(snap.inputSession);
     if (reuse) inst.elScreen.querySelector(':scope > .harmony-arkui-view')?.remove();
     else inst.elScreen.replaceChildren();
-    const primary = snap.themePrimary || '#0A59F7';
+    const rawPrimary = String(snap.themePrimary || '').trim();
+    const primary = /^#[0-9a-fA-F]{3,8}$|^rgba?\(\s*[0-9.,%\s]+\)$/.test(rawPrimary) ? rawPrimary : '#0A59F7';
     const isDark = snap.state && snap.state.darkMode === 'true';
     const bgMain = isDark ? '#0B0F17' : '#F3F5F9';
     const bgCard = isDark ? '#161D2A' : '#FFFFFF';
@@ -550,20 +562,38 @@
 
     const bar = document.createElement('div');
     bar.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;background:${bgCard};border-bottom:1px solid rgba(148,163,184,0.18);flex-shrink:0;`;
-    bar.innerHTML = `
-      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-        ${snap.iconDataUri
-          ? `<img src="${snap.iconDataUri}" alt="" style="width:34px;height:34px;border-radius:9px;object-fit:cover;flex-shrink:0;" />`
-          : `<div style="width:34px;height:34px;border-radius:9px;background:${primary};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:14px;">HM</div>`}
-        <div style="min-width:0;">
-          <div data-app-label style="font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
-          <div data-app-meta style="font-size:10.5px;color:${fgSub};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
-        </div>
-      </div>
-      <span style="font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(10,89,247,0.12);color:${primary};font-weight:700;flex-shrink:0;">HarmonyOS</span>
-    `;
-    bar.querySelector('[data-app-label]').textContent = snap.appName || 'HarmonyOS App';
-    bar.querySelector('[data-app-meta]').textContent = [(snap.packageFormat || 'hap').toUpperCase(), snap.arkVmVersion, snap.bundleName].filter(Boolean).join(' · ');
+    const barLeft = document.createElement('div');
+    barLeft.style.cssText = 'display:flex;align-items:center;gap:10px;min-width:0;';
+    const iconUri = typeof snap.iconDataUri === 'string' && /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(snap.iconDataUri)
+      ? snap.iconDataUri : '';
+    if (iconUri) {
+      const img = document.createElement('img');
+      img.src = iconUri;
+      img.alt = '';
+      img.style.cssText = 'width:34px;height:34px;border-radius:9px;object-fit:cover;flex-shrink:0;';
+      barLeft.appendChild(img);
+    } else {
+      const hm = document.createElement('div');
+      hm.style.cssText = `width:34px;height:34px;border-radius:9px;background:${primary};color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:14px;`;
+      hm.textContent = 'HM';
+      barLeft.appendChild(hm);
+    }
+    const barInfo = document.createElement('div');
+    barInfo.style.cssText = 'min-width:0;';
+    const appLabelEl = document.createElement('div');
+    appLabelEl.dataset.appLabel = '';
+    appLabelEl.style.cssText = 'font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    appLabelEl.textContent = snap.appName || 'HarmonyOS App';
+    const appMetaEl = document.createElement('div');
+    appMetaEl.dataset.appMeta = '';
+    appMetaEl.style.cssText = `font-size:10.5px;color:${fgSub};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`;
+    appMetaEl.textContent = [(snap.packageFormat || 'hap').toUpperCase(), snap.arkVmVersion, snap.bundleName].filter(Boolean).join(' · ');
+    barInfo.append(appLabelEl, appMetaEl);
+    barLeft.appendChild(barInfo);
+    const barTag = document.createElement('span');
+    barTag.style.cssText = `font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(10,89,247,0.12);color:${primary};font-weight:700;flex-shrink:0;`;
+    barTag.textContent = 'HarmonyOS';
+    bar.append(barLeft, barTag);
     wrap.appendChild(bar);
 
     const body = document.createElement('div');
@@ -594,19 +624,42 @@
       inst.arkSliderJobs = new Map();
     }
     const sliderJobs = inst.arkSliderJobs;
+    const enqueueSliderEvent = (action, input, dispatch, mode, value) => {
+      let job = sliderJobs.get(action);
+      if (!job) {
+        job = { input, dispatch, queue: [] };
+        sliderJobs.set(action, job);
+      } else {
+        job.input = input;
+        job.dispatch = dispatch;
+      }
+      const q = job.queue;
+      const last = q.length ? q[q.length - 1] : null;
+      // Coalesce consecutive Moving or Click edits within the same animation frame
+      // while preserving distinct Begin -> Moving -> End lifecycle transitions.
+      if (last && last.mode === mode && (mode === 1 || mode === 3)) {
+        last.value = value;
+      } else if (last && last.mode === mode && last.value === value) {
+        return;
+      } else if (!last && job.sending && job.sending.mode === mode && job.sending.value === value) {
+        return;
+      } else {
+        q.push({ mode, value });
+      }
+      scheduleSlider(action, job);
+    };
     const scheduleSlider = (action, job) => {
       if (job.frame || job.sending) return;
       job.frame = requestAnimationFrame(async () => {
         job.frame = 0;
-        if (worker !== inst.worker || !job.input.isConnected || !job.pending) {
+        if (worker !== inst.worker || !job.input.isConnected || !job.queue.length) {
           sliderJobs.delete(action);
           return;
         }
-        job.sending = job.pending;
-        job.pending = null;
+        job.sending = job.queue.shift();
         await job.dispatch(action, job.sending.mode + ':' + job.sending.value);
         job.sending = null;
-        if (job.pending) scheduleSlider(action, job);
+        if (job.queue.length) scheduleSlider(action, job);
         else sliderJobs.delete(action);
       });
     };
@@ -765,44 +818,80 @@
           input.type = 'range';
           input.className = 'harmony-slider';
           input.dataset.action = node.action;
+          if (slider.vertical) input.dataset.vertical = 'true';
+          if (slider.reverse) input.dataset.reverse = 'true';
+          if (slider.style) input.dataset.sliderStyle = slider.style;
           input.min = slider.min;
           input.max = slider.max;
           input.step = slider.step;
           input.value = slider.value;
           input.disabled = Boolean(slider.disabled);
           input.setAttribute('aria-label', slider.label || '滑块');
-          input.style.cssText = `width:100%;height:36px;margin:0;box-sizing:border-box;accent-color:${primary};touch-action:pan-y;`;
+          if (slider.vertical) input.setAttribute('aria-orientation', 'vertical');
+          const accent = slider.selectedColor || slider.blockColor || primary;
+          const thickness = slider.trackThickness > 0 ? Math.min(32, Math.max(2, slider.trackThickness)) : 0;
+          let css = `margin:0;box-sizing:border-box;accent-color:${accent};`;
+          if (slider.vertical) {
+            css += `writing-mode:vertical-lr;width:36px;height:140px;touch-action:pan-x;`;
+            if (!slider.reverse) css += 'direction:rtl;';
+          } else {
+            css += `width:100%;height:${Math.max(36, thickness + 16)}px;touch-action:pan-y;`;
+            if (slider.reverse) css += 'direction:rtl;';
+          }
+          if (slider.trackColor) css += `--ark-track-color:${slider.trackColor};`;
+          if (slider.blockColor) css += `--ark-block-color:${slider.blockColor};`;
+          if (thickness) css += `--ark-track-thickness:${thickness}px;`;
+          if (slider.showTips) input.title = slider.tipText || `${slider.value}`;
+          input.style.cssText = css;
           const existing = sliderJobs.get(node.action);
           if (existing) {
             existing.input = input;
             existing.dispatch = dispatchArk;
-            if (existing.pending) input.value = existing.pending.value;
+            if (existing.queue.length) input.value = existing.queue[existing.queue.length - 1].value;
           }
           if (activeSlider === node.action) restoreSlider = input;
-          let pointerStart, dragged;
+          let pointerStart = null, dragged = false, began = false;
+          const coord = e => (slider.vertical ? e.clientY : e.clientX);
           input.onpointerdown = e => {
-            pointerStart = e.clientX;
+            if (input.disabled) return;
+            pointerStart = coord(e);
             dragged = false;
+            began = false;
           };
           input.onpointermove = e => {
-            if (pointerStart != null && Math.abs(e.clientX - pointerStart) > 4) dragged = true;
+            if (pointerStart != null && Math.abs(coord(e) - pointerStart) > 4) {
+              if (!dragged && !began) {
+                began = true;
+                enqueueSliderEvent(node.action, input, dispatchArk, 0, String(slider.value));
+              }
+              dragged = true;
+            }
           };
-          input.onkeydown = () => { pointerStart = null; };
-          // Native range input previews all touch positions. Commit only
-          // once per completed pointer edit and coalesce keyboard changes.
+          input.onkeydown = () => { pointerStart = null; dragged = false; began = false; };
+          input.oninput = () => {
+            if (slider.showTips && !slider.tipText) input.title = input.value;
+            if (pointerStart != null && dragged) {
+              if (!began) {
+                began = true;
+                enqueueSliderEvent(node.action, input, dispatchArk, 0, String(slider.value));
+              }
+              enqueueSliderEvent(node.action, input, dispatchArk, 1, input.value);
+            }
+          };
           input.onchange = () => {
             const value = input.value;
-            const mode = pointerStart != null && dragged ? 2 : 3;
+            const wasDrag = pointerStart != null && dragged;
             pointerStart = null;
-            let job = sliderJobs.get(node.action);
-            if (!job && Number(value) === slider.value) return;
-            if (!job) {
-              job = { input, dispatch: dispatchArk };
-              sliderJobs.set(node.action, job);
+            dragged = false;
+            if (wasDrag) {
+              if (!began) enqueueSliderEvent(node.action, input, dispatchArk, 0, String(slider.value));
+              began = false;
+              enqueueSliderEvent(node.action, input, dispatchArk, 2, value);
+              return;
             }
-            if ((job.pending || job.sending)?.value === value) return;
-            job.pending = { value, mode };
-            scheduleSlider(node.action, job);
+            began = false;
+            if (!sliderJobs.get(node.action) && Number(value) === slider.value) return;
+            enqueueSliderEvent(node.action, input, dispatchArk, 3, value);
           };
           return input;
         }

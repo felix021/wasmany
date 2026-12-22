@@ -441,15 +441,11 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 	}
 	r.trapMu.RUnlock()
 	if ok {
-		if r.curCPUByGid == nil {
-			r.curCPUMu.Lock()
-			if r.curCPUByGid == nil {
-				r.curCPUByGid = make(map[int64]*arm64.CPU)
-			}
-			r.curCPUMu.Unlock()
-		}
 		gid := curGoID()
 		r.curCPUMu.Lock()
+		if r.curCPUByGid == nil {
+			r.curCPUByGid = make(map[int64]*arm64.CPU)
+		}
 		prevCPU := r.curCPUByGid[gid]
 		r.curCPUByGid[gid] = cpu
 		r.curCPUMu.Unlock()

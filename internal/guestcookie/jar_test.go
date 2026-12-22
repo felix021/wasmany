@@ -24,7 +24,8 @@ func TestJarScope(t *testing.T) {
 		origin + "/cartoon":                           "key=root; session=1",
 		origin + "/cart%2Fadd":                        "key=root; session=1",
 		"http://shop.example.invalid/cart":            "lang=\"a b\"; key=root; session=1",
-		"https://sub.shop.example.invalid/cart":       "",
+		"https://sub.shop.example.invalid/cart":       "key=root",
+		"https://evilshop.example.invalid/cart":       "",
 		"https://shop.example.invalid.evil.test/cart": "",
 		"file:///cart":                                "",
 	} {
@@ -56,6 +57,29 @@ func TestJarScope(t *testing.T) {
 	}
 }
 
+func TestParentDomainSubdomainSharing(t *testing.T) {
+	var j Jar
+	if !j.SetLine("https://shop.example.invalid/login", "sso=shared; Path=/; Domain=example.invalid; Secure") {
+		t.Fatal("parent domain cookie rejected")
+	}
+	if !j.SetLine("https://shop.example.invalid/login", "local=shop; Path=/") {
+		t.Fatal("host-only cookie rejected")
+	}
+	if got := j.Header("https://api.example.invalid/v1"); got != "sso=shared" {
+		t.Fatalf("sibling subdomain got %q, want sso=shared", got)
+	}
+	if got := j.Header("https://example.invalid/"); got != "sso=shared" {
+		t.Fatalf("apex domain got %q, want sso=shared", got)
+	}
+	if got := j.Header("https://shop.example.invalid/"); got != "sso=shared; local=shop" {
+		t.Fatalf("origin host got %q, want both cookies", got)
+	}
+	// Insecure subdomain must not overwrite a Secure parent-domain cookie.
+	if j.SetLine("http://api.example.invalid/v1", "sso=hijack; Path=/; Domain=example.invalid") {
+		t.Fatal("insecure subdomain overwrote Secure parent cookie")
+	}
+}
+
 func TestExpiryAndReplacement(t *testing.T) {
 	var j Jar
 	for _, line := range []string{"n=one", "b=2", "n=three; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600"} {
@@ -76,10 +100,30 @@ func TestExpiryAndReplacement(t *testing.T) {
 
 func TestInvalidCookie(t *testing.T) {
 	var j Jar
-	for _, line := range []string{"bad name=x", "a=b\r\nHost: invalid", "x=" + strings.Repeat("a", maxBytes), "a=1; Domain=example.invalid", "a=1; Domain=other.example.invalid", "__Host-a=b; Secure", "__Host-a=b; Secure; Path=/; Domain=shop.example.invalid", "__Secure-a=b", "k=x; SameSite=None", "k=x; Partitioned; Secure"} {
+	for _, line := range []string{
+		"bad name=x",
+		"a=b\r\nHost: invalid",
+		"x=" + strings.Repeat("a", maxBytes),
+		"a=1; Domain=invalid",
+		"a=1; Domain=.invalid",
+		"a=1; Domain=..example.invalid",
+		"a=1; Domain=sub.shop.example.invalid",
+		"a=1; Domain=other.example.invalid",
+		"__Host-a=b; Secure",
+		"__Host-a=b; Secure; Path=/; Domain=shop.example.invalid",
+		"__Secure-a=b",
+		"k=x; SameSite=None",
+		"k=x; Partitioned; Secure",
+	} {
 		if j.SetLine(origin, line) {
 			t.Errorf("accepted %.60s", line)
 		}
+	}
+	if j.SetLine("https://app.co.uk/", "a=1; Domain=co.uk") {
+		t.Error("accepted two-label public suffix Domain=co.uk")
+	}
+	if j.SetLine("https://127.0.0.1/", "a=1; Domain=0.0.1") {
+		t.Error("accepted IP suffix domain")
 	}
 	plain := "http://shop.example.invalid/"
 	if !j.SetLine(origin, "a=s; Secure") || j.SetLine(plain, "a=1; Secure") || j.SetLine(plain, "a=1; Path=/cart") || j.SetLine(plain, "a=; Max-Age=0") || j.Header(origin) != "a=s" {
@@ -125,5 +169,20 @@ func BenchmarkSessionHeader(b *testing.B) {
 				j.Header(origin + "/cart")
 			}
 		})
+	}
+}
+
+func TestJarLocalhostDomainAndExpandedPublicSuffixes(t *testing.T) {
+	var j Jar
+	j.SetLine("http://localhost:8080/app", "local=1; Domain=localhost; Path=/")
+	if got := j.Header("http://localhost:8080/app"); got != "local=1" {
+		t.Fatalf("Domain=localhost cookie = %q, want %q", got, "local=1")
+	}
+	for _, host := range []string{"sub.workers.dev", "demo.netlify.app", "app.herokuapp.com"} {
+		suffix := host[strings.IndexByte(host, '.')+1:]
+		j.SetLine("https://"+host+"/", "bad=1; Domain="+suffix+"; Path=/")
+		if got := j.Header("https://" + host + "/"); got != "" {
+			t.Fatalf("public suffix %q should be rejected, got %q", suffix, got)
+		}
 	}
 }

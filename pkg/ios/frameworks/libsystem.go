@@ -1363,7 +1363,6 @@ func (e *Env) RegisterLibSystem() {
 		rt.CPU.X[0] = 0
 	})
 
-	e.registerSwiftSetBridge()
 	// Basic Swift ABI runtime primitives (safe memory / once / refcount support)
 	rt.RegisterSymbol("_swift_once", func(rt *objc.Runtime) {
 		pred, fn, ctx := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
@@ -1674,11 +1673,42 @@ func (e *Env) RegisterLibSystem() {
 		rt.Mem.Write64(meta, vwt)
 		return meta + 8
 	}
+	makeSwiftScalarMeta := func(size uint64, sym string) uint64 {
+		m := makeSwiftOpaqueMeta(rt, 16)
+		vwt := rt.Mem.Read64(m - 8)
+		rt.Mem.Write64(vwt+0x40, size)
+		rt.Mem.Write64(vwt+0x48, size)
+		rt.Mem.Write32(vwt+0x50, uint32(size-1))
+		rt.Mem.Write64(m, 0x200)
+		rt.DataSymbols[sym] = m
+		return m
+	}
+	for _, sc := range []struct {
+		size uint64
+		sym  string
+	}{
+		{1, "_$sSbN"},
+		{1, "_$ss4Int8VN"},
+		{1, "_$ss5UInt8VN"},
+		{2, "_$ss5Int16VN"},
+		{2, "_$ss6UInt16VN"},
+		{4, "_$ss5Int32VN"},
+		{4, "_$ss6UInt32VN"},
+		{4, "_$sSfN"},
+		{8, "_$ss5Int64VN"},
+		{8, "_$sSiN"},
+		{8, "_$ss6UInt64VN"},
+		{8, "_$sSuN"},
+		{8, "_$sSdN"},
+	} {
+		makeSwiftScalarMeta(sc.size, sc.sym)
+	}
 	stringMeta, urlMeta := makeSwiftOpaqueMeta(rt, 16), makeSwiftOpaqueMeta(rt, 16)
 	rt.Mem.Write64(stringMeta, 0x200) // Swift struct metadata
 	rt.Mem.Write64(urlMeta, 0x200)
 	rt.DataSymbols[swiftStringType] = stringMeta
-	e.registerSwiftArrayBridge(stringMeta, urlMeta, encodeSwiftString)
+	e.registerSwiftSetBridge(stringMeta, urlMeta, decodeSwiftString, encodeSwiftString)
+	e.registerSwiftArrayBridge(stringMeta, urlMeta, decodeSwiftString, encodeSwiftString)
 	e.registerSwiftURLBridge(urlMeta, decodeSwiftString, encodeSwiftString)
 	requestMeta := makeSwiftOpaqueMeta(rt, 16)
 	rt.Mem.Write64(requestMeta, 0x200)

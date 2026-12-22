@@ -28,6 +28,7 @@ type resolvedMethod struct {
 
 // dexCache holds pre-resolved runtime pointers for a single *dex.File inside a VM instance.
 type dexCache struct {
+	scope   *ClassScope
 	strings []*Object
 	types   []*Class
 	fields  []resolvedField
@@ -35,7 +36,12 @@ type dexCache struct {
 }
 
 func newDexCache(f *dex.File) *dexCache {
+	return newScopedDexCache(f, nil)
+}
+
+func newScopedDexCache(f *dex.File, scope *ClassScope) *dexCache {
 	dc := &dexCache{
+		scope:   scope,
 		strings: make([]*Object, len(f.Strings)),
 		types:   make([]*Class, len(f.Types)),
 		fields:  make([]resolvedField, len(f.Fields)),
@@ -88,13 +94,20 @@ func (v *VM) resolveDexString(f *dex.File, dc *dexCache, idx uint32) *Object {
 	return so
 }
 
+func (dc *dexCache) classScope() *ClassScope {
+	if dc == nil {
+		return nil
+	}
+	return dc.scope
+}
+
 func (v *VM) resolveDexType(f *dex.File, dc *dexCache, idx uint16) *Class {
 	if int(idx) < len(dc.types) {
 		if c := dc.types[idx]; c != nil {
 			return c
 		}
 	}
-	c := v.ResolveClass(f.Types[idx])
+	c := v.ResolveClassInScope(dc.classScope(), f.Types[idx])
 	c.ensureLayout()
 	if int(idx) < len(dc.types) {
 		dc.types[idx] = c
@@ -103,9 +116,13 @@ func (v *VM) resolveDexType(f *dex.File, dc *dexCache, idx uint16) *Class {
 }
 
 func (v *VM) resolveDexInstanceField(f *dex.File, idx uint16, rf *resolvedField) {
+	v.resolveDexInstanceFieldInScope(f, nil, idx, rf)
+}
+
+func (v *VM) resolveDexInstanceFieldInScope(f *dex.File, dc *dexCache, idx uint16, rf *resolvedField) {
 	fid := &f.Fields[idx]
 	rf.name = fid.Name
-	cls := v.ResolveClass(fid.Class)
+	cls := v.ResolveClassInScope(dc.classScope(), fid.Class)
 	cls.ensureLayout()
 	for cur := cls; cur != nil; cur = cur.Super {
 		if fld, ok := cur.FieldDefs[fid.Name]; ok && (fld.AccessFlags&dex.AccStatic) == 0 {
@@ -128,9 +145,13 @@ func (v *VM) resolveDexInstanceField(f *dex.File, idx uint16, rf *resolvedField)
 }
 
 func (v *VM) resolveDexStaticField(f *dex.File, idx uint16, rf *resolvedField) (*Val, *Object) {
+	return v.resolveDexStaticFieldInScope(f, nil, idx, rf)
+}
+
+func (v *VM) resolveDexStaticFieldInScope(f *dex.File, dc *dexCache, idx uint16, rf *resolvedField) (*Val, *Object) {
 	fid := &f.Fields[idx]
 	rf.name = fid.Name
-	cls := v.ResolveClass(fid.Class)
+	cls := v.ResolveClassInScope(dc.classScope(), fid.Class)
 	var owner *Class
 	for cur := cls; cur != nil; cur = cur.Super {
 		if fld, ok := cur.FieldDefs[fid.Name]; ok && (fld.AccessFlags&dex.AccStatic) != 0 {
@@ -160,7 +181,7 @@ func (v *VM) resolveDexStaticField(f *dex.File, idx uint16, rf *resolvedField) (
 	return cell, nil
 }
 
-func (v *VM) lookupVirtualCached(rcvCls *Class, mid *dex.MethodID, rm *resolvedMethod, isIface bool) *Method {
+func (v *VM) lookupVirtualCached(dc *dexCache, rcvCls *Class, mid *dex.MethodID, rm *resolvedMethod, isIface bool) *Method {
 	gen := atomic.LoadUint32(&v.overrideGen)
 	if rm.icGen == gen {
 		if rcvCls == rm.icCls0 {
@@ -177,7 +198,7 @@ func (v *VM) lookupVirtualCached(rcvCls *Class, mid *dex.MethodID, rm *resolvedM
 	target := v.LookupVirtual(rcvCls, mid.Name, mid.Descriptor)
 	if target == nil && isIface {
 		if rm.declClass == nil {
-			rm.declClass = v.ResolveClass(mid.Class)
+			rm.declClass = v.ResolveClassInScope(dc.classScope(), mid.Class)
 		}
 		if rm.declClass != nil {
 			target = v.LookupVirtual(rm.declClass, mid.Name, mid.Descriptor)

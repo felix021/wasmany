@@ -14,6 +14,8 @@ type arkObjectIdentity struct {
 	value    *pandaVal
 	buffer   *arkByteBuffer
 	pixelMap *arkPixelMap
+	imageReceiver *arkImageReceiver
+	imageFrame    *arkImageFrame
 }
 
 func (v pandaVal) withNapiRefIdentity() pandaVal {

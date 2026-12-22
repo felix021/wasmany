@@ -922,9 +922,28 @@ func (r *Runtime) ListVFS(dir string) []map[string]any {
 	return out
 }
 
+// Close releases all open sockets and background reader goroutines owned by r.
+func (r *Runtime) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	var socks []*linuxSocket
+	for _, ofd := range r.fds {
+		if ofd != nil && ofd.sock != nil {
+			socks = append(socks, ofd.sock)
+		}
+	}
+	r.mu.Unlock()
+	for _, s := range socks {
+		s.Close()
+	}
+}
+
 // RestartWithArgs re-initializes and runs the ELF binary cleanly with new CLI argv and optional initial stdin,
 // preserving any user-created files in VFS and the configured NetDialer.
 func (r *Runtime) RestartWithArgs(args []string, initialStdin string) (*Runtime, error) {
+	r.Close()
 	argv := args
 	if len(argv) == 0 {
 		argv = []string{r.ExecName}

@@ -568,6 +568,7 @@ async function readLocalHTTP({url, method = 'GET', headersJSON, body, redirect})
     if (target.protocol !== 'http:' || target.origin !== origin || target.username || target.password) {
       throw new TypeError('Cross-origin local redirect');
     }
+    method = String(method || 'GET').toUpperCase();
     if ((res.status === 303 && method !== 'HEAD' && method !== 'GET') ||
         ((res.status === 301 || res.status === 302) && method === 'POST')) {
       method = 'GET';

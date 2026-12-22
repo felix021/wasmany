@@ -4,7 +4,7 @@ Developer and AI agent guide for the **WasmAny** repository.
 
 ## Project Overview
 
-WasmAny compiles two clean-room mobile runtimes into a single Go → WebAssembly binary (`web/runtime/wasmany.wasm`, ~3.9 MB gzipped), paired with a multi-instance Web Worker UI (`web/`) and a zero-dependency Go HTTP/WebSocket server (`cmd/wasmany-server`):
+WasmAny compiles clean-room mobile and desktop runtimes into Go → WebAssembly binaries (`web/runtime/wasmany.wasm`, plus split `wasmany-android.wasm` and `wasmany-ios.wasm`), paired with a multi-instance Web Worker UI (`web/`) and a zero-dependency Go HTTP/WebSocket server (`cmd/wasmany-server`):
 
 - **iOS Runtime (`pkg/ios/`)**: 64-bit Mach-O loader (`macho`), virtual memory with fast-path accessors (`mem`), AArch64 CPU interpreter with inline scalar fast-paths and full ASIMD (`arm64`), Objective-C runtime (`objc`), and Apple framework shims (`frameworks`: VFS, libSystem/GCD, SQLite, Foundation, NSXMLParser, NSURLSession, UIKit, WebKit, AVFoundation).
 - **Android Runtime (`pkg/android/`)**:
@@ -64,6 +64,9 @@ make test
 - `docs/ios-runtime.md`: iOS ARM64 / Mach-O / ObjC internals
 - `docs/android-runtime.md`: Android Multi-DEX / Dalvik / ARM64 ELF & JNI internals
 - `docs/worker-protocol.md`: Worker RPC commands, WebView IPC, loopback bus, and UI snapshot contract
+- `docs/multi-platform-runtime.md`: Linux, Win32, HarmonyOS, and WasmAny OS runtimes
+- `docs/mobile-compatibility-review.md`: Mobile compatibility audit, benchmarks, and regression procedures
+- `docs/harmony-native-coverage.md`: HarmonyOS ARM64 native library & N-API coverage
 - `docs/net-policy.example.json`: Example outbound network security policy
 - `docs/auth-config.example.json`: Example optional OAuth2 / OIDC + relay whitelist configuration
 - `docs/roadmap.md`: Completed milestones and upcoming roadmap

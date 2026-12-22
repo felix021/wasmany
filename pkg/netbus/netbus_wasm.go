@@ -273,6 +273,9 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		u.mu.Lock()
 		u.wsReady = false
 		u.mu.Unlock()
+		if opened {
+			releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
+		}
 		return nil
 	})
 	u.onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {

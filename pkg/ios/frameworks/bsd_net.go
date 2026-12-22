@@ -141,6 +141,10 @@ func (s *darwinSocket) Close() {
 	tc := s.tcpConn
 	tl := s.tcpListener
 	uc := s.udpConn
+	queued := s.acceptQueue
+	s.acceptQueue = nil
+	s.rxBuf = nil
+	s.rxDgrams = nil
 	s.mu.Unlock()
 	if tc != nil {
 		_ = tc.Close()
@@ -150,6 +154,29 @@ func (s *darwinSocket) Close() {
 	}
 	if uc != nil {
 		_ = uc.Close()
+	}
+	for _, ac := range queued {
+		if ac.conn != nil {
+			_ = ac.conn.Close()
+		}
+	}
+}
+
+// CloseNetworking closes all open BSD sockets and listeners owned by the iOS Env.
+func (e *Env) CloseNetworking() {
+	if e == nil {
+		return
+	}
+	e.posixMu.Lock()
+	var socks []*darwinSocket
+	for _, ent := range e.posixFDs {
+		if ent != nil && ent.sock != nil {
+			socks = append(socks, ent.sock)
+		}
+	}
+	e.posixMu.Unlock()
+	for _, s := range socks {
+		s.Close()
 	}
 }
 
@@ -281,6 +308,9 @@ func (e *Env) parseDarwinSockaddr(addrPtr uint64, addrLen uint32) (host string, 
 			return "", 0, 0, false
 		}
 		b := m.ReadBytes(addrPtr+2, 6)
+		if len(b) < 6 {
+			return "", 0, 0, false
+		}
 		port = int(binary.BigEndian.Uint16(b[0:2]))
 		ip4 = binary.BigEndian.Uint32(b[2:6])
 		host = e.ipv4ToHost(ip4)
@@ -290,8 +320,12 @@ func (e *Env) parseDarwinSockaddr(addrPtr uint64, addrLen uint32) (host string, 
 			return "", 0, 0, false
 		}
 		pb := m.ReadBytes(addrPtr+2, 2)
+		ip6Raw := m.ReadBytes(addrPtr+8, 16)
+		if len(pb) < 2 || len(ip6Raw) < 16 {
+			return "", 0, 0, false
+		}
 		port = int(binary.BigEndian.Uint16(pb))
-		ip6 := net.IP(m.ReadBytes(addrPtr+8, 16))
+		ip6 := net.IP(ip6Raw)
 		if ip6.IsLoopback() || ip6.IsUnspecified() {
 			return "127.0.0.1", port, 0x7f000001, true
 		}
@@ -327,6 +361,13 @@ func (e *Env) writeDarwinSockaddrIn(addrPtr, lenPtr uint64, ip4 uint32, port int
 	}
 }
 
+const (
+	darwinMaxTCPRxBuf    = 4 << 20
+	darwinMaxAcceptQueue = 128
+	darwinMaxIOVCount    = 1024
+	darwinMaxIOVBytes    = 8 << 20
+)
+
 func (e *Env) startTCPRxPump(s *darwinSocket, c netbus.NetConn) {
 	atomic.AddInt32(&e.activeNetOps, 1)
 	go func() {
@@ -337,7 +378,16 @@ func (e *Env) startTCPRxPump(s *darwinSocket, c netbus.NetConn) {
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
 				s.mu.Lock()
-				s.rxBuf = append(s.rxBuf, chunk...)
+				if s.closed {
+					s.mu.Unlock()
+					_ = c.Close()
+					return
+				}
+				if len(s.rxBuf)+len(chunk) <= darwinMaxTCPRxBuf {
+					s.rxBuf = append(s.rxBuf, chunk...)
+				} else if len(s.rxBuf) < darwinMaxTCPRxBuf {
+					s.rxBuf = append(s.rxBuf, chunk[:darwinMaxTCPRxBuf-len(s.rxBuf)]...)
+				}
 				s.readGen++
 				s.mu.Unlock()
 				if e.WakeWorkers != nil {
@@ -781,21 +831,6 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			}
 		}
 		rt.CPU.X[0] = dst
-	})
-	rt.RegisterSymbol("_memchr", func(rt *objc.Runtime) {
-		ptr, ch, n := rt.CPU.X[0], byte(rt.CPU.X[1]), rt.CPU.X[2]
-		if n == 0 || ptr == 0 {
-			rt.CPU.X[0] = 0
-			return
-		}
-		b := rt.Mem.ReadBytes(ptr, n)
-		for i, c := range b {
-			if c == ch {
-				rt.CPU.X[0] = ptr + uint64(i)
-				return
-			}
-		}
-		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_strncmp", func(rt *objc.Runtime) {
 		p1, p2, n := rt.CPU.X[0], rt.CPU.X[1], int(rt.CPU.X[2])
@@ -1416,6 +1451,11 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 					_ = conn.Close()
 					return
 				}
+				if len(s.acceptQueue) >= darwinMaxAcceptQueue {
+					s.mu.Unlock()
+					_ = conn.Close()
+					continue
+				}
 				s.acceptQueue = append(s.acceptQueue, darwinAccepted{conn: conn, host: host, port: port})
 				s.readGen++
 				s.mu.Unlock()
@@ -1587,9 +1627,19 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		namePtr := rt.Mem.Read64(msgPtr + 0)
 		iovPtr := rt.Mem.Read64(msgPtr + 16)
 		iovLen := int(int32(rt.Mem.Read32(msgPtr + 24)))
+		if iovLen < 0 || iovLen > darwinMaxIOVCount {
+			e.setDarwinErrno(darwinEINVAL)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
 		totalCap := 0
 		for i := 0; i < iovLen; i++ {
-			totalCap += int(rt.Mem.Read64(iovPtr + uint64(i)*16 + 8))
+			seg := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
+			if seg > uint64(darwinMaxIOVBytes-totalCap) {
+				totalCap = darwinMaxIOVBytes
+				break
+			}
+			totalCap += int(seg)
 		}
 		if totalCap <= 0 {
 			rt.CPU.X[0] = 0
@@ -1629,11 +1679,16 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		fd := int32(rt.CPU.X[0])
 		iovPtr := rt.CPU.X[1]
 		iovCnt := int(int32(rt.CPU.X[2]))
+		if iovCnt < 0 || iovCnt > darwinMaxIOVCount {
+			e.setDarwinErrno(darwinEINVAL)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
 		var combined []byte
 		for i := 0; i < iovCnt; i++ {
 			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
 			ln := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
-			if base != 0 && ln > 0 && ln <= 4<<20 {
+			if base != 0 && ln > 0 && ln <= 4<<20 && uint64(len(combined))+ln <= darwinMaxIOVBytes {
 				combined = append(combined, rt.Mem.ReadBytes(base, ln)...)
 			}
 		}

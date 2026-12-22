@@ -71,14 +71,25 @@ func registerClassLookup(v *vm.VM) {
 			if exc != nil {
 				return vm.NullVal(), exc
 			}
-			if len(args) > 1 && args[2].Ref != nil {
+			var cls *vm.Class
+			loader := (*vm.Object)(nil)
+			hasLoaderArg := len(args) > 1
+			if hasLoaderArg {
+				loader = args[2].Ref
+			} else if caller := v.CallerClass(); caller != nil && caller.HasLoader() {
+				loader = caller.LoaderObject()
+				if loader == nil && caller.Scope != nil {
+					cls = v.FindDefinedClassInScope(caller.Scope, desc)
+				}
+			}
+			if cls == nil && loader != nil {
 				component := strings.TrimLeft(desc, "[")
 				if len(component) > 1 {
 					arg := args[0]
 					if component != desc {
 						arg = vm.RefVal(v.NewString(vm.DescriptorToClassName(component)))
 					}
-					value, exc := v.CallVirtual(args[2].Ref, "loadClass", javaClassLookupDesc, arg)
+					value, exc := v.CallVirtual(loader, "loadClass", javaClassLookupDesc, arg)
 					if exc != nil {
 						return vm.NullVal(), exc
 					}
@@ -89,9 +100,26 @@ func registerClassLookup(v *vm.VM) {
 					if loaded == nil || loaded.Descriptor != component {
 						return vm.NullVal(), classLookupMissing(v, name)
 					}
+					if component == desc {
+						cls = loaded
+					} else {
+						cls = v.ResolveClassInScope(loaded.Scope, desc)
+					}
 				}
 			}
-			cls := v.FindDefinedClass(desc)
+			if cls == nil {
+				if hasLoaderArg && loader == nil {
+					cls = v.FindBootstrapClass(desc)
+				} else if !hasLoaderArg {
+					if caller := v.CallerClass(); caller != nil && caller.HasLoader() && caller.LoaderObject() == nil {
+						// Already searched caller.Scope above; do not fall through to appCL.
+					} else {
+						cls = v.FindDefinedClass(desc)
+					}
+				} else {
+					cls = v.FindDefinedClass(desc)
+				}
+			}
 			if cls == nil {
 				return vm.NullVal(), classLookupMissing(v, name)
 			}

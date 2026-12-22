@@ -2,6 +2,7 @@ package harmony
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -21,6 +22,7 @@ var nativeLibc = map[string]bool{
 	"strstr": true, "strpbrk": true, "strspn": true, "strcspn": true,
 	"__strlen_chk": true, "__strchr_chk": true, "__strrchr_chk": true, "__strcpy_chk": true,
 	"__strncpy_chk": true, "__strcat_chk": true, "__strncat_chk": true,
+	"read": true, "pread": true, "pread64": true, "lseek": true, "lseek64": true, "fstat": true, "fstat64": true, "close": true,
 }
 
 func (m *nativeModule) libc(name string, cpu *arm64.CPU) error {
@@ -37,6 +39,8 @@ func (m *nativeModule) libc(name string, cpu *arm64.CPU) error {
 		"strncat", "strdup", "strndup", "strstr", "strpbrk", "strspn", "strcspn", "__strlen_chk",
 		"__strchr_chk", "__strrchr_chk", "__strcpy_chk", "__strncpy_chk", "__strcat_chk", "__strncat_chk":
 		err = m.libcString(name, cpu)
+	case "read", "pread", "pread64", "lseek", "lseek64", "fstat", "fstat64", "close":
+		err = m.libcFileIO(name, cpu)
 	default:
 		if fn := nativeMath[name]; fn != nil {
 			fn(cpu)
@@ -305,5 +309,117 @@ func (m *nativeModule) libcStringWrite(name string, memory *mem.Memory, dst, src
 	}
 	written := copy(out[prefix:], data)
 	clear(out[prefix+uint64(written):])
+	return nil
+}
+
+func (m *nativeModule) setLibcErrno(cpu *arm64.CPU, errno uint32) {
+	cpu.Mem.Write32(nativeErrnoAddr(cpu), errno)
+	cpu.X[0] = ^uint64(0)
+}
+
+func (m *nativeModule) libcFileIO(name string, cpu *arm64.CPU) error {
+	x := &cpu.X
+	fd := int32(x[0])
+	entry := m.rawfile.fds[fd]
+	if entry == nil {
+		m.setLibcErrno(cpu, libcEBADF)
+		return nil
+	}
+	switch name {
+	case "close":
+		m.closeRawFileFD(fd)
+		x[0] = 0
+		return nil
+
+	case "fstat", "fstat64":
+		out, err := m.libcWritable(cpu.Mem, x[1], 128)
+		if err != nil {
+			m.setLibcErrno(cpu, libcEINVAL)
+			return nil
+		}
+		clear(out)
+		le := binary.LittleEndian
+		// ARM64 musl struct stat layout (128 bytes):
+		// +16: uint32 st_mode (S_IFREG | 0444), +20: uint32 st_nlink (1),
+		// +48: int64 st_size, +56: int64 st_blksize (4096), +64: int64 st_blocks.
+		le.PutUint32(out[16:20], 0o100444)
+		le.PutUint32(out[20:24], 1)
+		le.PutUint64(out[48:56], uint64(entry.length))
+		le.PutUint64(out[56:64], 4096)
+		le.PutUint64(out[64:72], uint64((entry.length+511)/512))
+		x[0] = 0
+		return nil
+
+	case "lseek", "lseek64":
+		delta := int64(x[1])
+		var origin int64
+		switch int32(x[2]) {
+		case 0: // SEEK_SET
+			origin = 0
+		case 1: // SEEK_CUR
+			origin = entry.pos
+		case 2: // SEEK_END
+			origin = entry.start + entry.length
+		default:
+			m.setLibcErrno(cpu, libcEINVAL)
+			return nil
+		}
+		if (delta > 0 && origin > math.MaxInt64-delta) || (delta < 0 && origin < math.MinInt64-delta) {
+			m.setLibcErrno(cpu, libcEINVAL)
+			return nil
+		}
+		target := origin + delta
+		if target < entry.start || target > entry.start+entry.length {
+			m.setLibcErrno(cpu, libcEINVAL)
+			return nil
+		}
+		entry.pos = target
+		x[0] = uint64(target)
+		return nil
+
+	case "read", "pread", "pread64":
+		bufAddr, count := x[1], x[2]
+		if int64(count) < 0 {
+			m.setLibcErrno(cpu, libcEINVAL)
+			return nil
+		}
+		pos := entry.pos
+		if name != "read" {
+			pos = int64(x[3])
+			if pos < entry.start {
+				m.setLibcErrno(cpu, libcEINVAL)
+				return nil
+			}
+		}
+		if count == 0 {
+			if _, err := m.libcWritable(cpu.Mem, bufAddr, 0); err != nil && bufAddr == 0 {
+				m.setLibcErrno(cpu, libcEINVAL)
+				return nil
+			}
+			x[0] = 0
+			return nil
+		}
+		end := entry.start + entry.length
+		if pos < entry.start || pos >= end {
+			x[0] = 0
+			return nil
+		}
+		avail := uint64(end - pos)
+		toRead := min(count, avail)
+		if !m.libcWork(toRead) {
+			return fmt.Errorf("virtual descriptor read exceeds call budget")
+		}
+		dst, err := m.libcWritable(cpu.Mem, bufAddr, toRead)
+		if err != nil {
+			return err
+		}
+		rel := pos - entry.start
+		copy(dst, entry.asset.data[rel:rel+int64(toRead)])
+		if name == "read" {
+			entry.pos = pos + int64(toRead)
+		}
+		x[0] = toRead
+		return nil
+	}
 	return nil
 }

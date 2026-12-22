@@ -124,6 +124,21 @@ func (m *nativeModule) napiBuffer(name string, c *arm64.CPU, v pandaVal, valid b
 		memory.Write64(x[3], m.handle(value))
 		return 0
 	}
+	if name == "napi_create_dataview" {
+		array, found := m.value(x[2])
+		if !found || !napiWritable(memory, x[4], 8) {
+			return napiInvalidArg
+		}
+		if !array.isArrayBuffer() {
+			return napiArrayBufferExpected
+		}
+		size := uint64(len(array.byteBuffer().data))
+		if x[3] > size || x[1] > size-x[3] {
+			return napiInvalidArg
+		}
+		memory.Write64(x[4], m.handle(newArkDataView(array, int(x[1]), int(x[3]))))
+		return 0
+	}
 	if name == "napi_create_typedarray" {
 		array, found := m.value(x[3])
 		kind := uint32(x[1])
@@ -144,12 +159,44 @@ func (m *nativeModule) napiBuffer(name string, c *arm64.CPU, v pandaVal, valid b
 		return napiInvalidArg
 	}
 	switch name {
-	case "napi_is_arraybuffer", "napi_is_typedarray":
+	case "napi_is_arraybuffer", "napi_is_typedarray", "napi_is_dataview":
 		if !napiWritable(memory, x[2], 1) {
 			return napiInvalidArg
 		}
-		match := name == "napi_is_arraybuffer" && v.isArrayBuffer() || name == "napi_is_typedarray" && v.isTypedArray()
+		match := name == "napi_is_arraybuffer" && v.isArrayBuffer() ||
+			name == "napi_is_typedarray" && v.isTypedArray() ||
+			name == "napi_is_dataview" && v.isDataView()
 		memory.Write8(x[2], byte(pandaBool(match).i))
+	case "napi_get_dataview_info":
+		if !v.isDataView() {
+			return napiInvalidArg
+		}
+		for _, ptr := range x[2:6] {
+			if !napiOptional(memory, ptr, 8) {
+				return napiInvalidArg
+			}
+		}
+		dv := v.byteBuffer().dataView
+		if x[3] != 0 {
+			backing := dv.buffer.byteBuffer()
+			addr, ok := m.mapNapiBuffer(backing, true)
+			if !ok {
+				return napiGenericFailure
+			}
+			if addr != 0 {
+				addr += uint64(dv.offset)
+			}
+			memory.Write64(x[3], addr)
+		}
+		if x[2] != 0 {
+			memory.Write64(x[2], uint64(dv.length))
+		}
+		if x[4] != 0 {
+			memory.Write64(x[4], m.handle(dv.buffer))
+		}
+		if x[5] != 0 {
+			memory.Write64(x[5], uint64(dv.offset))
+		}
 	case "napi_get_arraybuffer_info":
 		if !v.isArrayBuffer() {
 			return napiArrayBufferExpected

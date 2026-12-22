@@ -16,11 +16,13 @@ const (
 )
 
 type scrollView struct {
-	size       *[2]float64
-	inset      scrollInsets
-	adjustment uint64
-	disabled   bool
-	delegate   uint64
+	size         *[2]float64
+	inset        scrollInsets
+	lastAdjusted scrollInsets
+	hasAdjusted  bool
+	adjustment   uint64
+	disabled     bool
+	delegate     uint64
 }
 
 type scrollRange struct {
@@ -78,22 +80,25 @@ func (e *Env) adjustedScrollInsets(view *UIViewNode, size [2]float64) scrollInse
 	if s := view.scroll; s != nil {
 		inset, behavior = s.inset, s.adjustment
 	}
-	if behavior == scrollInsetNever ||
-		(behavior != scrollInsetAlways && size[1]+inset[0]+inset[2] <= view.Bounds[3]) {
+	if behavior == scrollInsetNever {
 		return inset
 	}
-
-	// The simulated device has vertical safe areas of 47 and 34 points.
-	// Only the part that overlaps this scroll view belongs in its inset.
-	window := view
-	for window.Superview != 0 {
-		window = e.getView(window.Superview)
+	adjustV := behavior == scrollInsetAlways ||
+		size[1]+inset[0]+inset[2] > view.Bounds[3] ||
+		(behavior == scrollInsetAutomatic && e.isInsideNavigationOrTab(view))
+	adjustH := behavior == scrollInsetAlways ||
+		size[0]+inset[1]+inset[3] > view.Bounds[2]
+	if !adjustV && !adjustH {
+		return inset
 	}
-	if e.RT.IsKindOfClass(window.Ptr, e.RT.Classes["UIWindow"]) {
-		bounds := view.visualBounds()
-		rect := e.viewToWindow(view.Ptr).rect(bounds[0], bounds[1], bounds[2], bounds[3])
-		inset[0] += max(0, min(rect[3], 47-rect[1]))
-		inset[2] += max(0, min(rect[3], rect[1]+rect[3]-(window.Bounds[3]-34)))
+	safe := e.viewSafeAreaInsets(view)
+	if adjustV {
+		inset[0] += safe[0]
+		inset[2] += safe[2]
+	}
+	if adjustH {
+		inset[1] += safe[1]
+		inset[3] += safe[3]
 	}
 	return inset
 }
@@ -137,12 +142,10 @@ func (e *Env) setScrollViewOffset(view *UIViewNode, x, y float64) {
 	}
 }
 
-func (e *Env) updateScrollInsets(view *UIViewNode, inset scrollInsets, behavior uint64) {
-	size := e.scrollContentSize(view)
-	old := e.adjustedScrollInsets(view, size)
+func (e *Env) applyAdjustedScrollInsetTransition(view *UIViewNode, size [2]float64, old, adjusted scrollInsets) {
 	state := view.scrollData()
-	state.inset, state.adjustment = inset, behavior
-	adjusted := e.adjustedScrollInsets(view, size)
+	state.lastAdjusted = adjusted
+	state.hasAdjusted = true
 	if old == adjusted {
 		return
 	}
@@ -162,6 +165,41 @@ func (e *Env) updateScrollInsets(view *UIViewNode, inset scrollInsets, behavior 
 		e.RT.LookupMethod(e.RT.GetObjectClass(delegate), "scrollViewDidChangeAdjustedContentInset:") != nil {
 		e.RT.CallObjC(delegate, "scrollViewDidChangeAdjustedContentInset:", view.Ptr)
 	}
+}
+
+func (e *Env) reconcileScrollAdjustedInsets(view *UIViewNode) {
+	if view == nil {
+		return
+	}
+	size := e.scrollContentSize(view)
+	adjusted := e.adjustedScrollInsets(view, size)
+	if view.scroll == nil {
+		if adjusted == (scrollInsets{}) {
+			return
+		}
+		state := view.scrollData()
+		state.hasAdjusted = true
+		e.applyAdjustedScrollInsetTransition(view, size, scrollInsets{}, adjusted)
+		return
+	}
+	state := view.scroll
+	old := state.inset
+	if state.hasAdjusted {
+		old = state.lastAdjusted
+	}
+	e.applyAdjustedScrollInsetTransition(view, size, old, adjusted)
+}
+
+func (e *Env) updateScrollInsets(view *UIViewNode, inset scrollInsets, behavior uint64) {
+	size := e.scrollContentSize(view)
+	state := view.scrollData()
+	old := e.adjustedScrollInsets(view, size)
+	if state.hasAdjusted {
+		old = state.lastAdjusted
+	}
+	state.inset, state.adjustment = inset, behavior
+	adjusted := e.adjustedScrollInsets(view, size)
+	e.applyAdjustedScrollInsetTransition(view, size, old, adjusted)
 }
 
 // ScrollIOSView applies a user scroll to a live, enabled UIScrollView.
@@ -197,7 +235,14 @@ func (e *Env) registerScrollView() {
 	add("setContentSize:", func(rt *objc.Runtime, v *UIViewNode) {
 		w, h := rt.CPU.GetD(0), rt.CPU.GetD(1)
 		if finiteScrollValue(w) && finiteScrollValue(h) {
-			v.scrollData().size = &[2]float64{max(0, w), max(0, h)}
+			state := v.scrollData()
+			old := e.adjustedScrollInsets(v, e.scrollContentSize(v))
+			if state.hasAdjusted {
+				old = state.lastAdjusted
+			}
+			next := [2]float64{max(0, w), max(0, h)}
+			state.size = &next
+			e.applyAdjustedScrollInsetTransition(v, next, old, e.adjustedScrollInsets(v, next))
 		}
 	})
 	add("contentSize", func(rt *objc.Runtime, v *UIViewNode) {

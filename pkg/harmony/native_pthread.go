@@ -269,6 +269,7 @@ func (m *nativeModule) forgetPthread(t *nativePthread) {
 }
 
 func (m *nativeModule) freePthreadMemory(t *nativePthread) {
+	m.forgetQoSThread(t.id)
 	t.hiTrace.close()
 	t.cpu.Mem.Unmap(t.stack)
 	t.cpu.Mem.Unmap(t.id)

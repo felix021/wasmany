@@ -20,6 +20,14 @@ type flowLayout struct {
 	collection  uint64
 }
 
+type flowSectionLayout struct {
+	inset [4]float64
+	line  float64
+	gap   float64
+	lanes int
+	pitch float64
+}
+
 func flow(rt *objc.Runtime, ptr uint64) *flowLayout {
 	obj := rt.EnsureHostObj(ptr)
 	if f, ok := obj.Data.(*flowLayout); ok {
@@ -143,19 +151,33 @@ type collectionGrid struct {
 	ptr, delegate                                       uint64
 	layout                                              *flowLayout
 	flowLayout
-	viewport [2]float64
-	cellSize [2]float64
-	self     *collectionSizing
-	custom   *customCollectionLayout
-	length   float64
+	viewport      [2]float64
+	cellSize      [2]float64
+	self          *collectionSizing
+	custom        *customCollectionLayout
+	length        float64
 	// Fixed sizes need only one origin per section.
-	pitch    float64
-	lanes    int
-	origins  []float64
-	sections []flowSectionBands
+	pitch         float64
+	lanes         int
+	origins       []float64
+	sections      []flowSectionBands
+	sectionLayout []flowSectionLayout
 	// Delegate sizes need exact frames and a line index for scroll lookups.
 	frames [][4]float64
 	lines  []collectionLine
+}
+
+func (g *collectionGrid) sectionMetrics(section int) flowSectionLayout {
+	if section >= 0 && section < len(g.sectionLayout) {
+		return g.sectionLayout[section]
+	}
+	return flowSectionLayout{
+		inset: g.inset,
+		line:  g.line,
+		gap:   g.gap,
+		lanes: g.lanes,
+		pitch: g.pitch,
+	}
 }
 
 func (t *tableView) axis() int {
@@ -172,10 +194,25 @@ func (t *tableView) extent() float64 {
 		}
 		return g.length
 	}
+	var rowsExtent float64
 	if t.heights != nil {
-		return t.heights.top(t.total())
+		rowsExtent = t.heights.top(t.total())
+	} else {
+		rowsExtent = float64(t.total()) * t.height
 	}
-	return float64(t.total()) * t.height
+	if n := len(t.sectionBands); n > 0 {
+		rowsExtent += t.sectionBands[n-1].totalAfter
+	}
+	return rowsExtent
+}
+
+func computeFlowLanes(available, itemCross, gap float64) (int, float64) {
+	lanes := max(1, min(2048, int((available+gap)/(itemCross+gap))))
+	pitch := itemCross + gap
+	if lanes > 1 {
+		pitch = (available - itemCross) / float64(lanes-1)
+	}
+	return lanes, pitch
 }
 
 func (t *tableView) updateGrid(rt *objc.Runtime, v *UIViewNode, reload bool) bool {
@@ -218,7 +255,18 @@ func (t *tableView) updateGrid(rt *objc.Runtime, v *UIViewNode, reload bool) boo
 	available := cross - g.inset[a] - g.inset[a+2]
 	g.self = nil
 	g.cellSize = g.size
+	if g.estimate != [2]float64{} {
+		if validCollectionSize(g.estimate) {
+			g.cellSize = g.estimate
+		}
+		g.cellSize[1-a] = min(g.cellSize[1-a], max(1, available))
+	}
+	t.updateFlowSectionLayouts(rt, v, a, cross)
+	if t.grid != g {
+		return false
+	}
 	if rt.LookupMethod(rt.GetObjectClass(g.delegate), sizeForItemSelector) != nil {
+		g.cellSize = g.size
 		t.reflowGrid(a, available, func(section, row, i int) [2]float64 {
 			path := t.itemPath(rt, tableIndex{section, row})
 			size := rt.CallCGSize(g.delegate, sizeForItemSelector, v.Ptr, g.ptr, path)
@@ -229,33 +277,24 @@ func (t *tableView) updateGrid(rt *objc.Runtime, v *UIViewNode, reload bool) boo
 		})
 		return true
 	}
-	if g.estimate != [2]float64{} {
-		if validCollectionSize(g.estimate) {
-			g.cellSize = g.estimate
-		}
-		g.cellSize[1-a] = min(g.cellSize[1-a], max(1, available))
-	}
 	g.frames, g.lines = nil, nil
-	g.lanes = max(1, min(2048, int((available+g.gap)/(g.cellSize[1-a]+g.gap))))
-	g.pitch = g.cellSize[1-a] + g.gap
-	if g.lanes > 1 {
-		g.pitch = (available - g.cellSize[1-a]) / float64(g.lanes-1)
-	}
+	g.lanes, g.pitch = computeFlowLanes(available, g.cellSize[1-a], g.gap)
 	g.length = 0
 	g.origins = g.origins[:0]
 	for s, end := range t.ends {
+		sec := g.sectionMetrics(s)
 		if len(g.sections) != 0 {
 			band := &g.sections[s]
 			band.start = g.length
 			g.length += band.span[0]
 		}
-		g.length += g.inset[1-a]
+		g.length += sec.inset[1-a]
 		g.origins = append(g.origins, g.length)
-		lines := (end - t.start(s) + g.lanes - 1) / g.lanes
+		lines := (end - t.start(s) + sec.lanes - 1) / sec.lanes
 		if lines > 0 {
-			g.length += float64(lines)*(g.cellSize[a]+g.line) - g.line
+			g.length += float64(lines)*(g.cellSize[a]+sec.line) - sec.line
 		}
-		g.length += g.inset[3-a]
+		g.length += sec.inset[3-a]
 		if len(g.sections) != 0 {
 			band := &g.sections[s]
 			g.length += band.span[1]
@@ -278,20 +317,25 @@ func (t *tableView) reflowGrid(axis int, available float64, sizeForItem func(sec
 	frames, lines := g.frames[:0], g.lines[:0]
 	var length float64
 	for section, end := range t.ends {
+		sec := g.sectionMetrics(section)
+		secAvail := available
+		if len(g.sectionLayout) != 0 {
+			secAvail = g.viewport[cross] - sec.inset[axis] - sec.inset[axis+2]
+		}
 		if len(g.sections) != 0 {
 			band := &g.sections[section]
 			band.start = length
 			length += band.span[0]
 		}
-		length += g.inset[cross]
+		length += sec.inset[cross]
 		start := t.start(section)
 		first := start
 		var breadth, depth float64
 		finishLine := func(end int) {
 			lines = append(lines, collectionLine{first: first, start: length, end: length + depth})
-			x, spacing := g.inset[axis], g.gap
+			x, spacing := sec.inset[axis], sec.gap
 			if count := end - first; count > 1 {
-				spacing = max(g.gap, (available-breadth)/float64(count-1))
+				spacing = max(sec.gap, (secAvail-breadth)/float64(count-1))
 			}
 			for i := first; i < end; i++ {
 				r := &frames[i]
@@ -303,9 +347,9 @@ func (t *tableView) reflowGrid(axis int, available float64, sizeForItem func(sec
 		}
 		for i := first; i < end; i++ {
 			size := sizeForItem(section, i-start, i)
-			if i > first && breadth+float64(i-first)*g.gap+size[cross] > available {
+			if i > first && breadth+float64(i-first)*sec.gap+size[cross] > secAvail {
 				finishLine(i)
-				length += g.line
+				length += sec.line
 				first, breadth, depth = i, 0, 0
 			}
 			frames = append(frames, [4]float64{0, 0, size[0], size[1]})
@@ -315,7 +359,7 @@ func (t *tableView) reflowGrid(axis int, available float64, sizeForItem func(sec
 		if first < end {
 			finishLine(end)
 		}
-		length += g.inset[cross+2]
+		length += sec.inset[cross+2]
 		if len(g.sections) != 0 {
 			band := &g.sections[section]
 			length += band.span[1]
@@ -354,33 +398,51 @@ func (t *tableView) itemFrame(i int, width float64) [4]float64 {
 		if !ok {
 			size = h.estimate
 		}
-		return [4]float64{0, h.top(i), width, size}
+		y := h.top(i)
+		if len(t.sectionBands) > 0 {
+			s := sort.SearchInts(t.ends, i+1)
+			if s < len(t.sectionBands) {
+				y += t.sectionBands[s].prefixBeforeRows
+			}
+		}
+		return [4]float64{0, y, width, size}
 	}
 	g := t.grid
 	if g == nil {
-		return [4]float64{0, float64(i) * t.height, width, t.height}
+		y := float64(i) * t.height
+		if len(t.sectionBands) > 0 {
+			s := sort.SearchInts(t.ends, i+1)
+			if s < len(t.sectionBands) {
+				y += t.sectionBands[s].prefixBeforeRows
+			}
+		}
+		return [4]float64{0, y, width, t.height}
 	}
 	if g.frames != nil {
 		return g.frames[i]
 	}
 	s := sort.SearchInts(t.ends, i+1)
+	sec := g.sectionMetrics(s)
 	local := i - t.start(s)
 	a := t.axis()
 	size := g.cellSize
-	top := g.origins[s] + float64(local/g.lanes)*(size[a]+g.line)
+	top := g.origins[s] + float64(local/sec.lanes)*(size[a]+sec.line)
 	if g.self != nil {
-		extent := g.self.extentOfLine(g.self.lineInSection(s, local/g.lanes))
+		extent := g.self.extentOfLine(g.self.lineInSection(s, local/sec.lanes))
 		size = g.self.size(i, size)
 		top += extent[0] + (extent[1]-extent[0]-g.line-size[a])/2
 	}
 	r := [4]float64{0, 0, size[0], size[1]}
 	r[a] = top
-	r[1-a] = g.inset[a] + float64(local%g.lanes)*g.pitch
+	r[1-a] = sec.inset[a] + float64(local%sec.lanes)*sec.pitch
 	return r
 }
 
 func (t *tableView) window(length float64) (int, int) {
 	if t.grid == nil {
+		if len(t.sectionBands) > 0 {
+			return t.sectionedFixedWindow(length)
+		}
 		first := max(0, int(math.Floor(t.offset/t.height))-2)
 		return first, min(t.total(), first+2048, int(math.Ceil((t.offset+length)/t.height))+2)
 	}
@@ -392,7 +454,11 @@ func (t *tableView) window(length float64) (int, int) {
 	}
 	// Always prioritize visible items when the overscan would exhaust the cell budget.
 	start, end := t.fixedFlowItems(t.offset, t.offset+length)
-	extra := min(2*t.grid.lanes, max(0, (2048-(end-start))/2))
+	maxLanes := t.grid.lanes
+	for _, sl := range t.grid.sectionLayout {
+		maxLanes = max(maxLanes, sl.lanes)
+	}
+	extra := min(2*maxLanes, max(0, (2048-(end-start))/2))
 	first := max(0, start-extra)
 	return first, min(t.total(), first+2048, end+extra)
 }

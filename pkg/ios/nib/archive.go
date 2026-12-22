@@ -155,6 +155,9 @@ func (r *reader) varint() int {
 }
 
 func Decode(data []byte) (*Archive, error) {
+	if len(data) >= 8 && string(data[:8]) == "bplist00" {
+		return decodeKeyedArchive(data)
+	}
 	const header = 50
 	if len(data) < header || string(data[:10]) != "NIBArchive" || binary.LittleEndian.Uint32(data[10:]) != 1 {
 		return nil, fmt.Errorf("unsupported NIBArchive header")

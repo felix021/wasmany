@@ -146,7 +146,12 @@ func (ctx *pandaExecCtx) appStorage(method string, args []pandaVal) pandaVal {
 			link = pandaVal{kind: pvObj, s: "property", props: map[string]pandaVal{}}
 			store[key] = link
 		}
+		prev := link.props["__value"]
+		changed := !sameArkWatchValue(prev, args[1])
 		ctx.writeStorageValue(link, args[1])
+		if changed {
+			ctx.notifyPropertyWatches(link, nil, key, 0)
+		}
 		if method == "set" {
 			return pandaBool(true)
 		}

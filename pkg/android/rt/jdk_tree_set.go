@@ -27,9 +27,17 @@ type treeSetStorage struct {
 	concurrent bool
 }
 
+// Bounds are stored in storage's natural ascending order so descendingSet()
+// on any range view simply toggles reversed while sharing identical bounds.
 type javaTreeSet struct {
 	storage  *treeSetStorage
 	reversed bool
+	hasLower bool
+	hasUpper bool
+	lower    *vm.Object
+	upper    *vm.Object
+	lowerInc bool
+	upperInc bool
 }
 
 type treeSetIterator struct {
@@ -58,14 +66,172 @@ func treeSetOf(obj *vm.Object) *javaTreeSet {
 	return nil
 }
 
-func (s *javaTreeSet) snapshot() []*vm.Object {
+func (s *javaTreeSet) isBounded() bool {
+	return s.hasLower || s.hasUpper
+}
+
+func (s *javaTreeSet) inRange(v *vm.VM, key *vm.Object) (bool, *vm.Object) {
+	if !s.isBounded() {
+		return true, nil
+	}
+	var compareArgs [2]vm.Val
+	if s.hasLower {
+		cmp, exc := compareTreeElements(v, s.storage.comparator, key, s.lower, compareArgs[:])
+		if exc != nil {
+			return false, exc
+		}
+		if cmp < 0 || (cmp == 0 && !s.lowerInc) {
+			return false, nil
+		}
+	}
+	if s.hasUpper {
+		cmp, exc := compareTreeElements(v, s.storage.comparator, key, s.upper, compareArgs[:])
+		if exc != nil {
+			return false, exc
+		}
+		if cmp > 0 || (cmp == 0 && !s.upperInc) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// windowLocked returns the [start, end) slice bounds inside s.storage.items
+// with s.storage.mu held. It releases and reacquires mu across guest comparisons.
+func (s *javaTreeSet) windowLocked(v *vm.VM) (int, int, *vm.Object) {
+	t := s.storage
+	if !s.isBounded() {
+		return 0, len(t.items), nil
+	}
+	for {
+		version := t.version
+		start := 0
+		if s.hasLower && len(t.items) > 0 {
+			idx, found, exc := t.locateLocked(v, s.lower, false)
+			if exc != nil {
+				return 0, 0, exc
+			}
+			if version != t.version {
+				continue
+			}
+			start = idx
+			if found && !s.lowerInc {
+				start++
+			}
+		}
+		end := len(t.items)
+		if s.hasUpper && len(t.items) > 0 {
+			idx, found, exc := t.locateLocked(v, s.upper, false)
+			if exc != nil {
+				return 0, 0, exc
+			}
+			if version != t.version {
+				continue
+			}
+			end = idx
+			if found && s.upperInc {
+				end++
+			}
+		}
+		if end < start {
+			end = start
+		}
+		return start, end, nil
+	}
+}
+
+func (s *javaTreeSet) deriveSubView(v *vm.VM, hasLow bool, low *vm.Object, lowInc bool, hasHigh bool, high *vm.Object, highInc bool) (*javaTreeSet, *vm.Object) {
+	var args [2]vm.Val
+	if s.storage.concurrent && ((hasLow && low == nil) || (hasHigh && high == nil)) {
+		return nil, v.NewThrowable("Ljava/lang/NullPointerException;", "ConcurrentSkipListSet bound")
+	}
+	if hasLow {
+		if _, exc := compareTreeElements(v, s.storage.comparator, low, low, args[:]); exc != nil {
+			return nil, exc
+		}
+	}
+	if hasHigh {
+		if _, exc := compareTreeElements(v, s.storage.comparator, high, high, args[:]); exc != nil {
+			return nil, exc
+		}
+	}
+	if hasLow && hasHigh {
+		cmp, exc := compareTreeElements(v, s.storage.comparator, low, high, args[:])
+		if exc != nil {
+			return nil, exc
+		}
+		if cmp > 0 {
+			return nil, v.NewThrowable("Ljava/lang/IllegalArgumentException;", "fromKey > toKey")
+		}
+	}
+	// Validate new bounds against existing view bounds per NavigableSet contract.
+	if hasLow {
+		if s.hasLower {
+			cmp, exc := compareTreeElements(v, s.storage.comparator, low, s.lower, args[:])
+			if exc != nil {
+				return nil, exc
+			}
+			if cmp < 0 || (cmp == 0 && lowInc && !s.lowerInc) {
+				return nil, v.NewThrowable("Ljava/lang/IllegalArgumentException;", "fromKey out of range")
+			}
+		}
+		if s.hasUpper {
+			cmp, exc := compareTreeElements(v, s.storage.comparator, low, s.upper, args[:])
+			if exc != nil {
+				return nil, exc
+			}
+			if cmp > 0 {
+				return nil, v.NewThrowable("Ljava/lang/IllegalArgumentException;", "fromKey out of range")
+			}
+		}
+	}
+	if hasHigh {
+		if s.hasUpper {
+			cmp, exc := compareTreeElements(v, s.storage.comparator, high, s.upper, args[:])
+			if exc != nil {
+				return nil, exc
+			}
+			if cmp > 0 || (cmp == 0 && highInc && !s.upperInc) {
+				return nil, v.NewThrowable("Ljava/lang/IllegalArgumentException;", "toKey out of range")
+			}
+		}
+		if s.hasLower {
+			cmp, exc := compareTreeElements(v, s.storage.comparator, high, s.lower, args[:])
+			if exc != nil {
+				return nil, exc
+			}
+			if cmp < 0 {
+				return nil, v.NewThrowable("Ljava/lang/IllegalArgumentException;", "toKey out of range")
+			}
+		}
+	}
+	out := *s
+	if hasLow {
+		out.hasLower = true
+		out.lower = low
+		out.lowerInc = lowInc
+	}
+	if hasHigh {
+		out.hasUpper = true
+		out.upper = high
+		out.upperInc = highInc
+	}
+	return &out, nil
+}
+
+func (s *javaTreeSet) snapshot(v *vm.VM) ([]*vm.Object, *vm.Object) {
 	s.storage.mu.Lock()
-	items := slices.Clone(s.storage.items)
+	start, end, exc := s.windowLocked(v)
+	if exc != nil {
+		s.storage.mu.Unlock()
+		return nil, exc
+	}
+	items := slices.Clone(s.storage.items[start:end])
 	s.storage.mu.Unlock()
 	if s.reversed {
 		slices.Reverse(items)
 	}
-	return items
+	return items, nil
 }
 
 func compareTreeElements(v *vm.VM, comparator, a, b *vm.Object, args []vm.Val) (int32, *vm.Object) {
@@ -169,6 +335,14 @@ func treeSetCollectionItems(v *vm.VM, collection *vm.Object) ([]*vm.Object, *vm.
 	}
 }
 
+func wrapTreeSetView(v *vm.VM, sub *javaTreeSet) vm.Val {
+	class := treeSetClass
+	if sub.storage.concurrent {
+		class = concurrentSkipListSetClass
+	}
+	return vm.RefVal(v.NewObjectWithData(class, sub))
+}
+
 func registerTreeSet(v *vm.VM) {
 	v.RegisterHostInterface(sortedSetClass, "Ljava/util/Set;")
 	v.RegisterHostInterface(navigableSetClass, sortedSetClass)
@@ -215,9 +389,22 @@ func registerTreeSet(v *vm.VM) {
 
 	for _, name := range []string{"add", "contains", "remove"} {
 		register(name, "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			t := treeSetOf(self).storage
+			set := treeSetOf(self)
+			t := set.storage
 			if t.concurrent && args[0].Ref == nil {
 				return vm.BoolVal(false), v.NewThrowable("Ljava/lang/NullPointerException;", "ConcurrentSkipListSet element")
+			}
+			if set.isBounded() {
+				ok, exc := set.inRange(v, args[0].Ref)
+				if exc != nil {
+					return vm.BoolVal(false), exc
+				}
+				if !ok {
+					if name == "add" {
+						return vm.BoolVal(false), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "key out of range")
+					}
+					return vm.BoolVal(false), nil
+				}
 			}
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -263,20 +450,32 @@ func registerTreeSet(v *vm.VM) {
 		})
 	}
 
-	register("size", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		t := treeSetOf(self).storage
+	register("size", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		set := treeSetOf(self)
+		t := set.storage
 		t.mu.Lock()
-		n := len(t.items)
+		start, end, exc := set.windowLocked(v)
+		n := end - start
 		t.mu.Unlock()
-		return vm.IntVal(int32(n)), nil
+		return vm.IntVal(int32(n)), exc
 	})
-	register("clear", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		t := treeSetOf(self).storage
+	register("clear", "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		set := treeSetOf(self)
+		t := set.storage
 		t.mu.Lock()
-		t.items = nil
-		t.version++
+		if !set.isBounded() {
+			t.items = nil
+			t.version++
+			t.mu.Unlock()
+			return vm.NullVal(), nil
+		}
+		start, end, exc := set.windowLocked(v)
+		if exc == nil && end > start {
+			t.items = slices.Delete(t.items, start, end)
+			t.version++
+		}
 		t.mu.Unlock()
-		return vm.NullVal(), nil
+		return vm.NullVal(), exc
 	})
 	register("isEmpty", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		size, exc := v.CallVirtual(self, "size", "()I")
@@ -288,16 +487,20 @@ func registerTreeSet(v *vm.VM) {
 			t := set.storage
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			start, end, exc := set.windowLocked(v)
+			if exc != nil {
+				return vm.NullVal(), exc
+			}
 			poll := name == "pollFirst" || name == "pollLast"
-			if len(t.items) == 0 {
+			if start >= end {
 				if poll {
 					return vm.NullVal(), nil
 				}
 				return vm.NullVal(), v.NewThrowable("Ljava/util/NoSuchElementException;", "empty TreeSet")
 			}
-			i := 0
+			i := start
 			if (name == "last" || name == "pollLast") != set.reversed {
-				i = len(t.items) - 1
+				i = end - 1
 			}
 			item := t.items[i]
 			if poll {
@@ -316,36 +519,107 @@ func registerTreeSet(v *vm.VM) {
 			}
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			if len(t.items) == 0 {
-				return vm.NullVal(), nil
+			for {
+				version := t.version
+				start, end, exc := set.windowLocked(v)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				if start >= end {
+					return vm.NullVal(), nil
+				}
+				i, found, exc := t.locateLocked(v, args[0].Ref, false)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				if version != t.version {
+					continue
+				}
+				before := (name == "lower" || name == "floor") != set.reversed
+				inclusive := name == "floor" || name == "ceiling"
+				switch {
+				case before && (!found || !inclusive):
+					i--
+				case !before && found && !inclusive:
+					i++
+				}
+				if before && i >= end {
+					i = end - 1
+				} else if !before && i < start {
+					i = start
+				}
+				if i < start || i >= end {
+					return vm.NullVal(), nil
+				}
+				return vm.RefVal(t.items[i]), nil
 			}
-			i, found, exc := t.locateLocked(v, args[0].Ref, false)
-			if exc != nil {
-				return vm.NullVal(), exc
-			}
-			before := (name == "lower" || name == "floor") != set.reversed
-			inclusive := name == "floor" || name == "ceiling"
-			switch {
-			case before && (!found || !inclusive):
-				i--
-			case !before && found && !inclusive:
-				i++
-			}
-			if i < 0 || i >= len(t.items) {
-				return vm.NullVal(), nil
-			}
-			return vm.RefVal(t.items[i]), nil
 		})
 	}
 
 	register("descendingSet", "()Ljava/util/NavigableSet;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		set := treeSetOf(self)
-		class := treeSetClass
-		if set.storage.concurrent {
-			class = concurrentSkipListSetClass
-		}
-		return vm.RefVal(v.NewObjectWithData(class, &javaTreeSet{storage: set.storage, reversed: !set.reversed})), nil
+		cp := *set
+		cp.reversed = !set.reversed
+		return wrapTreeSetView(v, &cp), nil
 	})
+
+	// Range views: subSet, headSet, tailSet (NavigableSet & SortedSet overloads)
+	register("subSet", "(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		set := treeSetOf(self)
+		from, fromInc := args[0].Ref, args[1].Bool()
+		to, toInc := args[2].Ref, args[3].Bool()
+		var sub *javaTreeSet
+		var exc *vm.Object
+		if set.reversed {
+			sub, exc = set.deriveSubView(v, true, to, toInc, true, from, fromInc)
+		} else {
+			sub, exc = set.deriveSubView(v, true, from, fromInc, true, to, toInc)
+		}
+		if exc != nil {
+			return vm.NullVal(), exc
+		}
+		return wrapTreeSetView(v, sub), nil
+	})
+	register("subSet", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/SortedSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self, "subSet", "(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableSet;", args[0], vm.BoolVal(true), args[1], vm.BoolVal(false))
+	})
+	register("headSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		set := treeSetOf(self)
+		to, inc := args[0].Ref, args[1].Bool()
+		var sub *javaTreeSet
+		var exc *vm.Object
+		if set.reversed {
+			sub, exc = set.deriveSubView(v, true, to, inc, false, nil, false)
+		} else {
+			sub, exc = set.deriveSubView(v, false, nil, false, true, to, inc)
+		}
+		if exc != nil {
+			return vm.NullVal(), exc
+		}
+		return wrapTreeSetView(v, sub), nil
+	})
+	register("headSet", "(Ljava/lang/Object;)Ljava/util/SortedSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self, "headSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", args[0], vm.BoolVal(false))
+	})
+	register("tailSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		set := treeSetOf(self)
+		from, inc := args[0].Ref, args[1].Bool()
+		var sub *javaTreeSet
+		var exc *vm.Object
+		if set.reversed {
+			sub, exc = set.deriveSubView(v, false, nil, false, true, from, inc)
+		} else {
+			sub, exc = set.deriveSubView(v, true, from, inc, false, nil, false)
+		}
+		if exc != nil {
+			return vm.NullVal(), exc
+		}
+		return wrapTreeSetView(v, sub), nil
+	})
+	register("tailSet", "(Ljava/lang/Object;)Ljava/util/SortedSet;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self, "tailSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", args[0], vm.BoolVal(true))
+	})
+
 	register("comparator", "()Ljava/util/Comparator;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		set := treeSetOf(self)
 		cmp := set.storage.comparator
@@ -365,14 +639,25 @@ func registerTreeSet(v *vm.VM) {
 			set := treeSetOf(self)
 			t := set.storage
 			t.mu.Lock()
-			it := &treeSetIterator{set: set, reversed: set.reversed != (name == "descendingIterator"), version: t.version, last: -1}
-			if it.reversed {
-				it.next = len(t.items) - 1
+			start, end, exc := set.windowLocked(v)
+			if exc != nil {
+				t.mu.Unlock()
+				return vm.NullVal(), exc
 			}
+			it := &treeSetIterator{set: set, reversed: set.reversed != (name == "descendingIterator"), version: t.version, last: -1}
 			if t.concurrent {
 				// A snapshot can be traversed safely even if another thread
 				// changes the backing set. Iterator removal still updates it.
-				it.snapshot = slices.Clone(t.items)
+				it.snapshot = slices.Clone(t.items[start:end])
+				if it.reversed {
+					it.next = len(it.snapshot) - 1
+				}
+			} else {
+				if it.reversed {
+					it.next = end - 1
+				} else {
+					it.next = start
+				}
 			}
 			t.mu.Unlock()
 			return vm.RefVal(v.NewObjectWithData(treeSetIteratorClass, it)), nil
@@ -386,10 +671,19 @@ func registerTreeSet(v *vm.VM) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
 			items := t.items
+			start, end := 0, len(items)
 			if t.concurrent {
 				items = it.snapshot
+				end = len(items)
+			} else if it.set.isBounded() {
+				var exc *vm.Object
+				start, end, exc = it.set.windowLocked(v)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				items = t.items
 			}
-			hasNext := it.next >= 0 && it.next < len(items)
+			hasNext := it.next >= start && it.next < end
 			if name == "hasNext" {
 				return vm.BoolVal(hasNext), nil
 			}
@@ -432,7 +726,10 @@ func registerTreeSet(v *vm.VM) {
 
 	for _, desc := range []string{"()[Ljava/lang/Object;", "([Ljava/lang/Object;)[Ljava/lang/Object;"} {
 		register("toArray", desc, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			items := treeSetOf(self).snapshot()
+			items, exc := treeSetOf(self).snapshot(v)
+			if exc != nil {
+				return vm.NullVal(), exc
+			}
 			arr := (*vm.Object)(nil)
 			if len(args) != 0 {
 				arr = args[0].Ref

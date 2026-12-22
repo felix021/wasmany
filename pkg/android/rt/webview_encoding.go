@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"bytes"
 	"encoding/base64"
 	"html"
 	"mime"
@@ -9,6 +10,163 @@ import (
 
 	"github.com/felix021/wasmany/pkg/android/vm"
 )
+
+const maxHTMLCharsetPrescanBytes = 1024
+
+// sniffHTMLCharset performs a bounded 1024-byte HTML meta prescan when neither
+// a byte-order mark nor a Content-Type header specifies the encoding.
+func sniffHTMLCharset(data []byte) string {
+	if len(data) > maxHTMLCharsetPrescanBytes {
+		data = data[:maxHTMLCharsetPrescanBytes]
+	}
+	i := 0
+	for i < len(data) {
+		lt := bytes.IndexByte(data[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt + 1
+		if i >= len(data) {
+			break
+		}
+		if bytes.HasPrefix(data[i:], []byte("!--")) {
+			end := bytes.Index(data[i+3:], []byte("-->"))
+			if end < 0 {
+				break
+			}
+			i += 3 + end + 3
+			continue
+		}
+		if i+4 <= len(data) && strings.EqualFold(string(data[i:i+4]), "meta") &&
+			(i+4 == len(data) || isHTMLSpaceOrSlash(data[i+4])) {
+			i += 4
+			var gotPragma bool
+			var needPragma *bool
+			var found string
+			for i < len(data) {
+				for i < len(data) && (isHTMLSpace(data[i]) || data[i] == '/') {
+					i++
+				}
+				if i >= len(data) || data[i] == '>' {
+					if i < len(data) {
+						i++
+					}
+					break
+				}
+				attrStart := i
+				for i < len(data) && data[i] != '=' && data[i] != '>' && !isHTMLSpaceOrSlash(data[i]) {
+					i++
+				}
+				attrName := strings.ToLower(string(data[attrStart:i]))
+				for i < len(data) && isHTMLSpace(data[i]) {
+					i++
+				}
+				var attrVal string
+				if i < len(data) && data[i] == '=' {
+					i++
+					for i < len(data) && isHTMLSpace(data[i]) {
+						i++
+					}
+					if i < len(data) && (data[i] == '"' || data[i] == '\'') {
+						q := data[i]
+						i++
+						valStart := i
+						for i < len(data) && data[i] != q {
+							i++
+						}
+						attrVal = string(data[valStart:i])
+						if i < len(data) {
+							i++
+						}
+					} else {
+						valStart := i
+						for i < len(data) && !isHTMLSpace(data[i]) && data[i] != '>' {
+							i++
+						}
+						attrVal = string(data[valStart:i])
+					}
+				}
+				switch attrName {
+				case "http-equiv":
+					if strings.EqualFold(strings.TrimSpace(attrVal), "content-type") {
+						gotPragma = true
+					}
+				case "charset":
+					if found == "" {
+						if cs := canonicalCharset(attrVal); cs != "" {
+							found = cs
+							f := false
+							needPragma = &f
+						}
+					}
+				case "content":
+					if found == "" {
+						if cs := extractMetaContentCharset(attrVal); cs != "" {
+							found = cs
+							t := true
+							needPragma = &t
+						}
+					}
+				}
+			}
+			if found != "" && needPragma != nil && (!*needPragma || gotPragma) {
+				if found == "UTF-16" || found == "UTF-16LE" || found == "UTF-16BE" {
+					return "UTF-8"
+				}
+				return found
+			}
+			continue
+		}
+		for i < len(data) && data[i] != '>' {
+			i++
+		}
+		if i < len(data) {
+			i++
+		}
+	}
+	return ""
+}
+
+func extractMetaContentCharset(raw string) string {
+	if _, params, err := mime.ParseMediaType(raw); err == nil {
+		if cs := canonicalCharset(params["charset"]); cs != "" {
+			return cs
+		}
+	}
+	lower := strings.ToLower(raw)
+	idx := strings.Index(lower, "charset")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(raw[idx+len("charset"):])
+	if !strings.HasPrefix(rest, "=") {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[1:])
+	if len(rest) > 0 && (rest[0] == '"' || rest[0] == '\'') {
+		q := rest[0]
+		rest = rest[1:]
+		end := strings.IndexByte(rest, q)
+		if end < 0 {
+			return ""
+		}
+		return canonicalCharset(rest[:end])
+	}
+	for end := 0; end < len(rest); end++ {
+		if isHTMLSpace(rest[end]) || rest[end] == ';' {
+			return canonicalCharset(rest[:end])
+		}
+	}
+	return canonicalCharset(rest)
+}
+
+func isHTMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func isHTMLSpaceOrSlash(b byte) bool {
+	return isHTMLSpace(b) || b == '/'
+}
 
 func webDocument(data []byte, contentType string) string {
 	kind, params, _ := mime.ParseMediaType(contentType)
@@ -22,7 +180,12 @@ func webDocument(data []byte, contentType string) string {
 	case len(data) >= 2 && string(data[:2]) == "\xfe\xff":
 		data, charset = data[2:], "UTF-16BE"
 	case charset == "":
-		charset = "UTF-8"
+		if kind == "" || kind == "text/html" || kind == "application/xhtml+xml" {
+			charset = sniffHTMLCharset(data)
+		}
+		if charset == "" {
+			charset = "UTF-8"
+		}
 	}
 	body := decodeStringBytes(data, charset)
 	if kind == "text/plain" {

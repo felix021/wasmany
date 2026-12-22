@@ -11,6 +11,7 @@ type arkByteBuffer struct {
 	data     []byte
 	native   *napiBufferBacking
 	view     *arkTypedArray
+	dataView *arkDataView
 	identity arkObjectIdentity
 }
 

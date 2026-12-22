@@ -21,6 +21,8 @@ type nativeModule struct {
 	window          nativeWindowState
 	egl             nativeEGLState
 	nativeImage     nativeImageState
+	imageNDK        nativeImageNDKState
+	qos             map[uint64]uint32
 	nativeConsumers map[uint64]*nativeImageConsumer
 	pthreads        nativePthreadState
 	rawfile         nativeRawFileState
@@ -126,11 +128,16 @@ func (m *nativeModule) releaseFailedStart() {
 	m.releasePthreads()
 	m.closeHiTrace()
 	m.releaseImageState()
+	m.releaseImageNDKState()
+	m.qos = nil
 	m.releaseEGL()
 	for _, consumer := range m.nativeConsumers {
 		m.destroyNativeImageConsumer(consumer)
 	}
 	m.releaseUV()
+	for fd := range m.rawfile.fds {
+		m.closeRawFileFD(fd)
+	}
 	for handle, file := range m.rawfile.files {
 		m.closeRawFile(handle, file)
 	}
@@ -289,7 +296,7 @@ func (m *nativeModule) trap(cpu *arm64.CPU, pc uint64) error {
 		if cpu.Steps >= cpu.MaxSteps && !t.inCleanup {
 			return errPthreadPaused
 		}
-		if !nativePthreadCalls[name] && !nativeLibc[name] && !nativeHiLogCalls[name] && !nativeHiTraceCalls[name] && name != "uv_async_send" {
+		if !nativePthreadCalls[name] && !nativeLibc[name] && !nativeHiLogCalls[name] && !nativeHiTraceCalls[name] && !nativeQoSCalls[name] && name != "uv_async_send" {
 			return fmt.Errorf("native pthread cannot call %s", name)
 		}
 	}
@@ -302,6 +309,14 @@ func (m *nativeModule) trap(cpu *arm64.CPU, pc uint64) error {
 	}
 	if nativeHiTraceCalls[name] {
 		m.hiTraceCall(name, cpu)
+		return nil
+	}
+	if nativeQoSCalls[name] {
+		m.qosCall(name, cpu)
+		return nil
+	}
+	if nativeImageNDKCalls[name] {
+		m.imageNDKCall(name, cpu)
 		return nil
 	}
 	if nativeLegacyPixelMapCalls[name] {

@@ -61,7 +61,7 @@ func (e *Env) collectNavigationObjects() {
 			continue
 		}
 		switch o.Data.(type) {
-		case *UIViewNode, *UIVCData, *uiNib, *navigationItemData, *barButtonData, *tabBarItemData, layoutAnchor, *layoutConstraint, *nsArrayData, *nsDictData, *CGColorVal, *UIFontVal:
+		case *UIViewNode, *UIVCData, *uiNib, *navigationItemData, *barButtonData, *tabBarItemData, layoutAnchor, *layoutConstraint, *nsArrayData, *nsEnumeratorData, *nsDictData, *CGColorVal, *UIFontVal:
 		case string:
 			if o.Class.Name != "NSString" {
 				continue
@@ -225,6 +225,8 @@ func traceNavigationData(data any, mark func(uint64)) bool {
 		mark(v.Queue)
 	case *nsArrayData:
 		many(v.Items)
+	case *nsEnumeratorData:
+		many(v.items)
 	case *nsDictData:
 		for _, p := range v.KeyObj {
 			mark(p)
@@ -298,6 +300,7 @@ func traceNavigationData(data any, mark func(uint64)) bool {
 			mark(c.content)
 			mark(c.label)
 			mark(c.detail)
+			mark(c.bgView)
 			mark(c.path)
 		}
 		if t := v.table; t != nil {
@@ -310,13 +313,25 @@ func traceNavigationData(data any, mark func(uint64)) bool {
 			for _, p := range t.nibs {
 				mark(p)
 			}
+			for _, p := range t.hfNibs {
+				mark(p)
+			}
 			for _, p := range t.rows {
+				mark(p)
+			}
+			for _, p := range t.activeHeaders {
+				mark(p)
+			}
+			for _, p := range t.activeFooters {
 				mark(p)
 			}
 			for _, p := range t.paths {
 				mark(p)
 			}
 			for _, ps := range t.pool {
+				many(ps)
+			}
+			for _, ps := range t.hfPool {
 				many(ps)
 			}
 		}

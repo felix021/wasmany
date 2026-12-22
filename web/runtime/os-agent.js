@@ -1182,7 +1182,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox / Bash /
           return { error: 'Reload control not found' };
         }
         if (args.action === 'back') {
-          if (inst.callWorker) { await inst.callWorker('back', {}); return { ok: true, action: 'back' }; }
+          if (inst.callWorker) { await inst.callWorker('navigateBack', {}); return { ok: true, action: 'back' }; }
           return { error: 'Worker not ready' };
         }
         if (args.action === 'tap_text') {
@@ -1217,11 +1217,11 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox / Bash /
         if (!inst || !inst.callWorker) return { error: 'No running app instance with active worker' };
         try {
           if (args.op === 'list') {
-            const entries = await inst.callWorker('listVfs', { path: args.path });
+            const entries = await inst.callWorker('listVfs', { dir: args.path });
             return { instanceId: inst.id, path: args.path, entries: (entries || []).slice(0, 120) };
           }
           if (args.op === 'read') {
-            const raw = await inst.callWorker('readVfs', { path: args.path });
+            const raw = await inst.callWorker('readVfsFile', { path: args.path });
             if (!raw) return { error: `File not found in app VFS: ${args.path}` };
             const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
             const text = new TextDecoder('utf-8').decode(u8.subarray(0, 16384));
@@ -1293,8 +1293,8 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox / Bash /
       async run(args) {
         const term = window.__wasmanyTerminal;
         if (!term || typeof term.execHeadless !== 'function') return { error: 'Terminal engine unavailable' };
-        const safeArg = String((args && args.arg) || '').replace(/"/g, '\\"');
-        const cmd = String(pl.commandTemplate || '').replace(/\{\{\s*arg\s*\}\}/g, safeArg);
+        const safeArg = "'" + String((args && args.arg) || '').replace(/'/g, "'\\''") + "'";
+        const cmd = String(pl.commandTemplate || '').replace(/"?\{\{\s*arg\s*\}\}"?/g, safeArg);
         const res = await term.execHeadless(cmd, { cwd: '/Home', shell: 'bash' });
         return { plugin: pl.name, command: cmd, code: res.code, stdout: String(res.stdout || '').slice(0, 8000), stderr: String(res.stderr || '').slice(0, 3000) };
       },
@@ -2436,6 +2436,7 @@ description: Operate WasmAny OS Unix VFS and WebAssembly shell (BusyBox / Bash /
     rail.querySelectorAll('[data-rail-sid]').forEach((row) => {
       row.onclick = (e) => {
         if (e.target.closest('[data-rail-del]')) return;
+        if (agentBusy) return;
         const sid = row.dataset.railSid;
         if (sid === currentSession.id) return;
         const found = cachedSessionsList.find((x) => x.id === sid);

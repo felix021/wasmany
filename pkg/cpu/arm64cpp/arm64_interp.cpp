@@ -807,10 +807,6 @@ struct Interp {
             }
             return 0; // NOP / HINT / barrier / other MSR
         }
-        if (ins == 0xd5033f5fu) { // CLREX
-            cpu->excl_valid = 0;
-            return 0;
-        }
         if ((ins & 0xff000000u) == 0xd4000000u) { // BRK / SVC / HVC
             return WASMANY_EXIT_SVC;
         }
@@ -1834,10 +1830,20 @@ struct Interp {
                 }
                 return 0;
             }
-            if (opcode == 0x00u || opcode == 0x0au || (opcode == 0x08u && u == 1u)) {
+            if (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u || opcode == 0x06u || opcode == 0x0au || (opcode == 0x08u && u == 1u)) {
                 int words = q ? 2 : 1;
                 uint32_t lanes = 64u / esize;
                 uint64_t out[2] = {0, 0};
+                auto shrElem = [&](uint64_t a, bool round) -> uint64_t {
+                    uint64_t rndBit = (round && rsh > 0u && rsh <= esize) ? ((a >> (rsh - 1u)) & 1ULL) : 0ULL;
+                    if (u == 0u) {
+                        int64_t sa = sext(a, esize);
+                        int64_t shifted = (rsh >= esize) ? ((sa < 0) ? -1LL : 0LL) : (sa >> rsh);
+                        return static_cast<uint64_t>(shifted + static_cast<int64_t>(rndBit)) & mask;
+                    }
+                    uint64_t shifted = (rsh < esize) ? (a >> rsh) : 0ULL;
+                    return (shifted + rndBit) & mask;
+                };
                 for (int w = 0; w < words; w++) {
                     uint64_t srcW = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
                     uint64_t dstW = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
@@ -1848,13 +1854,13 @@ struct Interp {
                         uint64_t d = (dstW >> sh) & mask;
                         uint64_t r = 0;
                         if (opcode == 0x00u) {
-                            if (u == 0u) {
-                                int64_t sa = sext(a, esize);
-                                if (rsh >= esize) r = (sa < 0) ? mask : 0;
-                                else r = static_cast<uint64_t>(sa >> rsh) & mask;
-                            } else {
-                                r = (rsh < esize) ? ((a >> rsh) & mask) : 0;
-                            }
+                            r = shrElem(a, false);
+                        } else if (opcode == 0x02u) {
+                            r = (d + shrElem(a, false)) & mask;
+                        } else if (opcode == 0x04u) {
+                            r = shrElem(a, true);
+                        } else if (opcode == 0x06u) {
+                            r = (d + shrElem(a, true)) & mask;
                         } else if (opcode == 0x0au) {
                             if (u == 0u) r = (a << lsh) & mask;
                             else {

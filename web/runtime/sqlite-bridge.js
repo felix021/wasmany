@@ -95,12 +95,20 @@
       const wal = image[18] === 2 && db.wasmAnyFileView('-wal');
       if (wal?.length > 32) {
         const view = new DataView(wal.buffer, wal.byteOffset, wal.length);
-        const frameSize = 24 + view.getUint32(8);
-        // Rollback may leave unused frames beyond the next commit. A file's
-        // physical length alone does not identify its last committed frame.
-        let last = wal.length - frameSize;
-        while (last >= 32 && !view.getUint32(last + 4)) last -= frameSize;
-        const stamp = last >= 32 && [last, view.getUint32(last + 16), view.getUint32(last + 20)].join(':');
+        const pageSize = view.getUint32(8);
+        const frameSize = pageSize >= 512 ? 24 + pageSize : 0;
+        const salt1 = view.getUint32(16);
+        const salt2 = view.getUint32(20);
+        // Rollback or a non-truncating checkpoint may leave stale frames beyond
+        // the latest commit. Match both WAL header salts and align to frame size.
+        let last = frameSize ? 32 + Math.floor((wal.length - 32) / frameSize) * frameSize - frameSize : -1;
+        while (last >= 32) {
+          if (view.getUint32(last + 8) === salt1 && view.getUint32(last + 12) === salt2 && view.getUint32(last + 4)) {
+            break;
+          }
+          last -= frameSize;
+        }
+        const stamp = last >= 32 && [salt1, salt2, last, view.getUint32(last + 16), view.getUint32(last + 20)].join(':');
         let busy = false;
         try {
           const result = db.exec('PRAGMA main.wal_checkpoint(TRUNCATE)');
@@ -287,7 +295,11 @@
         if (!s) return 0;
         try { s.stmt.free(); } catch (_) {}
         stmts.delete(id);
-        if (s.row) publish(s.entry);
+        if (s.row) {
+          try { publish(s.entry); } catch (err) {
+            s.entry.lastErr = String((err && err.message) || err);
+          }
+        }
         return 0;
       },
       bindNull(id, idx) { const s = getStmt(id); if (!s) return 1; s.params[idx] = null; s.bound = false; return 0; },

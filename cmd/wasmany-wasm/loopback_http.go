@@ -30,7 +30,11 @@ func loopbackHTTP(u *url.URL, method string, headers map[string]string, body []b
 		}
 		port = int(n)
 	}
-	if method == "" || method == "GET" || method == "HEAD" {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = "GET"
+	}
+	if method == "GET" || method == "HEAD" {
 		body = nil
 	}
 	req, err := http.NewRequest(method, u.String(), bytes.NewReader(body))
@@ -76,8 +80,16 @@ func loopbackHTTP(u *url.URL, method string, headers map[string]string, body []b
 	}
 	_ = resp.Body.Close()
 	result := fetchResult{statusCode: resp.StatusCode, headers: make(map[string]string, len(resp.Header)), body: data}
-	for key := range resp.Header {
-		result.headers[key] = resp.Header.Get(key)
+	for key, vals := range resp.Header {
+		if len(vals) == 1 {
+			result.headers[key] = vals[0]
+		} else if len(vals) > 1 {
+			if strings.EqualFold(key, "Set-Cookie") {
+				result.headers[key] = strings.Join(vals, "\n")
+			} else {
+				result.headers[key] = strings.Join(vals, ", ")
+			}
+		}
 	}
 	return result
 }

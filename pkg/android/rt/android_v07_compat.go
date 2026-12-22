@@ -1257,7 +1257,7 @@ func (e *Env) RegisterAndroidV07Compat() {
 		if p := self.GetField("_pkg").Ref; p != nil {
 			return vm.RefVal(p), nil
 		}
-		return vm.RefVal(v.NewString(e.PkgName)), nil
+		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/app/Activity;", "onPostResume", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil

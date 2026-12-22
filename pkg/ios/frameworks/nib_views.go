@@ -12,6 +12,7 @@ func (e *Env) registerNibViews() {
 	for _, name := range []string{
 		"UITableViewCellContentView", "UICollectionViewCellContentView",
 		"_UITableViewCellSeparatorView", "_UISystemBackgroundView",
+		"_UITableViewHeaderFooterContentView",
 	} {
 		e.checkNibClass(name, "UIView")
 	}
@@ -82,7 +83,9 @@ func (n *nibInstance) decodeView(ptr uint64, obj nib.Object) {
 			}
 		}
 	}
-	if rt.IsKindOfClass(ptr, rt.Classes["UITableViewCell"]) || rt.IsKindOfClass(ptr, rt.Classes["UICollectionReusableView"]) {
+	if rt.IsKindOfClass(ptr, rt.Classes["UITableViewCell"]) ||
+		rt.IsKindOfClass(ptr, rt.Classes["UICollectionReusableView"]) ||
+		rt.IsKindOfClass(ptr, rt.Classes["UITableViewHeaderFooterView"]) {
 		c := v.cellData()
 		if content := n.field(obj, "UIContentView"); rt.IsKindOfClass(content, rt.Classes["UIView"]) {
 			c.content = content
@@ -94,6 +97,9 @@ func (n *nibInstance) decodeView(ptr uint64, obj nib.Object) {
 		c.label = n.field(obj, "UITextLabel")
 		c.detail = n.field(obj, "UIDetailTextLabel")
 		c.style = uint64(obj.Value("UITableViewCellStyle").Int())
+		if rt.IsKindOfClass(ptr, rt.Classes["UITableViewHeaderFooterView"]) {
+			c.supplementary = true
+		}
 	}
 	n.constraintsOn(obj, "UIViewAutolayoutConstraints")
 }

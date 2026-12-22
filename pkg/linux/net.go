@@ -19,6 +19,7 @@ const (
 	linuxSockDgram  = 2
 	linuxONonBlock  = 0x800
 
+	linuxEALREADY     = 114
 	linuxEINPROGRESS  = 115
 	linuxENOTCONN     = 107
 	linuxEAFNOSUPPORT = 97
@@ -74,6 +75,10 @@ func (s *linuxSocket) Close() {
 	tc := s.tcpConn
 	tl := s.tcpListener
 	uc := s.udpConn
+	queued := s.acceptQueue
+	s.acceptQueue = nil
+	s.rxBuf = nil
+	s.rxDgrams = nil
 	s.mu.Unlock()
 	if tc != nil {
 		_ = tc.Close()
@@ -83,6 +88,11 @@ func (s *linuxSocket) Close() {
 	}
 	if uc != nil {
 		_ = uc.Close()
+	}
+	for _, ac := range queued {
+		if ac.conn != nil {
+			_ = ac.conn.Close()
+		}
 	}
 }
 
@@ -203,6 +213,13 @@ func (r *Runtime) writeLinuxSockaddrIn(addrPtr, lenPtr uint64, ip4 uint32, port 
 	}
 }
 
+const (
+	linuxMaxTCPRxBuf    = 4 << 20
+	linuxMaxAcceptQueue = 128
+	linuxMaxSendBytes   = 4 << 20
+	linuxMaxPollFDs     = 4096
+)
+
 func (r *Runtime) startLinuxTCPRx(s *linuxSocket, c netbus.NetConn) {
 	go func() {
 		buf := make([]byte, 32*1024)
@@ -211,7 +228,16 @@ func (r *Runtime) startLinuxTCPRx(s *linuxSocket, c netbus.NetConn) {
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
 				s.mu.Lock()
-				s.rxBuf = append(s.rxBuf, chunk...)
+				if s.closed {
+					s.mu.Unlock()
+					_ = c.Close()
+					return
+				}
+				if len(s.rxBuf)+len(chunk) <= linuxMaxTCPRxBuf {
+					s.rxBuf = append(s.rxBuf, chunk...)
+				} else if len(s.rxBuf) < linuxMaxTCPRxBuf {
+					s.rxBuf = append(s.rxBuf, chunk[:linuxMaxTCPRxBuf-len(s.rxBuf)]...)
+				}
 				s.mu.Unlock()
 			}
 			if err != nil {
@@ -315,6 +341,10 @@ func (r *Runtime) posixConnect(fd int, addrPtr uint64, addrLen uint32) uint64 {
 	}
 	nb := s.nonBlock || (ofd.flags&linuxONonBlock) != 0
 	if nb {
+		if s.connecting {
+			s.mu.Unlock()
+			return r.sysErr(linuxEALREADY)
+		}
 		s.connecting = true
 		s.connectErr = 0
 		s.mu.Unlock()
@@ -343,6 +373,11 @@ func (r *Runtime) posixConnect(fd int, addrPtr uint64, addrLen uint32) uint64 {
 		return r.sysErr(linuxECONNREFUSED)
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return r.sysErr(linuxEBADF)
+	}
 	s.tcpConn = conn
 	s.connected = true
 	s.mu.Unlock()
@@ -371,6 +406,11 @@ func (r *Runtime) posixBind(fd int, addrPtr uint64, addrLen uint32) uint64 {
 			return r.sysErr(linuxEADDRINUSE)
 		}
 		s.mu.Lock()
+		if s.closed || s.udpConn != nil {
+			s.mu.Unlock()
+			_ = uc.Close()
+			return 0
+		}
 		s.udpConn = uc
 		s.mu.Unlock()
 		r.startLinuxUDPRx(s, uc)
@@ -396,6 +436,11 @@ func (r *Runtime) posixListen(fd int) uint64 {
 		return r.sysErr(linuxEADDRINUSE)
 	}
 	s.mu.Lock()
+	if s.closed || s.listening {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return 0
+	}
 	s.tcpListener = ln
 	s.localPort = ln.Port()
 	s.listening = true
@@ -411,6 +456,11 @@ func (r *Runtime) posixListen(fd int) uint64 {
 				s.mu.Unlock()
 				_ = c.Close()
 				return
+			}
+			if len(s.acceptQueue) >= linuxMaxAcceptQueue {
+				s.mu.Unlock()
+				_ = c.Close()
+				continue
 			}
 			s.acceptQueue = append(s.acceptQueue, linuxAccepted{conn: c, host: h, port: p})
 			s.mu.Unlock()
@@ -543,9 +593,13 @@ func (r *Runtime) socketSendBytes(ofd *openFD, s *linuxSocket, payload []byte, d
 }
 
 func (r *Runtime) socketRecvBytes(ofd *openFD, s *linuxSocket, bufAddr, count uint64, addrPtr, lenPtr uint64) uint64 {
+	if int64(count) < 0 {
+		return r.sysErr(linuxEINVAL)
+	}
 	if count == 0 {
 		return 0
 	}
+	reqLen := int(min(count, uint64(linuxMaxTCPRxBuf)))
 	nb := s.nonBlock || (ofd.flags&linuxONonBlock) != 0
 	if s.sockType == linuxSockDgram {
 		for tries := 0; tries < 100; tries++ {
@@ -554,7 +608,7 @@ func (r *Runtime) socketRecvBytes(ofd *openFD, s *linuxSocket, bufAddr, count ui
 				pkt := s.rxDgrams[0]
 				s.rxDgrams = s.rxDgrams[1:]
 				s.mu.Unlock()
-				n := min(int(count), len(pkt.Data))
+				n := min(reqLen, len(pkt.Data))
 				r.Mem.WriteBytes(bufAddr, pkt.Data[:n])
 				if addrPtr != 0 && pkt.Host != "" {
 					r.writeLinuxSockaddrIn(addrPtr, lenPtr, r.hostToIPv4(pkt.Host), pkt.Port)
@@ -576,9 +630,13 @@ func (r *Runtime) socketRecvBytes(ofd *openFD, s *linuxSocket, bufAddr, count ui
 	for tries := 0; tries < 250; tries++ {
 		s.mu.Lock()
 		if len(s.rxBuf) > 0 {
-			n := min(int(count), len(s.rxBuf))
+			n := min(reqLen, len(s.rxBuf))
 			out := append([]byte(nil), s.rxBuf[:n]...)
-			s.rxBuf = s.rxBuf[n:]
+			if n == len(s.rxBuf) {
+				s.rxBuf = nil
+			} else {
+				s.rxBuf = s.rxBuf[n:]
+			}
 			ph, pp := s.peerHost, s.peerPort
 			s.mu.Unlock()
 			r.Mem.WriteBytes(bufAddr, out)
@@ -613,6 +671,12 @@ func (r *Runtime) posixSendto(fd int, bufAddr, length uint64, addrPtr uint64, ad
 	ofd, s := r.getSocket(fd)
 	if s == nil {
 		return r.sysErr(linuxEBADF)
+	}
+	if int64(length) < 0 {
+		return r.sysErr(linuxEINVAL)
+	}
+	if length > linuxMaxSendBytes {
+		length = linuxMaxSendBytes
 	}
 	dstHost, dstPort := "", 0
 	if addrPtr != 0 {
@@ -692,6 +756,12 @@ func (r *Runtime) posixPoll(fdsPtr uint64, nfds int, timeoutMs int) uint64 {
 		pollNval = 0x0020
 	)
 	check := func() int {
+		if nfds <= 0 || fdsPtr == 0 {
+			return 0
+		}
+		if nfds > linuxMaxPollFDs {
+			nfds = linuxMaxPollFDs
+		}
 		ready := 0
 		for i := 0; i < nfds; i++ {
 			p := fdsPtr + uint64(i)*8

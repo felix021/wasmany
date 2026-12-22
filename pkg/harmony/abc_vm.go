@@ -203,6 +203,7 @@ type pandaExecCtx struct {
 	gestureID          int
 	loopSymbols        map[*PandaMethod]map[int]string
 	lastCreated        *HarmonyNode
+	watchDepth int
 }
 
 func (ctx *pandaExecCtx) pushContainer(comp string, nodeType string) {
@@ -622,6 +623,8 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 					acc = pandaBool(obj.s == "array")
 				case "ArrayBuffer":
 					acc = pandaBool(obj.isArrayBuffer())
+				case "DataView":
+					acc = pandaBool(obj.isDataView())
 				case "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 					"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array":
 					acc = pandaBool(obj.isTypedArray() && obj.s == acc.s)
@@ -824,9 +827,21 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 					if ok {
 						acc = arkInt(value)
 					}
-				} else if acc.s == "SliderChangeMode" {
-					if mode, ok := arkSliderChangeModes[prop]; ok {
-						acc = arkInt(mode)
+				} else if acc.s == "SliderChangeMode" || acc.s == "Axis" || acc.s == "SliderStyle" {
+					constants := arkSliderChangeModes
+					if acc.s == "Axis" {
+						constants = arkAxisValues
+					} else if acc.s == "SliderStyle" {
+						constants = arkSliderStyles
+					}
+					if val, ok := constants[prop]; ok {
+						acc = arkInt(val)
+					} else {
+						acc = pandaVal{}
+					}
+				} else if acc.s == "Color" {
+					if c, ok := arkNamedColors[prop]; ok {
+						acc = pandaVal{kind: pvStr, s: c}
 					} else {
 						acc = pandaVal{}
 					}
@@ -855,6 +870,10 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 				acc = pandaVal{kind: pvBuiltin, s: prop}
 			case acc.kind == pvPromise:
 				acc = pandaVal{kind: pvBuiltin, s: prop}
+			case acc.isDataView() && (strings.HasPrefix(prop, "get") || strings.HasPrefix(prop, "set")):
+				acc = pandaVal{kind: pvBuiltin, s: prop}
+			case acc.kind == pvObj && acc.s == "property" && (prop == "getUnmonitored" || prop == "set" || prop == "reset" || prop == "setObject" || prop == "declareWatch" || prop == "aboutToBeDeleted" || prop == "info"):
+				acc = pandaVal{kind: pvBuiltin, s: "prop:" + prop}
 			case acc.kind == pvNamespace:
 				if ctx.rt == nil {
 					fail()
@@ -958,6 +977,8 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			ctx.viewDirty = ctx.viewDirty || ctx.trackViewWrites
 			if recv.kind == pvObj && recv.s == "this" {
 				ctx.publishPageState(recv.props, key, acc)
+			} else if recv.kind == pvObj {
+				ctx.notifyObservedObjectMutated(recv, key, depth)
 			}
 		case 0x44:
 			regs[ins[1]&15] = regs[ins[1]>>4]
@@ -1203,6 +1224,12 @@ func (ctx *pandaExecCtx) dispatchArkCall(callee pandaVal, recv pandaVal, args []
 		if recv.kind == pvPromise {
 			return ctx.promiseChain(recv, callee.s, args)
 		}
+		if recv.isDataView() {
+			return ctx.dataViewCall(recv, callee.s, args)
+		}
+		if recv.kind == pvObj && recv.s == "property" && strings.HasPrefix(callee.s, "prop:") {
+			return ctx.propertyWrapperCall(recv, strings.TrimPrefix(callee.s, "prop:"), args, depth)
+		}
 		if recv.kind == pvStr {
 			return ctx.stringCall(recv.s, callee.s, args)
 		}
@@ -1246,13 +1273,9 @@ func (ctx *pandaExecCtx) dispatchArkCall(callee pandaVal, recv pandaVal, args []
 		// ObservedPropertySimplePU.get() / .set(v) on @State wrapper objects
 		if recv.kind == pvObj && recv.props != nil && recv.s == "property" {
 			if len(args) == 1 {
-				ctx.writeStorageValue(recv, args[0])
-				if k, ok := recv.props["__key"]; ok {
-					ctx.publishPageState(ctx.thisProps, k.s, args[0])
-				}
-				return pandaVal{kind: pvUndef}
+				return ctx.propertyWrapperCall(recv, "set", args, depth)
 			}
-			return readObservedProperty(recv)
+			return ctx.propertyWrapperCall(recv, "get", nil, depth)
 		}
 		return pandaVal{kind: pvUndef}
 	}
@@ -1425,6 +1448,13 @@ func (ctx *pandaExecCtx) dispatchArkCall(callee pandaVal, recv pandaVal, args []
 			return pandaVal{kind: pvArkComp, s: "UIContext"}
 		case "createLocalStorageLink", "createLocalStorageProp", "createStorageLink", "createStorageProp":
 			return ctx.storageProperty(meth, args)
+		case "declareWatch":
+			return ctx.declareWatch(ctx.thisProps, args)
+		case "notifyPropertyHasChangedPU":
+			if len(args) >= 1 && args[0].kind == pvStr {
+				ctx.fireOwnerWatch(ctx.thisProps, strings.TrimPrefix(args[0].s, "__"), depth)
+			}
+			return pandaVal{}
 		}
 		if meth == "forEachUpdateFunction" {
 			ctx.renderEach(args, depth)

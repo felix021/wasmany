@@ -3305,7 +3305,7 @@ func (e *Env) registerReflection() {
 		if c == nil || !strings.HasPrefix(c.Descriptor, "[") {
 			return vm.NullVal(), nil
 		}
-		return vm.RefVal(v.ClassObject(v.ResolveClass(c.Descriptor[1:]))), nil
+		return vm.RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, c.Descriptor[1:]))), nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "isPrimitive", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := getClassFromObj(self)
@@ -3320,7 +3320,7 @@ func (e *Env) registerReflection() {
 		if c == nil {
 			return vm.NullVal(), nil
 		}
-		m := v.LookupDirectOrStatic(c.Descriptor, "values", "()["+c.Descriptor)
+		m := v.LookupDirectOrStaticOfClass(c, "values", "()["+c.Descriptor)
 		if m == nil {
 			return vm.NullVal(), nil
 		}
@@ -3353,6 +3353,13 @@ func (e *Env) registerReflection() {
 		return vm.BoolVal(v.IsAssignableFrom(args[0].Ref.Class, getClassFromObj(self))), nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return args[0], nil
+		}
+		c := getClassFromObj(self)
+		if c != nil && !v.IsAssignableFrom(args[0].Ref.Class, c) {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/ClassCastException;", fmt.Sprintf("Cannot cast %s to %s", vm.DescriptorToClassName(args[0].Ref.Class.Descriptor), vm.DescriptorToClassName(c.Descriptor)))
+		}
 		return args[0], nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "newInstance", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -3364,7 +3371,7 @@ func (e *Env) registerReflection() {
 		if exc != nil {
 			return vm.NullVal(), exc
 		}
-		if m := v.LookupDirectOrStatic(c.Descriptor, "<init>", "()V"); m != nil {
+		if m := v.LookupDirectOrStaticOfClass(c, "<init>", "()V"); m != nil {
 			if _, exc := v.ExecMethod(m, obj, nil); exc != nil {
 				return vm.NullVal(), exc
 			}
@@ -3451,7 +3458,7 @@ func (e *Env) registerReflection() {
 				return vm.RefVal(t), nil
 			}
 		}
-		return vm.RefVal(v.ClassObject(v.ResolveClass(c.SuperName))), nil
+		return vm.RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, c.SuperName))), nil
 	})
 	makeStdTypeVars := func(c *vm.Class) []*vm.Object {
 		if c == nil {
@@ -3479,7 +3486,7 @@ func (e *Env) registerReflection() {
 		tvs := makeStdTypeVars(c)
 		arr := v.NewArray("[Ljava/lang/reflect/Type;", len(c.Interfaces))
 		for i, iname := range c.Interfaces {
-			ic := v.ResolveClass(iname)
+			ic := v.ResolveClassInScope(c.Scope, iname)
 			ico := v.ClassObject(ic)
 			if len(tvs) > 0 && (iname == "Ljava/util/Collection;" || iname == "Ljava/util/List;" || iname == "Ljava/util/Set;" || iname == "Ljava/lang/Iterable;" || iname == "Ljava/util/Map;") {
 				arr.Refs()[i] = v.NewObjectWithData("Ljava/lang/reflect/WasmAnyParameterizedType;", &paramTypeData{rawType: ico, args: tvs})
@@ -3531,7 +3538,7 @@ func (e *Env) registerReflection() {
 		c := getClassFromObj(self)
 		if c != nil {
 			if idx := strings.LastIndex(c.Descriptor, "$"); idx > 0 {
-				return vm.RefVal(v.ClassObject(v.ResolveClass(c.Descriptor[:idx] + ";"))), nil
+				return vm.RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, c.Descriptor[:idx]+";"))), nil
 			}
 		}
 		return vm.NullVal(), nil
@@ -3540,7 +3547,7 @@ func (e *Env) registerReflection() {
 		c := getClassFromObj(self)
 		if c != nil {
 			if idx := strings.LastIndex(c.Descriptor, "$"); idx > 0 {
-				return vm.RefVal(v.ClassObject(v.ResolveClass(c.Descriptor[:idx] + ";"))), nil
+				return vm.RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, c.Descriptor[:idx]+";"))), nil
 			}
 		}
 		return vm.NullVal(), nil
@@ -3661,9 +3668,24 @@ func (e *Env) registerReflection() {
 		v.RegisterNative("Ljava/lang/Class;", name, "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			c := getClassFromObj(self)
 			pDescs := paramDescsFromClassArr(args[0].Ref)
+			var scope *vm.ClassScope
+			if c != nil {
+				scope = c.Scope
+			}
 			for _, desc := range pDescs {
-				if desc != "" && v.FindDefinedClass(desc) == nil {
+				if desc != "" && v.FindDefinedClassInScope(scope, desc) == nil {
 					return vm.NullVal(), v.NewThrowable("Ljava/lang/NoClassDefFoundError;", vm.DescriptorToClassName(desc))
+				}
+			}
+			if args[0].Ref != nil && c != nil {
+				refs := args[0].Ref.Refs()
+				for i, r := range refs {
+					if pc := getClassFromObj(r); pc != nil && len(pc.Descriptor) > 1 {
+						expected := v.ResolveClassInScope(scope, pDescs[i])
+						if expected != nil && !v.IsAssignableFrom(pc, expected) && !v.IsAssignableFrom(expected, pc) {
+							return vm.NullVal(), v.NewThrowable("Ljava/lang/NoSuchMethodException;", fmt.Sprintf("%s.<init>(%v)", c.Descriptor, pDescs))
+						}
+					}
 				}
 			}
 			m := matchMethod(c, "<init>", pDescs, true)
@@ -3755,7 +3777,11 @@ func (e *Env) registerReflection() {
 		if f == nil {
 			return vm.NullVal(), nil
 		}
-		return vm.RefVal(v.ClassObject(v.ResolveClass(f.Type))), nil
+		var scope *vm.ClassScope
+		if f.Class != nil {
+			scope = f.Class.Scope
+		}
+		return vm.RefVal(v.ClassObject(v.ResolveClassInScope(scope, f.Type))), nil
 	})
 	v.RegisterNative("Ljava/lang/reflect/Field;", "getGenericType", "()Ljava/lang/reflect/Type;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		f, _ := self.Data.(*vm.Field)
@@ -3766,7 +3792,11 @@ func (e *Env) registerReflection() {
 			t, _ := parseGenType(sig, 0)
 			return vm.RefVal(t), nil
 		}
-		return vm.RefVal(v.ClassObject(v.ResolveClass(f.Type))), nil
+		var scope *vm.ClassScope
+		if f.Class != nil {
+			scope = f.Class.Scope
+		}
+		return vm.RefVal(v.ClassObject(v.ResolveClassInScope(scope, f.Type))), nil
 	})
 	v.RegisterNative("Ljava/lang/reflect/Field;", "isSynthetic", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		f, _ := self.Data.(*vm.Field)
@@ -3873,13 +3903,13 @@ func (e *Env) registerReflection() {
 		if exc := v.EnsureInit(f.Class); exc != nil {
 			return vm.NullVal(), exc
 		}
-		return v.GetStaticField(f.Class.Descriptor, f.Name), nil
+		return v.GetStaticFieldOfClass(f.Class, f.Name), nil
 	}
 	writeReflectStatic := func(v *vm.VM, f *vm.Field, value vm.Val) (vm.Val, *vm.Object) {
 		if exc := v.EnsureInit(f.Class); exc != nil {
 			return vm.NullVal(), exc
 		}
-		v.SetStaticField(f.Class.Descriptor, f.Name, value)
+		v.SetStaticFieldOfClass(f.Class, f.Name, value)
 		return vm.NullVal(), nil
 	}
 	v.RegisterNative("Ljava/lang/reflect/Field;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -3895,7 +3925,7 @@ func (e *Env) registerReflection() {
 				return vm.NullVal(), exc
 			}
 		} else {
-			val = args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name))
+			val = args[0].Ref.GetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name))
 		}
 		return vm.RefVal(vm.BoxValue(v, f.Type, val)), nil
 	})
@@ -3908,7 +3938,7 @@ func (e *Env) registerReflection() {
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
 			return writeReflectStatic(v, f, val)
 		} else {
-			args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), val)
+			args[0].Ref.SetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name), val)
 		}
 		return vm.NullVal(), nil
 	})
@@ -3918,7 +3948,7 @@ func (e *Env) registerReflection() {
 			if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
 				return writeReflectStatic(v, f, args[1])
 			} else {
-				args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), args[1])
+				args[0].Ref.SetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name), args[1])
 			}
 		}
 		return vm.NullVal(), nil
@@ -3929,7 +3959,7 @@ func (e *Env) registerReflection() {
 			if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
 				return writeReflectStatic(v, f, args[1])
 			} else {
-				args[0].Ref.SetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name), args[1])
+				args[0].Ref.SetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name), args[1])
 			}
 		}
 		return vm.NullVal(), nil
@@ -3942,7 +3972,7 @@ func (e *Env) registerReflection() {
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
 			return readReflectStatic(v, f)
 		}
-		return args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name)), nil
+		return args[0].Ref.GetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name)), nil
 	})
 	v.RegisterNative("Ljava/lang/reflect/Field;", "getBoolean", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		f, _ := self.Data.(*vm.Field)
@@ -3952,7 +3982,7 @@ func (e *Env) registerReflection() {
 		if (f.AccessFlags&dex.AccStatic) != 0 || args[0].Ref == nil {
 			return readReflectStatic(v, f)
 		}
-		return args[0].Ref.GetField(v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name)), nil
+		return args[0].Ref.GetField(v.ResolveInstanceFieldKeyOfClass(f.Class, f.Name)), nil
 	})
 
 	// java.lang.reflect.Method
@@ -4028,7 +4058,7 @@ func (e *Env) registerReflection() {
 		}
 		callArgs := make([]vm.Val, len(m.Params))
 		for i, pt := range m.Params {
-			value, ok := reflectConstructorArg(v, pt, arguments[i])
+			value, ok := reflectConstructorArg(v, m.Class.Scope, pt, arguments[i])
 			if !ok {
 				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", fmt.Sprintf("constructor argument %d must be %s", i, pt))
 			}

@@ -14,6 +14,33 @@ func (rt *Runtime) scheduleNativeUV(loop *nativeUVLoop) {
 	}
 }
 
+func (rt *Runtime) hasPendingManagedUVTimers() bool {
+	for _, m := range rt.native {
+		if m.failure != nil {
+			continue
+		}
+		for _, loop := range m.uv.loops {
+			if loop.managed && loop.hasActiveTimers() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (rt *Runtime) wakeDueManagedUVTimers() {
+	for _, m := range rt.native {
+		if m.failure != nil {
+			continue
+		}
+		for _, loop := range m.uv.loops {
+			if loop.managed && loop.ready() {
+				rt.scheduleNativeUV(loop)
+			}
+		}
+	}
+}
+
 func (rt *Runtime) unscheduleNativeUV(loop *nativeUVLoop) {
 	if !loop.queued {
 		return
@@ -31,6 +58,7 @@ func (rt *Runtime) unscheduleNativeUV(loop *nativeUVLoop) {
 }
 
 func (rt *Runtime) runReadyNativeUV() (bool, uint64) {
+	rt.wakeDueManagedUVTimers()
 	state := &rt.nativeUV
 	batch := state.pending
 	state.pending, state.spare = state.spare[:0], nil

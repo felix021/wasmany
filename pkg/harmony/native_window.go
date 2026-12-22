@@ -469,6 +469,10 @@ func (m *nativeModule) flushWindowBuffer(win *nativeWindow, buffer *nativeWindow
 		}
 	}
 	surface, cfg := win.surface, buffer.config
+	if rec := surface.imageReceiver; rec != nil {
+		rec.enqueueWindowBuffer(buffer, c)
+		return 0
+	}
 	if consumer := surface.consumer; consumer != nil {
 		m.queueNativeImageFrame(consumer, buffer, c)
 		return 0

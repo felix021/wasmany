@@ -13,6 +13,12 @@ type flowSectionBands struct {
 
 var flowBandKinds = [2]string{sectionHeaderKind, sectionFooterKind}
 
+const (
+	flowInsetForSectionSel       = "collectionView:layout:insetForSectionAtIndex:"
+	flowLineSpacingForSectionSel = "collectionView:layout:minimumLineSpacingForSectionAtIndex:"
+	flowInteritemForSectionSel   = "collectionView:layout:minimumInteritemSpacingForSectionAtIndex:"
+)
+
 func (e *Env) registerFlowSupplementary() {
 	const cls = "UICollectionViewFlowLayout"
 	for i, name := range []string{"Header", "Footer"} {
@@ -36,6 +42,65 @@ func (e *Env) registerFlowSupplementary() {
 		e.RT.AddMethod(cls, "setSection"+name+"sPinToVisibleBounds:", func(rt *objc.Runtime, self uint64, _ string) {
 			flow(rt, self).pins[i] = rt.CPU.X[2] != 0
 		})
+	}
+}
+
+func (t *tableView) updateFlowSectionLayouts(rt *objc.Runtime, v *UIViewNode, axis int, cross float64) {
+	g := t.grid
+	g.sectionLayout = g.sectionLayout[:0]
+	if g.delegate == 0 || len(t.ends) == 0 {
+		return
+	}
+	class := rt.GetObjectClass(g.delegate)
+	hasInset := rt.LookupMethod(class, flowInsetForSectionSel) != nil
+	hasLine := rt.LookupMethod(class, flowLineSpacingForSectionSel) != nil
+	hasGap := rt.LookupMethod(class, flowInteritemForSectionSel) != nil
+	if !hasInset && !hasLine && !hasGap {
+		return
+	}
+	valid := func(x float64) bool { return x >= 0 && x <= 1e6 }
+	for section := range t.ends {
+		sec := flowSectionLayout{
+			inset: g.inset,
+			line:  g.line,
+			gap:   g.gap,
+		}
+		if hasInset {
+			insets := rt.CallUIEdgeInsets(g.delegate, flowInsetForSectionSel, v.Ptr, g.ptr, uint64(section))
+			if t.grid != g {
+				return
+			}
+			for k, x := range insets {
+				if valid(x) {
+					sec.inset[k] = x
+				}
+			}
+		}
+		if hasLine {
+			line := rt.CallCGFloat(g.delegate, flowLineSpacingForSectionSel, v.Ptr, g.ptr, uint64(section))
+			if t.grid != g {
+				return
+			}
+			if valid(line) {
+				sec.line = line
+			}
+		}
+		if hasGap {
+			gap := rt.CallCGFloat(g.delegate, flowInteritemForSectionSel, v.Ptr, g.ptr, uint64(section))
+			if t.grid != g {
+				return
+			}
+			if valid(gap) {
+				sec.gap = gap
+			}
+		}
+		secAvail := cross - sec.inset[axis] - sec.inset[axis+2]
+		itemCross := g.cellSize[1-axis]
+		if g.estimate != [2]float64{} {
+			itemCross = min(itemCross, max(1, secAvail))
+		}
+		sec.lanes, sec.pitch = computeFlowLanes(secAvail, itemCross, sec.gap)
+		g.sectionLayout = append(g.sectionLayout, sec)
 	}
 }
 

@@ -145,7 +145,7 @@ func (rt *Runtime) SetVSyncNotifier(notify func()) {
 
 func (rt *Runtime) requestVSync() {
 	v := &rt.nativeVSync
-	if (len(v.pending) != 0 || len(rt.nativeUV.pending) != 0 || rt.hasReadyNativePthreads()) && v.notify != nil && !rt.backgrounded && !v.ticking && !v.armed {
+	if (len(v.pending) != 0 || len(rt.nativeUV.pending) != 0 || rt.hasPendingManagedUVTimers() || rt.hasReadyNativePthreads()) && v.notify != nil && !rt.backgrounded && !v.ticking && !v.armed {
 		v.armed = true
 		v.notify()
 	}
@@ -161,12 +161,14 @@ func (rt *Runtime) TickVSync(timestampMS float64) bool {
 	if rt.backgrounded {
 		return false
 	}
-	if len(v.pending) == 0 && len(rt.nativeUV.pending) == 0 && !rt.hasReadyNativePthreads() {
+	if len(v.pending) == 0 && len(rt.nativeUV.pending) == 0 && !rt.hasPendingManagedUVTimers() && !rt.hasReadyNativePthreads() {
 		v.armed = false
 		return false
 	}
 	ns := math.Round(timestampMS * 1e6)
 	if math.IsNaN(ns) || ns < 0 || ns >= float64(math.MaxInt64) || v.timestamped && int64(ns) <= v.lastNS {
+		v.armed = false
+		rt.requestVSync()
 		return false
 	}
 

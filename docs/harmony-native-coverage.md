@@ -9,17 +9,17 @@ WasmAny 在加载 ARM64 原生模块时先检查 ELF 的直接动态库依赖，
 | 组件族 | 动态库 | 验收重点 |
 | --- | --- | --- |
 | ArkUI 原生组件 | `libace_ndk.z.so` | 已验证通过 N-API 绑定 `OH_NativeXComponent`、创建/调整/销毁 surface、分发单点触摸。原生组件树与其他输入类型待补。 |
-| 窗口缓冲区与图像 | `libnative_buffer.so`、`libnative_image.so`、`libimage_ndk.z.so`、`libpixelmap_ndk.z.so`、`libpixelmap.so`、`libimage_source.so` | 缓冲区生命周期和窗口互操作、图像生产者与消费者、图片解码和像素读写。已验证 NativeBuffer 和新版 ImageSource、PixelMap 的 CPU 子集。 |
+| 窗口缓冲区与图像 | `libnative_buffer.so`、`libnative_image.so`、`libimage_ndk.z.so`、`libimage_receiver_ndk.z.so`、`libpixelmap_ndk.z.so`、`libpixelmap.so`、`libimage_source.so` | 已验证 NativeBuffer、ImageSource、PixelMap 以及 `ImageReceiver` 交付的 `ImageNative` 组件映射与独立释放生命周期。硬件 DMA 与多平面相机纹理仍待实现。 |
 | 图形上下文与渲染 | `libEGL.so`、`libGLESv3.so` | 已验证软件渲染的窗口和离屏 surface、裁剪、清屏、读回和交换缓冲区。纹理、着色器和三角形绘制仍待实现。 |
-| 事件循环与调度 | `libuv.so`、`libqos.so` | 定时和异步通知、关闭和重入、前后台行为，避免忙轮询和宿主优先级副作用。 |
-| 包内资源 | `librawfile.z.so` | 已验证从主 HAP 枚举 rawfile 目录、读取二进制内容、定位及关闭。描述符接口待补。 |
+| 事件循环与调度 | `libuv.so`、`libqos.so` | 已验证异步通知、`uv_timer_*` 定时器（含后台暂停与漏周期合并）、受限虚拟描述符上的 `uv_poll_*` 以及 `libqos.so` 按线程跟踪 `0..5` 等级（无宿主线程优先级副作用）。 |
+| 包内资源 | `librawfile.z.so` | 已验证从主 HAP 枚举 rawfile 目录、读取二进制内容、定位、32/64 位 `RawFileDescriptor` 以及受限于资源区间的只读虚拟描述符 `read`/`pread`/`lseek`/`fstat`/`close`。 |
 | 日志与追踪 | `libhilog_ndk.z.so`、`libhitrace_ndk.z.so` | 有界的实例内日志，定义追踪区间和配对规则，避免把 guest 数据送往宿主服务。 |
 
 ## 已验证的 NativeBuffer 路径
 
 ArkTS 页面通过 `XComponentController.getXComponentSurfaceId()` 将 surface ID 传给 N-API 模块。ARM64 C 调用 SDK 的分配、引用、配置查询、序列号、映射和解除映射接口。模块既能把自己分配的缓冲区转为 NativeWindowBuffer 后附加和提交，也能把窗口申请的缓冲区转回 NativeBuffer 并写入。两种句柄共享一份像素存储。解除映射、释放窗口包装对象和销毁窗口各自回收相应资源。现有 XComponent 将提交后的帧作为 PNG 显示，解绑后清理显示资源。 [NativeBuffer 接口](https://github.com/openharmony/docs/blob/master/zh-cn/application-dev/reference/apis-arkgraphics2d/capi-native-buffer-h.md)、[NativeWindow 接口](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-arkgraphics2d/capi-external-window-h.md)
 
-本轮支持 CPU 读写、紧凑的 RGBA8888 与 BGRA8888、软件窗口队列和同步呈现。单缓冲区上限为 16 MiB，并受每个实例的原生内存总额约束。GPU、原生文件描述符、硬件栅栏、多平面格式和 `libnative_image.so` 仍待实现。范围以 ELF 符号检查和 SDK 回归为准。
+本轮支持 CPU 读写、紧凑的 RGBA8888 与 BGRA8888、软件窗口队列和同步呈现。单缓冲区上限为 16 MiB，并受每个实例的原生内存总额约束。GPU、原生文件描述符、硬件栅栏和多平面格式仍待实现。范围以 ELF 符号检查和 SDK 回归为准。
 
 ```sh
 export OHOS_NATIVE_SDK=/path/to/openharmony/native
@@ -51,7 +51,7 @@ WASMANY_URL=http://127.0.0.1:8080 node mobile/tests/nativexcomponent/browser.cjs
 
 ABC 页面把 `getContext().resourceManager` 传给 N-API 模块，SDK 的 `OH_ResourceManager_InitNativeResourceManager` 取得当前主 HAP 的资源管理器。模块可检查或打开 `resources/rawfile/` 下的目录，按顺序枚举该目录内的文件名，并将名称直接用于打开文件。常规和 64 位接口均支持读取、定位、剩余长度查询与关闭。 [OpenHarmony Rawfile 接口](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-localization-kit/capi-raw-file-manager-h.md)
 
-文件名按 rawfile 根目录解析。Go 启动时跳过预加载的资源由 native 模块按需加载，大文件的多个打开句柄共享一份内容，各自维护读取位置，最后一个关闭后释放。按需加载受原生实例内存预算限制。宿主文件、应用数据、其他 HAP 的资源和 fd/offset 形式的原生文件描述符不在本轮支持范围。
+文件名按 rawfile 根目录解析。Go 启动时跳过预加载的资源由 native 模块按需加载，大文件的多个打开句柄共享一份内容，各自维护读取位置，最后一个关闭后释放。按需加载受原生实例内存预算限制；32/64 位 `RawFileDescriptor` 通过受限只读虚拟文件描述符提供 `read`/`pread`/`lseek`/`fstat`/`close`。宿主文件、应用数据和其他 HAP 的资源不在本轮支持范围。
 
 ```sh
 export OHOS_NATIVE_SDK=/path/to/openharmony/native
@@ -64,9 +64,9 @@ WASMANY_NATIVE_RAWFILE_HAP=/tmp/wasmany-rawfile/native-rawfile.hap \
 
 ## 后续顺序
 
-1. 扩展事件循环的定时器和文件描述符监听。分别用实际读写、输出和回调的 SDK 模块验收，并按实际 import 确认待补的 N-API 类型和其他 ABI。
+1. 按实际导入补齐事件循环的套接字/管道监听与剩余 N-API 类型和 ABI。
 2. 根据实际导入完善 XComponent 的鼠标、键盘、无障碍和原生组件树。用可见帧、物理输入、前后台切换和销毁验证。
-3. 继续实现图像解码、PixelMap 与 NativeImage，补齐 GLES 纹理、着色器、几何绘制和同步。
+3. 补齐 GLES 纹理、着色器、几何绘制、同步以及多平面相机纹理 / 硬件 DMA 适配。
 
 ## 批量检查原生依赖
 
@@ -84,14 +84,14 @@ WASMANY_NATIVE_RAWFILE_HAP=/tmp/wasmany-rawfile/native-rawfile.hap \
 | --- | --- | --- |
 | nativemath | WASMANY_MATH_HAP | ARM64 标量数学函数、混合整数和浮点参数、指针输出。与 Android 和 iOS 共享计算实现，按平台处理特殊值。 |
 | nativelibc | WASMANY_NATIVE_LIBC_HAP | 分配和释放内存、调整大小、字符串操作及缓冲区边界检查。 |
-| napi-binary | WASMANY_NAPI_BINARY_HAP | ArkTS 与原生模块共享 ArrayBuffer，TypedArray 双向读写及 BigInt 转换。尚未支持外部缓冲区、detach、DataView 和 ArkTS 大整数运算。 |
-| nativeuv | WASMANY_NATIVE_UV_HAP | 点击后合并异步通知、执行回调并关闭句柄。循环空闲时交还控制权，尚未支持 uv_poll 系列文件描述符监听。 |
+| napi-binary | WASMANY_NAPI_BINARY_HAP | ArkTS 与原生模块共享 ArrayBuffer，TypedArray 与 DataView（含大端/小端读写）双向零拷贝共享及 BigInt 转换。尚未支持外部缓冲区、detach 和 ArkTS 大整数算术运算。 |
+| nativeuv | WASMANY_NATIVE_UV_HAP | 点击后合并异步通知、单次与周期 `uv_timer_*`（后台挂起、恢复后合并逾期周期）以及 rawfile 虚拟描述符上的 `uv_poll_*`。尚未支持任意宿主套接字或管道描述符监听。 |
 | nativeegl | WASMANY_NATIVE_EGL_HAP | EGL 窗口和离屏缓冲区分别读回 RGBA8 像素。XComponent 验证初次绘制、点击后重绘、窗口尺寸变更和销毁。 |
 | napiscope | WASMANY_NATIVE_SCOPE_HAP | 作用域内创建并释放 9,600 个临时句柄，允许一个值传回父作用域，检查错误关闭顺序和异常清除。 |
 
 ## ImageSource 与 PixelMap
 
-`libimage_source.so` 从内存读取单帧 PNG、JPEG，支持读取尺寸、按目标宽高缩放和解码到 SDR。解码前检查图像尺寸、临时工作区和目标缓冲区的预算。`libpixelmap.so` 提供 RGBA8888、BGRA8888、预乘透明度、像素读回、访问与解除访问、NativeBuffer 共享及释放。使用软件缓冲区，未验证硬件 DMA。该路径尚未覆盖动画、HDR、旧版 NDK 接口和 JS PixelMap 对象转换。
+`libimage_source.so` 从内存读取单帧 PNG、JPEG 以及多帧 GIF 动画（含帧数、帧延迟与按帧解码），支持读取尺寸、按目标宽高缩放和解码到 SDR。解码前检查图像尺寸、临时工作区和目标缓冲区的预算。`libpixelmap.so` 与 `libpixelmap_ndk.z.so` 提供 RGBA8888、BGRA8888、预乘透明度、像素读回、访问与解除访问、NativeBuffer 共享、JS/原生 PixelMap 桥接及释放。使用软件缓冲区，未验证 HDR 与硬件 DMA。
 
 使用 OHOS_NATIVE_SDK 指向原生 SDK 目录，执行 `bash mobile/tests/nativepixelmap/build.sh "$work/pixel"`。设置 `WASMANY_NATIVE_PIXELMAP_HAP="$work/pixel/native-pixelmap.hap"` 并导出变量，再执行 `go test -count=1 ./pkg/harmony -run TestCompiledNativePixelMap` 和[浏览器回归](mobile-compatibility-review.md#sdk-样例的页面回收文字对齐和图片显示)。
 
@@ -99,7 +99,7 @@ WASMANY_NATIVE_RAWFILE_HAP=/tmp/wasmany-rawfile/native-rawfile.hap \
 
 现代 `libpixelmap.so` 的 N-API 转换和旧版 `libpixelmap_ndk.z.so` 的像素访问可以共享同一块存储。不同模块各自管理映射地址，释放借用句柄后，独立持有的现代 PixelMap 仍可使用。用 `WASMANY_NATIVE_PIXEL_BRIDGE_HAP` 指向 mobile/tests/nativepixelbridge 的产物，运行 `go test ./pkg/harmony -run 'TestCompiledNativePixelBridge|TestPixelMapBridge'` 复查跨模块写入、地址有效期和内存预算。
 
-`libimage_ndk.z.so` 处理 ImageReceiver 交付的 Image。该对象与 PixelMap 生命周期不同，目前仍列入缺失库。
+`libimage_ndk.z.so`（及 `libimage_receiver_ndk.z.so`）处理 `ImageReceiver` 交付的 `ImageNative`。接收器创建独立软件生产者 surface，满容量时回收最旧未读帧，`OH_Image_GetComponent` 映射的组件内存随 `OH_Image_Release` 独立解除映射，不与 `OH_Image_Receiver_Release` 或 `PixelMap` 混用生命周期。
 
 ## 原生线程
 

@@ -617,6 +617,8 @@ type Env struct {
 	activityTaskSerial  int32
 
 	Prefs           map[string]map[string]any
+	prefObjects     map[string]*vm.Object
+	prefListeners   map[string][]*vm.Object
 	SavePreferences preferences.Save
 	Clipboard       string
 	LastToast       string

@@ -198,11 +198,11 @@
       <div class="badge-row">
         <span class="pill">iOS / Android / Linux / Win32 / HarmonyOS</span>
         <span class="pill">C++ ARM64 + Dalvik DBT JIT</span>
-        <span class="pill pill-green">Web Desktop OS · v0.6.1 · Multi-Window · Shared FS</span>
+        <span class="pill pill-green">Web Desktop OS · v0.6.2 · Multi-Window · Shared FS</span>
       </div>
       <h1 data-i18n="heroTitle">在浏览器里原生运行 iOS 与 Android 应用</h1>
       <p data-i18n="heroDesc">
-        WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。
+        WasmAny 是轻量级纯自研 WebAssembly 运行时（单端 ~4.3–5.8 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="./studio/" data-i18n="ctaStudio">立即打开无后端 Demo 工作台 →</a>
@@ -251,7 +251,7 @@
           <p data-i18n="f4Desc">静态站点直接离线运行本地应用与游戏；需要绕过浏览器 CORS 或使用真实 TCP/UDP Socket 时，启动零依赖 Go 后端并在工作台填入地址即可无缝启用完整网络能力。</p>
         </div>
         <div class="card">
-          <span class="card-tag">v0.6.1 · Multi-Platform</span>
+          <span class="card-tag">v0.6.2 · Multi-Platform</span>
           <h3 data-i18n="f5Title">WasmAny OS 与多平台运行时</h3>
           <p data-i18n="f5Desc">浏览器桌面工作区（多窗口 / Dock / Control Center / Wabo 智能体（21 个工具、17 个服务商预设） / 持久化 VFS / BusyBox·Bash·Zsh 终端），并支持 Linux x86/x86_64 ELF、Win32 DirectX 9–12、HarmonyOS HAP/HPA 与 Google Play 多账号 AAB 直接安装。</p>
         </div>
@@ -306,7 +306,7 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
       zh: {
         navFeatures: '核心能力', navSelfHost: '自建后端', navDocs: '部署文档', navLaunch: '打开 Demo 工作台 →',
         heroTitle: '在浏览器里原生运行多平台应用',
-        heroDesc: 'WasmAny 是轻量级纯自研 WebAssembly 运行时（~4 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。',
+        heroDesc: 'WasmAny 是轻量级纯自研 WebAssembly 运行时（单端 ~4.3–5.8 MB gzip），零虚拟机镜像、零云端推流。直接上传 .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe，在本地浏览器沙箱内即刻运行，支持 60 FPS WebGL2 3D/2D 图形加速；可选接入自建后端解锁完整 HTTP / TCP / UDP 网络能力。',
         ctaStudio: '立即打开无后端 Demo 工作台 →', ctaBackendDoc: '阅读自建后端文档',
         dropTitle: '拖放或选择 .ipa / .apk / .aab / .hap / .exe / ELF，直接本地运行',
         dropSub: '所有解析、二进制翻译与渲染均在你的浏览器 Web Worker 内完成，安装包绝不会上传到任何服务器。',
@@ -336,7 +336,7 @@ go build -o bin/wasmany-server ./cmd/wasmany-server
       en: {
         navFeatures: 'Features', navSelfHost: 'Self-Host Backend', navDocs: 'Backend Docs', navLaunch: 'Open WasmAny OS →',
         heroTitle: 'Run Multi-Platform Apps Natively in Your Browser',
-        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~4 MB gzipped) with zero VM images and zero cloud streaming. Drop .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe to run locally at 60 FPS WebGL2 inside a multi-window browser OS with shared filesystem & sensor simulator.',
+        heroDesc: 'WasmAny is a lightweight clean-room WebAssembly runtime (~4.3–5.8 MB split / ~7.9 MB unified gzipped) with zero VM images and zero cloud streaming. Drop .ipa / .apk / .aab / .hap / Linux ELF / Win32 .exe to run locally at 60 FPS WebGL2 inside a multi-window browser OS with shared filesystem & sensor simulator.',
         ctaStudio: 'Launch WasmAny Browser OS →', ctaBackendDoc: 'Self-Host Backend Guide',
         dropTitle: 'Drop or pick .ipa / .apk / .aab / .hap / .exe / ELF to run locally right now',
         dropSub: 'All parsing, binary translation, and WebGL2 rendering run strictly inside your browser Web Worker — your files are never uploaded anywhere.',

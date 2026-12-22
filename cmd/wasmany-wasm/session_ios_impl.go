@@ -49,7 +49,10 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 		info: s.getVfsInfoIOS(), read: s.readVfsFileIOS, list: s.listVfsIOS,
 		mkdir: s.mkdirVfsIOS, write: s.writeVfsFileIOS, remove: s.deleteVfsPathIOS,
 	}
-	s.closeSQLite = func() { env.CloseSQLite() }
+	s.closeSQLite = func() {
+		env.CloseNetworking()
+		env.CloseSQLite()
+	}
 	if err := bopts.restoreFiles(s.files); err != nil {
 		return err
 	}

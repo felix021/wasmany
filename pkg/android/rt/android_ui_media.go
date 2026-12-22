@@ -2334,7 +2334,14 @@ func (e *Env) RegisterAndroidUIMedia() {
 
 	for _, lpCls := range []string{"Landroid/view/ViewGroup$LayoutParams;", "Landroid/view/ViewGroup$MarginLayoutParams;", "Landroid/widget/LinearLayout$LayoutParams;", "Landroid/widget/FrameLayout$LayoutParams;", "Landroid/widget/RelativeLayout$LayoutParams;", "Landroid/widget/AbsListView$LayoutParams;"} {
 		v.RegisterNative(lpCls, "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			if len(args) >= 2 {
+			if len(args) == 1 && args[0].Ref != nil {
+				src := args[0].Ref
+				self.SetField("width", src.GetField("width"))
+				self.SetField("height", src.GetField("height"))
+				for _, mk := range marginKeys {
+					self.SetField(mk, src.GetField(mk))
+				}
+			} else if len(args) >= 2 && args[0].Ref == nil {
 				self.SetField("width", args[0])
 				self.SetField("height", args[1])
 				if lpCls == "Landroid/widget/LinearLayout$LayoutParams;" && len(args) == 3 {

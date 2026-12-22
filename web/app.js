@@ -811,9 +811,16 @@
   function localWebURL(raw) {
     if (!/^https?:\/\//i.test(raw || '')) return false;
     try {
-      const host = new URL(raw).hostname.replace(/\.$/, '');
-      return host === 'localhost' || host === '0.0.0.0' || host === '[::1]' ||
-        host === '[::]' || /^127\.\d+\.\d+\.\d+$/.test(host);
+      const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, '');
+      if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0' ||
+          host === '[::1]' || host === '[::]' || /^127\.\d+\.\d+\.\d+$/.test(host)) {
+        return true;
+      }
+      // IPv4-mapped IPv6 loopback/unspecified (normalized by URL parser to hex or dotted).
+      if (/^\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0|127\.\d+\.\d+\.\d+|0\.0\.0\.0)\]$/.test(host)) {
+        return true;
+      }
+      return false;
     } catch { return false; }
   }
 
@@ -4068,7 +4075,12 @@
       };
       const install = doc.createElement('script');
       install.textContent = 'window.frameElement?.__wasmanyInstallAssetFetch?.();';
-      doc.head.prepend(install);
+      let head = doc.head;
+      if (!head) {
+        head = doc.createElement('head');
+        doc.documentElement.prepend(head);
+      }
+      head.prepend(install);
       const inline = css => rewriteAssetCSS(css, (path, sheet) => resolve(path, base, sheet ? 'text/css' : ''));
       await Promise.all([...doc.querySelectorAll('script[src], link[href], img[src], style, [style]')].map(async el => {
         if (el.hasAttribute('style')) el.setAttribute('style', await inline(el.getAttribute('style')));

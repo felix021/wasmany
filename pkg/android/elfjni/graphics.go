@@ -1022,18 +1022,20 @@ func (r *Runtime) registerGLES() {
 		return nil
 	})
 	r.regSym("glSamplerParameteriv", func(c *arm64.CPU) error {
-		cnt := int(r.argI32(c, 2))
-		if cnt < 0 {
-			cnt = 0
+		paramsPtr := c.X[2]
+		if paramsPtr == 0 {
+			return nil
 		}
-		if cnt > 16 {
-			cnt = 16
+		pname := r.argU32(c, 1)
+		cnt := 1
+		if pname == 0x1004 { // GL_TEXTURE_BORDER_COLOR
+			cnt = 4
 		}
 		params := make([]int32, cnt)
 		for i := 0; i < cnt; i++ {
-			params[i] = int32(r.Mem.Read32(c.X[3] + uint64(i)*4))
+			params[i] = int32(r.Mem.Read32(paramsPtr + uint64(i)*4))
 		}
-		gl.SamplerParameteriv(r.argU32(c, 0), r.argU32(c, 1), params)
+		gl.SamplerParameteriv(r.argU32(c, 0), pname, params)
 		return nil
 	})
 	r.regSym("glFenceSync", func(c *arm64.CPU) error {

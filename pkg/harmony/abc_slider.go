@@ -1,6 +1,7 @@
 package harmony
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -8,20 +9,90 @@ import (
 
 const (
 	arkSliderAction = "abc_slider_"
+	sliderBegin     = 0
+	sliderMoving    = 1
 	sliderEnd       = 2
+	sliderClick     = 3
 )
 
-var arkSliderChangeModes = map[string]int{"Begin": 0, "Moving": 1, "End": sliderEnd, "Click": 3}
+var (
+	arkSliderChangeModes = map[string]int{"Begin": sliderBegin, "Moving": sliderMoving, "End": sliderEnd, "Click": sliderClick}
+	arkAxisValues        = map[string]int{"Vertical": 0, "Horizontal": 1}
+	arkSliderStyles      = map[string]int{"OutSet": 0, "InSet": 1, "NONE": 2}
+	arkNamedColors       = map[string]string{
+		"White": "#ffffff", "Black": "#000000", "Blue": "#007dff", "Red": "#ff0000",
+		"Green": "#00ff00", "Gray": "#808080", "Grey": "#808080", "Orange": "#ffa500",
+		"Yellow": "#ffff00", "Pink": "#ffc0cb", "Transparent": "transparent",
+	}
+)
 
 type sliderOptions struct {
-	Min      float64 `json:"min"`
-	Max      float64 `json:"max"`
-	Step     float64 `json:"step"`
-	Value    float64 `json:"value"`
-	Label    string  `json:"label,omitempty"`
-	Disabled bool    `json:"disabled,omitempty"`
+	Min            float64 `json:"min"`
+	Max            float64 `json:"max"`
+	Step           float64 `json:"step"`
+	Value          float64 `json:"value"`
+	Label          string  `json:"label,omitempty"`
+	Disabled       bool    `json:"disabled,omitempty"`
+	Vertical       bool    `json:"vertical,omitempty"`
+	Reverse        bool    `json:"reverse,omitempty"`
+	Style          string  `json:"style,omitempty"`
+	BlockColor     string  `json:"blockColor,omitempty"`
+	TrackColor     string  `json:"trackColor,omitempty"`
+	SelectedColor  string  `json:"selectedColor,omitempty"`
+	ShowSteps      bool    `json:"showSteps,omitempty"`
+	ShowTips       bool    `json:"showTips,omitempty"`
+	TipText        string  `json:"tipText,omitempty"`
+	TrackThickness float64 `json:"trackThickness,omitempty"`
 
 	controlled bool
+	dragging   bool
+}
+
+func parseArkColorValue(v pandaVal) string {
+	switch v.kind {
+	case pvStr:
+		s := strings.TrimSpace(v.s)
+		if len(s) > 0 && len(s) <= 64 {
+			return s
+		}
+	case pvInt, pvFloat:
+		n, ok := v.asNumber()
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+			return ""
+		}
+		u := uint32(int64(n))
+		if n > 0xFFFFFF || u > 0xFFFFFF {
+			a := (u >> 24) & 0xFF
+			r := (u >> 16) & 0xFF
+			g := (u >> 8) & 0xFF
+			b := u & 0xFF
+			if a == 0xFF {
+				return fmt.Sprintf("#%02x%02x%02x", r, g, b)
+			}
+			return fmt.Sprintf("rgba(%d,%d,%d,%.3f)", r, g, b, float64(a)/255.0)
+		}
+		return fmt.Sprintf("#%06x", u&0xFFFFFF)
+	}
+	return ""
+}
+
+func parseArkLengthPx(v pandaVal) float64 {
+	if n, ok := v.asNumber(); ok && !math.IsNaN(n) && !math.IsInf(n, 0) {
+		if n > 0 && n <= 256 {
+			return n
+		}
+		return 0
+	}
+	if v.kind == pvStr {
+		s := strings.TrimSpace(strings.ToLower(v.s))
+		for _, unit := range []string{"vp", "px", "fp", "lpx"} {
+			s = strings.TrimSuffix(s, unit)
+		}
+		if n, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && n > 0 && n <= 256 {
+			return n
+		}
+	}
+	return 0
 }
 
 func (s *sliderOptions) normalize(value float64) float64 {
@@ -60,12 +131,44 @@ func (ctx *pandaExecCtx) sliderCall(method string, args []pandaVal) {
 		}
 		s.Value = number("value", s.Min)
 		_, s.controlled = props["value"].asNumber()
+		if dirVal, ok := props["direction"]; ok {
+			if dirNum, isNum := dirVal.asNumber(); isNum && int(dirNum) == 0 {
+				s.Vertical = true
+			} else if dirVal.kind == pvStr && strings.EqualFold(dirVal.s, "vertical") {
+				s.Vertical = true
+			}
+		}
+		if revVal, ok := props["reverse"]; ok {
+			s.Reverse = revVal.truthy()
+		}
+		if styleVal, ok := props["style"]; ok {
+			if styleNum, isNum := styleVal.asNumber(); isNum {
+				switch int(styleNum) {
+				case 1:
+					s.Style = "inset"
+				case 2:
+					s.Style = "none"
+				}
+			} else if styleVal.kind == pvStr {
+				switch strings.ToLower(styleVal.s) {
+				case "inset":
+					s.Style = "inset"
+				case "none":
+					s.Style = "none"
+				}
+			}
+		}
 		ctx.nextAction++
 		suffix := ctx.actionSuffix(ctx.nextAction)
 		if ctx.rt != nil && !ctx.rt.managedRoutes && ctx.rt.activePage != nil {
 			suffix = strconv.FormatUint(ctx.rt.activePage.id, 10) + "_" + suffix
 		}
 		action := arkSliderAction + suffix
+		if ctx.rt != nil && ctx.rt.activePage != nil {
+			if prev := ctx.rt.activePage.sliders[action]; prev != nil {
+				s.dragging = prev.dragging
+			}
+		}
 		if !s.controlled {
 			if previous, err := strconv.ParseFloat(ctx.controlValue(action, ""), 64); err == nil && !math.IsNaN(previous) && !math.IsInf(previous, 0) {
 				s.Value = previous
@@ -92,6 +195,29 @@ func (ctx *pandaExecCtx) sliderCall(method string, args []pandaVal) {
 		node.Slider.Label = args[0].asString()
 	case "enabled":
 		node.Slider.Disabled = !args[0].truthy()
+	case "blockColor":
+		if c := parseArkColorValue(args[0]); c != "" {
+			node.Slider.BlockColor = c
+		}
+	case "trackColor":
+		if c := parseArkColorValue(args[0]); c != "" {
+			node.Slider.TrackColor = c
+		}
+	case "selectedColor":
+		if c := parseArkColorValue(args[0]); c != "" {
+			node.Slider.SelectedColor = c
+		}
+	case "showSteps":
+		node.Slider.ShowSteps = args[0].truthy()
+	case "showTips":
+		node.Slider.ShowTips = args[0].truthy()
+		if len(args) > 1 && args[1].kind != pvUndef && args[1].kind != pvNull {
+			node.Slider.TipText = args[1].asString()
+		}
+	case "trackThickness":
+		if px := parseArkLengthPx(args[0]); px > 0 {
+			node.Slider.TrackThickness = px
+		}
 	}
 }
 
@@ -108,7 +234,7 @@ func (rt *Runtime) dispatchSlider(action, raw string) {
 	if prefix, suffix, ok := strings.Cut(raw, ":"); ok {
 		var err error
 		mode, err = strconv.Atoi(prefix)
-		if err != nil || mode < 0 || mode > 3 {
+		if err != nil || mode < sliderBegin || mode > sliderClick {
 			return
 		}
 		raw = suffix
@@ -118,20 +244,38 @@ func (rt *Runtime) dispatchSlider(action, raw string) {
 		return
 	}
 	value = options.normalize(value)
-	if value == options.Value {
-		return
+	switch mode {
+	case sliderBegin:
+		if options.dragging && value == options.Value {
+			return
+		}
+	case sliderMoving:
+		if value == options.Value {
+			return
+		}
+	case sliderEnd:
+		// An End completing an active Begin/Moving gesture delivers even when
+		// the thumb rests on the same step as the last Moving preview.
+		if !options.dragging && value == options.Value {
+			return
+		}
+	case sliderClick:
+		if value == options.Value {
+			return
+		}
 	}
 	rt.actionDiagnostic, rt.Toast = "", ""
 	rt.invalidateArkSnapshot()
 	updated := *options
 	updated.Value = value
+	updated.dragging = mode == sliderBegin || mode == sliderMoving
 	page.sliders[action] = &updated
 	if !options.controlled {
 		rt.writeArkControl(action, strconv.FormatFloat(value, 'g', -1, 64))
 	}
 	if closure := page.closures[action]; closure.fn != nil {
 		fn := closure.fn
-		c := &pandaExecCtx{env: closure.env, rt: rt, pf: fn.module, thisProps: closure.props, closures: page.closures}
+		c := &pandaExecCtx{env: closure.env, rt: rt, pf: fn.module, thisProps: closure.props, closures: page.closures, trackViewWrites: true}
 		c.execPandaMethod(fn, 0, pandaFloat(value), arkInt(mode))
 		rt.actionDiagnostic = c.unsupported
 	}

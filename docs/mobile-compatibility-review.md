@@ -1,4 +1,4 @@
-# v0.6.1 移动应用兼容性审查
+# v0.6.2 移动应用兼容性审查
 
 目前适合验证传统控件、部分混合应用和受支持的指令片段。尚不能承诺普通商店应用普遍可用。最大的缺口是 Android 复杂布局与列表、iOS 约束布局和数据源、鸿蒙编译后的 ArkTS。两个已知 Android 启动失败样本暂列为已知问题，继续计入失败。
 
@@ -8,9 +8,9 @@
 
 | 平台 | 已验证的使用路径 | 接下来需要验证或补齐 |
 | --- | --- | --- |
-| Android | 多 DEX 和文件类加载、类初始化异常、列表与页面返回、文件和数据库恢复、多窗口 WebView 的资源拦截与脚本回调 | 独立加载器运行同名类、复杂布局和 JNI 线程。一个离线样本的动态文件被判定为无效 DEX，另一个样本的原生线程异常，网页脚本无法解析。两个样本都未完成业务操作 |
-| iOS | UIKit 常用约束、列表复用、带边距的双轴滚动、页面跳转、SQLite 和 NSURLSession 的会话 Cookie | Swift 泛型与并发、动态框架、导航栏遮挡、回弹与滚动动画。安装包仍需签名和真机验证 |
-| 鸿蒙 | 部分编译后的 ABC 页面、列表、表单、滑块、原生图片和线程跟踪 | ArkTS 模块初始化和响应式状态、完整绘图与调度。一个 Flutter 样本匹配了 637 个必需导入中的 279 个，仍缺 libimage_ndk.z.so 和 libqos.so，未验证应用启动 |
+| Android | 多 DEX 与按 ClassLoader 隔离同名类多版本并发运行、RelativeLayout 双遍水平/垂直/RTL/基线求解、TreeSet 范围视图、SharedPreferences XML 导入与变更监听、RFC 6265 子域 Cookie、WebView HTML meta 字符集嗅探 | 复杂 Compose 重组、跨进程服务与 JNI 底层线程异常。两个大型离线样本仍需继续核对动态产物与原生线程入口 |
+| iOS | UIKit 常用约束、导航栏与标签栏遮挡下的安全区与 adjustedContentInset、UITableView 区头区尾复用、FlowLayout 分区独立边距与间距、旧式 bplist00 NSKeyedArchiver nib、Swift 非空 Set 与标量/对象 Array 双向桥接、RFC 6265 子域 Cookie | Swift 通用泛型与结构化并发、动态框架、回弹与缩放滚动动画。安装包仍需签名和真机验证 |
+| 鸿蒙 | 编译后的 ABC 页面、@Watch 与 @ObjectLink 响应式属性通知、Slider 全模式（Begin/Moving/End/Click）与竖向/反向/自定义样式、N-API DataView、libqos.so、libimage_ndk.z.so、librawfile 描述符虚拟 FD 以及 libuv 定时器与受限轮询 | 复杂 ArkTS 模块装饰器、完整 GLES 着色器管线与系统服务。外部重度引擎包仍需补齐剩余图形与平台符号后验证业务首屏 |
 
 下一步优先用可调试样例核对动态文件的生成及关闭时机、原生线程入口和网页资源交付。离线提示不能单独用来判断联网失败原因。性能复测应同时保留普通构建的交互耗时和诊断构建回收后的存活堆，避免把 Wasm 已分配容量当作实际占用。
 
@@ -1154,4 +1154,30 @@ go test ./internal/guestcookie -run '^$' -bench BenchmarkSessionHeader -benchmem
 node mobile/tests/arkslider/browser.cjs web/runtime/wasmany.wasm "$WASMANY_ARKSLIDER_HAP"
 # 启动本地服务后运行
 node mobile/tests/preferences/browser.cjs --webclient "$WASMANY_WEBCLIENT_APK"
+```
+
+## 类加载隔离、安全区列表、响应式状态与原生扩展补齐
+
+### Android
+
+- `DexClassLoader`、`PathClassLoader` 与 `InMemoryDexClassLoader` 使用独立的 `ClassScope` 命名空间，遵循双亲委派。两个兄弟加载器可同时加载并并发执行同名类的不同字节码版本，实例方法分派、`Class.forName(name, init, loader)`、`Class.getClassLoader()` 和 `IsAssignableFrom` 均按定义加载器隔离，动态类加载不再触发全局 `buildClassSnapshot` 重建。
+- `RelativeLayout` 扩展为水平与垂直双遍有向无环图求解，支持全部 22 种布局规则、RTL 方向下的 `Start`/`End` 映射、`ALIGN_BASELINE` 基线对齐以及 XML 属性解析。出现循环依赖时按确定性顺序断开回边并继续布局其余控件。
+- `SharedPreferences` 支持读取预设的 Android `shared_prefs/<name>.xml` 文件、遍历应用自定义 `java.util.Set` 实现，并在 `commit`/`apply` 实际修改键值或 `clear` 时按变更顺序回调 `OnSharedPreferenceChangeListener`。`TreeSet` 与 `ConcurrentSkipListSet` 支持共享底层存储的 `subSet`、`headSet`、`tailSet` 范围视图、边界检查与反向视图。WebView 本地文件与二进制响应增加前 1024 字节 HTML `<meta charset>` 与 `Content-Type` 嗅探。
+
+### iOS
+
+- `UIView` 与 `UIScrollView` 根据当前挂载的 `UINavigationController`（44 点半透明导航栏遮挡、不透明导航栏子视图下移与隐藏切换）、`UITabBarController`（49 点底部遮挡与 `hidesBottomBarWhenPushed`）以及 `additionalSafeAreaInsets` 动态重算 `safeAreaInsets` 与 `adjustedContentInset`，在边距变化时保持顶部贴靠偏移并触发 `viewSafeAreaInsetsDidChange`、`safeAreaInsetsDidChange` 和 `scrollViewDidChangeAdjustedContentInset:`。
+- `UITableView` 支持 `UITableViewHeaderFooterView` 类与 `UINib` 注册复用、分区标题与自定义头尾视图、代理高度、`plain` 吸顶与 `grouped` 随内容滚动定位，以及展示和离屏回调。`UICollectionViewFlowLayout` 支持通过 `D0..D3` 读取 `insetForSectionAtIndex:` 并按分区应用独立边距、行距与项间距。`pkg/ios/nib` 新增 `bplist00` 格式 `NSKeyedArchiver`（`keyedobjects.nib`）解码，与现代 `NIBArchive` 共用视图实例化与 `IBOutlet` 连接链路。预热后的 7 项表格与集合滚动微基准均保持 `0 B/op, 0 allocs/op`。
+- Swift 运行时补齐非空 `Set` 与 `NSSet` 双向桥接（`__RawSetStorage` 头字段、`_HashTable` 位图、`nextBucket` 探测与哈希分桶）、`NSArray`/`NSSet`/`NSDictionary` 的 `NSEnumerator` 遍历，以及标量类型（布尔、8 至 64 位有符号/无符号整数、单双精度浮点数）和 Objective-C 对象的 `Array` 桥接。`internal/guestcookie` 支持 RFC 6265 显式 `Domain` 跨子域共享，同时拒绝公共后缀和父域越权写入。
+
+### 鸿蒙
+
+- 原生加载器新增 `libqos.so`（主线程与 `pthread` 子线程独立记录 `0..5` 等级，不改动宿主线程优先级）和 `libimage_ndk.z.so` / `libimage_receiver_ndk.z.so`（`ImageReceiver` 表面帧入队、回调通知、`ReadNextImage`/`ReadLatestImage` 以及独立于 `PixelMap` 生命周期的 `ImageNative` 组件内存映射与释放）。
+- `librawfile.z.so` 支持 32/64 位 `RawFileDescriptor` 获取与释放；`libc.so` 为其分配只读虚拟文件描述符，支持严格限制在资源字节区间内的 `read`、`pread`、`pread64`、`lseek`、`lseek64`、`fstat` 和 `close`，关闭 `RawFile` 句柄不会提前释放仍由虚拟描述符引用的按需解压数据。
+- `libuv.so` 支持 `uv_timer_*`、`uv_now`、`uv_update_time` 与 `uv_poll_*`。托管事件循环上的定时器随宿主帧时钟推进，进入后台时暂停触发，恢复前台后将逾期重复周期合并为单次回调；`uv_poll_*` 支持监听打开的 rawfile 虚拟描述符可读状态。
+- ArkUI `Slider` 支持 `Begin`、`Moving`、`End`、`Click` 四种变更模式、`Axis.Vertical` 纵向拖动、`reverse` 反向以及轨道和滑块颜色、厚度、步进刻度与提示属性。编译后的 ArkTS 组件支持 `@Watch` 属性变更回调（含重入深度上限保护）、`@ObjectLink`（`SynchedPropertyNesedObjectPU`）嵌套对象字段变更监听，以及与 N-API `napi_create_dataview`、`napi_is_dataview`、`napi_get_dataview_info` 零拷贝共享的 `DataView`。
+
+```sh
+go test -race ./internal/guestcookie ./pkg/android/vm ./pkg/android/rt ./pkg/ios/nib ./pkg/ios/objc ./pkg/ios/frameworks ./pkg/harmony
+go test -p 1 -cpu 1 -run '^$' -bench 'Benchmark(Table|Collection).*Scroll$' -benchmem ./pkg/ios/frameworks
 ```

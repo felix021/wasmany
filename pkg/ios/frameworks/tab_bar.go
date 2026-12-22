@@ -125,6 +125,7 @@ func (e *Env) layoutTabContent(vc *UIVCData, frame [4]float64) {
 		bar.Bounds[2], bar.Bounds[3] = bar.Frame[2], bar.Frame[3]
 	}
 	e.resizeControllerView(tabs.selected, [4]float64{v.Bounds[0], v.Bounds[1], frame[2], height})
+	e.notifySafeAreaChanges(v)
 }
 
 func (e *Env) mountTabController(vc *UIVCData, selected uint64) {
@@ -134,6 +135,7 @@ func (e *Env) mountTabController(vc *UIVCData, selected uint64) {
 	view := e.RT.CallObjC(selected, "view")
 	e.layoutTabContent(vc, e.getView(vc.View).Frame)
 	e.RT.CallObjC(vc.View, "addSubview:", view)
+	e.notifySafeAreaChanges(e.getView(vc.View))
 }
 
 func (e *Env) changeTabSelection(owner, next, animated uint64) {
@@ -285,6 +287,7 @@ func (e *Env) registerTabBarController() {
 			w, h, _ := e.screenSize()
 			rt.WriteRectRegs(0, 0, w, h)
 			vc.View = rt.CallObjC(rt.AllocHostObj("UIView", nil), "initWithFrame:")
+			e.getView(vc.View).OwnerVC = self
 			e.mountTabController(vc, vc.tabs().selected)
 		}
 	})

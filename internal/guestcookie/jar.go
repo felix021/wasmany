@@ -5,6 +5,7 @@ package guestcookie
 import (
 	"cmp"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -20,10 +21,23 @@ const (
 
 type key struct{ name, path string }
 type entry struct {
-	c     http.Cookie
-	order uint64
+	c        http.Cookie
+	order    uint64
+	hostOnly bool
 }
 type bucket map[key]*entry
+
+// Common two-label public suffixes rejected as registrable cookie domains
+// without adding external dependencies to go.mod.
+var twoLabelPublicSuffixes = map[string]struct{}{
+	"co.uk": {}, "org.uk": {}, "gov.uk": {}, "ac.uk": {}, "net.uk": {},
+	"com.cn": {}, "net.cn": {}, "org.cn": {}, "gov.cn": {}, "edu.cn": {},
+	"com.hk": {}, "com.tw": {}, "com.sg": {}, "com.my": {}, "com.au": {},
+	"net.au": {}, "org.au": {}, "co.jp": {}, "ne.jp": {}, "or.jp": {},
+	"co.kr": {}, "co.in": {}, "co.nz": {}, "co.za": {}, "com.br": {}, "com.mx": {},
+	"com.jp": {}, "eu.org": {}, "github.io": {}, "appspot.com": {}, "pages.dev": {}, "vercel.app": {},
+	"netlify.app": {}, "workers.dev": {}, "cloudfront.net": {}, "herokuapp.com": {}, "azurewebsites.net": {},
+}
 
 // Jar is a bounded, session-local store. The zero value accepts cookies.
 type Jar struct {
@@ -44,6 +58,66 @@ func (j *Jar) SetEnabled(enabled bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.disabled = !enabled
+}
+
+func isIPLiteral(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
+}
+
+func isRegistrableDomain(d string) bool {
+	if d == "" || len(d) > 255 || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") || isIPLiteral(d) {
+		return false
+	}
+	labels := 1
+	labelLen := 0
+	for i := 0; i < len(d); i++ {
+		ch := d[i]
+		if ch == '.' {
+			if labelLen == 0 {
+				return false
+			}
+			labels++
+			labelLen = 0
+			continue
+		}
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+			return false
+		}
+		labelLen++
+	}
+	if labelLen == 0 || labels < 2 {
+		return false
+	}
+	if labels == 2 {
+		if _, blocked := twoLabelPublicSuffixes[d]; blocked {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveCookieDomain(host, rawDomain string) (storeDomain string, hostOnly, ok bool) {
+	if rawDomain == "" {
+		return host, true, true
+	}
+	d := strings.ToLower(strings.TrimPrefix(rawDomain, "."))
+	if d == "" || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") {
+		return "", false, false
+	}
+	if isIPLiteral(host) || host == "localhost" {
+		if d == host {
+			return host, true, true
+		}
+		return "", false, false
+	}
+	if !isRegistrableDomain(d) {
+		return "", false, false
+	}
+	if d != host && !strings.HasSuffix(host, "."+d) {
+		return "", false, false
+	}
+	return d, false, true
 }
 
 func target(raw string) (host, path string, secure bool) {
@@ -70,8 +144,9 @@ func (j *Jar) SetLine(rawURL, line string) bool {
 	return err == nil && j.Set(rawURL, c)
 }
 
-// Set accepts a cookie from an HTTP response. Without a public suffix list,
-// explicit domains are restricted to the exact origin host as well.
+// Set accepts a cookie from an HTTP response. Cookies without an explicit
+// Domain attribute remain host-only, while explicit registrable parent or self
+// domains are shared across subdomains per RFC 6265.
 func (j *Jar) Set(rawURL string, input *http.Cookie) bool {
 	if input == nil {
 		return false
@@ -84,7 +159,8 @@ func (j *Jar) Set(rawURL string, input *http.Cookie) bool {
 	if strings.HasPrefix(c.Name, "__Secure-") && !c.Secure || strings.HasPrefix(c.Name, "__Host-") && (!c.Secure || c.Path != "/" || c.Domain != "") {
 		return false
 	}
-	if c.Domain != "" && !strings.EqualFold(strings.TrimPrefix(c.Domain, "."), host) {
+	storeDomain, hostOnly, ok := resolveCookieDomain(host, c.Domain)
+	if !ok {
 		return false
 	}
 	if !strings.HasPrefix(c.Path, "/") {
@@ -97,8 +173,8 @@ func (j *Jar) Set(rawURL string, input *http.Cookie) bool {
 		return false
 	}
 	// A short host or default path may otherwise retain an entire URL.
-	host = strings.Clone(host)
-	c.Domain = host
+	storeDomain = strings.Clone(storeDomain)
+	c.Domain = storeDomain
 	c.Path = strings.Clone(c.Path)
 	c.Raw, c.RawExpires, c.Unparsed = "", "", nil
 	now := time.Now()
@@ -111,43 +187,55 @@ func (j *Jar) Set(rawURL string, input *http.Cookie) bool {
 	if j.disabled {
 		return false
 	}
-	b := j.hosts[host]
+	if !secure {
+		ip := isIPLiteral(host)
+		for cur, exact := host, true; cur != ""; exact = false {
+			for _, e := range j.hosts[cur] {
+				if (exact || !e.hostOnly || cur == storeDomain) && e.c.Name == c.Name && e.c.Secure && !expired(e.c, now) &&
+					(matches(c.Path, e.c.Path) || matches(e.c.Path, c.Path)) {
+					return false
+				}
+			}
+			if ip {
+				break
+			}
+			_, next, hasDot := strings.Cut(cur, ".")
+			if !hasDot {
+				break
+			}
+			cur = next
+		}
+	}
+	b := j.hosts[storeDomain]
 	k := key{c.Name, c.Path}
 	old, exists := b[k]
 	var order uint64
 	if exists {
 		order = old.order
 	}
-	if !secure {
-		for _, e := range b {
-			if e.c.Name == c.Name && e.c.Secure && !expired(e.c, now) && matches(c.Path, e.c.Path) {
-				return false
-			}
-		}
-	}
 	if c.MaxAge < 0 || expired(c, now) {
-		j.remove(host, k)
+		j.remove(storeDomain, k)
 		return true
 	}
 	if !exists {
 		if len(b) >= maxHost {
-			j.evict(host, now)
+			j.evict(storeDomain, now)
 		} else if j.count >= maxTotal {
 			j.evict("", now)
 		}
 		if j.hosts == nil {
 			j.hosts = make(map[string]bucket)
 		}
-		b = j.hosts[host]
+		b = j.hosts[storeDomain]
 		if b == nil {
 			b = make(bucket)
-			j.hosts[host] = b
+			j.hosts[storeDomain] = b
 		}
 		j.count++
 		j.seq++
 		order = j.seq
 	}
-	b[k] = &entry{c, order}
+	b[k] = &entry{c: c, order: order, hostOnly: hostOnly}
 	return true
 }
 
@@ -228,8 +316,11 @@ func (j *Jar) selectEntries(raw string, all, automatic bool) []*entry {
 	}
 	var entries []*entry
 	var now time.Time
-	add := func(h, path string, secure bool, b bucket) {
+	add := func(h, path string, secure, exactHost bool, b bucket) {
 		for k, e := range b {
+			if !all && !exactHost && e.hostOnly {
+				continue
+			}
 			if !e.c.Expires.IsZero() {
 				if now.IsZero() {
 					now = time.Now()
@@ -247,13 +338,28 @@ func (j *Jar) selectEntries(raw string, all, automatic bool) []*entry {
 	if all {
 		entries = make([]*entry, 0, j.count)
 		for h, b := range j.hosts {
-			add(h, "", false, b)
+			add(h, "", false, true, b)
 		}
 	} else {
 		host, path, secure := target(raw)
-		if b := j.hosts[host]; len(b) != 0 {
-			entries = make([]*entry, 0, len(b))
-			add(host, path, secure, b)
+		if host != "" {
+			ip := isIPLiteral(host)
+			for cur, exact := host, true; cur != ""; exact = false {
+				if b := j.hosts[cur]; len(b) != 0 {
+					if entries == nil {
+						entries = make([]*entry, 0, len(b))
+					}
+					add(cur, path, secure, exact, b)
+				}
+				if ip {
+					break
+				}
+				_, next, hasDot := strings.Cut(cur, ".")
+				if !hasDot {
+					break
+				}
+				cur = next
+			}
 		}
 	}
 	j.mu.Unlock()

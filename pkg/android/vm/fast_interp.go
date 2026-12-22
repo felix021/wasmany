@@ -722,7 +722,7 @@ func (v *VM) compileTier2(m *Method, t1 *compiledMethod, dc *dexCache) *compiled
 									tc = dc.types[tIdx]
 								}
 								if tc == nil && int(tIdx) < len(m.Dex.Types) {
-									tc = v.ResolveClass(m.Dex.Types[tIdx])
+									tc = v.ResolveClassInScope(dc.classScope(), m.Dex.Types[tIdx])
 									if int(tIdx) < len(dc.types) {
 										dc.types[tIdx] = tc
 									}
@@ -2860,7 +2860,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			} else {
 				rf := &dc.fields[in.idx]
 				if rf.primSlot == -2 {
-					v.resolveDexInstanceField(dFile, in.idx, rf)
+					v.resolveDexInstanceFieldInScope(dFile, dc, in.idx, rf)
 				}
 				if rf.primSlot >= 0 {
 					if regR[dst] != nil {
@@ -2899,7 +2899,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			} else {
 				rf := &dc.fields[in.idx]
 				if rf.refSlot == -2 {
-					v.resolveDexInstanceField(dFile, in.idx, rf)
+					v.resolveDexInstanceFieldInScope(dFile, dc, in.idx, rf)
 				}
 				if rf.refSlot >= 0 {
 					regI[dst] = 0
@@ -2933,7 +2933,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			} else {
 				rf := &dc.fields[in.idx]
 				if rf.primSlot == -2 {
-					v.resolveDexInstanceField(dFile, in.idx, rf)
+					v.resolveDexInstanceFieldInScope(dFile, dc, in.idx, rf)
 				}
 				if rf.primSlot >= 0 {
 					obj.growAndSetPrim(rf.primSlot, regI[src])
@@ -2956,7 +2956,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			} else {
 				rf := &dc.fields[in.idx]
 				if rf.refSlot == -2 {
-					v.resolveDexInstanceField(dFile, in.idx, rf)
+					v.resolveDexInstanceFieldInScope(dFile, dc, in.idx, rf)
 				}
 				if rf.refSlot >= 0 {
 					obj.growAndSetRef(rf.refSlot, regR[src])
@@ -2970,7 +2970,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			cell := dc.fields[in.idx].staticCell
 			if cell == nil {
 				var exc *Object
-				cell, exc = v.resolveDexStaticField(dFile, in.idx, &dc.fields[in.idx])
+				cell, exc = v.resolveDexStaticFieldInScope(dFile, dc, in.idx, &dc.fields[in.idx])
 				if exc != nil {
 					lastExc = exc
 					goto handleLastExc
@@ -2988,7 +2988,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			cell := dc.fields[in.idx].staticCell
 			if cell == nil {
 				var exc *Object
-				cell, exc = v.resolveDexStaticField(dFile, in.idx, &dc.fields[in.idx])
+				cell, exc = v.resolveDexStaticFieldInScope(dFile, dc, in.idx, &dc.fields[in.idx])
 				if exc != nil {
 					lastExc = exc
 					goto handleLastExc
@@ -3026,7 +3026,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 					target = rm.directTarget
 				} else {
 					mid := &dFile.Methods[in.idx]
-					target = v.LookupDirectOrStatic(mid.Class, mid.Name, mid.Descriptor)
+					target = v.LookupDirectOrStaticInScope(dc.classScope(), mid.Class, mid.Name, mid.Descriptor)
 					rm.directTarget = target
 					rm.overrideGen = curGen
 				}
@@ -3209,6 +3209,8 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			var exc *Object
 			if target.threadTrace {
 				res = v.threadStack(target, m, stack[:sp], fa.methods)
+			} else if target.callerForName {
+				res, exc = v.callWithCaller(target, m, receiver, callArgs)
 			} else if target.Native != nil && (target.AccessFlags&(dex.AccSynchronized|0x20000)) == 0 {
 				res, exc = target.Native(v, receiver, callArgs)
 			} else if target.Native != nil {
@@ -3432,7 +3434,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 					for _, ti := range m.Code.Tries {
 						if curPC >= ti.StartAddr && curPC < ti.StartAddr+uint32(ti.InsnCount) {
 							for _, h := range ti.Handlers {
-								catchCls := v.ResolveClass(h.Type)
+								catchCls := v.ResolveClassInScope(dc.classScope(), h.Type)
 								if exc.Class != nil && v.IsAssignableFrom(exc.Class, catchCls) {
 									if v.TraceExceptions && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
 										v.Log("[caught] %s in %s.%s@%d", v.FormatException(exc), m.Class.Descriptor, m.Name, curPC)

@@ -2,7 +2,9 @@ package harmony
 
 import (
 	"archive/zip"
+	"encoding/binary"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -32,6 +34,11 @@ var nativeRawFileCalls = map[string]bool{
 	"OH_ResourceManager_GetRawFileRemainingLength64":  true,
 	"OH_ResourceManager_GetRawFileOffset64":           true,
 	"OH_ResourceManager_CloseRawFile64":               true,
+	"OH_ResourceManager_GetRawFileDescriptor":         true,
+	"OH_ResourceManager_GetRawFileDescriptorData":     true,
+	"OH_ResourceManager_ReleaseRawFileDescriptor":     true,
+	"OH_ResourceManager_GetRawFileDescriptor64":       true,
+	"OH_ResourceManager_ReleaseRawFileDescriptor64":   true,
 }
 
 const (
@@ -163,11 +170,21 @@ func (rt *Runtime) rawResourceManager() pandaVal {
 	return rt.rawResources
 }
 
+type nativeRawFD struct {
+	asset  *nativeRawAsset
+	start  int64
+	length int64
+	pos    int64
+	wide   bool
+}
+
 type nativeRawFileState struct {
 	next, mapping, work uint64
+	nextFD              int32
 	managers            map[uint64]bool
 	files               map[uint64]*nativeRawFile
 	dirs                map[uint64]*nativeRawDir
+	fds                 map[int32]*nativeRawFD
 }
 
 type nativeRawFile struct {
@@ -183,7 +200,7 @@ type nativeRawDir struct {
 }
 
 func (s *nativeRawFileState) newHandle() uint64 {
-	if len(s.managers)+len(s.files)+len(s.dirs) >= rawFileMaxHandles {
+	if len(s.managers)+len(s.files)+len(s.dirs)+len(s.fds) >= rawFileMaxHandles {
 		return 0
 	}
 	s.next += 16
@@ -253,6 +270,12 @@ func (m *nativeModule) rawFileCall(name string, c *arm64.CPU) {
 				m.closeRawDir(handle, dir)
 			}
 		}
+	case "OH_ResourceManager_GetRawFileDescriptor", "OH_ResourceManager_GetRawFileDescriptorData", "OH_ResourceManager_GetRawFileDescriptor64":
+		wide := strings.HasSuffix(name, "64")
+		x[0] = m.getRawFileDescriptor(handle, x[1], wide, c)
+	case "OH_ResourceManager_ReleaseRawFileDescriptor", "OH_ResourceManager_ReleaseRawFileDescriptor64":
+		wide := strings.HasSuffix(name, "64")
+		x[0] = m.releaseRawFileDescriptor(handle, wide, c)
 	default:
 		m.rawFileOperation(name, handle, c)
 	}
@@ -411,4 +434,100 @@ func (m *nativeModule) rawFileOperation(name string, handle uint64, c *arm64.CPU
 	case "OH_ResourceManager_CloseRawFile":
 		m.closeRawFile(handle, file)
 	}
+}
+
+func (m *nativeModule) retainRawAsset(asset *nativeRawAsset) {
+	if asset != nil && asset.entry != nil {
+		asset.users++
+	}
+}
+
+func (m *nativeModule) releaseRawAsset(asset *nativeRawAsset) {
+	if asset != nil && asset.entry != nil {
+		asset.users--
+		if asset.users == 0 {
+			m.rt.nativeBytes -= uint64(len(asset.data))
+			asset.data = nil
+		}
+	}
+}
+
+func (m *nativeModule) getRawFileDescriptor(handle, descAddr uint64, wide bool, c *arm64.CPU) uint64 {
+	state := &m.rawfile
+	file := state.files[handle]
+	if file == nil || file.wide != wide || !napiWritable(c.Mem, descAddr, 24) {
+		return 0
+	}
+	if len(state.managers)+len(state.files)+len(state.dirs)+len(state.fds) >= rawFileMaxHandles {
+		return 0
+	}
+	length := int64(len(file.asset.data))
+	if !wide && length > math.MaxInt32 {
+		return 0
+	}
+	if state.nextFD < 1000 {
+		state.nextFD = 1000
+	}
+	if state.fds == nil {
+		state.fds = make(map[int32]*nativeRawFD)
+	}
+	fd := state.nextFD
+	for state.fds[fd] != nil || fd < 1000 {
+		fd++
+		if fd > 1_000_000 {
+			fd = 1000
+		}
+	}
+	state.nextFD = fd + 1
+	m.retainRawAsset(file.asset)
+	state.fds[fd] = &nativeRawFD{
+		asset:  file.asset,
+		start:  0,
+		length: length,
+		pos:    0,
+		wide:   wide,
+	}
+	var out [24]byte
+	le := binary.LittleEndian
+	le.PutUint32(out[0:4], uint32(fd))
+	le.PutUint64(out[8:16], 0)
+	le.PutUint64(out[16:24], uint64(length))
+	if !c.Mem.WriteBytes(descAddr, out[:]) {
+		m.closeRawFileFD(fd)
+		return 0
+	}
+	return 1
+}
+
+func (m *nativeModule) releaseRawFileDescriptor(descAddr uint64, wide bool, c *arm64.CPU) uint64 {
+	raw, ok := c.Mem.Slice(descAddr, 24)
+	if !ok || descAddr == 0 {
+		return 0
+	}
+	le := binary.LittleEndian
+	fd := int32(le.Uint32(raw[0:4]))
+	start := int64(le.Uint64(raw[8:16]))
+	length := int64(le.Uint64(raw[16:24]))
+	entry := m.rawfile.fds[fd]
+	if entry == nil || entry.wide != wide || entry.start != start || entry.length != length {
+		return 0
+	}
+	m.closeRawFileFD(fd)
+	return 1
+}
+
+func (m *nativeModule) closeRawFileFD(fd int32) bool {
+	entry := m.rawfile.fds[fd]
+	if entry == nil {
+		return false
+	}
+	delete(m.rawfile.fds, fd)
+	m.releaseRawAsset(entry.asset)
+	// Stop any active libuv poll handles watching this virtual descriptor.
+	for _, h := range m.uv.handles {
+		if h.kind == uvPollType && h.pollFD == fd && h.flags&uvActive != 0 {
+			m.stopUVPoll(h)
+		}
+	}
+	return true
 }

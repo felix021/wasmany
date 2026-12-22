@@ -767,11 +767,11 @@ func (e *Env) LayoutIfNeeded() {
 	if e.surfacePending.Load() {
 		e.PumpSurfaceCallbacks()
 	}
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	if !e.NeedLayout && e.DidInitialLayout && e.attachedRoot == e.RootView {
 		return
 	}
-	e.VM.LockGIL()
-	defer e.VM.UnlockGIL()
 	if e.LayoutBusy || e.VM == nil {
 		return
 	}

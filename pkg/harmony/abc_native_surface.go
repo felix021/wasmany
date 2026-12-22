@@ -21,6 +21,7 @@ type arkNativeSurface struct {
 	src        string
 	loaded     bool
 	component  *nativeXComponent
+	imageReceiver *arkImageReceiver
 }
 
 func (ctx *pandaExecCtx) xcomponentCall(method string, args []pandaVal, depth int) {

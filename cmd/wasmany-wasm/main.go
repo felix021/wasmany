@@ -213,7 +213,25 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 
 	fetchURL := targetURL
 	viaProxy := false
-	if parsed, err := url.Parse(targetURL); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return fetchResult{err: err}
+	}
+	if parsed.Scheme == "" {
+		if parsed.Host != "" {
+			// Scheme-relative URL (e.g. //127.0.0.1:8080/...) must still go
+			// through loopback isolation and NetPolicy relay checks.
+			parsed.Scheme = "https"
+			if netbus.IsLoopbackHost(parsed.Hostname()) {
+				parsed.Scheme = "http"
+			}
+			targetURL = parsed.String()
+			fetchURL = targetURL
+		} else {
+			return fetchResult{err: fmt.Errorf("relative URL not allowed in guest fetch: %q", targetURL)}
+		}
+	}
+	if parsed.Scheme == "http" || parsed.Scheme == "https" {
 		if netbus.IsLoopbackHost(parsed.Hostname()) {
 			return loopbackHTTP(parsed, method, headers, body)
 		}
@@ -221,8 +239,8 @@ func browserFetch(targetURL, method string, headers map[string]string, body []by
 			fetchURL = proxyPrefix + url.QueryEscape(targetURL)
 			viaProxy = true
 		}
-	} else if err != nil {
-		return fetchResult{err: err}
+	} else {
+		return fetchResult{err: fmt.Errorf("unsupported URL scheme: %q", parsed.Scheme)}
 	}
 
 	opts := js.Global().Get("Object").New()

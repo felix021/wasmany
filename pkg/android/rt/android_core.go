@@ -1266,12 +1266,7 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterHostClass("Landroid/content/SharedPreferences;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/content/SharedPreferences$Editor;", "Ljava/lang/Object;")
 	getPref := func(name string) map[string]any {
-		if m, ok := e.Prefs[name]; ok {
-			return m
-		}
-		m := make(map[string]any)
-		e.Prefs[name] = m
-		return m
+		return e.sharedPreferenceMap(name)
 	}
 	v.RegisterNative("Landroid/content/SharedPreferences;", "getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		name, _ := self.Data.(string)
@@ -2319,7 +2314,7 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Landroid/content/SharedPreferences;", v.GoString(args[0].Ref))), nil
+		return vm.RefVal(e.sharedPreferencesObject(v.GoString(args[0].Ref))), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "getMainLooper", "()Landroid/os/Looper;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(mainLooper), nil

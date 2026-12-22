@@ -26,6 +26,7 @@ func (ctx *pandaExecCtx) releaseSubscriber(props map[string]pandaVal) {
 	if id.kind == pvInt {
 		delete(ctx.rt.abcSubscribers, id.i)
 	}
+	releaseOwnerObjectObservers(ctx.rt, props)
 	owner := pandaVal{props: props}.identity()
 	if owner == 0 || ctx.rt.ime.listeners == nil {
 		return
@@ -50,7 +51,7 @@ func viewFrameworkMethod(name string) bool {
 	switch name {
 	case "getUIContext", "observeComponentCreation2", "observeComponentCreation", "ifElseBranchUpdateFunction",
 		"forEachUpdateFunction", "createLocalStorageLink", "createLocalStorageProp", "createStorageLink", "createStorageProp",
-		"id__", "finalizeConstruction", "aboutToBeDeletedInternal":
+		"declareWatch", "notifyPropertyHasChangedPU", "id__", "finalizeConstruction", "aboutToBeDeletedInternal":
 		return true
 	}
 	return false

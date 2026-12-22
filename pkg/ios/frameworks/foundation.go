@@ -2247,6 +2247,7 @@ func (e *Env) registerCollections() {
 	rt.AddMethod("NSMutableSet", "removeAllObjects", func(rt *objc.Runtime, self uint64, sel string) {
 		getMutArr(self).Items = nil
 	})
+	e.registerCollectionEnumerators()
 }
 
 func (e *Env) objcToGo(ptr uint64) any {

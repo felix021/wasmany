@@ -106,6 +106,7 @@ func parseNative(data []byte, limit uint64, report *NativeImports) (*nativeImage
 	drawing, window, buffer, vsync, deviceInfo, xcomponent, rawfile := false, false, false, false, false, false, false
 	hilog, hiTrace, uv, egl, gles := false, false, false, false, ""
 	imageSource, pixelmap, legacyPixelmap, imageConsumer := false, false, false, false
+	qos, imageNDK := false, false
 	var unsupportedLibraries []string
 	var unsupportedCount int
 	for _, off := range needed {
@@ -147,6 +148,10 @@ func parseNative(data []byte, limit uint64, report *NativeImports) (*nativeImage
 			hilog = true
 		case nativeHiTraceLibrary:
 			hiTrace = true
+		case nativeQoSLibrary:
+			qos = true
+		case nativeImageNDKLibrary, nativeImageReceiverNDKLibrary:
+			imageNDK = true
 		default:
 			if report != nil {
 				report.MissingLibraries = append(report.MissingLibraries, name)
@@ -223,7 +228,8 @@ func parseNative(data []byte, limit uint64, report *NativeImports) (*nativeImage
 							hilog && nativeHiLogCalls[name] || hiTrace && nativeHiTraceCalls[name] || uv && nativeUVCalls[name] || name == "napi_get_uv_event_loop" ||
 							egl && nativeEGLCalls[name] || gles != "" && nativeGLESCalls[name] ||
 							imageSource && nativeImageSourceCalls[name] || pixelmap && nativePixelMapCalls[name] ||
-							legacyPixelmap && nativeLegacyPixelMapCalls[name] || imageConsumer && nativeImageConsumerCalls[name]
+							legacyPixelmap && nativeLegacyPixelMapCalls[name] || imageConsumer && nativeImageConsumerCalls[name] ||
+							qos && nativeQoSCalls[name] || imageNDK && nativeImageNDKCalls[name]
 						if report != nil {
 							if elf.ST_BIND(sym[4]) == elf.STB_WEAK {
 								report.Weak++
@@ -270,6 +276,16 @@ func parseNative(data []byte, limit uint64, report *NativeImports) (*nativeImage
 								return nil, fmt.Errorf("native import %q requires %s", name, nativeUVLibrary)
 							}
 							return nil, fmt.Errorf("unavailable %s symbol %q", nativeUVLibrary, name)
+						} else if strings.HasPrefix(name, "OH_QoS_") {
+							if !qos {
+								return nil, fmt.Errorf("native import %q requires %s", name, nativeQoSLibrary)
+							}
+							return nil, fmt.Errorf("unavailable %s symbol %q", nativeQoSLibrary, name)
+						} else if strings.HasPrefix(name, "OH_Image_") {
+							if !imageNDK {
+								return nil, fmt.Errorf("native import %q requires %s", name, nativeImageNDKLibrary)
+							}
+							return nil, fmt.Errorf("unavailable %s symbol %q", nativeImageNDKLibrary, name)
 						} else if strings.HasPrefix(name, "OH_HiTrace_") {
 							if !hiTrace {
 								return nil, fmt.Errorf("native import %q requires %s", name, nativeHiTraceLibrary)
