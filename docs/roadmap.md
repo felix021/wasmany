@@ -4,6 +4,11 @@ See the [mobile compatibility review](mobile-compatibility-review.md) for curren
 
 ## Completed Milestones
 
+### v0.6.4
+
+- **Opaque-Origin WebView Virtual Path Preservation**: fixed the v0.6.3 `about:srcdoc` regression (`location.pathname === "srcdoc"`) that broke Tauri/SPA entry detection (e.g. Oh My Term Android & iOS `omta_load_entry` and `/app/index.html` routing) while strictly preserving `sandbox="allow-scripts allow-forms allow-pointer-lock"` opaque-origin isolation (`window.origin === "null"`, zero `allow-same-origin`).
+- Added opaque-origin boot guards in `web/404.html` and `web/index.html` with `MessageChannel` `needsBoot` handshaking, DOM re-insertion in `mountOpaqueWebView` so Chromium initializes `window.name` on fresh browsing contexts, `Document.prototype.open` bridge re-installation for `document.open()/write()/close()` app loaders, `Sec-Fetch-Dest: iframe` `200 OK` 404-boot delivery in `pkg/server`, `srcdoc` timeout fallback, and mobile build staging for `web/404.html`.
+
 ### v0.6.3
 
 - **Performance & Security (P0)**: restored Dalvik `runTier2Hot` leaf-function hot-loop throughput while preserving per-object GC; isolated all guest WebView `<iframe>` contexts in opaque origins (`sandbox="allow-scripts allow-forms allow-pointer-lock"`) backed by a parent-verified `MessageChannel` asset/HTTP/JSInterface/WKWebView bridge with SPA `Proxy` storage/cookie/history shims and `ev.source`-bound navigation; enforced `ROEnd` read-only memory protection via `mem.Memory.WritableSlice` across HarmonyOS native shims with bounded `rawfile` virtual mappings and signed `Region::Rect` decoding.

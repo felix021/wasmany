@@ -1,6 +1,41 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+  <script>
+    // Opaque-origin WebView guest boot guard. The Studio parent navigates opaque-origin
+    // sandboxed guest iframes to real site paths with name "wasmany-wv:<token>" so
+    // window.location.pathname survives; this guard hands the document to the guest
+    // bootstrap instead of initializing Studio. Normal visits (top-level or same-origin
+    // embeds) never match and are unaffected.
+    (function () {
+      var WV_PREFIX = 'wasmany-wv:';
+      try {
+        if (window === window.top) return;
+        if (window.origin !== 'null') return;
+        if (!/^wasmany-wv:/.test(window.name || '')) return;
+      } catch (_) { return; }
+      var token = window.name.slice(WV_PREFIX.length);
+      try { window.name = ''; } catch (_) {}
+      window.__WASMANY_WV_BOOT__ = true;
+      // Never abort the document load here: Blink ignores subsequent document.open()/write()
+      // on an aborted document. Studio scripts below check __WASMANY_WV_BOOT__.
+      try { document.documentElement.style.visibility = 'hidden'; } catch (_) {}
+      var ch = new MessageChannel();
+      var booted = false;
+      window.parent.postMessage({ __wasmanyWVBoot: true, token: token, needsBoot: true }, '*', [ch.port2]);
+      ch.port1.onmessage = function (ev) {
+        var msg = ev.data;
+        if (booted || !msg || msg.type !== 'boot') return;
+        booted = true;
+        try {
+          var guestMain = (0, eval)('(' + msg.guestMainSrc + ')');
+          guestMain(ch.port1, msg.localWebURLSrc, msg.installWebXHRSrc, msg.installWebElementsSrc);
+        } catch (err) {
+          try { window.parent.postMessage({ __wasmanyWVBootErr: true, token: token, error: String((err && err.message) || err) }, '*'); } catch (_) {}
+        }
+      };
+    })();
+  </script>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WasmAny OS — Browser Desktop for Android (.apk/.aab), iOS (.ipa), Linux ELF, Win32/64 DirectX &amp; HarmonyOS (.hap/.hpa)</title>
@@ -190,21 +225,32 @@
     </div>
   </div>
 
-  <script src="./version.js"></script>
-  <script src="./runtime/os-wm.js"></script>
-  <script src="./runtime/os-fs.js"></script>
-  <script src="./runtime/gpu-webgl2.js"></script>
-  <script src="./runtime/gpu-canvas2d.js"></script>
-  <script src="./runtime/audio-bridge.js"></script>
-  <script src="./app.js"></script>
-  <script src="./runtime/hw-panel.js"></script>
-  <script src="./runtime/os-tailscale.js"></script>
-  <script src="./runtime/os-browser.js"></script>
-  <script src="./runtime/os-terminal.js"></script>
-  <script src="./runtime/os-agent.js"></script>
-  <script src="./runtime/os-help.js"></script>
-  <script src="./runtime/harmony-webapp.js"></script>
-  <script src="./runtime/os-multiplatform.js"></script>
-  <script src="./runtime/os-playstore.js"></script>
+  <script>
+    if (!window.__WASMANY_WV_BOOT__) {
+      [
+        './version.js',
+        './runtime/os-wm.js',
+        './runtime/os-fs.js',
+        './runtime/gpu-webgl2.js',
+        './runtime/gpu-canvas2d.js',
+        './runtime/audio-bridge.js',
+        './app.js',
+        './runtime/hw-panel.js',
+        './runtime/os-tailscale.js',
+        './runtime/os-browser.js',
+        './runtime/os-terminal.js',
+        './runtime/os-agent.js',
+        './runtime/os-help.js',
+        './runtime/harmony-webapp.js',
+        './runtime/os-multiplatform.js',
+        './runtime/os-playstore.js',
+      ].forEach(function (src) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.async = false;
+        document.body.appendChild(s);
+      });
+    }
+  </script>
 </body>
 </html>

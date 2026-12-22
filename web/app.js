@@ -2,6 +2,9 @@
 // Runs multiple isolated iOS (.ipa) and Android (.apk) instances side-by-side in Web Workers.
 
 (() => {
+  // Opaque-origin WebView guest boot: index.html/404.html may hand this document
+  // straight to the sandboxed guest bootstrap (needsBoot handshake). Never init Studio then.
+  if (window.__WASMANY_WV_BOOT__) return;
   const I18N = {
     zh: {
       subtitle: '纯浏览器 WebAssembly 运行时 · 同时运行多个 iOS (.ipa) & Android (.apk)',
@@ -1342,6 +1345,10 @@
 
   function closeWebViewFramePort(frame, inst = null) {
     if (!frame) return;
+    if (frame.__wasmanyWVFallback) {
+      clearTimeout(frame.__wasmanyWVFallback);
+      frame.__wasmanyWVFallback = null;
+    }
     if (frame.__wasmanyMountToken) {
       pendingWebViewMounts.delete(frame.__wasmanyMountToken);
       delete frame.__wasmanyMountToken;
@@ -1369,9 +1376,40 @@
     frameAssetControllers.delete(frame);
   }
 
+  // Resolve the in-site path a guest iframe should navigate to so window.location keeps
+  // a meaningful pathname/search/hash (Tauri & SPA entry detection, e.g. Oh My Term's
+  // location.pathname-based entry loader). Only plain HTML paths on the studio origin
+  // qualify: web/index.html & web/404.html carry the wasmany-wv boot guard, and any
+  // other unknown path is served the same guarded 404 page by wasmany-server (or the
+  // host's 404 page on static mirrors). Studio's own non-HTML assets and /api//runtime
+  // collide with real resources, so those fall back to the srcdoc bootstrap.
+  function resolveWebViewVirtualPath(cfg) {
+    if (!/^https?:$/.test(location.protocol)) return '';
+    let virtualPath = typeof cfg.urlPath === 'string' ? cfg.urlPath.trim() : '';
+    if (!virtualPath) {
+      const base = cfg.base || cfg.baseURL || '';
+      if (!base) return '';
+      try {
+        const parsed = new URL(base, location.href);
+        if (!/^(?:https?|tauri|asset):$/i.test(parsed.protocol)) return '';
+        virtualPath = parsed.pathname + parsed.search + parsed.hash;
+      } catch (_) { return ''; }
+    }
+    if (!virtualPath.startsWith('/') || virtualPath.startsWith('//')) return '';
+    const pathOnly = virtualPath.split(/[?#]/)[0];
+    if (/[\u0000-\u001f\u007f]/.test(pathOnly)) return '';
+    if (/^\/(?:api|apps|runtime|studio|404\.html|_headers|_redirects|styles\.css|app\.js|worker\.js|version\.js|favicon\.|apple-touch-icon)(?:\/|$)/i.test(pathOnly)) return '';
+    const lastSeg = pathOnly.slice(pathOnly.lastIndexOf('/') + 1);
+    if (lastSeg.includes('.') && !/\.html?$/i.test(lastSeg)) return '';
+    return virtualPath;
+  }
+
   // Self-contained guest bootstrap executed inside opaque-origin sandboxed WebView iframes.
-  function opaqueWebViewGuestMain(TOKEN, localWebURLSrc, installWebXHRSrc, installWebElementsSrc) {
+  // TOKEN: string mount token (srcdoc path — guest performs the parent handshake itself),
+  // or an already-handshaked MessagePort (needsBoot path — index.html/404.html guard did it).
+  function opaqueWebViewGuestMain(TOKEN_OR_PORT, localWebURLSrc, installWebXHRSrc, installWebElementsSrc) {
     'use strict';
+    const TOKEN = typeof TOKEN_OR_PORT === 'string' ? TOKEN_OR_PORT : '';
     const NativeURL = window.URL;
     const NativeCreateObjectURL = NativeURL.createObjectURL.bind(NativeURL);
     const NativeRevokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
@@ -1502,11 +1540,13 @@
     }
 
     const reapplyStorage = installOpaqueStorageFallback(window);
-    const ch = new MessageChannel();
-    const port = ch.port1;
+    const bootPort = typeof TOKEN_OR_PORT !== 'string' ? TOKEN_OR_PORT : null;
+    const ch = bootPort ? null : new MessageChannel();
+    const port = bootPort || ch.port1;
     let alive = true;
     let reqSeq = 1;
     let inFlightIpc = 0;
+    let activeInstallBridges = null;
     const pendingRpc = new Map();
     const staticBlobs = new Set();
     const dynamicBlobs = new Set();
@@ -1921,6 +1961,7 @@
           }
         }
       };
+      activeInstallBridges = installBridges;
 
       async function runFullInterceptFetch(targetUrl, input, init) {
         const method = (init && init.method) || (input && input.method) || 'GET';
@@ -1999,20 +2040,28 @@
       runUserScripts(0);
       document.addEventListener('DOMContentLoaded', finishReady, { once: true });
       window.addEventListener('load', finishReady, { once: true });
-      origDocWrite.call(document, docHTML);
       if (!Document.prototype.__wasmanyWriteHooked) {
         Document.prototype.__wasmanyWriteHooked = true;
+        // document.open() wipes window listeners; reinstall bridges immediately so
+        // the first inline <script> of a rewritten document (e.g. Tauri document.write
+        // reloads) already sees them. mountDocument itself calls origDocOpen directly.
+        Document.prototype.open = function (...args) {
+          const res = origDocOpen.apply(this, args);
+          if (activeInstallBridges) activeInstallBridges();
+          return res;
+        };
         Document.prototype.write = function (...chunks) {
           const res = origDocWrite.call(this, stripRestrictiveCSP(chunks.map(String).join('')));
-          installBridges();
+          if (activeInstallBridges) activeInstallBridges();
           return res;
         };
         Document.prototype.writeln = function (...chunks) {
           const res = origDocWriteln.call(this, stripRestrictiveCSP(chunks.map(String).join('')));
-          installBridges();
+          if (activeInstallBridges) activeInstallBridges();
           return res;
         };
       }
+      origDocWrite.call(document, docHTML);
       origDocClose.call(document);
       if (cfg.urlPath) {
         try { window.history.replaceState(null, '', cfg.urlPath); } catch (_) {}
@@ -2076,7 +2125,7 @@
       }
     };
 
-    window.parent.postMessage({ __wasmanyWVBoot: true, token: TOKEN }, '*', [ch.port2]);
+    if (ch) window.parent.postMessage({ __wasmanyWVBoot: true, token: TOKEN }, '*', [ch.port2]);
   }
 
   function buildOpaqueWebViewBootstrapHTML(token) {
@@ -4924,7 +4973,32 @@
           pendingWebViewMounts.delete(token);
         }
       }, 30000);
-      frame.srcdoc = buildOpaqueWebViewBootstrapHTML(token);
+      const virtualPath = resolveWebViewVirtualPath(cfg);
+      if (virtualPath) {
+        // HTML spec initializes a browsing context's window.name from iframe.name only
+        // when the browsing context is created (on DOM insertion). Re-inserting an
+        // already-connected iframe creates a fresh browsing context with the new name.
+        const parent = frame.parentNode;
+        const next = parent ? frame.nextSibling : null;
+        if (parent) parent.removeChild(frame);
+        frame.removeAttribute('srcdoc');
+        frame.name = 'wasmany-wv:' + token;
+        frame.src = virtualPath;
+        if (parent) parent.insertBefore(frame, next);
+        // Hosts without a boot-guarded 404 page (plain mirrors, proxies, slow links)
+        // never hand-shake; fall back to the srcdoc bootstrap then. The handshake
+        // cancels this timer, and closeWebViewFramePort clears it on remount/teardown.
+        frame.__wasmanyWVFallback = setTimeout(() => {
+          frame.__wasmanyWVFallback = null;
+          if (frame.__wasmanyMountToken !== token || pendingWebViewMounts.get(token)?.frame !== frame || frame.__wasmanyPort) return;
+          frame.removeAttribute('src');
+          frame.srcdoc = buildOpaqueWebViewBootstrapHTML(token);
+        }, 1500);
+      } else {
+        frame.name = '';
+        frame.removeAttribute('src');
+        frame.srcdoc = buildOpaqueWebViewBootstrapHTML(token);
+      }
     }
 
     bindOpaqueWebViewPort(frame, port, cfg, onMounted) {
@@ -6192,7 +6266,27 @@
         if (!entry || !port || ev.source !== entry.frame.contentWindow) return;
         pendingWebViewMounts.delete(data.token);
         delete entry.frame.__wasmanyMountToken;
+        if (entry.frame.__wasmanyWVFallback) {
+          clearTimeout(entry.frame.__wasmanyWVFallback);
+          entry.frame.__wasmanyWVFallback = null;
+        }
         if (entry.worker === entry.inst.worker && entry.frame.isConnected) {
+          if (data.needsBoot === true) {
+            // Guest document was navigated to a real site path (index.html/404.html
+            // boot guard). Hand it the guest runtime over the same port, then mount.
+            try {
+              port.postMessage({
+                type: 'boot',
+                guestMainSrc: opaqueWebViewGuestMain.toString(),
+                localWebURLSrc: localWebURL.toString(),
+                installWebXHRSrc: installWebXHR.toString(),
+                installWebElementsSrc: installWebElements.toString(),
+              });
+            } catch (_) {
+              try { port.close(); } catch (__) {}
+              return;
+            }
+          }
           entry.inst.bindOpaqueWebViewPort(entry.frame, port, entry.cfg, entry.onMounted);
         } else {
           try { port.close(); } catch (_) {}

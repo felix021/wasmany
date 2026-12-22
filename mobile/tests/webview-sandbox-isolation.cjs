@@ -7,6 +7,8 @@ const repoRoot = path.resolve(__dirname, '../..');
 const appJs = fs.readFileSync(path.join(repoRoot, 'web/app.js'), 'utf8');
 const osBrowserJs = fs.readFileSync(path.join(repoRoot, 'web/runtime/os-browser.js'), 'utf8');
 const harmonyWebJs = fs.readFileSync(path.join(repoRoot, 'web/runtime/harmony-webapp.js'), 'utf8');
+const indexHtml = fs.readFileSync(path.join(repoRoot, 'web/index.html'), 'utf8');
+const notFoundHtml = fs.readFileSync(path.join(repoRoot, 'web/404.html'), 'utf8');
 
 // 1. Static security invariants: zero allow-same-origin, zero deprecated webview-frame.html
 assert.equal(/allow-same-origin/.test(appJs), false, 'web/app.js must not grant allow-same-origin');
@@ -15,6 +17,20 @@ assert.equal(/allow-same-origin/.test(harmonyWebJs), false, 'web/runtime/harmony
 assert.equal(/__wasmanyInstallAssetFetch|__wasmanyInstallInterfaces/.test(appJs), false, 'same-origin frameElement hooks must be removed');
 assert.equal(fs.existsSync(path.join(repoRoot, 'web/webview-frame.html')), false, 'deprecated web/webview-frame.html must be removed');
 assert.ok(harmonyWebJs.includes("iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock')"), 'harmony-webapp.js iframe must be sandboxed');
+
+// 1b. Boot guard present in both navigable guest documents, opaque-origin only, never same-origin.
+for (const [name, html] of [['web/index.html', indexHtml], ['web/404.html', notFoundHtml]]) {
+  assert.equal(/allow-same-origin/.test(html), false, name + ' must not grant allow-same-origin');
+  assert.ok(html.includes('wasmany-wv:'), name + ' must carry the wasmany-wv boot guard');
+  assert.ok(html.includes('window === window.top'), name + ' guard must skip top-level windows');
+  assert.ok(html.includes("window.origin !== 'null'"), name + ' guard must require opaque origin');
+  assert.ok(html.includes('__WASMANY_WV_BOOT__'), name + ' must set the studio-suppression flag');
+  assert.equal(html.includes('window.stop()'), false, name + ' must not call window.stop() (breaks document.open/write in Chromium)');
+  assert.ok(html.includes('needsBoot: true'), name + ' must request the parent boot handshake');
+  assert.ok(html.includes("msg.type !== 'boot'"), name + ' must wait for the parent boot payload');
+}
+assert.ok(appJs.includes('if (window.__WASMANY_WV_BOOT__) return;'), 'app.js must never init Studio inside a guest boot document');
+assert.ok(appJs.includes("frame.name = 'wasmany-wv:' + token;"), 'mountOpaqueWebView must name the iframe for the boot guard');
 
 function extractFunction(src, signature) {
   const start = src.indexOf(signature);
@@ -38,6 +54,10 @@ const installWebElementsSrc = extractFunction(appJs, 'function installWebElement
 const rewriteAssetCSSSrc = extractFunction(appJs, 'async function rewriteAssetCSS(');
 const prepareWebAssetsMethodSrc = extractFunction(appJs, 'async prepareWebAssets(');
 const guestMainSrc = extractFunction(appJs, 'function opaqueWebViewGuestMain(');
+const makeTokenSrc = extractFunction(appJs, 'function makeWebViewMountToken(');
+const resolveVPathSrc = extractFunction(appJs, 'function resolveWebViewVirtualPath(');
+const closePortSrc = extractFunction(appJs, 'function closeWebViewFramePort(');
+const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, onMounted = null) {');
 
 (async () => {
   let transferredPort = null;
@@ -367,6 +387,16 @@ const guestMainSrc = extractFunction(appJs, 'function opaqueWebViewGuestMain(');
   dispatchListeners(winListeners, 'message', { data: { __wasmanyTheme: 'dark' } });
   assert.equal(fakeDoc.documentElement.style.colorScheme, 'dark');
 
+  // 3b. F4: Oh My Term pattern — guest JS rewrites the document via
+  // document.open(); document.write(html); document.close(). The hooked open()
+  // must reinstall bridges/listeners right after the wipe, before the first
+  // inline <script> of the new document runs.
+  fakeDoc.open(); // wipes listeners inside, then the hook reinstalls bridges
+  assert.ok((winListeners.get('message') || []).length > 0, 'hooked document.open() must reinstall the theme message listener');
+  dispatchListeners(winListeners, 'message', { data: { __wasmanyTheme: 'light' } });
+  assert.equal(fakeDoc.documentElement.style.colorScheme, 'light');
+  assert.equal(vm.runInContext('window.__wasmanyInstanceId', ctx), 1, 'hooked document.open() must reinstall instance id');
+
   // 4. Verify SecurityError on parent.localStorage access
   const leakAttempt = vm.runInContext(`
     (() => {
@@ -507,8 +537,209 @@ const guestMainSrc = extractFunction(appJs, 'function opaqueWebViewGuestMain(');
   assert.equal(teardownOutcome, 'AbortError', 'teardown must reject in-flight pendingRpc promises');
   assert.equal(revokedBlobs.length, 12, 'teardown must revoke static blobs via NativeRevokeObjectURL');
 
+  // 9. needsBoot path: the index.html/404.html boot guard hands an already-handshaked
+  // MessagePort to opaqueWebViewGuestMain. No second parent handshake may occur, and
+  // the guest must mount + report ready over the pre-established port.
+  const ch2 = new MessageChannel();
+  let bootHandshake = null;
+  const parentWindowProxy2 = new Proxy({}, {
+    get(_, prop) {
+      if (prop === 'postMessage') return (msg) => { bootHandshake = msg; };
+      const err = new Error(`Blocked a frame with origin "null" (property "${String(prop)}")`);
+      err.name = 'SecurityError';
+      throw err;
+    },
+  });
+  function FakeDoc2() {}
+  FakeDoc2.prototype.open = function () { this.readyState = 'loading'; };
+  FakeDoc2.prototype.write = function () {};
+  FakeDoc2.prototype.writeln = function () {};
+  FakeDoc2.prototype.close = function () { this.readyState = 'interactive'; };
+  const fakeDoc2 = new FakeDoc2();
+  fakeDoc2.baseURI = 'http://127.0.0.1:8080/terminal.html';
+  fakeDoc2.documentElement = { style: {}, dataset: {} };
+  fakeDoc2.body = { childElementCount: 1, textContent: 'omtn', dataset: {} };
+  fakeDoc2.scripts = [];
+  fakeDoc2.addEventListener = () => {};
+  Object.defineProperty(fakeDoc2, 'cookie', {
+    configurable: true,
+    get() { const e = new Error('Storage disabled'); e.name = 'SecurityError'; throw e; },
+    set() { const e = new Error('Storage disabled'); e.name = 'SecurityError'; throw e; },
+  });
+  const guestGlobal2 = {
+    MessageChannel,
+    Blob,
+    URL: CustomURL,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    DOMException,
+    Headers,
+    Request,
+    Response,
+    fetch: spyFetch,
+    XMLHttpRequest: function XMLHttpRequest() {},
+    Document: FakeDoc2,
+    HTMLScriptElement: Proto,
+    HTMLLinkElement: Proto,
+    HTMLImageElement: Proto,
+    document: fakeDoc2,
+    history: {
+      pushState() { const e = new Error('SecurityError'); e.name = 'SecurityError'; throw e; },
+      replaceState() { const e = new Error('SecurityError'); e.name = 'SecurityError'; throw e; },
+      get state() { return null; },
+    },
+    parent: parentWindowProxy2,
+    origin: 'null',
+    setTimeout,
+    clearTimeout,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    addEventListener: () => {},
+    matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }),
+  };
+  Object.defineProperty(guestGlobal2, 'localStorage', {
+    configurable: true,
+    get() { const e = new Error('denied'); e.name = 'SecurityError'; throw e; },
+  });
+  Object.defineProperty(guestGlobal2, 'sessionStorage', {
+    configurable: true,
+    get() { const e = new Error('denied'); e.name = 'SecurityError'; throw e; },
+  });
+  guestGlobal2.window = guestGlobal2;
+  guestGlobal2.globalThis = guestGlobal2;
+  guestGlobal2.bootPort = ch2.port1;
+
+  const ctx2 = vm.createContext(guestGlobal2);
+  vm.runInContext(
+    `(${guestMainSrc})(bootPort, ${JSON.stringify(localWebURLSrc)}, ${JSON.stringify(installWebXHRSrc)}, ${JSON.stringify(installWebElementsSrc)});`,
+    ctx2
+  );
+  assert.equal(bootHandshake, null, 'needsBoot guest must not post its own parent handshake');
+
+  const bootReady = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('needsBoot guest never reported ready')), 2000);
+    ch2.port2.onmessage = (ev) => {
+      if (ev.data && ev.data.type === 'ready') { clearTimeout(timer); resolve(ev.data); }
+    };
+    ch2.port2.postMessage({
+      type: 'mount',
+      cfg: {
+        html: '<!doctype html><html><head></head><body>omtn</body></html>',
+        assets: [],
+        hasAssetBridge: false,
+        base: 'http://127.0.0.1:49217/terminal.html',
+        urlPath: '/terminal.html',
+        origin: 'http://127.0.0.1:49217',
+        local: true,
+        instanceId: 2,
+        isSimBrowser: false,
+        themeMode: 'dark',
+        viewId: 20,
+        webRevision: 1,
+        jsInterfaces: [],
+        jsSyncValues: {},
+        wkHandlers: [],
+        wkUserScripts: [],
+        customSchemes: [],
+        fullWebIntercept: true,
+      },
+    });
+  });
+  assert.ok(bootReady && bootReady.hasContent === true, 'needsBoot guest must mount and report ready');
+  ch2.port1.close();
+  ch2.port2.close();
+
+  // 10. mountOpaqueWebView: real-path navigation for safe HTML paths, direct srcdoc
+  // for studio-asset conflicts, and the 1500ms srcdoc fallback when no handshake comes.
+  const mountCtx = vm.createContext({
+    URL,
+    nextWebViewMountSeq: 0,
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; },
+    clearTimeout,
+    location: { protocol: 'http:', href: 'http://127.0.0.1:8080/index.html' },
+    pendingWebViewMounts: new Map(),
+    frameAssetControllers: new WeakMap(),
+    buildOpaqueWebViewBootstrapHTML: (token) => '<html>boot:' + token + '</html>',
+  });
+  vm.runInContext(
+    `${makeTokenSrc}\n${closePortSrc}\n${resolveVPathSrc}\nglobalThis.mountFn = ({ ${mountOpaqueSrc} }).mountOpaqueWebView;`,
+    mountCtx
+  );
+  const makeFrame = () => ({
+    isConnected: true,
+    attrs: {},
+    removeAttribute(k) { delete this.attrs[k]; },
+    get src() { return this.attrs.src; },
+    set src(v) { this.attrs.src = v; },
+    get srcdoc() { return this.attrs.srcdoc; },
+    set srcdoc(v) { this.attrs.srcdoc = v; },
+  });
+  const mountInst = { worker: { id: 9 }, id: 1 };
+
+  // Safe HTML path on an already-attached iframe: detach -> set name/src -> re-insert at same slot.
+  const ops = [];
+  const fakeParent = {
+    removeChild(el) { ops.push('remove'); el.parentNode = null; },
+    insertBefore(el, next) { ops.push('insert:' + el.name + ':' + el.src + ':' + next); el.parentNode = fakeParent; },
+  };
+  let frame = makeFrame();
+  frame.parentNode = fakeParent;
+  frame.nextSibling = 'SIBLING';
+  mountCtx.mountFn.call(mountInst, frame, { urlPath: '/terminal.html?v=1#h', html: '', assets: [], instanceId: 1 }, null);
+  assert.ok(String(frame.name).startsWith('wasmany-wv:'), 'iframe must carry the boot-guard name');
+  assert.equal(frame.src, '/terminal.html?v=1#h');
+  assert.equal(frame.srcdoc, undefined);
+  assert.equal(ops[0], 'remove', 'connected iframe must detach before updating name/src');
+  assert.ok(ops[1] && ops[1].startsWith('insert:wasmany-wv:') && ops[1].endsWith(':/terminal.html?v=1#h:SIBLING'), 'iframe must re-insert with updated name/src at original position');
+  assert.ok(frame.__wasmanyWVFallback, 'fallback timer must be armed');
+  // Handshake completed before the timer fires: fallback must bail out, no clobber.
+  frame.__wasmanyPort = { postMessage() {} };
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(frame.srcdoc, undefined, 'completed handshake must cancel the srcdoc fallback');
+
+  // No handshake at all (unguarded host): timeout falls back to srcdoc and clears src.
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { urlPath: '/app/index.html' }, null);
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.ok(String(frame.srcdoc).includes('boot:'), 'timeout must fall back to the srcdoc bootstrap');
+  assert.equal(frame.attrs.src, undefined, 'fallback must clear src');
+
+  // Studio-asset collisions and non-HTML paths go straight to srcdoc.
+  for (const p of ['/api/fetch?url=x', '/runtime/wasmany.wasm', '/app.js', '/styles.css', '/worker.js', '/version.js', '/favicon.png', '//evil.example/x']) {
+    frame = makeFrame();
+    mountCtx.mountFn.call(mountInst, frame, { urlPath: p }, null);
+    assert.equal(frame.src, undefined, p + ' must not navigate');
+    assert.ok(String(frame.srcdoc).includes('boot:'), p + ' must use srcdoc');
+    assert.equal(frame.name, '');
+  }
+
+  // Extensionless SPA routes and tauri:// base paths also navigate via real site paths.
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { urlPath: '/dashboard/session?id=1' }, null);
+  assert.equal(frame.src, '/dashboard/session?id=1');
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { base: 'tauri://localhost/terminal.html' }, null);
+  assert.equal(frame.src, '/terminal.html');
+
+  // Inline webviews derive the virtual path from base when urlPath is absent.
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { base: 'http://127.0.0.1:49217/app/index.html' }, null);
+  assert.equal(frame.src, '/app/index.html');
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { base: 'file:///android_asset/page/main.html' }, null);
+  assert.equal(frame.src, undefined);
+  assert.ok(String(frame.srcdoc).includes('boot:'));
+
+  // Non-http studio host (file:/about:) always uses srcdoc.
+  mountCtx.location.protocol = 'file:';
+  frame = makeFrame();
+  mountCtx.mountFn.call(mountInst, frame, { urlPath: '/index.html' }, null);
+  assert.equal(frame.src, undefined);
+  assert.ok(String(frame.srcdoc).includes('boot:'));
+
   transferredPort.close();
-  console.log('All WebView opaque-origin SSRF, NativeURL, os-browser ev.source, theme-after-open, SPA Proxy storage, and teardown checks passed');
+  console.log('All WebView opaque-origin SSRF, NativeURL, os-browser ev.source, theme-after-open, document.open hook, needsBoot handshake, src-path mount, SPA Proxy storage, and teardown checks passed');
 })().catch((err) => {
   console.error(err);
   process.exit(1);

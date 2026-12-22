@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>404 — WasmAny</title>
+  <script>
+    // Opaque-origin WebView guest boot guard (same as index.html). Sandboxed guest
+    // iframes are navigated to real site paths (e.g. /terminal.html); unknown paths
+    // are served this page by wasmany-server (200 for iframe navigations) or by the
+    // static host's 404 handling. The guard keeps window.location.pathname alive and
+    // hands the document to the guest bootstrap; normal 404 visitors see the page below.
+    (function () {
+      var WV_PREFIX = 'wasmany-wv:';
+      try {
+        if (window === window.top) return;
+        if (window.origin !== 'null') return;
+        if (!/^wasmany-wv:/.test(window.name || '')) return;
+      } catch (_) { return; }
+      var token = window.name.slice(WV_PREFIX.length);
+      try { window.name = ''; } catch (_) {}
+      window.__WASMANY_WV_BOOT__ = true;
+      // Never abort the document load here: Blink ignores subsequent document.open()/write()
+      // on an aborted document. Hide the 404 body until mount replaces it.
+      try { document.documentElement.style.visibility = 'hidden'; } catch (_) {}
+      var ch = new MessageChannel();
+      var booted = false;
+      window.parent.postMessage({ __wasmanyWVBoot: true, token: token, needsBoot: true }, '*', [ch.port2]);
+      ch.port1.onmessage = function (ev) {
+        var msg = ev.data;
+        if (booted || !msg || msg.type !== 'boot') return;
+        booted = true;
+        try {
+          var guestMain = (0, eval)('(' + msg.guestMainSrc + ')');
+          guestMain(ch.port1, msg.localWebURLSrc, msg.installWebXHRSrc, msg.installWebElementsSrc);
+        } catch (err) {
+          try { window.parent.postMessage({ __wasmanyWVBootErr: true, token: token, error: String((err && err.message) || err) }, '*'); } catch (_) {}
+        }
+      };
+    })();
+  </script>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+           background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .box { text-align: center; padding: 32px; }
+    .code { font-size: 64px; font-weight: 800; color: #38bdf8; }
+    a { color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <main class="box">
+    <div class="code">404</div>
+    <p>页面不存在。<a href="./index.html">返回 WasmAny 首页</a></p>
+  </main>
+</body>
+</html>

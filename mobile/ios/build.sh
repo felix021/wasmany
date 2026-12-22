@@ -110,7 +110,7 @@ chmod 0755 "$APP_DIR/WasmAny"
 # 4. Assemble WasmAny.app bundle metadata & embedded web/ + wasmany.wasm.gz + arm64_core.wasm.gz
 cp "$IOS_DIR/Info.plist" "$APP_DIR/Info.plist"
 printf 'APPL????' > "$APP_DIR/PkgInfo"
-cp "$ROOT/web/index.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
+cp "$ROOT/web/index.html" "$ROOT/web/404.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
    "$ROOT/web/worker.js" "$ROOT/web/version.js" "$APP_DIR/web/"
 cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/sqlite-bridge.js" "$ROOT/web/runtime/arm64-engine.js" \

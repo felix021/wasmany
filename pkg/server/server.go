@@ -399,7 +399,7 @@ func serveFSWithPreGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, relP
 
 	f, err := fsys.Open(clean)
 	if err != nil {
-		http.NotFound(w, r)
+		serveMissingWithBoot404(w, r, fsys, clean)
 		return
 	}
 	defer f.Close()
@@ -423,6 +423,52 @@ func serveFSWithPreGzip(w http.ResponseWriter, r *http.Request, fsys fs.FS, relP
 		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
 	}
 	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, f)
+	}
+}
+
+// serveMissingWithBoot404 answers a missing static path with web/404.html when the
+// FS provides one. Sandboxed guest WebView iframes navigate real site paths (e.g.
+// /terminal.html) directly at the studio origin; the boot-guarded 404 page keeps
+// window.location.pathname alive for Tauri/SPA entry detection. iframe navigations
+// get 200 so devtools stay clean; every other client keeps a proper 404 status.
+func serveMissingWithBoot404(w http.ResponseWriter, r *http.Request, fsys fs.FS, clean string) {
+	if clean == "404.html" || clean == "404" || clean == "api" || strings.HasPrefix(clean, "api/") {
+		http.NotFound(w, r)
+		return
+	}
+	openName := "404.html"
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if st, err := fs.Stat(fsys, "404.html.gz"); err == nil && !st.IsDir() {
+			openName = "404.html.gz"
+		}
+	}
+	f, err := fsys.Open(openName)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	status := http.StatusNotFound
+	if r.Header.Get("Sec-Fetch-Dest") == "iframe" && r.Method == http.MethodGet {
+		status = http.StatusOK
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if openName == "404.html.gz" {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	if st.Size() > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	}
+	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, f)
 	}
