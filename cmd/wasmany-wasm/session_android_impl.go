@@ -24,11 +24,9 @@ type androidSessionState struct {
 	wsDialer *elfjni.WSNetDialer
 }
 
+// setAndroidAuthToken must be called with s.authMu held.
 func (s *appSession) setAndroidAuthToken(tok string) {
-	s.authMu.RLock()
-	dialer := s.android.wsDialer
-	s.authMu.RUnlock()
-	if dialer != nil {
+	if dialer := s.android.wsDialer; dialer != nil {
 		dialer.SetAuthToken(tok)
 	}
 }
@@ -62,9 +60,15 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	env.OnJavaFrame = s.emitJavaFrame
 	if bopts.origin != "" {
 		dialer := elfjni.NewWSNetDialer(bopts.origin)
-		dialer.SetAuthToken(bopts.authToken)
-		natRT.NetDialer = dialer
+		s.authMu.Lock()
+		tok := s.authToken
+		if tok == "" {
+			tok = bopts.authToken
+		}
+		dialer.SetAuthToken(tok)
 		s.android.wsDialer = dialer
+		s.authMu.Unlock()
+		natRT.NetDialer = dialer
 		env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
 			return dialer.DialTCP(host, port)
 		}

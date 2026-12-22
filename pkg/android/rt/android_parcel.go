@@ -86,6 +86,23 @@ func (b *parcelBuf) putString(v *vm.VM, obj *vm.Object) {
 	clear(raw[len(units)*2:])
 }
 
+func hasUnpairedUTF16Surrogate(units []uint16) bool {
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 < len(units) && units[i+1] >= 0xDC00 && units[i+1] <= 0xDFFF {
+				i++
+				continue
+			}
+			return true
+		}
+		if u >= 0xDC00 && u <= 0xDFFF {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *parcelBuf) getString(v *vm.VM) *vm.Object {
 	n := int(b.get32())
 	if n < 0 || n > (len(b.data)-b.pos)/2 {
@@ -95,12 +112,35 @@ func (b *parcelBuf) getString(v *vm.VM) *vm.Object {
 	if raw == nil {
 		return nil
 	}
+	if n == 0 {
+		return v.NewString("")
+	}
+	allASCII := true
+	for i := 0; i < n; i++ {
+		if binary.LittleEndian.Uint16(raw[i*2:]) >= 0x80 {
+			allASCII = false
+			break
+		}
+	}
+	if allASCII {
+		var stack [128]byte
+		buf := stack[:0]
+		if n > len(stack) {
+			buf = make([]byte, 0, n)
+		}
+		for i := 0; i < n; i++ {
+			buf = append(buf, raw[i*2])
+		}
+		return v.NewString(string(buf))
+	}
 	units := make([]uint16, n)
 	for i := range units {
 		units[i] = binary.LittleEndian.Uint16(raw[i*2:])
 	}
 	obj := v.NewString(string(utf16.Decode(units)))
-	obj.SetUTF16(units)
+	if hasUnpairedUTF16Surrogate(units) {
+		obj.SetUTF16(units)
+	}
 	return obj
 }
 
@@ -176,7 +216,7 @@ func (e *Env) registerParcel() {
 				return vm.NullVal(), v.NewThrowable("Ljava/lang/ArrayIndexOutOfBoundsException;", "invalid byte range")
 			}
 			if name == "unmarshall" {
-				*b = parcelBuf{data: append(b.data[:0], p[off:off+n]...), pos: n}
+				*b = parcelBuf{data: append(b.data[:0], p[off:off+n]...), pos: 0}
 			} else {
 				b.putBytes(p[off : off+n])
 			}

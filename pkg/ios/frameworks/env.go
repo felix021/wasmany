@@ -110,12 +110,14 @@ type Env struct {
 	motionMgrs []*iosMotionState
 	locMgrs    []uint64
 
-	// Open files (stdio FILE*)
-	mu        sync.Mutex
-	openFiles map[uint64]*openFile
-	nextFD    uint64
-	errnoAddr uint64
-	tlsMap    map[uint64]uint64
+	// Open files (stdio FILE*) & anonymous/file mmap tracking
+	mu         sync.Mutex
+	openFiles  map[uint64]*openFile
+	nextFD     uint64
+	errnoAddr  uint64
+	tlsMap     map[uint64]uint64
+	mmapMu     sync.Mutex
+	mmapAllocs map[uint64]*darwinMmapAlloc
 
 	// POSIX FDs & Darwin BSD Networking
 	NetDialer    netbus.Dialer

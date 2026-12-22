@@ -4,6 +4,24 @@ import "github.com/felix021/wasmany/pkg/android/vm"
 
 const bundleClass = "Landroid/os/Bundle;"
 
+// bundleNullSentinel distinguishes an explicit null reference inserted via putString/putParcelable/etc.
+// from an unboxed raw primitive value (Ref == nil) inserted by legacy host callers.
+var bundleNullSentinel = &vm.Object{Class: &vm.Class{Descriptor: "Lwasmany/internal/BundleNull;"}}
+
+func bundleWrapRef(val vm.Val) vm.Val {
+	if val.Ref == nil {
+		return vm.RefVal(bundleNullSentinel)
+	}
+	return val
+}
+
+func bundleUnwrapVal(val vm.Val) vm.Val {
+	if val.Ref == bundleNullSentinel {
+		return vm.NullVal()
+	}
+	return val
+}
+
 var bundlePrimitives = [...]struct{ name, kind, box string }{
 	{"Boolean", "Z", "Ljava/lang/Boolean;"},
 	{"Byte", "B", "Ljava/lang/Byte;"},
@@ -97,7 +115,7 @@ func (e *Env) registerBundles() {
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/HashSet;", &javaList{items: keys})), nil
 	})
 	v.RegisterNative(base, "get", "("+str+")Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return bundleValues(self)[v.GoString(args[0].Ref)], nil
+		return bundleUnwrapVal(bundleValues(self)[v.GoString(args[0].Ref)]), nil
 	})
 	for _, p := range bundlePrimitives {
 		v.RegisterNative(base, "put"+p.name, "("+str+p.kind+")V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -134,11 +152,11 @@ func (e *Env) registerBundles() {
 		{bundleClass, "Parcelable", parcelable}, {bundleClass, "ParcelableArray", "[" + parcelable},
 	} {
 		v.RegisterNative(entry.owner, "put"+entry.name, "("+str+entry.desc+")V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			bundleValues(self)[v.GoString(args[0].Ref)] = args[1]
+			bundleValues(self)[v.GoString(args[0].Ref)] = bundleWrapRef(args[1])
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(entry.owner, "get"+entry.name, "("+str+")"+entry.desc, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			val := bundleValues(self)[v.GoString(args[0].Ref)]
+			val := bundleUnwrapVal(bundleValues(self)[v.GoString(args[0].Ref)])
 			if val.Ref != nil && (entry.desc == str || entry.desc[0] == '[') &&
 				!v.IsAssignableFrom(val.Ref.Class, v.ResolveClass(entry.desc)) {
 				return vm.NullVal(), nil
@@ -157,7 +175,7 @@ func (e *Env) registerBundles() {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Parcelable class")
 		}
 		class, _ := args[1].Ref.Data.(*vm.Class)
-		val := bundleValues(self)[v.GoString(args[0].Ref)]
+		val := bundleUnwrapVal(bundleValues(self)[v.GoString(args[0].Ref)])
 		if val.Ref == nil || class == nil || !v.IsAssignableFrom(val.Ref.Class, class) {
 			return vm.NullVal(), nil
 		}

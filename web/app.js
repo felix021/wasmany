@@ -808,10 +808,10 @@
     return authToken ? { Authorization: 'Bearer ' + authToken } : {};
   }
 
-  function localWebURL(raw) {
+  function localWebURL(raw, URLCtor = URL) {
     if (!/^https?:\/\//i.test(raw || '')) return false;
     try {
-      const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, '');
+      const host = new URLCtor(raw).hostname.toLowerCase().replace(/\.$/, '');
       if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0' ||
           host === '[::1]' || host === '[::]' || /^127\.\d+\.\d+\.\d+$/.test(host)) {
         return true;
@@ -826,15 +826,15 @@
 
   // Use the same virtual origin and transport as fetch. Keep real XHRs for
   // unrelated URLs so browser progress, CORS and streaming stay native.
-  function installWebXHR(w, base, intercept) {
+  function installWebXHR(w, base, intercept, URLCtor = w.URL) {
     const fetch = w.fetch.bind(w);
     const invalid = () => new w.DOMException('Invalid request state', 'InvalidStateError');
     w.XMLHttpRequest = class extends w.XMLHttpRequest {
       #local;
       open(method, path, async = true, ...args) {
-        const url = new URL(path, base);
+        const url = new URLCtor(path, base);
         const local = intercept(url);
-        if (!local && localWebURL(url.href)) throw new w.DOMException('Cross-origin local request', 'SecurityError');
+        if (!local && localWebURL(url.href, URLCtor)) throw new w.DOMException('Cross-origin local request', 'SecurityError');
         if (local && !async) throw new w.DOMException('Synchronous guest request', 'NotSupportedError');
         const old = this.#local;
         if (old) {
@@ -1128,7 +1128,7 @@
 
   // A MutationObserver runs after the browser has started fetching. Intercept
   // assignments in this frame only, before exposing the URL to the loader.
-  function installWebElements(w, base, accepts, load, current, release) {
+  function installWebElements(w, base, accepts, load, current, release, URLCtor = w.URL) {
     const state = new WeakMap();
     let ordered = Promise.resolve();
     const bind = (proto, attr, type) => {
@@ -1137,9 +1137,9 @@
       function assign(value) {
         const raw = String(value);
         let url;
-        try { url = new URL(raw, base); } catch { /* Let the browser handle malformed URLs. */ }
+        try { url = new URLCtor(raw, base); } catch { /* Let the browser handle malformed URLs. */ }
         state.delete(this);
-        if (!url || (!accepts(url) && !localWebURL(url.href) && url.protocol !== 'file:')) {
+        if (!url || (!accepts(url) && !localWebURL(url.href, URLCtor) && url.protocol !== 'file:')) {
           native.set.call(this, raw);
           return;
         }
@@ -1269,17 +1269,825 @@
     return (await Promise.all(parts)).join('');
   }
 
+  function buildOpaqueCompatShimScript() {
+    return `<script>(function(){
+      function mkStore(){
+        var m=Object.create(null);
+        var api={
+          get length(){return Object.keys(m).length;},
+          key:function(n){var k=Object.keys(m);return n>=0&&n<k.length?k[n]:null;},
+          getItem:function(k){var s=String(k);return Object.prototype.hasOwnProperty.call(m,s)?m[s]:null;},
+          setItem:function(k,v){m[String(k)]=String(v);},
+          removeItem:function(k){delete m[String(k)];},
+          clear:function(){m=Object.create(null);}
+        };
+        return typeof Proxy==='function'?new Proxy(api,{
+          get:function(t,p,r){if(typeof p==='string'&&!(p in t))return Object.prototype.hasOwnProperty.call(m,p)?m[p]:undefined;var v=Reflect.get(t,p,r);return typeof v==='function'?v.bind(t):v;},
+          set:function(t,p,v){if(typeof p==='string'&&!(p in t)){m[p]=String(v);return true;}return Reflect.set(t,p,v);},
+          deleteProperty:function(t,p){if(typeof p==='string'&&!(p in t)){delete m[p];return true;}return true;},
+          has:function(t,p){return (p in t)||(typeof p==='string'&&Object.prototype.hasOwnProperty.call(m,p));},
+          ownKeys:function(){return Object.keys(m);},
+          getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(m,p))return{value:m[p],writable:true,enumerable:true,configurable:true};return Object.getOwnPropertyDescriptor(t,p);}
+        }):api;
+      }
+      try{void window.localStorage.length;}catch(_){try{Object.defineProperty(window,'localStorage',{value:mkStore(),configurable:true});}catch(__){}}
+      try{void window.sessionStorage.length;}catch(_){try{Object.defineProperty(window,'sessionStorage',{value:mkStore(),configurable:true});}catch(__){}}
+      try{void document.cookie;}catch(_){
+        var cj=Object.create(null);
+        try{Object.defineProperty(document,'cookie',{configurable:true,
+          get:function(){return Object.keys(cj).map(function(k){return k+'='+cj[k];}).join('; ');},
+          set:function(v){var parts=String(v||'').split(';');var eq=parts[0].indexOf('=');if(eq<=0)return;var k=parts[0].slice(0,eq).trim(),val=parts[0].slice(eq+1).trim(),del=false;for(var i=1;i<parts.length;i++){var a=parts[i].trim(),ae=a.indexOf('='),ak=(ae>0?a.slice(0,ae):a).trim().toLowerCase(),av=ae>0?a.slice(ae+1).trim():'';if(ak==='max-age'&&Number(av)<=0)del=true;if(ak==='expires'&&Date.parse(av)<=Date.now())del=true;}if(del)delete cj[k];else cj[k]=val;}
+        });}catch(__){}
+      }
+      if(window.history){
+        var origPush=window.history.pushState,origRep=window.history.replaceState,vState=null;
+        if(typeof origPush==='function')window.history.pushState=function(st,ti,u){vState=st;try{return origPush.call(this,st,ti,u);}catch(_){}};
+        if(typeof origRep==='function')window.history.replaceState=function(st,ti,u){vState=st;try{return origRep.call(this,st,ti,u);}catch(_){}};
+        try{Object.defineProperty(window.history,'state',{configurable:true,get:function(){return vState;}});}catch(_){}
+      }
+    })();<\/script>`.replace('<\/script>', '</script>');
+  }
+
   function prepareIframeHTML(html, instanceId = 0, isSimBrowser = false, baseHref = '', init = '') {
     if (!html) return '';
+    const compat = buildOpaqueCompatShimScript();
     const guard = buildNavGuardScript(instanceId, isSimBrowser, baseHref);
     const themeShim = buildThemeShimScript(currentThemeMode());
     const vp = /<meta[^>]+viewport/i.test(html)
       ? ''
       : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">';
-    const inject = vp + themeShim + guard + init;
+    const inject = vp + compat + themeShim + guard + init;
     if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + inject);
     if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + '<head>' + inject + '</head>');
     return inject + html;
+  }
+
+  const pendingWebViewMounts = new Map();
+  const frameAssetControllers = new WeakMap();
+  let nextWebViewMountSeq = 1;
+  let nextAssetPlaceholderSeq = 1;
+
+  function makeWebViewMountToken() {
+    const seq = ++nextWebViewMountSeq;
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+      return 'wv_' + seq + '_' + globalThis.crypto.randomUUID();
+    }
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(4);
+      globalThis.crypto.getRandomValues(buf);
+      return 'wv_' + seq + '_' + Array.from(buf, (x) => x.toString(16).padStart(8, '0')).join('');
+    }
+    return 'wv_' + seq + '_' + Math.random().toString(36).slice(2);
+  }
+
+  function closeWebViewFramePort(frame, inst = null) {
+    if (!frame) return;
+    if (frame.__wasmanyMountToken) {
+      pendingWebViewMounts.delete(frame.__wasmanyMountToken);
+      delete frame.__wasmanyMountToken;
+    }
+    const ctrls = frame.__wasmanyRpcControllers;
+    if (ctrls && ctrls.size) {
+      delete frame.__wasmanyRpcControllers;
+      for (const ac of ctrls.values()) {
+        try { ac.abort(); } catch (_) {}
+      }
+      ctrls.clear();
+    }
+    const evals = frame.__wasmanyPendingEvals;
+    if (evals && evals.size) {
+      delete frame.__wasmanyPendingEvals;
+      for (const reply of evals.values()) {
+        if (reply && inst) inst.sendWebValue(reply, 'null');
+      }
+    }
+    if (frame.__wasmanyPort) {
+      try { frame.__wasmanyPort.postMessage({ type: 'teardown' }); } catch (_) {}
+      try { frame.__wasmanyPort.onmessage = null; frame.__wasmanyPort.close(); } catch (_) {}
+      delete frame.__wasmanyPort;
+    }
+    frameAssetControllers.delete(frame);
+  }
+
+  // Self-contained guest bootstrap executed inside opaque-origin sandboxed WebView iframes.
+  function opaqueWebViewGuestMain(TOKEN, localWebURLSrc, installWebXHRSrc, installWebElementsSrc) {
+    'use strict';
+    const NativeURL = window.URL;
+    const NativeCreateObjectURL = NativeURL.createObjectURL.bind(NativeURL);
+    const NativeRevokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
+    const localWebURL = (0, eval)('(' + localWebURLSrc + ')');
+    const installWebXHR = (0, eval)('(' + installWebXHRSrc + ')');
+    const installWebElements = (0, eval)('(' + installWebElementsSrc + ')');
+
+    function installOpaqueStorageFallback(w) {
+      function makeStorage() {
+        let map = Object.create(null);
+        const api = {
+          get length() { return Object.keys(map).length; },
+          key(n) { const ks = Object.keys(map); return n >= 0 && n < ks.length ? ks[n] : null; },
+          getItem(k) { const s = String(k); return Object.prototype.hasOwnProperty.call(map, s) ? map[s] : null; },
+          setItem(k, v) { map[String(k)] = String(v); },
+          removeItem(k) { delete map[String(k)]; },
+          clear() { map = Object.create(null); },
+        };
+        if (typeof Proxy !== 'function') return api;
+        return new Proxy(api, {
+          get(target, prop, receiver) {
+            if (typeof prop === 'string' && !(prop in target)) {
+              return Object.prototype.hasOwnProperty.call(map, prop) ? map[prop] : undefined;
+            }
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+          set(target, prop, value) {
+            if (typeof prop === 'string' && !(prop in target)) {
+              map[prop] = String(value);
+              return true;
+            }
+            return Reflect.set(target, prop, value);
+          },
+          deleteProperty(target, prop) {
+            if (typeof prop === 'string' && !(prop in target)) {
+              delete map[prop];
+              return true;
+            }
+            return true;
+          },
+          has(target, prop) {
+            return (prop in target) || (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(map, prop));
+          },
+          ownKeys() {
+            return Object.keys(map);
+          },
+          getOwnPropertyDescriptor(target, prop) {
+            if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(map, prop)) {
+              return { value: map[prop], writable: true, enumerable: true, configurable: true };
+            }
+            return Object.getOwnPropertyDescriptor(target, prop);
+          },
+        });
+      }
+      let ls = null, ss = null, cookieJar = null, histHooked = false, histState = null;
+      try { void w.localStorage.length; } catch (_) {
+        ls = makeStorage();
+        try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (__) {}
+      }
+      try { void w.sessionStorage.length; } catch (_) {
+        ss = makeStorage();
+        try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (__) {}
+      }
+      return function reapplyDocStorage() {
+        if (ls) { try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (_) {} }
+        if (ss) { try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (_) {} }
+        try { void w.document.cookie; } catch (_) {
+          cookieJar = cookieJar || Object.create(null);
+          try {
+            Object.defineProperty(w.document, 'cookie', {
+              configurable: true,
+              get() { return Object.keys(cookieJar).map(k => k + '=' + cookieJar[k]).join('; '); },
+              set(v) {
+                const parts = String(v || '').split(';');
+                const eq = parts[0].indexOf('=');
+                if (eq <= 0) return;
+                const name = parts[0].slice(0, eq).trim();
+                const val = parts[0].slice(eq + 1).trim();
+                let expired = false;
+                for (let i = 1; i < parts.length; i++) {
+                  const attr = parts[i].trim();
+                  const aeq = attr.indexOf('=');
+                  const ak = (aeq > 0 ? attr.slice(0, aeq) : attr).trim().toLowerCase();
+                  const av = aeq > 0 ? attr.slice(aeq + 1).trim() : '';
+                  if (ak === 'max-age' && Number(av) <= 0) expired = true;
+                  if (ak === 'expires' && Date.parse(av) <= Date.now()) expired = true;
+                }
+                if (expired) delete cookieJar[name];
+                else cookieJar[name] = val;
+              },
+            });
+          } catch (__) {}
+        }
+        if (w.history && !histHooked) {
+          histHooked = true;
+          const origPush = w.history.pushState;
+          const origReplace = w.history.replaceState;
+          const origStateDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(w.history) || {}, 'state') ||
+            Object.getOwnPropertyDescriptor(w.history, 'state');
+          let useFallbackState = false;
+          if (typeof origPush === 'function') {
+            w.history.pushState = function (state, title, url) {
+              histState = state;
+              try { return origPush.call(this, state, title, url); } catch (_) { useFallbackState = true; }
+            };
+          }
+          if (typeof origReplace === 'function') {
+            w.history.replaceState = function (state, title, url) {
+              histState = state;
+              try { return origReplace.call(this, state, title, url); } catch (_) { useFallbackState = true; }
+            };
+          }
+          try {
+            Object.defineProperty(w.history, 'state', {
+              configurable: true,
+              get() {
+                if (useFallbackState) return histState;
+                if (origStateDesc && typeof origStateDesc.get === 'function') {
+                  try { return origStateDesc.get.call(this); } catch (_) { useFallbackState = true; return histState; }
+                }
+                return histState;
+              },
+            });
+          } catch (__) {}
+        }
+      };
+    }
+
+    const reapplyStorage = installOpaqueStorageFallback(window);
+    const ch = new MessageChannel();
+    const port = ch.port1;
+    let alive = true;
+    let reqSeq = 1;
+    let inFlightIpc = 0;
+    const pendingRpc = new Map();
+    const staticBlobs = new Set();
+    const dynamicBlobs = new Set();
+
+    function rpcCall(payload, signal, transfer) {
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+          return;
+        }
+        if (!alive) {
+          reject(new DOMException('Page closed', 'AbortError'));
+          return;
+        }
+        const reqId = reqSeq++;
+        let onAbort = null;
+        if (signal) {
+          onAbort = () => {
+            pendingRpc.delete(reqId);
+            try { port.postMessage({ type: 'rpcAbort', reqId }); } catch (_) {}
+            reject(signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        pendingRpc.set(reqId, {
+          resolve(v) {
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            resolve(v);
+          },
+          reject(e) {
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            reject(e);
+          },
+        });
+        port.postMessage({ ...payload, reqId }, transfer || []);
+      });
+    }
+
+    function escapeRe(s) {
+      return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function stripRestrictiveCSP(html) {
+      if (typeof html !== 'string') return '';
+      return html.replace(/<meta[^>]+http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi, '');
+    }
+
+    async function encodeBodyBase64(body) {
+      if (body === undefined || body === null) return '';
+      let bytes;
+      if (typeof body === 'string') bytes = new TextEncoder().encode(body);
+      else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+      else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      else if (typeof Blob !== 'undefined' && body instanceof Blob) bytes = new Uint8Array(await body.arrayBuffer());
+      else bytes = new TextEncoder().encode(String(body));
+      let bin = '';
+      const CH = 0x8000;
+      for (let i = 0; i < bytes.length; i += CH) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + CH)));
+      }
+      return btoa(bin);
+    }
+
+    const origMM = window.matchMedia ? window.matchMedia.bind(window) : null;
+    const mqlList = [];
+    let curTheme = 'dark';
+    window.__wasmanySetTheme = function (m) {
+      curTheme = m === 'light' ? 'light' : 'dark';
+      try {
+        if (document.documentElement) {
+          document.documentElement.style.colorScheme = curTheme;
+          document.documentElement.dataset.wasmanyTheme = curTheme;
+        }
+      } catch (_) {}
+      for (const item of mqlList) {
+        const ev = { matches: item.matches, media: item.media };
+        if (typeof item.onchange === 'function') { try { item.onchange(ev); } catch (_) {} }
+        for (const fn of item._ls) { try { fn(ev); } catch (_) {} }
+      }
+    };
+    if (origMM) {
+      window.matchMedia = function (q) {
+        const qs = String(q || '');
+        const d = /prefers-color-scheme\s*:\s*dark/i.test(qs);
+        const l = /prefers-color-scheme\s*:\s*light/i.test(qs);
+        if (!d && !l) return origMM(q);
+        const ls = [];
+        const obj = {
+          media: qs,
+          _ls: ls,
+          onchange: null,
+          get matches() { return d ? curTheme === 'dark' : curTheme === 'light'; },
+          addEventListener(_, fn) { if (typeof fn === 'function' && ls.indexOf(fn) < 0) ls.push(fn); },
+          removeEventListener(_, fn) { const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
+          addListener(fn) { this.addEventListener('change', fn); },
+          removeListener(fn) { this.removeEventListener('change', fn); },
+          dispatchEvent() { return true; },
+        };
+        mqlList.push(obj);
+        return obj;
+      };
+    }
+    const onWindowThemeMessage = (e) => {
+      if (e && e.data && e.data.__wasmanyTheme) window.__wasmanySetTheme(e.data.__wasmanyTheme);
+    };
+    window.addEventListener('message', onWindowThemeMessage);
+
+    const NativeFetch = window.fetch.bind(window);
+    const NativeRequest = window.Request;
+    const NativeXHR = window.XMLHttpRequest;
+    const NativeSetTimeout = window.setTimeout.bind(window);
+    const NativeClearTimeout = window.clearTimeout.bind(window);
+    const origDocOpen = Document.prototype.open;
+    const origDocWrite = Document.prototype.write;
+    const origDocWriteln = Document.prototype.writeln;
+    const origDocClose = Document.prototype.close;
+
+    function mountDocument(cfg) {
+      curTheme = cfg.themeMode === 'light' ? 'light' : 'dark';
+      const blobMap = new Map();
+      const replacePlaceholders = (text) => {
+        if (!text || !blobMap.size) return text;
+        const keys = Array.from(blobMap.keys()).sort((a, b) => b.length - a.length);
+        const re = new RegExp(keys.map(escapeRe).join('|'), 'g');
+        return text.replace(re, (m) => blobMap.get(m) || m);
+      };
+      for (const a of (cfg.assets || [])) {
+        const payload = a.isCSS && typeof a.data === 'string' ? replacePlaceholders(a.data) : a.data;
+        const loc = NativeCreateObjectURL(new Blob([payload], { type: a.type || 'application/octet-stream' }));
+        blobMap.set(a.placeholder, loc);
+        staticBlobs.add(loc);
+      }
+      const hydratedHTML = replacePlaceholders(cfg.html || '');
+
+      const base = cfg.base || cfg.baseURL || 'http://tauri.localhost/';
+      const origin = cfg.origin || null;
+      const local = !!cfg.local;
+      const intercepted = (url) => origin && url.origin === origin && /^https?:$/.test(url.protocol);
+      const customSchemes = Array.isArray(cfg.customSchemes) ? cfg.customSchemes.map((s) => String(s).toLowerCase()) : [];
+
+      const shouldInterceptFullURL = (rawUrl) => {
+        if (!rawUrl || typeof rawUrl !== 'string') return null;
+        if (/^https?:\/\/(tauri\.localhost|ipc\.localhost|appassets\.androidplatform\.net)(\/|$)/i.test(rawUrl)) {
+          return rawUrl;
+        }
+        const sm = rawUrl.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+        if (sm) {
+          const sc = sm[1].toLowerCase();
+          if (sc === 'tauri' || sc === 'ipc' || sc === 'asset' || customSchemes.includes(sc)) {
+            return rawUrl;
+          }
+        }
+        if (rawUrl.startsWith('/') && !/^\/(api|apps|runtime|ios|ios-runtime)(\/|$)/i.test(rawUrl)) {
+          try { return new NativeURL(rawUrl, base).href; } catch (_) { return null; }
+        }
+        return null;
+      };
+
+      const installBridges = () => {
+        reapplyStorage();
+        window.addEventListener('message', onWindowThemeMessage);
+        window.__wasmanyInstanceId = Number(cfg.instanceId) || 0;
+        window.__wasmanySetTheme(curTheme);
+
+        // 1. Android @JavascriptInterface proxies
+        const syncVals = cfg.jsSyncValues || {};
+        const jsIfaces = Array.isArray(cfg.jsInterfaces) ? cfg.jsInterfaces : [];
+        for (const ifaceName of jsIfaces) {
+          const cached = syncVals[ifaceName] || {};
+          const proxyObj = new Proxy({}, {
+            get: (_, prop) => {
+              if (typeof prop !== 'string') return undefined;
+              if (Object.prototype.hasOwnProperty.call(cached, prop)) {
+                return () => cached[prop];
+              }
+              return (...args) => {
+                if (!alive) return;
+                const strArgs = args.map((a) => (a === undefined || a === null ? '' : String(a)));
+                if (ifaceName === 'ipc' && prop === 'postMessage') inFlightIpc++;
+                port.postMessage({ type: 'jsInterface', iface: ifaceName, method: prop, args: strArgs });
+              };
+            },
+          });
+          try {
+            Object.defineProperty(window, ifaceName, { value: proxyObj, configurable: true, writable: true });
+          } catch (_) {
+            window[ifaceName] = proxyObj;
+          }
+        }
+
+        // 2. iOS WKWebView window.webkit.messageHandlers
+        const wkHandlers = Array.isArray(cfg.wkHandlers) ? cfg.wkHandlers : [];
+        if (wkHandlers.length > 0) {
+          const handlersObj = {};
+          for (const hName of wkHandlers) {
+            handlersObj[hName] = {
+              postMessage(body) {
+                if (!alive) return;
+                if (hName === 'ipc') inFlightIpc++;
+                port.postMessage({ type: 'wkMessage', handler: hName, body });
+              },
+            };
+          }
+          try {
+            Object.defineProperty(window, 'webkit', { value: { messageHandlers: handlersObj }, configurable: true, writable: true });
+          } catch (_) {
+            window.webkit = { messageHandlers: handlersObj };
+          }
+        }
+
+        // 3. Asset / Local HTTP / Full-WebView fetch + Request + XHR + Elements
+        if (cfg.hasAssetBridge) {
+          if (!window.__wasmanyAssetFetchInstalled) {
+          window.__wasmanyAssetFetchInstalled = true;
+          window.XMLHttpRequest = NativeXHR;
+          window.Request = class Request extends NativeRequest {
+            constructor(input, init) {
+              super(input instanceof NativeRequest ? input : new NativeURL(input, base).href, init);
+            }
+            clone() { return new window.Request(super.clone()); }
+          };
+          const describe = (response, properties) => Object.defineProperties(response, {
+            ...properties,
+            clone: { value() { return describe(window.Response.prototype.clone.call(this), properties); } },
+          });
+          window.fetch = async (input, init) => {
+            const url = new NativeURL(input?.url ?? input, base);
+            if (origin ? !intercepted(url) : url.protocol !== 'file:') {
+              if (cfg.fullWebIntercept) {
+                const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+                const targetUrl = shouldInterceptFullURL(rawUrl);
+                if (targetUrl) return runFullInterceptFetch(targetUrl, input, init);
+              }
+              if (localWebURL(url.href, NativeURL)) throw new window.TypeError('Cross-origin local request');
+              return NativeFetch(input, init);
+            }
+            if (!alive) throw new window.DOMException('Page closed', 'AbortError');
+            const request = new window.Request(input?.url ? input : url.href, init);
+            request.signal.throwIfAborted();
+            if (origin) {
+              url.hash = '';
+              let bodyBytes = null;
+              if (local && request.body) {
+                bodyBytes = new Uint8Array(await request.arrayBuffer());
+                request.signal.throwIfAborted();
+              }
+              let result;
+              try {
+                result = await rpcCall({
+                  type: 'assetFetch',
+                  isOrigin: true,
+                  href: url.href,
+                  method: request.method,
+                  headers: Object.fromEntries(request.headers),
+                  credentials: request.credentials,
+                  redirect: request.redirect,
+                  body: bodyBytes,
+                }, request.signal, bodyBytes ? [bodyBytes.buffer] : []);
+              } catch (err) {
+                request.signal.throwIfAborted();
+                if (err && err.name === 'AbortError') throw err;
+                throw new window.TypeError(err?.message || String(err));
+              }
+              request.signal.throwIfAborted();
+              if (!alive) throw new window.DOMException('Page closed', 'AbortError');
+              if (result && result.rpcError) throw new window.TypeError(result.rpcError);
+              if (!result || !result.found) return new window.Response(null, { status: 404 });
+              if (result.manual) {
+                return describe(window.Response.error(), { type: { value: 'opaqueredirect' } });
+              }
+              const headers = new window.Headers(JSON.parse(result.headersJSON || '{}') || {});
+              headers.delete('set-cookie');
+              headers.delete('set-cookie2');
+              if (result.mime && !headers.has('content-type')) headers.set('content-type', result.mime);
+              const empty = request.method === 'HEAD' || [204, 205, 304].includes(result.status);
+              const response = new window.Response(empty ? null : result.bytes, {
+                status: result.status, statusText: result.statusText || '', headers,
+              });
+              if (local && result.url) {
+                const finalURL = new NativeURL(result.url);
+                finalURL.hash = '';
+                return describe(response, {
+                  url: { value: finalURL.href }, redirected: { value: !!result.redirected },
+                });
+              }
+              return response;
+            }
+            if (url.host || !url.pathname.startsWith('/android_asset/')) return new window.Response(null, { status: 403 });
+            if (!['GET', 'HEAD'].includes(request.method)) return new window.Response(null, { status: 405 });
+            url.hash = '';
+            const res = await rpcCall({
+              type: 'assetFetch',
+              href: url.href,
+              method: request.method,
+            }, request.signal);
+            request.signal.throwIfAborted();
+            if (!alive) throw new window.DOMException('Page closed', 'AbortError');
+            if (res && res.rpcError) throw new window.TypeError(res.rpcError);
+            if (!res || !res.found || !res.bytes) return new window.Response(null, { status: (res && res.status) || 404 });
+            return new window.Response(request.method === 'HEAD' ? null : res.bytes, {
+              headers: { 'content-type': res.mime || 'application/octet-stream', 'content-length': String(res.bytes.byteLength) },
+            });
+          };
+          installWebXHR(window, base, (url) => origin ? intercepted(url) : url.protocol === 'file:', NativeURL);
+          const accepts = (url) => origin ? intercepted(url) :
+            url.protocol === 'file:' && !url.host && url.pathname.startsWith('/android_asset/');
+          installWebElements(window, base, accepts, async (url, type) => {
+            const hash = url.hash;
+            url.hash = '';
+            const res = await rpcCall({ type: 'assetElementLoad', href: url.href, mimeType: type || '' });
+            if (!res || !res.ok || !res.assets || !res.assets.length) return '';
+            const dynMap = new Map(blobMap);
+            const replaceDyn = (text) => {
+              if (!text || !dynMap.size) return text;
+              const keys = Array.from(dynMap.keys()).sort((a, b) => b.length - a.length);
+              const re = new RegExp(keys.map(escapeRe).join('|'), 'g');
+              return text.replace(re, (m) => dynMap.get(m) || m);
+            };
+            let rootLocal = '';
+            for (const a of res.assets) {
+              if (dynMap.has(a.placeholder)) {
+                rootLocal = dynMap.get(a.placeholder);
+                continue;
+              }
+              const payload = a.isCSS && typeof a.data === 'string' ? replaceDyn(a.data) : a.data;
+              const loc = NativeCreateObjectURL(new Blob([payload], { type: a.type || 'application/octet-stream' }));
+              dynMap.set(a.placeholder, loc);
+              dynamicBlobs.add(loc);
+              rootLocal = loc;
+            }
+            return rootLocal ? rootLocal + hash : '';
+          }, () => alive, (blob) => {
+            const key = String(blob || '').split('#')[0];
+            if (dynamicBlobs.delete(key)) NativeRevokeObjectURL(key);
+          }, NativeURL);
+          }
+        } else if (cfg.fullWebIntercept && !window.__wasmanyFullFetchHooked) {
+          window.__wasmanyFullFetchHooked = true;
+          window.fetch = async (input, init) => {
+            const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+            const targetUrl = shouldInterceptFullURL(rawUrl);
+            if (!targetUrl) return NativeFetch(input, init);
+            return runFullInterceptFetch(targetUrl, input, init);
+          };
+        }
+
+        // 4. Navigation guard (window.open & external links)
+        const notifyNav = (u, src) => {
+          if (!u || !alive) return;
+          let abs = String(u);
+          try { abs = new NativeURL(abs, base || document.baseURI).href; } catch (_) {}
+          port.postMessage({ type: cfg.isSimBrowser ? 'simNav' : 'openUrl', url: abs, source: src });
+        };
+        window.open = function (u) {
+          if (u) notifyNav(u, 'webview');
+          return null;
+        };
+        if (!document.__wasmanyClickGuard) {
+          document.__wasmanyClickGuard = true;
+          document.addEventListener('click', (e) => {
+            const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+            if (!a) return;
+            const raw = a.getAttribute('href') || '';
+            if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) return;
+            if (cfg.fullWebIntercept && shouldInterceptFullURL(raw)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            notifyNav(raw, 'anchor');
+          }, true);
+        }
+
+        // 5. Console error & rejection forwarding + watchdog timer deferral for full WebView
+        if (cfg.fullWebIntercept) {
+          if (!window.__wasmanyErrHooked) {
+            window.__wasmanyErrHooked = true;
+            window.addEventListener('error', (ev) => {
+              port.postMessage({ type: 'log', msg: '[webview-err] ' + (ev.message || String(ev.error || 'error')) });
+            });
+            window.addEventListener('unhandledrejection', (ev) => {
+              port.postMessage({ type: 'log', msg: '[webview-rej] ' + String(ev.reason || 'rejection') });
+            });
+          }
+          if (!window.__wasmanyTimerHooked) {
+            window.__wasmanyTimerHooked = true;
+            const activeHandles = new Map();
+            window.setTimeout = (fn, delay, ...rest) => {
+              const ms = Number(delay) || 0;
+              if (ms < 2500 || typeof fn !== 'function') return NativeSetTimeout(fn, delay, ...rest);
+              let waited = 0;
+              const token = Math.floor(Math.random() * 1e9) + 1;
+              const fire = () => {
+                if (!activeHandles.has(token)) return;
+                if (inFlightIpc > 0 && waited < 60000) {
+                  waited += 3000;
+                  activeHandles.set(token, NativeSetTimeout(fire, 3000));
+                  return;
+                }
+                activeHandles.delete(token);
+                fn(...rest);
+              };
+              activeHandles.set(token, NativeSetTimeout(fire, ms));
+              return token;
+            };
+            window.clearTimeout = (id) => {
+              if (activeHandles.has(id)) {
+                NativeClearTimeout(activeHandles.get(id));
+                activeHandles.delete(id);
+                return;
+              }
+              return NativeClearTimeout(id);
+            };
+          }
+        }
+      };
+
+      async function runFullInterceptFetch(targetUrl, input, init) {
+        const method = (init && init.method) || (input && input.method) || 'GET';
+        const hdrObj = {};
+        const hIn = (init && init.headers) || (input && input.headers);
+        if (hIn) {
+          if (typeof hIn.forEach === 'function') hIn.forEach((v, k) => { hdrObj[k] = v; });
+          else if (Array.isArray(hIn)) { for (const [k, v] of hIn) hdrObj[k] = v; }
+          else if (typeof hIn === 'object') Object.assign(hdrObj, hIn);
+        }
+        const bodyBase64 = await encodeBodyBase64(init && init.body);
+        inFlightIpc++;
+        let r;
+        try {
+          r = await rpcCall({
+            type: 'interceptFetch',
+            url: targetUrl,
+            method,
+            headersJSON: JSON.stringify(hdrObj),
+            bodyBase64,
+          });
+        } finally {
+          if (inFlightIpc > 0) inFlightIpc--;
+        }
+        if (!r || !r.handled) return new Response('', { status: 404 });
+        const binStr = atob(r.bodyBase64 || '');
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const respHdrs = new Headers(r.headers || {});
+        if (r.mime && !respHdrs.has('content-type')) respHdrs.set('content-type', r.mime);
+        return new Response(bytes, { status: r.status || 200, headers: respHdrs });
+      }
+
+      const wkUserScripts = Array.isArray(cfg.wkUserScripts) ? cfg.wkUserScripts : [];
+      const runUserScripts = (timing) => {
+        for (const us of wkUserScripts) {
+          if ((us.injectionTime || 0) !== timing || !us.source) continue;
+          try {
+            (0, eval)(us.source);
+          } catch (ue) {
+            port.postMessage({ type: 'log', msg: '[wk-userscript-err] ' + String((ue && ue.message) || ue) });
+          }
+        }
+      };
+
+      const vp = /<meta[^>]+viewport/i.test(hydratedHTML)
+        ? ''
+        : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">';
+      const themeHead = `<meta name="color-scheme" content="${curTheme}"><style>:root{color-scheme:${curTheme};}</style>`;
+      const baseTag = cfg.injectBaseHref ? `<base href="${String(cfg.injectBaseHref).replace(/"/g, '&quot;')}">` : '';
+      const headInject = vp + themeHead + baseTag;
+      let docHTML = stripRestrictiveCSP(hydratedHTML);
+      if (/<head[^>]*>/i.test(docHTML)) docHTML = docHTML.replace(/<head[^>]*>/i, (m) => m + headInject);
+      else if (/<html[^>]*>/i.test(docHTML)) docHTML = docHTML.replace(/<html[^>]*>/i, (m) => m + '<head>' + headInject + '</head>');
+      else docHTML = headInject + docHTML;
+
+      let readySent = false;
+      const finishReady = () => {
+        if (readySent || !alive) return;
+        readySent = true;
+        installBridges();
+        runUserScripts(1);
+        const hasContent = Boolean(
+          document.body?.childElementCount ||
+          document.body?.textContent?.trim() ||
+          Array.from(document.scripts || []).some((sc) => sc.src || sc.textContent?.trim())
+        );
+        port.postMessage({ type: 'ready', hasContent });
+      };
+
+      origDocOpen.call(document);
+      installBridges();
+      if (cfg.urlPath) {
+        try { window.history.replaceState(null, '', cfg.urlPath); } catch (_) {}
+      }
+      runUserScripts(0);
+      document.addEventListener('DOMContentLoaded', finishReady, { once: true });
+      window.addEventListener('load', finishReady, { once: true });
+      origDocWrite.call(document, docHTML);
+      if (!Document.prototype.__wasmanyWriteHooked) {
+        Document.prototype.__wasmanyWriteHooked = true;
+        Document.prototype.write = function (...chunks) {
+          const res = origDocWrite.call(this, stripRestrictiveCSP(chunks.map(String).join('')));
+          installBridges();
+          return res;
+        };
+        Document.prototype.writeln = function (...chunks) {
+          const res = origDocWriteln.call(this, stripRestrictiveCSP(chunks.map(String).join('')));
+          installBridges();
+          return res;
+        };
+      }
+      origDocClose.call(document);
+      if (cfg.urlPath) {
+        try { window.history.replaceState(null, '', cfg.urlPath); } catch (_) {}
+      }
+      installBridges();
+      if (document.readyState && document.readyState !== 'loading') {
+        NativeSetTimeout(finishReady, 0);
+      } else {
+        NativeSetTimeout(finishReady, 2500);
+      }
+    }
+
+    port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      switch (msg.type) {
+        case 'mount':
+          mountDocument(msg.cfg || {});
+          break;
+        case 'rpcReply': {
+          const p = pendingRpc.get(msg.reqId);
+          if (p) {
+            pendingRpc.delete(msg.reqId);
+            if (msg.rejectError) p.reject(new Error(msg.rejectError));
+            else p.resolve(msg.result);
+          }
+          break;
+        }
+        case 'ipcDone':
+          if (inFlightIpc > 0) inFlightIpc--;
+          break;
+        case 'eval': {
+          const sc = String(msg.script || '');
+          if (sc.includes('runCallback(') && inFlightIpc > 0) inFlightIpc--;
+          let value = 'null';
+          let error = '';
+          try {
+            const res = (0, eval)(sc);
+            if (msg.wantReply) value = JSON.stringify(res) ?? 'null';
+          } catch (err) {
+            error = String((err && err.message) || err);
+          }
+          port.postMessage({ type: 'evalResult', evalId: msg.evalId, value, error });
+          break;
+        }
+        case 'theme':
+          window.__wasmanySetTheme(msg.mode);
+          break;
+        case 'teardown':
+          alive = false;
+          for (const u of staticBlobs) NativeRevokeObjectURL(u);
+          for (const u of dynamicBlobs) NativeRevokeObjectURL(u);
+          staticBlobs.clear();
+          dynamicBlobs.clear();
+          for (const p of pendingRpc.values()) {
+            try { p.reject(new DOMException('Page closed', 'AbortError')); } catch (_) {}
+          }
+          pendingRpc.clear();
+          try { port.onmessage = null; port.close(); } catch (_) {}
+          break;
+      }
+    };
+
+    window.parent.postMessage({ __wasmanyWVBoot: true, token: TOKEN }, '*', [ch.port2]);
+  }
+
+  function buildOpaqueWebViewBootstrapHTML(token) {
+    const args = [
+      JSON.stringify(token),
+      JSON.stringify(localWebURL.toString()),
+      JSON.stringify(installWebXHR.toString()),
+      JSON.stringify(installWebElements.toString()),
+    ].join(',');
+    const body = '(' + opaqueWebViewGuestMain.toString().replace(/<\/script/gi, '<\\/script') + ')(' + args + ');';
+    return '<!doctype html><html><head><meta charset="utf-8"><script>' + body + '<\/script></head><body></body></html>';
   }
 
   let catalog = { apps: [], rewrites: [] };
@@ -1784,17 +2592,12 @@
       const mode = theme === 'light' ? 'light' : 'dark';
       if (this.elBezel) this.elBezel.dataset.theme = mode;
       if (this.elScreen) this.elScreen.dataset.theme = mode;
-      if (this.fullWebFrame && this.fullWebFrame.contentWindow) {
-        applyColorSchemeToFrameWindow(this.fullWebFrame.contentWindow, mode);
-      }
       this.el.querySelectorAll('iframe').forEach((ifr) => {
         try {
-          if (ifr.contentWindow) {
-            if (typeof ifr.contentWindow.__wasmanySetTheme === 'function') {
-              ifr.contentWindow.__wasmanySetTheme(mode);
-            } else {
-              ifr.contentWindow.postMessage({ __wasmanyTheme: mode }, '*');
-            }
+          if (ifr.__wasmanyPort) {
+            ifr.__wasmanyPort.postMessage({ type: 'theme', mode });
+          } else if (ifr.contentWindow) {
+            ifr.contentWindow.postMessage({ __wasmanyTheme: mode }, '*');
           }
         } catch (_) {}
       });
@@ -3580,7 +4383,7 @@
           } else {
             const ifr = document.createElement('iframe');
             ifr.className = 'webview-frame';
-            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+            ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
             if (node.webHtml || localWebURL(node.webUrl)) this.setInlineWebHTML(ifr, node.webHtml, node.webUrl);
             else if (node.webUrl && !/^file:/i.test(node.webUrl)) ifr.src = proxyURL(node.webUrl);
             el.appendChild(ifr);
@@ -3830,19 +4633,26 @@
     }
 
     evalInWebView(frame, script, reply) {
-      let value = 'null';
+      if (!frame || !frame.__wasmanyPort) {
+        if (reply) this.sendWebValue(reply, 'null');
+        return;
+      }
+      if (script.includes('runCallback(') && this.inFlightWebIpc > 0) {
+        this.inFlightWebIpc--;
+      }
+      const evalId = (frame.__wasmanyNextEvalId = (frame.__wasmanyNextEvalId || 0) + 1);
+      if (reply) {
+        frame.__wasmanyPendingEvals ??= new Map();
+        frame.__wasmanyPendingEvals.set(evalId, reply);
+      }
       try {
-        const w = frame?.contentWindow;
-        if (!w) return;
-        if (script.includes('runCallback(') && this.inFlightWebIpc > 0) {
-          this.inFlightWebIpc--;
-        }
-        const result = w.eval(script);
-        if (reply) value = JSON.stringify(result) ?? 'null';
+        frame.__wasmanyPort.postMessage({ type: 'eval', evalId, script, wantReply: !!reply });
       } catch (err) {
+        if (reply) {
+          frame.__wasmanyPendingEvals?.delete(evalId);
+          this.sendWebValue(reply, 'null');
+        }
         this.appendLog('[webview-eval-err] ' + String((err && err.message) || err));
-      } finally {
-        if (reply) this.sendWebValue(reply, value);
       }
     }
 
@@ -3850,7 +4660,9 @@
       if (!this.webAssets) return;
       for (const [frame, urls] of this.webAssets) {
         if (!all && frame.isConnected) continue;
-        delete frame.__wasmanyInstallAssetFetch;
+        try { frame.__wasmanyPort?.postMessage({ type: 'teardown' }); } catch (_) {}
+        closeWebViewFramePort(frame, this);
+        frameAssetControllers.delete(frame);
         for (const url of urls) URL.revokeObjectURL(url);
         this.webAssets.delete(frame);
       }
@@ -3865,6 +4677,8 @@
       const worker = this.worker;
       const doc = document.implementation.createHTMLDocument('');
       const urls = new Set();
+      const assetList = [];
+      const assetByPlaceholder = new Map();
       this.webAssets ??= new Map();
       for (const old of this.webAssets.get(frame) || []) URL.revokeObjectURL(old);
       this.webAssets.set(frame, urls);
@@ -3897,21 +4711,21 @@
         else await new Promise(resolve => waiting.push(resolve));
         try {
           if (!current()) return null;
-          request?.signal.throwIfAborted();
+          request?.signal?.throwIfAborted();
           if (local) {
-            const body = request?.body ? new Uint8Array(await request.arrayBuffer()) : null;
+            const body = request?.body ? (request.body instanceof Uint8Array ? request.body : new Uint8Array(await request.arrayBuffer())) : null;
             if (!current()) return null;
-            request?.signal.throwIfAborted();
+            request?.signal?.throwIfAborted();
             return await this.callWorker('readLocalHTTP', {
               url, method: request?.method, body, redirect: request?.redirect,
-              headersJSON: request ? JSON.stringify(Object.fromEntries(request.headers)) : '',
+              headersJSON: request ? JSON.stringify(request.headersObj || Object.fromEntries(request.headers)) : '',
             }, body ? [body.buffer] : []);
           }
           if (origin) {
             return await this.callWorker('readWebResource', {
               viewId: page.viewId || page.id, revision: page.webRevision, url,
               allowCookies: request?.credentials !== 'omit',
-              method: request?.method, headersJSON: request ? JSON.stringify(Object.fromEntries(request.headers)) : '',
+              method: request?.method, headersJSON: request ? JSON.stringify(request.headersObj || Object.fromEntries(request.headers)) : '',
             });
           }
           return this.spec.bytes && window.__wasmanyFS?.readAPKWebAsset && typeof DecompressionStream === 'function'
@@ -3922,7 +4736,7 @@
           else free++;
         }
       };
-      const resource = async (url, type, depth, dynamic = false) => {
+      const resource = async (url, type, depth, dynamic = false, collector = null) => {
         if (!current()) return '';
         const result = await read(url);
         const bytes = origin ? (result?.status >= 200 && result.status < 300 ? result.bytes : null) : result;
@@ -3949,14 +4763,17 @@
         }
         if (sheet) {
           data = await rewriteAssetCSS(data, (path, sheet) =>
-            resolve(path, result.url || url, sheet ? 'text/css' : '', depth + 1, url));
+            resolve(path, result.url || url, sheet ? 'text/css' : '', depth + 1, url, collector));
           if (!current()) return '';
         }
-        const blob = URL.createObjectURL(new Blob([data], { type }));
-        urls.add(blob);
-        return blob;
+        const placeholder = 'wasmany-asset://ph/' + (++nextAssetPlaceholderSeq) + '/';
+        const rec = { placeholder, type, isCSS: sheet, data };
+        assetList.push(rec);
+        assetByPlaceholder.set(placeholder, rec);
+        if (collector) collector.push(rec);
+        return placeholder;
       };
-      const resolve = async (path, parent, type, depth = 0, owner = parent) => {
+      const resolve = async (path, parent, type, depth = 0, owner = parent, collector = null) => {
         let url;
         try { url = new URL(path, parent); } catch { return ''; }
         if (origin ? !intercepted(url) :
@@ -3971,8 +4788,9 @@
           imports.get(owner).add(href);
         }
         const key = type + ' ' + href;
-        if (!pending.has(key)) pending.set(key, resource(href, type, depth));
+        if (!pending.has(key)) pending.set(key, resource(href, type, depth, false, collector));
         const blob = await pending.get(key);
+        if (blob && collector && assetByPlaceholder.has(blob)) collector.push(assetByPlaceholder.get(blob));
         return blob ? blob + hash : '';
       };
       if (local && !html) {
@@ -3990,97 +4808,6 @@
       if (baseTag) {
         try { base = new URL(baseTag.getAttribute('href'), base).href; } catch { /* Keep the document URL. */ }
       }
-      // srcdoc and document.write otherwise resolve fetch('./...') against
-      // Studio's HTTP origin. Install before the first guest script executes.
-      frame.__wasmanyInstallAssetFetch = () => {
-        delete frame.__wasmanyInstallAssetFetch;
-        if (!current()) return;
-        const w = frame.contentWindow;
-        const original = w.fetch.bind(w);
-        const NativeRequest = w.Request;
-        w.Request = class Request extends NativeRequest {
-          constructor(input, init) {
-            super(input instanceof NativeRequest ? input : new URL(input, base).href, init);
-          }
-          clone() { return new w.Request(super.clone()); }
-        };
-        const describe = (response, properties) => Object.defineProperties(response, {
-          ...properties,
-          clone: { value() { return describe(w.Response.prototype.clone.call(this), properties); } },
-        });
-        w.fetch = async (input, init) => {
-          const url = new URL(input?.url ?? input, base);
-          if (origin ? !intercepted(url) : url.protocol !== 'file:') {
-            if (localWebURL(url.href)) throw new w.TypeError('Cross-origin local request');
-            return original(input, init);
-          }
-          if (!current()) throw new w.DOMException('Page closed', 'AbortError');
-          const request = new w.Request(input?.url ? input : url.href, init);
-          request.signal.throwIfAborted();
-          if (origin) {
-            url.hash = '';
-            let result;
-            try {
-              result = await read(url.href, request);
-            } catch (err) {
-              request.signal.throwIfAborted();
-              throw new w.TypeError(err.message);
-            }
-            request.signal.throwIfAborted();
-            if (!current()) throw new w.DOMException('Page closed', 'AbortError');
-            if (!result) return new w.Response(null, { status: 404 });
-            if (result.manual) {
-              return describe(w.Response.error(), { type: { value: 'opaqueredirect' } });
-            }
-            const headers = new w.Headers(JSON.parse(result.headersJSON) || {});
-            headers.delete('set-cookie');
-            headers.delete('set-cookie2');
-            if (result.mime && !headers.has('content-type')) headers.set('content-type', result.mime);
-            const empty = request.method === 'HEAD' || [204, 205, 304].includes(result.status);
-            const response = new w.Response(empty ? null : result.bytes, {
-              status: result.status, statusText: result.statusText || '', headers,
-            });
-            if (local) {
-              const finalURL = new URL(result.url);
-              finalURL.hash = '';
-              return describe(response, {
-                url: { value: finalURL.href }, redirected: { value: result.redirected },
-              });
-            }
-            return response;
-          }
-          if (url.host || !url.pathname.startsWith('/android_asset/')) return new w.Response(null, { status: 403 });
-          if (!['GET', 'HEAD'].includes(request.method)) return new w.Response(null, { status: 405 });
-          url.hash = '';
-          const bytes = await read(url.href);
-          request.signal.throwIfAborted();
-          if (!current()) throw new w.DOMException('Page closed', 'AbortError');
-          if (!bytes) return new w.Response(null, { status: 404 });
-          return new w.Response(request.method === 'HEAD' ? null : bytes, {
-            headers: { 'content-type': assetType(url), 'content-length': String(bytes.byteLength) },
-          });
-        };
-        installWebXHR(w, base, url => origin ? intercepted(url) : url.protocol === 'file:');
-        const accepts = url => origin ? intercepted(url) :
-          url.protocol === 'file:' && !url.host && url.pathname.startsWith('/android_asset/');
-        installWebElements(w, base, accepts, async (url, type) => {
-          const hash = url.hash;
-          url.hash = '';
-          const blob = await resource(url.href, type || assetType(url), 0, true);
-          return blob && blob + hash;
-        }, current, blob => {
-          const key = blob.split('#')[0];
-          if (urls.delete(key)) URL.revokeObjectURL(key);
-        });
-      };
-      const install = doc.createElement('script');
-      install.textContent = 'window.frameElement?.__wasmanyInstallAssetFetch?.();';
-      let head = doc.head;
-      if (!head) {
-        head = doc.createElement('head');
-        doc.documentElement.prepend(head);
-      }
-      head.prepend(install);
       const inline = css => rewriteAssetCSS(css, (path, sheet) => resolve(path, base, sheet ? 'text/css' : ''));
       await Promise.all([...doc.querySelectorAll('script[src], link[href], img[src], style, [style]')].map(async el => {
         if (el.hasAttribute('style')) el.setAttribute('style', await inline(el.getAttribute('style')));
@@ -4096,83 +4823,292 @@
         if (mapped) el.setAttribute(attr, mapped);
       }));
       if (!current()) return null;
+
+      const isAllowedAssetURL = (u) => u.protocol === 'file:' && !u.host && u.pathname.startsWith('/android_asset/');
+      const controller = {
+        base,
+        origin,
+        local,
+        assets: assetList,
+        current,
+        async fetchAsset(msg, signal) {
+          if (!current()) throw new DOMException('Page closed', 'AbortError');
+          let u;
+          try {
+            u = new URL(String(msg?.href || ''));
+          } catch (_) {
+            return { found: false, status: 400 };
+          }
+          u.hash = '';
+          if (origin) {
+            if (!intercepted(u)) {
+              throw new TypeError('Blocked cross-origin WebView assetFetch: ' + u.href);
+            }
+            const reqShim = {
+              method: String(msg.method || 'GET').toUpperCase(),
+              headersObj: msg.headers || {},
+              credentials: msg.credentials || 'same-origin',
+              redirect: msg.redirect || 'follow',
+              body: msg.body instanceof ArrayBuffer
+                ? new Uint8Array(msg.body)
+                : (ArrayBuffer.isView(msg.body)
+                    ? new Uint8Array(msg.body.buffer, msg.body.byteOffset, msg.body.byteLength)
+                    : null),
+              signal,
+              async arrayBuffer() {
+                return this.body
+                  ? this.body.buffer.slice(this.body.byteOffset, this.body.byteOffset + this.body.byteLength)
+                  : new ArrayBuffer(0);
+              },
+            };
+            const result = await read(u.href, reqShim);
+            if (!result) return { found: false };
+            return {
+              found: true,
+              manual: !!result.manual,
+              status: result.status,
+              statusText: result.statusText || '',
+              headersJSON: result.headersJSON || '{}',
+              mime: result.mime || '',
+              bytes: result.bytes || null,
+              url: result.url || '',
+              redirected: !!result.redirected,
+            };
+          }
+          if (!isAllowedAssetURL(u)) {
+            return { found: false, status: 403 };
+          }
+          const mth = String(msg?.method || 'GET').toUpperCase();
+          if (mth !== 'GET' && mth !== 'HEAD') {
+            return { found: false, status: 405 };
+          }
+          const bytes = await read(u.href, { signal });
+          if (!bytes) return { found: false, status: 404 };
+          return { found: true, status: 200, mime: assetType(u), bytes };
+        },
+        async loadDynamicElement(href, mimeType) {
+          if (!current()) return { ok: false };
+          let u;
+          try {
+            u = new URL(String(href || ''));
+          } catch (_) {
+            return { ok: false };
+          }
+          u.hash = '';
+          if (origin ? !intercepted(u) : !isAllowedAssetURL(u)) {
+            return { ok: false };
+          }
+          const collected = [];
+          const ph = await resource(u.href, mimeType || assetType(u), 0, true, collected);
+          if (!ph) return { ok: false };
+          return { ok: true, assets: collected };
+        },
+      };
+      frameAssetControllers.set(frame, controller);
       return { documentURL, html: (/^\s*<!doctype html/i.test(html) ? '<!doctype html>' : '') + doc.documentElement.outerHTML };
     }
 
-    installAndroidInterfaces(w, wv, current) {
-      const syncVals = wv.jsSyncValues || {};
-      const jsIfaces = Array.isArray(wv.jsInterfaces) ? wv.jsInterfaces : [];
-      for (const ifaceName of jsIfaces) {
-        const cached = syncVals[ifaceName] || {};
-        const proxyObj = new Proxy({}, {
-          get: (_, prop) => {
-            if (typeof prop !== 'string') return undefined;
-            if (Object.prototype.hasOwnProperty.call(cached, prop)) {
-              return () => cached[prop];
-            }
-            return (...args) => {
-              if (!current()) return;
-              const strArgs = args.map((a) => (a === undefined || a === null ? '' : String(a)));
-              if (ifaceName === 'ipc' && prop === 'postMessage') {
-                this.inFlightWebIpc++;
-              }
-              this.appendLog(`[web-ipc] ${ifaceName}.${prop}`);
-              this.callWorker('webCallJSInterface', {
-                viewId: wv.viewId, revision: wv.webRevision,
-                iface: ifaceName,
-                method: prop,
-                argsJSON: JSON.stringify(strArgs),
-              }).catch((e) => {
-                if (ifaceName === 'ipc' && prop === 'postMessage' && this.inFlightWebIpc > 0) {
-                  this.inFlightWebIpc--;
-                }
-                this.appendLog(`[web-ipc-err] ${ifaceName}.${prop}: ${e.message || e}`);
-              });
-            };
-          },
-        });
-        try {
-          Object.defineProperty(w, ifaceName, { value: proxyObj, configurable: true, writable: true });
-        } catch (_) {
-          w[ifaceName] = proxyObj;
+    mountOpaqueWebView(frame, cfg, onMounted = null) {
+      closeWebViewFramePort(frame, this);
+      const token = makeWebViewMountToken();
+      frame.__wasmanyMountToken = token;
+      pendingWebViewMounts.set(token, {
+        inst: this,
+        worker: this.worker,
+        frame,
+        cfg,
+        onMounted,
+      });
+      setTimeout(() => {
+        if (pendingWebViewMounts.get(token)?.frame === frame) {
+          pendingWebViewMounts.delete(token);
         }
-      }
+      }, 30000);
+      frame.srcdoc = buildOpaqueWebViewBootstrapHTML(token);
     }
 
-    setInlineWebHTML(frame, html, url, page) {
+    bindOpaqueWebViewPort(frame, port, cfg, onMounted) {
       const worker = this.worker;
-      const setDocument = source => {
+      const rpcControllers = new Map();
+      frame.__wasmanyRpcControllers = rpcControllers;
+      frame.__wasmanyPort = port;
+      port.onmessage = async (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (worker !== this.worker || frame.__wasmanyPort !== port) return;
+        switch (msg.type) {
+          case 'ready':
+            if (frame.documentKey) this.webDocumentReady(frame);
+            if (typeof onMounted === 'function') onMounted(!!msg.hasContent);
+            break;
+          case 'evalResult': {
+            if (msg.error) this.appendLog('[webview-eval-err] ' + msg.error);
+            const reply = frame.__wasmanyPendingEvals?.get(msg.evalId);
+            if (reply) {
+              frame.__wasmanyPendingEvals.delete(msg.evalId);
+              this.sendWebValue(reply, msg.value ?? 'null');
+            }
+            break;
+          }
+          case 'jsInterface': {
+            const ifaceName = String(msg.iface || '');
+            const prop = String(msg.method || '');
+            const strArgs = Array.isArray(msg.args) ? msg.args : [];
+            const tracked = ifaceName === 'ipc' && prop === 'postMessage';
+            if (tracked) this.inFlightWebIpc++;
+            this.appendLog(`[web-ipc] ${ifaceName}.${prop}`);
+            this.callWorker('webCallJSInterface', {
+              viewId: cfg.viewId, revision: cfg.webRevision,
+              iface: ifaceName,
+              method: prop,
+              argsJSON: JSON.stringify(strArgs),
+            }).catch((e) => {
+              if (tracked && this.inFlightWebIpc > 0) this.inFlightWebIpc--;
+              try { if (tracked) port.postMessage({ type: 'ipcDone' }); } catch (_) {}
+              this.appendLog(`[web-ipc-err] ${ifaceName}.${prop}: ${e.message || e}`);
+            });
+            break;
+          }
+          case 'wkMessage': {
+            const hName = String(msg.handler || '');
+            const tracked = hName === 'ipc';
+            if (tracked) this.inFlightWebIpc++;
+            const preview = typeof msg.body === 'string' ? msg.body : JSON.stringify(msg.body);
+            this.appendLog(`[wk-ipc] ${hName}.postMessage(${String(preview || '').slice(0, 140)})`);
+            this.callWorker('webCallJSInterface', {
+              iface: '__webkit__',
+              method: hName,
+              argsJSON: JSON.stringify([msg.body]),
+            }).catch((e) => {
+              if (tracked && this.inFlightWebIpc > 0) this.inFlightWebIpc--;
+              try { if (tracked) port.postMessage({ type: 'ipcDone' }); } catch (_) {}
+              this.appendLog(`[wk-ipc-err] ${hName}: ${e.message || e}`);
+            });
+            break;
+          }
+          case 'interceptFetch': {
+            this.inFlightWebIpc++;
+            let result = { handled: false };
+            try {
+              const resJSON = await this.callWorker('webInterceptRequest', {
+                url: msg.url,
+                method: msg.method || 'GET',
+                headersJSON: msg.headersJSON || '{}',
+                bodyBase64: msg.bodyBase64 || '',
+              });
+              result = JSON.parse(resJSON || '{}');
+            } catch (e) {
+              result = { handled: false, error: String(e?.message || e) };
+            } finally {
+              if (this.inFlightWebIpc > 0) this.inFlightWebIpc--;
+            }
+            try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result }); } catch (_) {}
+            break;
+          }
+          case 'rpcAbort': {
+            const ac = rpcControllers.get(msg.reqId);
+            if (ac) {
+              rpcControllers.delete(msg.reqId);
+              ac.abort();
+            }
+            break;
+          }
+          case 'assetFetch': {
+            const ctl = frameAssetControllers.get(frame);
+            if (!ctl) {
+              try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result: { found: false } }); } catch (_) {}
+              return;
+            }
+            const ac = new AbortController();
+            rpcControllers.set(msg.reqId, ac);
+            try {
+              const result = await ctl.fetchAsset(msg, ac.signal);
+              try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result }); } catch (_) {}
+            } catch (err) {
+              try {
+                port.postMessage({
+                  type: 'rpcReply',
+                  reqId: msg.reqId,
+                  result: { rpcError: String((err && err.message) || err) },
+                });
+              } catch (_) {}
+            } finally {
+              rpcControllers.delete(msg.reqId);
+            }
+            break;
+          }
+          case 'assetElementLoad': {
+            const ctl = frameAssetControllers.get(frame);
+            let result = { ok: false };
+            if (ctl) {
+              try { result = await ctl.loadDynamicElement(msg.href, msg.mimeType); } catch (_) {}
+            }
+            try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result }); } catch (_) {}
+            break;
+          }
+          case 'openUrl':
+            this.requestOpenURL(msg.url, msg.source || 'webview');
+            break;
+          case 'simNav':
+            if (cfg.isSimBrowser === true) {
+              this.loadSimBrowserURL(msg.url, true);
+            } else {
+              this.requestOpenURL(msg.url, msg.source || 'webview');
+            }
+            break;
+          case 'log':
+            if (msg.msg) this.appendLog(String(msg.msg));
+            break;
+        }
+      };
+      port.postMessage({ type: 'mount', cfg });
+    }
+
+    setInlineWebHTML(frame, html, url, page = null, isSimBrowser = false) {
+      const worker = this.worker;
+      const setDocument = (source, docURL = url) => {
         if (worker !== this.worker) return;
         if (page?.id && page.webRevision) {
           frame.documentKey = page.id + ':' + page.webRevision;
-          frame.addEventListener('load', () => {
-            if (worker === this.worker && frame.contentDocument?.URL === 'about:srcdoc') this.webDocumentReady(frame);
-          });
         }
-        let init = '';
-        if (page?.webBridge) {
-          const current = () => worker === this.worker && frame.isConnected;
-          frame.__wasmanyInstallInterfaces = () => {
-            if (current()) this.installAndroidInterfaces(frame.contentWindow, {
-              ...page.webBridge, viewId: page.id, webRevision: page.webRevision,
-            }, current);
-          };
-          init = '<script>window.frameElement?.__wasmanyInstallInterfaces?.();<\/script>';
-        }
-        frame.srcdoc = prepareIframeHTML(source, this.id, false, '', init);
+        const ctl = frameAssetControllers.get(frame);
+        const bridge = page?.webBridge || null;
+        this.mountOpaqueWebView(frame, {
+          html: source || '',
+          assets: ctl ? ctl.assets : [],
+          hasAssetBridge: !!ctl,
+          base: ctl ? ctl.base : (docURL || ''),
+          origin: ctl ? ctl.origin : null,
+          local: ctl ? ctl.local : false,
+          instanceId: this.id,
+          isSimBrowser: !!isSimBrowser,
+          themeMode: currentThemeMode(),
+          viewId: page?.id,
+          webRevision: page?.webRevision,
+          jsInterfaces: bridge?.jsInterfaces || [],
+          jsSyncValues: bridge?.jsSyncValues || {},
+          wkHandlers: [],
+          wkUserScripts: [],
+          customSchemes: [],
+          fullWebIntercept: false,
+        });
       };
       if (localWebURL(url) || this.platform === 'android' && (page?.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(url))) {
         this.prepareWebAssets(frame, html, url, page).then(prepared => {
-          if (prepared != null && frame.isConnected) setDocument(prepared.html);
+          if (prepared != null && frame.isConnected) setDocument(prepared.html, prepared.documentURL);
         }).catch(err => this.appendLog('[webview] ' + err.message));
       } else {
-        setDocument(html);
+        setDocument(html, url);
       }
     }
 
     clearFullWebView() {
       if (!this.fullWebFrame) return;
+      const oldFrame = this.fullWebFrame;
       this.fullWebFrame = null;
+      oldFrame.remove();
+      this.releaseWebAssets(false);
+      closeWebViewFramePort(oldFrame, this);
       this.fullWebHTML = '';
       this.fullWebReady = false;
       this.fullWebMountState = '';
@@ -4184,17 +5120,23 @@
       if (this.fullWebFrame?.isConnected && this.fullWebKey === key && this.fullWebHTML === wv.html) {
         return;
       }
+      const prevFrame = this.fullWebFrame;
+      this.fullWebFrame = null;
       this.fullWebKey = key;
       this.fullWebHTML = wv.html;
       this.fullWebReady = false;
       this.fullWebMountState = 'loading';
       this.elScreen.innerHTML = '';
+      if (prevFrame) {
+        this.releaseWebAssets(false);
+        closeWebViewFramePort(prevFrame, this);
+      }
       this.elScreen.classList.add('screen-full-webview');
 
       const ifr = document.createElement('iframe');
       ifr.className = 'webview-full-frame';
+      ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
       if (wv.viewId && wv.webRevision) ifr.documentKey = wv.viewId + ':' + wv.webRevision;
-      ifr.src = './webview-frame.html';
       this.fullWebFrame = ifr;
       this.elScreen.appendChild(ifr);
 
@@ -4209,281 +5151,61 @@
       const wkHandlers = Array.isArray(wv.messageHandlers) ? wv.messageHandlers : [];
       const wkUserScripts = Array.isArray(wv.userScripts) ? wv.userScripts : [];
       const customSchemes = Array.isArray(wv.customSchemes) ? wv.customSchemes.map((s) => String(s).toLowerCase()) : [];
-      const self = this;
 
-      const stripRestrictiveCSP = (html) => {
-        if (typeof html !== 'string') return '';
-        return html.replace(/<meta[^>]+http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi, '');
-      };
-
-      const shouldInterceptURL = (rawUrl) => {
-        if (!rawUrl || typeof rawUrl !== 'string') return null;
-        if (/^https?:\/\/(tauri\.localhost|ipc\.localhost|appassets\.androidplatform\.net)(\/|$)/i.test(rawUrl)) {
-          return rawUrl;
-        }
-        const sm = rawUrl.match(/^([a-z][a-z0-9+.-]*):\/\//i);
-        if (sm) {
-          const sc = sm[1].toLowerCase();
-          if (sc === 'tauri' || sc === 'ipc' || sc === 'asset' || customSchemes.includes(sc)) {
-            return rawUrl;
-          }
-        }
-        if (rawUrl.startsWith('/') && !/^\/(api|apps|runtime|ios|ios-runtime|webview-frame\.html)(\/|$)/i.test(rawUrl)) {
-          try {
-            return new URL(rawUrl, baseURL).href;
-          } catch (_) {
-            return null;
-          }
-        }
-        return null;
-      };
-
-      const encodeBodyBase64 = async (body) => {
-        if (body === undefined || body === null) return '';
-        let bytes;
-        if (typeof body === 'string') {
-          bytes = new TextEncoder().encode(body);
-        } else if (body instanceof ArrayBuffer) {
-          bytes = new Uint8Array(body);
-        } else if (ArrayBuffer.isView(body)) {
-          bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-        } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
-          bytes = new Uint8Array(await body.arrayBuffer());
-        } else {
-          bytes = new TextEncoder().encode(String(body));
-        }
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        return btoa(bin);
-      };
-
-      const installBridge = (w) => {
-        if (!w) return;
-        applyColorSchemeToFrameWindow(w, currentThemeMode());
-        this.installAndroidInterfaces(w, wv, () => this.fullWebFrame === ifr);
-
-        // 1b. Expose iOS WKWebView window.webkit.messageHandlers.<name>.postMessage(body)
-        if (wkHandlers.length > 0) {
-          const handlersObj = {};
-          for (const hName of wkHandlers) {
-            handlersObj[hName] = {
-              postMessage(body) {
-                if (hName === 'ipc') self.inFlightWebIpc++;
-                const preview = typeof body === 'string' ? body : JSON.stringify(body);
-                self.appendLog(`[wk-ipc] ${hName}.postMessage(${String(preview || '').slice(0, 140)})`);
-                self.callWorker('webCallJSInterface', {
-                  iface: '__webkit__',
-                  method: hName,
-                  argsJSON: JSON.stringify([body]),
-                }).catch((e) => {
-                  if (hName === 'ipc' && self.inFlightWebIpc > 0) self.inFlightWebIpc--;
-                  self.appendLog(`[wk-ipc-err] ${hName}: ${e.message || e}`);
-                });
-              },
-            };
-          }
-          try {
-            Object.defineProperty(w, 'webkit', { value: { messageHandlers: handlersObj }, configurable: true, writable: true });
-          } catch (_) {
-            w.webkit = { messageHandlers: handlersObj };
-          }
-        }
-
-        // 2. Intercept fetch() for virtual app origins (tauri.localhost, ipc.localhost, appassets, tauri://, ipc://)
-        if (!w.__wasmanyFetchHooked) {
-          const origFetch = w.fetch.bind(w);
-          w.fetch = async (input, init) => {
-            const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
-            const targetUrl = shouldInterceptURL(rawUrl);
-            if (!targetUrl) {
-              return origFetch(input, init);
-            }
-            const method = (init && init.method) || (input && input.method) || 'GET';
-            const hdrObj = {};
-            const hIn = (init && init.headers) || (input && input.headers);
-            if (hIn) {
-              if (typeof hIn.forEach === 'function') {
-                hIn.forEach((v, k) => { hdrObj[k] = v; });
-              } else if (Array.isArray(hIn)) {
-                for (const [k, v] of hIn) hdrObj[k] = v;
-              } else if (typeof hIn === 'object') {
-                Object.assign(hdrObj, hIn);
-              }
-            }
-            const bodyBase64 = await encodeBodyBase64(init && init.body);
-            self.inFlightWebIpc++;
-            let resJSON;
-            try {
-              resJSON = await self.callWorker('webInterceptRequest', {
-                url: targetUrl,
-                method,
-                headersJSON: JSON.stringify(hdrObj),
-                bodyBase64,
-              });
-            } finally {
-              if (self.inFlightWebIpc > 0) self.inFlightWebIpc--;
-            }
-            const r = JSON.parse(resJSON || '{}');
-            if (!r.handled) {
-              return new Response('', { status: 404 });
-            }
-            const binStr = atob(r.bodyBase64 || '');
-            const bytes = new Uint8Array(binStr.length);
-            for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-            const respHdrs = new Headers(r.headers || {});
-            if (r.mime && !respHdrs.has('content-type')) {
-              respHdrs.set('content-type', r.mime);
-            }
-            return new Response(bytes, { status: r.status || 200, headers: respHdrs });
-          };
-          w.__wasmanyFetchHooked = true;
-        }
-
-        // 3. Intercept window.open into WasmAny's simulated in-app browser
-        if (!w.__wasmanyOpenHooked) {
-          w.open = (u) => {
-            if (u) self.requestOpenURL(String(u), 'webview');
-            return null;
-          };
-          w.__wasmanyOpenHooked = true;
-        }
-
-        // 4. Forward WebView console errors & unhandled rejections to WasmAny console
-        if (!w.__wasmanyErrHooked) {
-          w.addEventListener('error', (ev) => {
-            self.appendLog('[webview-err] ' + (ev.message || String(ev.error || 'error')));
-          });
-          w.addEventListener('unhandledrejection', (ev) => {
-            self.appendLog('[webview-rej] ' + String(ev.reason || 'rejection'));
-          });
-          w.__wasmanyErrHooked = true;
-        }
-
-        // 5. Defer long watchdog timers while emulated ARM64 native IPC is actively computing
-        if (!w.__wasmanyTimerHooked) {
-          const origSetTimeout = w.setTimeout.bind(w);
-          const origClearTimeout = w.clearTimeout.bind(w);
-          const activeHandles = new Map();
-          w.setTimeout = (fn, delay, ...rest) => {
-            const ms = Number(delay) || 0;
-            if (ms < 2500 || typeof fn !== 'function') {
-              return origSetTimeout(fn, delay, ...rest);
-            }
-            let waited = 0;
-            let curId = 0;
-            const token = Math.floor(Math.random() * 1e9) + 1;
-            const fire = () => {
-              if (!activeHandles.has(token)) return;
-              if (self.inFlightWebIpc > 0 && waited < 60000) {
-                waited += 3000;
-                curId = origSetTimeout(fire, 3000);
-                activeHandles.set(token, curId);
-                return;
-              }
-              activeHandles.delete(token);
-              fn(...rest);
-            };
-            curId = origSetTimeout(fire, ms);
-            activeHandles.set(token, curId);
-            return token;
-          };
-          w.clearTimeout = (id) => {
-            if (activeHandles.has(id)) {
-              origClearTimeout(activeHandles.get(id));
-              activeHandles.delete(id);
-              return;
-            }
-            return origClearTimeout(id);
-          };
-          w.__wasmanyTimerHooked = true;
-        }
-
-        // 6. Hook Document.prototype.write / writeln so loader document.write(entryHtml) strips CSP & preserves bridge
-        if (!w.__wasmanyWriteHooked && w.Document && w.Document.prototype) {
-          const origWrite = w.Document.prototype.write;
-          const origWriteln = w.Document.prototype.writeln;
-          w.Document.prototype.write = function (...chunks) {
-            const joined = chunks.map(String).join('');
-            const res = origWrite.call(this, stripRestrictiveCSP(joined));
-            installBridge(w);
-            return res;
-          };
-          w.Document.prototype.writeln = function (...chunks) {
-            const joined = chunks.map(String).join('');
-            const res = origWriteln.call(this, stripRestrictiveCSP(joined));
-            installBridge(w);
-            return res;
-          };
-          w.__wasmanyWriteHooked = true;
-        }
-      };
-
-      let mounted = false;
-      ifr.addEventListener('load', async () => {
-        if (mounted || this.fullWebFrame !== ifr) return;
-        mounted = true;
+      (async () => {
         try {
           let html = wv.html || '';
+          let ctl = null;
           if (localWebURL(baseURL) || this.platform === 'android' && (wv.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(baseURL))) {
             const prepared = await this.prepareWebAssets(ifr, html, baseURL, wv);
             html = prepared?.html;
+            ctl = frameAssetControllers.get(ifr) || null;
             if (prepared && prepared.documentURL !== baseURL) {
               const final = new URL(prepared.documentURL);
               urlPath = final.pathname + final.search + final.hash;
             }
           }
           if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
-          const w = ifr.contentWindow;
-          const d = ifr.contentDocument;
-          if (html == null || !w || !d) throw new Error('WebView document unavailable');
-          const runUserScripts = (timing) => {
-            for (const us of wkUserScripts) {
-              if ((us.injectionTime || 0) !== timing || !us.source) continue;
-              try {
-                w.eval(us.source);
-              } catch (ue) {
-                self.appendLog('[wk-userscript-err] ' + String((ue && ue.message) || ue));
-              }
+          if (html == null) throw new Error('WebView document unavailable');
+          this.mountOpaqueWebView(ifr, {
+            html,
+            assets: ctl ? ctl.assets : [],
+            hasAssetBridge: !!ctl,
+            base: ctl ? ctl.base : baseURL,
+            baseURL,
+            urlPath,
+            origin: ctl ? ctl.origin : null,
+            local: ctl ? ctl.local : false,
+            instanceId: this.id,
+            isSimBrowser: false,
+            themeMode: currentThemeMode(),
+            viewId: wv.viewId,
+            webRevision: wv.webRevision,
+            jsInterfaces: jsIfaces,
+            jsSyncValues: wv.jsSyncValues || {},
+            wkHandlers,
+            wkUserScripts,
+            customSchemes,
+            fullWebIntercept: true,
+          }, (guestHasContent) => {
+            if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
+            this.fullWebReady = true;
+            this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
+            const queued = this.pendingEvalScripts.splice(0);
+            for (const sc of queued) {
+              this.evalInWebView(ifr, sc);
             }
-          };
-          installBridge(w);
-          d.open();
-          try {
-            w.history.replaceState(null, '', urlPath);
-          } catch (_) {}
-          runUserScripts(0);
-          d.write(stripRestrictiveCSP(html));
-          d.close();
-          try {
-            w.history.replaceState(null, '', urlPath);
-          } catch (_) {}
-          installBridge(w);
-          runUserScripts(1);
-          this.fullWebReady = true;
-          this.webDocumentReady(ifr);
-          this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
-          const queued = this.pendingEvalScripts.splice(0);
-          for (const sc of queued) {
-            this.evalInWebView(ifr, sc);
-          }
-          if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
-          // Check once after insertion. The asset bridge may be the only
-          // script in a successfully fetched, empty document.
-          const hasContent = this.hasWebViewContent(wv.html, '', {}) ||
-            d.body?.childElementCount || d.body?.textContent?.trim() ||
-            Array.from(d.scripts).some(script => {
-              const source = script.textContent?.trim();
-              return script.src || (source && source !== 'window.frameElement?.__wasmanyInstallAssetFetch?.();');
-            });
-          this.fullWebMountState = hasContent ? 'content' : 'empty';
-          if (this.bootCompleted) this.updateAnomalyUI(!hasContent);
+            const hasContent = Boolean(this.hasWebViewContent(wv.html, '', {}) || guestHasContent);
+            this.fullWebMountState = hasContent ? 'content' : 'empty';
+            if (this.bootCompleted) this.updateAnomalyUI(!hasContent);
+          });
         } catch (err) {
           if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
           this.fullWebReady = false;
           this.fullWebMountState = 'failed';
           this.appendLog('[webview-mount-err] ' + String((err && err.message) || err));
         }
-      });
+      })();
     }
 
     // ==================== Native Android View Renderer ====================
@@ -4700,7 +5422,7 @@
           } else {
             const ifr = document.createElement('iframe');
             ifr.className = 'webview-frame';
-            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+            ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
             if (node.webHtml || localWebURL(node.webUrl)) {
               const active = snap.webView;
               const page = active?.viewId === node.id && active.jsInterfaces?.length
@@ -5124,7 +5846,7 @@
         const url = ov.webUrl || '';
         if (localWebURL(url)) {
           const ifr = document.createElement('iframe');
-          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
           body.appendChild(ifr);
           this.setInlineWebHTML(ifr, html, url);
         } else if (url && !/^file:/i.test(url) && /\.(png|jpe?g|gif|webp)(\?|$)/i.test(url)) {
@@ -5134,12 +5856,12 @@
           body.appendChild(img);
         } else if (html) {
           const ifr = document.createElement('iframe');
-          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
           ifr.srcdoc = prepareIframeHTML(html, this.id, false);
           body.appendChild(ifr);
         } else if (url && !/^file:/i.test(url)) {
           const ifr = document.createElement('iframe');
-          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
           ifr.src = proxyURL(url);
           body.appendChild(ifr);
         }
@@ -5227,7 +5949,11 @@
 
     closeSimBrowser() {
       this.elSimBrowser.classList.remove('open');
+      for (const ifr of this.elSimBody.querySelectorAll('iframe')) {
+        closeWebViewFramePort(ifr, this);
+      }
       this.elSimBody.innerHTML = '';
+      this.releaseWebAssets(false);
       this.elSimProgress.classList.remove('loading');
     }
 
@@ -5311,14 +6037,18 @@
         return;
       }
 
+      for (const oldIfr of this.elSimBody.querySelectorAll('iframe')) {
+        closeWebViewFramePort(oldIfr, this);
+      }
       this.elSimBody.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#64748b;font-size:12.5px;">${t('simBrowserLoading')}</div>`;
+      this.releaseWebAssets(false);
 
       try {
         if (localWebURL(url)) {
           const ifr = document.createElement('iframe');
-          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-forms');
           this.elSimBody.replaceChildren(ifr);
-          this.setInlineWebHTML(ifr, '', url);
+          this.setInlineWebHTML(ifr, '', url, null, true);
           return;
         }
         const resp = await fetch(proxyURL(url), { headers: authHeaders() });
@@ -5333,7 +6063,7 @@
         } else if (resp.ok && (ct.includes('text/html') || ct.includes('application/xhtml') || ct === '')) {
           const html = await resp.text();
           const ifr = document.createElement('iframe');
-          ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          ifr.setAttribute('sandbox', 'allow-scripts allow-forms');
           ifr.srcdoc = prepareIframeHTML(html, this.id, true, finalUrl);
           this.elSimBody.innerHTML = '';
           this.elSimBody.appendChild(ifr);
@@ -5456,23 +6186,35 @@
         }
         return;
       }
-      if (data.type !== 'wasmany:openUrl' && data.type !== 'wasmany:simNav') return;
-      let target = data.instanceId ? instances.get(Number(data.instanceId)) : null;
-      if (!target) {
-        for (const inst of instances.values()) {
-          const frames = inst.el.querySelectorAll('iframe');
-          for (const f of frames) {
-            if (f.contentWindow === ev.source) { target = inst; break; }
-          }
-          if (target) break;
+      if (data.__wasmanyWVBoot === true && typeof data.token === 'string') {
+        const entry = pendingWebViewMounts.get(data.token);
+        const port = ev.ports && ev.ports[0];
+        if (!entry || !port || ev.source !== entry.frame.contentWindow) return;
+        pendingWebViewMounts.delete(data.token);
+        delete entry.frame.__wasmanyMountToken;
+        if (entry.worker === entry.inst.worker && entry.frame.isConnected) {
+          entry.inst.bindOpaqueWebViewPort(entry.frame, port, entry.cfg, entry.onMounted);
+        } else {
+          try { port.close(); } catch (_) {}
         }
+        return;
       }
-      if (!target) target = [...instances.values()][0];
-      if (!target) return;
-      if (data.type === 'wasmany:openUrl') {
-        target.requestOpenURL(data.url, data.source || 'webview');
-      } else if (data.type === 'wasmany:simNav') {
+      if (data.type !== 'wasmany:openUrl' && data.type !== 'wasmany:simNav') return;
+      if (!ev.source) return;
+      let target = null;
+      let matchedFrame = null;
+      for (const inst of instances.values()) {
+        const frames = inst.el.querySelectorAll('iframe');
+        for (const f of frames) {
+          if (f.contentWindow === ev.source) { target = inst; matchedFrame = f; break; }
+        }
+        if (target) break;
+      }
+      if (!target || !matchedFrame) return;
+      if (data.type === 'wasmany:simNav' && target.elSimBody && target.elSimBody.contains(matchedFrame)) {
         target.loadSimBrowserURL(data.url, true);
+      } else {
+        target.requestOpenURL(data.url, data.source || 'webview');
       }
     });
 

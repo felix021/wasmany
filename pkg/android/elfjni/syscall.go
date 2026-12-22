@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +17,8 @@ import (
 // handleLinuxSVC dispatches direct Linux AArch64 SVC #0 syscalls (X8 = __NR_*, X0..X5 = args, X0 = result/-errno).
 // Many native Android/Linux libraries (BoringSSL, Rust/musl, Go, anti-tamper SDKs) issue inline SVC #0 directly.
 func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
+	r.threadActivity.Add(1)
+	cpu.BumpProgress()
 	const (
 		ePERM        = 1
 		eNOENT       = 2
@@ -691,7 +692,11 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 					cpu.X[0] = negErr(4) // EINTR
 					return nil
 				}
+			} else {
+				r.cooperativeYield()
 			}
+		} else {
+			r.cooperativeYield()
 		}
 		cpu.X[0] = 0
 		return nil
@@ -854,7 +859,7 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		return nil
 
 	case 124: // sched_yield()
-		runtime.Gosched()
+		r.cooperativeYield()
 		cpu.X[0] = 0
 		return nil
 

@@ -103,7 +103,7 @@ func (m *nativeModule) windowCall(name string, c *arm64.CPU) {
 	x[0] = windowInvalid
 	switch name {
 	case "OH_NativeWindow_CreateNativeWindowFromSurfaceId":
-		if out, ok := c.Mem.Slice(x[1], 8); ok {
+		if out, ok := c.Mem.WritableSlice(x[1], 8); ok {
 			x[0] = m.createWindow(handle, out)
 		}
 	case "OH_NativeWindow_DestroyNativeWindow", "OH_NativeWindow_DestroyNativeWindowBuffer",
@@ -133,15 +133,15 @@ func (m *nativeModule) windowCall(name string, c *arm64.CPU) {
 		}
 		switch name {
 		case "OH_NativeWindow_GetSurfaceId":
-			if out, ok := c.Mem.Slice(x[1], 8); ok {
+			if out, ok := c.Mem.WritableSlice(x[1], 8); ok {
 				binary.LittleEndian.PutUint64(out, win.surface.id)
 				x[0] = 0
 			}
 		case "OH_NativeWindow_NativeWindowHandleOpt":
 			x[0] = windowOption(win, c)
 		case "OH_NativeWindow_NativeWindowRequestBuffer":
-			out, ok := c.Mem.Slice(x[1], 8)
-			fence, valid := c.Mem.Slice(x[2], 4)
+			out, ok := c.Mem.WritableSlice(x[1], 8)
+			fence, valid := c.Mem.WritableSlice(x[2], 4)
 			if ok && valid {
 				x[0] = m.requestWindowBuffer(win, out, fence)
 			}
@@ -358,7 +358,7 @@ func windowOption(win *nativeWindow, c *arm64.CPU) uint64 {
 	x := &c.X
 	cfg := &win.config
 	put := func(value int) uint64 {
-		out, ok := c.Mem.Slice(x[2], 4)
+		out, ok := c.Mem.WritableSlice(x[2], 4)
 		if !ok {
 			return windowInvalid
 		}
@@ -373,8 +373,8 @@ func windowOption(win *nativeWindow, c *arm64.CPU) uint64 {
 		}
 		cfg.width, cfg.height = width, height
 	case 1: // GET_BUFFER_GEOMETRY takes height, then width.
-		height, hOK := c.Mem.Slice(x[2], 4)
-		width, wOK := c.Mem.Slice(x[3], 4)
+		height, hOK := c.Mem.WritableSlice(x[2], 4)
+		width, wOK := c.Mem.WritableSlice(x[3], 4)
 		if !hOK || !wOK {
 			return windowInvalid
 		}
@@ -389,7 +389,7 @@ func windowOption(win *nativeWindow, c *arm64.CPU) uint64 {
 		}
 		cfg.format = int(format)
 	case 4: // GET_USAGE
-		out, ok := c.Mem.Slice(x[2], 8)
+		out, ok := c.Mem.WritableSlice(x[2], 8)
 		if !ok {
 			return windowInvalid
 		}
@@ -487,13 +487,19 @@ func (m *nativeModule) flushWindowBuffer(win *nativeWindow, buffer *nativeWindow
 	regions[0] = bounds
 	work := uint64(len(buffer.pixels))
 	if len(rects) > 0 {
+		dirty[0] = image.Rectangle{}
 		regions, work = dirty[:count], 0
 		for i := range regions {
 			row := rects[i*16:]
 			x := int64(int32(binary.LittleEndian.Uint32(row)))
 			y := int64(int32(binary.LittleEndian.Uint32(row[4:])))
-			x1 := x + int64(binary.LittleEndian.Uint32(row[8:]))
-			y1 := y + int64(binary.LittleEndian.Uint32(row[12:]))
+			w := int64(int32(binary.LittleEndian.Uint32(row[8:])))
+			h := int64(int32(binary.LittleEndian.Uint32(row[12:])))
+			if w <= 0 || h <= 0 {
+				continue
+			}
+			x1 := x + w
+			y1 := y + h
 			r := image.Rect(int(max(x, 0)), int(max(y, 0)), int(min(x1, int64(cfg.width))), int(min(y1, int64(cfg.height))))
 			r = r.Intersect(bounds)
 			if x < int64(cfg.width) && y < int64(cfg.height) && x1 > 0 && y1 > 0 {

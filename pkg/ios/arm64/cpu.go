@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/felix021/wasmany/pkg/cpu/arm64cpp"
@@ -16,18 +17,22 @@ import (
 type TrapHandler func(cpu *CPU, pc uint64) error
 
 type CPU struct {
-	X          [31]uint64 // X0..X30
-	SP         uint64
-	PC         uint64
-	V          [32][2]uint64 // V0..V31 (low 64, high 64)
-	N, Z, C, O bool          // NZCV flags (O = V overflow)
-	Mem        *mem.Memory
-	TLSAddr    uint64
-	ThreadID   uint64
-	OnTrap     TrapHandler
-	OnSVC      func(cpu *CPU, imm16 uint32) error
-	Steps      uint64
-	MaxSteps   uint64
+	// progressSteps MUST remain first for 64-bit atomic alignment on 32-bit GOARCH=wasm;
+	// plain uint64 keeps CPU value-copyable for cooperative thread state snapshots.
+	progressSteps uint64
+	X             [31]uint64 // X0..X30
+	SP            uint64
+	PC            uint64
+	V             [32][2]uint64 // V0..V31 (low 64, high 64)
+	N, Z, C, O    bool          // NZCV flags (O = V overflow)
+	Mem           *mem.Memory
+	TLSAddr       uint64
+	ThreadID      uint64
+	OnTrap        TrapHandler
+	OnSVC         func(cpu *CPU, imm16 uint32) error
+	Steps         uint64
+	MaxSteps      uint64
+	CallDepth     int
 
 	// Per-CPU exclusive monitor for LL/SC (LDXR/STXR)
 	exclValid bool
@@ -132,6 +137,8 @@ func (c *CPU) CallWithFloatResult(targetPC uint64, result []float64, args ...uin
 	}
 	c.X[30] = mem.SentinelRet
 	c.PC = targetPC
+	c.CallDepth++
+	defer func() { c.CallDepth-- }()
 
 	err := c.RunUntil(mem.SentinelRet)
 	ret := c.X[0]
@@ -152,6 +159,22 @@ func (c *CPU) CallWithFloatResult(targetPC uint64, result []float64, args ...uin
 }
 
 // ExclState returns the per-CPU LL/SC exclusive monitor state.
+// ProgressSteps returns a monotonically increasing per-CPU progress counter updated across
+// guest instruction quanta, host traps, and SVCs (safe for cross-goroutine liveness checks).
+func (c *CPU) ProgressSteps() uint64 {
+	if c == nil {
+		return 0
+	}
+	return atomic.LoadUint64(&c.progressSteps)
+}
+
+// BumpProgress records forward execution progress on this CPU from a trap or syscall handler.
+func (c *CPU) BumpProgress() {
+	if c != nil {
+		atomic.AddUint64(&c.progressSteps, 1)
+	}
+}
+
 func (c *CPU) ExclState() (bool, uint64, uint64, uint64) {
 	return c.exclValid, c.exclAddr, c.exclVal, c.exclVal2
 }
@@ -209,6 +232,9 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 	c.C = (st.NZCV & (1 << 29)) != 0
 	c.O = (st.NZCV & (1 << 28)) != 0
 	c.exclValid = st.ExclValid != 0
+	if st.Steps != c.Steps {
+		atomic.AddUint64(&c.progressSteps, 1)
+	}
 	c.Steps = st.Steps
 	for i := 0; i < 32; i++ {
 		c.V[i][0] = st.VLo[i]
@@ -259,6 +285,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			if c.OnTrap == nil {
 				return fmt.Errorf("trap at 0x%x with nil handler", c.PC)
 			}
+			atomic.AddUint64(&c.progressSteps, 1)
 			prevPC := c.PC
 			if err := c.OnTrap(c, c.PC); err != nil {
 				return err
@@ -304,6 +331,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 		case arm64cpp.ExitUnhandledIns, arm64cpp.ExitSVC:
 			ins := ctx.State.LastIns
 			c.Steps++
+			atomic.AddUint64(&c.progressSteps, 1)
 			nextPC := c.PC + 4
 			if err := c.exec(ins, &nextPC); err != nil {
 				return fmt.Errorf("PC=0x%x ins=0x%08x (LR=0x%x): %w", c.PC, ins, c.X[30], err)
@@ -339,6 +367,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			if c.OnTrap == nil {
 				return fmt.Errorf("trap at 0x%x with nil handler", c.PC)
 			}
+			atomic.AddUint64(&c.progressSteps, 1)
 			prevPC := c.PC
 			if err := c.OnTrap(c, c.PC); err != nil {
 				return err
@@ -359,6 +388,9 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			continue
 		}
 		c.Steps++
+		if (c.Steps & 0x3fff) == 0 {
+			atomic.AddUint64(&c.progressSteps, 1)
+		}
 		if (c.Steps & 0x3ffff) == 0 {
 			if runtime.GOOS == "js" && (c.Steps&0x3fffff) == 0 {
 				time.Sleep(time.Millisecond)

@@ -96,8 +96,8 @@ func napiWritable(memory *mem.Memory, ptr, size uint64) bool {
 	if ptr == 0 {
 		return false
 	}
-	_, ok := memory.Slice(ptr, size)
-	return ok && memory.WriteBytes(ptr, nil)
+	_, ok := memory.WritableSlice(ptr, size)
+	return ok
 }
 
 func napiOptional(memory *mem.Memory, ptr, size uint64) bool {

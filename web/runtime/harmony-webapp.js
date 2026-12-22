@@ -11,6 +11,87 @@
   // ==================== Script injected into the iframe ====================
   // Must stay self-contained: serialized with Function.prototype.toString().
   function podicPreScript() {
+    (function () {
+      function makeMemStorage() {
+        var store = Object.create(null);
+        var api = {
+          get length() { return Object.keys(store).length; },
+          key: function (i) { var ks = Object.keys(store); return i >= 0 && i < ks.length ? ks[i] : null; },
+          getItem: function (k) { var s = String(k); return Object.prototype.hasOwnProperty.call(store, s) ? store[s] : null; },
+          setItem: function (k, v) { store[String(k)] = String(v); },
+          removeItem: function (k) { delete store[String(k)]; },
+          clear: function () { store = Object.create(null); }
+        };
+        if (typeof Proxy !== 'function') return api;
+        return new Proxy(api, {
+          get: function (t, p, r) {
+            if (typeof p === 'string' && !(p in t)) return Object.prototype.hasOwnProperty.call(store, p) ? store[p] : undefined;
+            var v = Reflect.get(t, p, r);
+            return typeof v === 'function' ? v.bind(t) : v;
+          },
+          set: function (t, p, v) {
+            if (typeof p === 'string' && !(p in t)) { store[p] = String(v); return true; }
+            return Reflect.set(t, p, v);
+          },
+          deleteProperty: function (t, p) {
+            if (typeof p === 'string' && !(p in t)) { delete store[p]; return true; }
+            return true;
+          },
+          has: function (t, p) {
+            return (p in t) || (typeof p === 'string' && Object.prototype.hasOwnProperty.call(store, p));
+          },
+          ownKeys: function () { return Object.keys(store); },
+          getOwnPropertyDescriptor: function (t, p) {
+            if (typeof p === 'string' && Object.prototype.hasOwnProperty.call(store, p)) {
+              return { value: store[p], writable: true, enumerable: true, configurable: true };
+            }
+            return Object.getOwnPropertyDescriptor(t, p);
+          }
+        });
+      }
+      try { void window.localStorage.length; } catch (_) {
+        try { Object.defineProperty(window, 'localStorage', { value: makeMemStorage(), configurable: true }); } catch (__) {}
+      }
+      try { void window.sessionStorage.length; } catch (_) {
+        try { Object.defineProperty(window, 'sessionStorage', { value: makeMemStorage(), configurable: true }); } catch (__) {}
+      }
+      try { void document.cookie; } catch (_) {
+        var cookieJar = Object.create(null);
+        try {
+          Object.defineProperty(document, 'cookie', {
+            configurable: true,
+            get: function () {
+              return Object.keys(cookieJar).map(function (k) { return k + '=' + cookieJar[k]; }).join('; ');
+            },
+            set: function (v) {
+              var parts = String(v || '').split(';');
+              var eq = parts[0].indexOf('=');
+              if (eq <= 0) return;
+              var name = parts[0].slice(0, eq).trim();
+              var val = parts[0].slice(eq + 1).trim();
+              var expired = false;
+              for (var i = 1; i < parts.length; i++) {
+                var attr = parts[i].trim();
+                var aeq = attr.indexOf('=');
+                var ak = (aeq > 0 ? attr.slice(0, aeq) : attr).trim().toLowerCase();
+                var av = aeq > 0 ? attr.slice(aeq + 1).trim() : '';
+                if (ak === 'max-age' && Number(av) <= 0) expired = true;
+                if (ak === 'expires' && Date.parse(av) <= Date.now()) expired = true;
+              }
+              if (expired) delete cookieJar[name];
+              else cookieJar[name] = val;
+            }
+          });
+        } catch (__) {}
+      }
+      if (window.history) {
+        var origPush = window.history.pushState, origRep = window.history.replaceState, vState = null, useVState = false;
+        var origStateDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window.history) || {}, 'state') || Object.getOwnPropertyDescriptor(window.history, 'state');
+        if (typeof origPush === 'function') window.history.pushState = function (st, ti, u) { vState = st; try { return origPush.call(this, st, ti, u); } catch (_) { useVState = true; } };
+        if (typeof origRep === 'function') window.history.replaceState = function (st, ti, u) { vState = st; try { return origRep.call(this, st, ti, u); } catch (_) { useVState = true; } };
+        try { Object.defineProperty(window.history, 'state', { configurable: true, get: function () { if (useVState) return vState; if (origStateDesc && typeof origStateDesc.get === 'function') { try { return origStateDesc.get.call(this); } catch (_) { useVState = true; return vState; } } return vState; } }); } catch (__) {}
+      }
+    })();
     var seq = 0;
     var pending = new Map();
     window.PodicHarmony = {
@@ -1858,6 +1939,7 @@
     const stage = el('div', 'position:relative;flex:1;min-height:0;background:#ffffff;overflow:hidden;');
     const iframe = document.createElement('iframe');
     iframe.className = 'harmony-webapp-frame';
+    iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
     iframe.title = snap.appName || 'HarmonyOS Web App';
     iframe.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:#f7f9f4;display:block;';
     stage.appendChild(iframe);

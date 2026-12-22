@@ -79,7 +79,7 @@ func (m *nativeModule) napi(name string, c *arm64.CPU) (uint64, error) {
 	x := &c.X
 	mem := c.Mem
 	put := func(addr uint64, v pandaVal) (uint64, error) {
-		if _, ok := mem.Slice(addr, 8); !ok {
+		if _, ok := mem.WritableSlice(addr, 8); !ok {
 			return 1, nil
 		}
 		mem.Write64(addr, m.handle(v))
@@ -359,7 +359,7 @@ func (m *nativeModule) napi(name string, c *arm64.CPU) (uint64, error) {
 		if v.kind != pvNativeXComponent || v.s != m.name || m.xcomponents[uint64(v.i)] == nil {
 			return 1, nil
 		}
-		if out, ok := mem.Slice(x[2], 8); ok {
+		if out, ok := mem.WritableSlice(x[2], 8); ok {
 			binary.LittleEndian.PutUint64(out, uint64(v.i))
 			return 0, nil
 		}

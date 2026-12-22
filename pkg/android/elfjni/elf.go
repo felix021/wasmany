@@ -14,6 +14,7 @@ import (
 // LoadedELF holds a mapped 64-bit AArch64 ELF shared object.
 type LoadedELF struct {
 	Name      string
+	NameAddr  uint64
 	Base      uint64
 	End       uint64
 	Bias      uint64
@@ -218,33 +219,65 @@ func (r *Runtime) loadLibraryWithCPU(name string, data []byte, cpu *arm64.CPU) e
 			return nil
 		}
 		if st != nil {
-			if st.owner == gid {
-				r.loadMu.Unlock()
-				return nil
+			visited := map[int64]bool{}
+			for cur := st.owner; cur != 0; {
+				if cur == gid {
+					r.loadMu.Unlock()
+					return nil
+				}
+				if visited[cur] {
+					break
+				}
+				visited[cur] = true
+				waitLib := r.loadWaiters[cur]
+				if waitLib == "" {
+					break
+				}
+				nextSt := r.loadingLibs[waitLib]
+				if nextSt == nil || nextSt.owner == cur {
+					break
+				}
+				cur = nextSt.owner
 			}
+			if r.loadWaiters == nil {
+				r.loadWaiters = make(map[int64]string)
+			}
+			r.loadWaiters[gid] = name
 			done := st.done
 			r.loadMu.Unlock()
-			wait := func() {
-				select {
-				case <-done:
-				case <-r.closedCh:
+			func() {
+				defer func() {
+					r.loadMu.Lock()
+					delete(r.loadWaiters, gid)
+					r.loadMu.Unlock()
+				}()
+				wait := func() {
+					select {
+					case <-done:
+					case <-r.closedCh:
+					}
 				}
-			}
-			if r.VM != nil && r.VM.HasGIL() {
-				r.VM.YieldGIL(wait)
-			} else {
-				wait()
-			}
+				if r.VM != nil && r.VM.HasGIL() {
+					r.VM.YieldGIL(wait)
+				} else {
+					wait()
+				}
+			}()
 			continue
 		}
 		st = &libLoadState{owner: gid, done: make(chan struct{})}
 		r.loadingLibs[name] = st
 		r.loadMu.Unlock()
-		err := r.loadLibraryLocked(name, data, cpu)
-		r.loadMu.Lock()
-		delete(r.loadingLibs, name)
-		close(st.done)
-		r.loadMu.Unlock()
+		var err error
+		func() {
+			defer func() {
+				r.loadMu.Lock()
+				delete(r.loadingLibs, name)
+				close(st.done)
+				r.loadMu.Unlock()
+			}()
+			err = r.loadLibraryLocked(name, data, cpu)
+		}()
 		return err
 	}
 }
@@ -279,8 +312,10 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 	minAligned := minVaddr &^ 0xfff
 	span := ((maxVaddr - minAligned) + 0xffff) &^ 0xffff
 
+	r.mu.Lock()
 	base := r.nextLoadBase
 	r.nextLoadBase = (base + span + 0x100000) &^ 0xfffff
+	r.mu.Unlock()
 
 	image := make([]byte, span)
 	for _, p := range progs {
@@ -862,18 +897,18 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 								continue
 							}
 							va := bias + stVal
+							bind := elf.ST_BIND(stInfo)
+							r.mu.Lock()
 							if _, exists := mod.Symbols[sname]; !exists {
 								added++
 							}
 							mod.Symbols[sname] = va
-							bind := elf.ST_BIND(stInfo)
 							if bind == elf.STB_GLOBAL || bind == elf.STB_WEAK {
-								r.mu.Lock()
 								if _, exists := r.ExportSyms[sname]; !exists || bind == elf.STB_GLOBAL {
 									r.ExportSyms[sname] = va
 								}
-								r.mu.Unlock()
 							}
+							r.mu.Unlock()
 						}
 						if added > 0 {
 							r.log("[elf] Post-DT_INIT rescan of %s discovered %d new symbols (total=%d)", name, added, len(mod.Symbols))
@@ -907,7 +942,10 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 	}
 
 	// Call JNI_OnLoad(JavaVM*, NULL) if exported
-	if onLoad, ok := mod.Symbols["JNI_OnLoad"]; ok {
+	r.mu.Lock()
+	onLoad, hasOnLoad := mod.Symbols["JNI_OnLoad"]
+	r.mu.Unlock()
+	if hasOnLoad {
 		r.log("[elf] Calling JNI_OnLoad at 0x%x", onLoad)
 		ver, _, err := r.callARM64On(cpu, onLoad, []uint64{r.javaVMPtr, 0}, nil)
 		r.syncArtDexFiles()
@@ -954,16 +992,20 @@ func (r *Runtime) resolveImport(name string) uint64 {
 	case "__sF":
 		return r.sFAddr
 	}
-	if addr, ok := r.symTramp[name]; ok {
-		return addr
-	}
-	// Strip symbol version if any
 	clean := name
-	if idx := strings.IndexByte(clean, '@'); idx >= 0 {
-		clean = clean[:idx]
-		if addr, ok := r.symTramp[clean]; ok {
-			return addr
+	r.trapMu.RLock()
+	addr, ok := r.symTramp[name]
+	if !ok {
+		if idx := strings.IndexByte(clean, '@'); idx >= 0 {
+			clean = clean[:idx]
+			addr, ok = r.symTramp[clean]
 		}
+	}
+	r.trapMu.RUnlock()
+	if ok {
+		return addr
+	} else if idx := strings.IndexByte(clean, '@'); idx >= 0 {
+		clean = clean[:idx]
 	}
 	if strings.HasPrefix(clean, "_ZTH") {
 		// Itanium C++ ABI thread_local dynamic-init hook (weak symbol; no-op when uninitialized)
@@ -977,7 +1019,7 @@ func (r *Runtime) resolveImport(name string) uint64 {
 		return addr
 	}
 	// Allocate an unimplemented stub trampoline so traps identify the symbol name!
-	addr := r.allocTrap(name, func(cpu *arm64.CPU) error {
+	addr = r.allocTrap(name, func(cpu *arm64.CPU) error {
 		r.trapMu.Lock()
 		seen := r.unimplLogged[name]
 		r.unimplLogged[name] = true

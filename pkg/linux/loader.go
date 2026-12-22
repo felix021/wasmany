@@ -242,6 +242,7 @@ type Runtime struct {
 	NetDialer   netbus.Dialer
 	dnsHostIP   map[string]uint32
 	dnsIPHost   map[uint32]string
+	dnsFIFO     []string
 	nextSynthIP uint32
 	rawPkgBytes []byte
 

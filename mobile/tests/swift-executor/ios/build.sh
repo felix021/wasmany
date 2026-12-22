@@ -9,7 +9,7 @@ output=$1
 if [[ "$output" != /* ]]; then output="$PWD/$output"; fi
 cd "$(dirname "$0")"
 
-task_dir=${TMPDIR:-$HOME/tmp/wasmany-070-review/ios-bridge}
+task_dir="${TMPDIR:-/tmp}/wasmany-tests/ios-bridge"
 mkdir -p "$task_dir/module-cache"
 work=$(mktemp -d "$task_dir/sdk.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -19,8 +19,8 @@ sdk=${IOS_SDK:-$darwin/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPho
 toolchains=("$HOME"/.local/share/swiftly/toolchains/*/usr/bin)
 cc=${CLANG_BIN:-${toolchains[-1]}/clang}
 swift=${SWIFTC_BIN:-${toolchains[-1]}/swiftc}
-if [[ ! -x "$cc" ]]; then cc=clang; fi
-if [[ ! -x "$swift" ]]; then swift=swiftc; fi
+if [[ ! -x "$cc" ]]; then cc=$(command -v clang || echo clang); fi
+if [[ ! -x "$swift" ]]; then swift=$(command -v swiftc || echo swiftc); fi
 ld=${LD64_LLD:-$darwin/toolset/bin/ld64.lld}
 swift_resources=${SWIFT_IOS_RESOURCES:-$darwin/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift}
 

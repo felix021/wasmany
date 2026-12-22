@@ -8,6 +8,10 @@ require('../../../web/runtime/sqlite-bridge.js');
 async function test() {
   const wasmBinary = gunzipSync(readFileSync(require.resolve('../../../web/runtime/sql-wasm.wasm.gz')));
   const SQL = await initSqlJs({ wasmBinary });
+  assert.throws(
+    () => globalThis.createWasmAnySQLiteBridge({ Database: function FakeDB() {} }),
+    /missing wasmAnyFileView/
+  );
   const bridge = globalThis.createWasmAnySQLiteBridge(SQL);
   const query = (h, text) => {
     const { stmt, rc } = bridge.prepare(h, text);

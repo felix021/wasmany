@@ -1,6 +1,7 @@
 package elfjni
 
 import (
+	"runtime"
 	"fmt"
 	"path"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/android/rt"
 	"github.com/felix021/wasmany/pkg/android/vm"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
@@ -53,22 +55,23 @@ type libLoadState struct {
 }
 
 type threadState struct {
-	tid       uint64
-	cpu       *arm64.CPU
-	errnoAddr uint64
-	stackBase uint64
-	stackSize uint64
-	pthKeys   map[uint32]uint64
-	doneCh    chan struct{}
-	retVal    uint64
-	tlsBase   uint64
-	detached  bool
-	joining   bool
-	userStack bool
-	exitFns   []threadDestructor
-	cleanup   []pthreadCleanup
-	pthread   bool
-	exit      *pthreadExit
+	tid         uint64
+	cpu         *arm64.CPU
+	errnoAddr   uint64
+	stackBase   uint64
+	stackSize   uint64
+	pthKeys     map[uint32]uint64
+	doneCh      chan struct{}
+	retVal      uint64
+	tlsBase     uint64
+	detached    bool
+	joining     bool
+	waitingJoin uint64
+	userStack   bool
+	exitFns     []threadDestructor
+	cleanup     []pthreadCleanup
+	pthread     bool
+	exit        *pthreadExit
 }
 
 type Runtime struct {
@@ -84,8 +87,12 @@ type Runtime struct {
 	vsyncPacing  atomic.Bool
 
 	mu           sync.Mutex
-	loadMu       sync.Mutex
-	loadingLibs  map[string]*libLoadState
+	loadMu         sync.Mutex
+	loadingLibs    map[string]*libLoadState
+	loadWaiters    map[int64]string
+	yieldSpins       atomic.Uint32
+	threadActivity   atomic.Uint64
+	joinStallTimeout time.Duration
 	libDirMu     sync.Mutex
 	extraLibDirs map[string]bool
 	mainCPUMu    sync.Mutex
@@ -423,11 +430,19 @@ func (r *Runtime) allocTrap(name string, fn TrapFunc) uint64 {
 	return addr
 }
 
+func (r *Runtime) cooperativeYield() {
+	runtime.Gosched()
+	if runtime.GOOS == "js" && r.yieldSpins.Add(1)&15 == 0 {
+		guesttime.Sleep(time.Millisecond, r.closedCh)
+	}
+}
+
 func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 	// A closed runtime cannot service retries after a blocking call wakes.
 	if r.isClosed() {
 		return errRuntimeClosed
 	}
+	r.threadActivity.Add(1)
 	r.trapMu.RLock()
 	fn, ok := r.traps[pc]
 	if ok && r.leafTraps[pc] && !r.traceTraps {

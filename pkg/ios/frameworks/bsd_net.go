@@ -86,6 +86,7 @@ type darwinPipe struct {
 
 type darwinFD struct {
 	kind     string // "stdin", "stdout", "stderr", "pipe-r", "pipe-w", "file", "dir", "socket", "kqueue"
+	refs     int
 	pipe     *darwinPipe
 	path     string
 	unlinked *[]byte
@@ -93,6 +94,40 @@ type darwinFD struct {
 	flags    int32
 	sock     *darwinSocket
 	kq       *darwinKqueue
+}
+
+func (f *darwinFD) retain() {
+	if f == nil {
+		return
+	}
+	if f.refs <= 0 {
+		f.refs = 2
+	} else {
+		f.refs++
+	}
+}
+
+func (f *darwinFD) release() bool {
+	if f == nil {
+		return false
+	}
+	if f.refs <= 1 {
+		f.refs = 0
+		return true
+	}
+	f.refs--
+	return false
+}
+
+type darwinMmapSpan struct {
+	start uint64
+	end   uint64
+}
+
+type darwinMmapAlloc struct {
+	rawBase uint64
+	end     uint64
+	spans   []darwinMmapSpan
 }
 
 type darwinAccepted struct {
@@ -211,9 +246,9 @@ func (e *Env) initPosixState() {
 	defer e.posixMu.Unlock()
 	if e.posixFDs == nil {
 		e.posixFDs = map[int32]*darwinFD{
-			0: {kind: "stdin"},
-			1: {kind: "stdout"},
-			2: {kind: "stderr"},
+			0: {kind: "stdin", refs: 1},
+			1: {kind: "stdout", refs: 1},
+			2: {kind: "stderr", refs: 1},
 		}
 		e.nextPosixFD = 3
 	}
@@ -227,10 +262,29 @@ func (e *Env) initPosixState() {
 	}
 }
 
-func (e *Env) allocPosixFDLocked(ent *darwinFD) int32 {
-	fd := e.nextPosixFD
-	e.nextPosixFD++
+func (e *Env) allocPosixFDFromLocked(minFD int32, ent *darwinFD) int32 {
+	if ent != nil && ent.refs <= 0 {
+		ent.refs = 1
+	}
+	fd := minFD
+	if fd < 0 {
+		fd = 0
+	}
+	for e.posixFDs[fd] != nil {
+		fd++
+	}
 	e.posixFDs[fd] = ent
+	for e.posixFDs[e.nextPosixFD] != nil {
+		e.nextPosixFD++
+	}
+	return fd
+}
+
+func (e *Env) allocPosixFDLocked(ent *darwinFD) int32 {
+	fd := e.allocPosixFDFromLocked(e.nextPosixFD, ent)
+	if fd >= e.nextPosixFD {
+		e.nextPosixFD = fd + 1
+	}
 	return fd
 }
 
@@ -1001,9 +1055,57 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		if len(data) != 0 {
 			_ = rt.Mem.WriteBytes(ptr, data)
 		}
+		e.mmapMu.Lock()
+		if e.mmapAllocs == nil {
+			e.mmapAllocs = make(map[uint64]*darwinMmapAlloc)
+		}
+		e.mmapAllocs[ptr] = &darwinMmapAlloc{
+			rawBase: ptr,
+			end:     ptr + length,
+			spans:   []darwinMmapSpan{{start: ptr, end: ptr + length}},
+		}
+		e.mmapMu.Unlock()
 		rt.CPU.X[0] = ptr
 	})
-	rt.RegisterSymbol("_munmap", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
+	rt.RegisterSymbol("_munmap", func(rt *objc.Runtime) {
+		addr, length := rt.CPU.X[0], rt.CPU.X[1]
+		unmapEnd := addr + length
+		if length == 0 || unmapEnd < addr {
+			files := darwinFileIO{env: e}
+			files.result(rt, 0, darwinEINVAL)
+			return
+		}
+		var toFree []uint64
+		e.mmapMu.Lock()
+		for rawBase, entry := range e.mmapAllocs {
+			if entry == nil || addr >= entry.end || unmapEnd <= entry.rawBase {
+				continue
+			}
+			next := make([]darwinMmapSpan, 0, len(entry.spans)+1)
+			for _, sp := range entry.spans {
+				if unmapEnd <= sp.start || addr >= sp.end {
+					next = append(next, sp)
+					continue
+				}
+				if addr > sp.start {
+					next = append(next, darwinMmapSpan{start: sp.start, end: addr})
+				}
+				if unmapEnd < sp.end {
+					next = append(next, darwinMmapSpan{start: unmapEnd, end: sp.end})
+				}
+			}
+			entry.spans = next
+			if len(entry.spans) == 0 {
+				delete(e.mmapAllocs, rawBase)
+				toFree = append(toFree, entry.rawBase)
+			}
+		}
+		e.mmapMu.Unlock()
+		for _, base := range toFree {
+			rt.Mem.Free(base)
+		}
+		rt.CPU.X[0] = 0
+	})
 
 	resolveAt := func(dirfd int32, raw string) string {
 		if strings.HasPrefix(raw, "/") {

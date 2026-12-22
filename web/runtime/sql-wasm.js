@@ -1,3 +1,16 @@
+// WasmAny patched sql.js runtime (SQLite 3.45.2, Emscripten MEMFS build).
+// Custom WasmAny prototype extensions at the bottom of this bundle rely on the
+// following minified Emscripten FS/MEMFS symbols from THIS exact sql.js build:
+//   - T(path)                     -> FS.lookupPath(path) returning { path, node }
+//   - node.parent.Ia[name]        -> MEMFS parent directory child map (used for -wal / -journal sidecars)
+//   - node.Ia                     -> MEMFS Uint8Array file backing buffer (node.contents)
+//   - node.Ma                     -> MEMFS logical byte length (node.usedBytes)
+//   - Q.Lb(node)                  -> MEMFS.getFileDataAsTypedArray(node) subarray view
+//   - la(path, 577)               -> FS.open(path, O_WRONLY | O_CREAT | O_TRUNC)
+//   - ma(stream, buf, 0, len, 0)  -> FS.write(stream, buf, offset, length, position)
+//   - na(stream)                  -> FS.close(stream)
+// Note: web/runtime/sqlite-bridge.js runs verifyPatchedSQL() on startup so any
+// future sql.js upgrade that alters these minified symbols fails fast and loudly.
 
 // We are modularizing this manually because the current modularize setting in Emscripten has some issues:
 // https://github.com/kripken/emscripten/issues/5820

@@ -274,7 +274,10 @@ public class MainActivity extends Activity {
                 if (name == null || name.isEmpty()) {
                     name = "package.apk";
                 }
-                String suffix = name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+                int dot = name.lastIndexOf('.');
+                String suffix = (dot > 0 && dot < name.length() - 1)
+                        ? name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT)
+                        : "";
                 String ext = suffix.matches("ipa|hap|hpa|app|aab") ? "." + suffix : ".apk";
                 String stored = UUID.randomUUID().toString().replace("-", "") + ext;
                 File dst = new File(inboxDir, stored);

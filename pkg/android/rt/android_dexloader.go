@@ -281,9 +281,7 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 		} else if parentObj != nil && parentObj != loader {
 			parentScope = scopeForLoader(parentObj)
 			if parentScope != nil {
-				loaderMu.RLock()
 				// Propagate app delegation from parent chain.
-				loaderMu.RUnlock()
 				for cur := parentObj; cur != nil; cur = cur.GetField(javaClassParent).Ref {
 					if cur == appCL {
 						delegateApp = true
@@ -676,6 +674,28 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 	})
 	e.registerLocalServices()
 	v.RegisterNative("Landroid/content/Context;", "deleteDatabase", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(true), nil
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.BoolVal(false), nil
+		}
+		name := v.GoString(args[0].Ref)
+		if name == "" {
+			return vm.BoolVal(false), nil
+		}
+		dbPath := name
+		if !strings.HasPrefix(name, "/") {
+			if self != nil {
+				if fVal, exc := v.CallVirtual(self, "getDatabasePath", "(Ljava/lang/String;)Ljava/io/File;", args[0]); exc == nil && fVal.Ref != nil {
+					if s, ok := fVal.Ref.Data.(string); ok && s != "" {
+						dbPath = s
+					} else if pVal, exc2 := v.CallVirtual(fVal.Ref, "getPath", "()Ljava/lang/String;"); exc2 == nil && pVal.Ref != nil {
+						dbPath = v.GoString(pVal.Ref)
+					}
+				}
+			}
+			if !strings.HasPrefix(dbPath, "/") {
+				dbPath = e.VFS.DataDir + "/databases/" + name
+			}
+		}
+		return vm.BoolVal(e.deleteSQLiteDatabase(dbPath)), nil
 	})
 }

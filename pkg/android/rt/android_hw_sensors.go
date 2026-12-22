@@ -2194,12 +2194,16 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.RefVal(p), nil
 	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "deleteDatabase", "(Ljava/io/File;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			if p, ok := args[0].Ref.Data.(string); ok && p != "" {
-				return vm.BoolVal(e.VFS.Remove(p)), nil
-			}
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "file must not be null")
 		}
-		return vm.BoolVal(false), nil
+		var p string
+		if s, ok := args[0].Ref.Data.(string); ok && s != "" {
+			p = s
+		} else if pathVal, exc := v.CallVirtual(args[0].Ref, "getPath", "()Ljava/lang/String;"); exc == nil && pathVal.Ref != nil {
+			p = v.GoString(pathVal.Ref)
+		}
+		return vm.BoolVal(e.deleteSQLiteDatabase(p)), nil
 	})
 	v.RegisterNative("Landroid/app/Activity;", "setRecentsScreenshotEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
@@ -2300,12 +2304,11 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.IntVal(nv), nil
 	})
 	v.RegisterNative("Landroid/os/Bundle;", "getBundle", "(Ljava/lang/String;)Landroid/os/Bundle;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if m, ok := self.Data.(map[string]vm.Val); ok {
-			if val, exists := m[v.GoString(args[0].Ref)]; exists {
-				return val, nil
-			}
+		val := bundleUnwrapVal(bundleValues(self)[v.GoString(args[0].Ref)])
+		if val.Ref == nil || !v.IsAssignableFrom(val.Ref.Class, v.ResolveClass(bundleClass)) {
+			return vm.NullVal(), nil
 		}
-		return vm.NullVal(), nil
+		return val, nil
 	})
 	v.RegisterNative("Ljava/lang/Class;", "getInterfaces", "()[Ljava/lang/Class;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var ifaces []string
@@ -2569,12 +2572,7 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/os/Bundle;", "putBundle", "(Ljava/lang/String;Landroid/os/Bundle;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		m, ok := self.Data.(map[string]vm.Val)
-		if !ok || m == nil {
-			m = make(map[string]vm.Val)
-			self.Data = m
-		}
-		m[v.GoString(args[0].Ref)] = args[1]
+		bundleValues(self)[v.GoString(args[0].Ref)] = bundleWrapRef(args[1])
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/Objects;", "hash", "([Ljava/lang/Object;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

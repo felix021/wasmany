@@ -20,10 +20,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/felix021/wasmany/internal/arm64math"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
+	"github.com/felix021/wasmany/pkg/ios/mem"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -305,15 +307,19 @@ func (e *Env) RegisterLibSystem() {
 		rt.RegisterSymbol(sym, func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	}
 	type darwinThread struct {
-		tid      uint64
-		fn       uint64
-		arg      uint64
-		started  bool
-		done     bool
-		parked   bool
-		parkCond uint64 // 0=runnable, 1=kqueue, >1=pthread_cond_t addr
-		ret      uint64
-		savedCPU arm64.CPU
+		tid            uint64
+		fn             uint64
+		arg            uint64
+		started        bool
+		done           bool
+		inFlight       bool
+		parked         bool
+		parkCond       uint64 // 0=runnable, 1=kqueue, >1=pthread_cond_t/semaphore addr
+		parkedAtSteps  uint64
+		hasParkedSteps bool
+		retryPC        uint64
+		ret            uint64
+		savedCPU       arm64.CPU
 	}
 	const threadStopPC uint64 = 0x7FFF_00008
 	var threadMu sync.Mutex
@@ -323,9 +329,17 @@ func (e *Env) RegisterLibSystem() {
 	var activeWorker *darwinThread
 
 	stepDarwinThread := func(th *darwinThread, budget uint64) {
-		if th == nil || th.done || th.fn == 0 || activeWorker != nil {
+		if th == nil || th.inFlight || th.fn == 0 || activeWorker != nil {
 			return
 		}
+		threadMu.Lock()
+		if th.done {
+			threadMu.Unlock()
+			return
+		}
+		threadMu.Unlock()
+		th.inFlight = true
+		defer func() { th.inFlight = false }()
 		if !th.started {
 			const stackSize = 256 * 1024
 			stackBase := rt.Mem.AllocThreadStack(stackSize)
@@ -338,6 +352,7 @@ func (e *Env) RegisterLibSystem() {
 			th.savedCPU.X[30] = threadStopPC
 			th.savedCPU.ThreadID = th.tid
 			th.savedCPU.Steps = 0
+			th.savedCPU.CallDepth = 0
 			th.started = true
 		}
 		savedCaller := *rt.CPU
@@ -347,19 +362,34 @@ func (e *Env) RegisterLibSystem() {
 		stepsBefore := rt.CPU.Steps
 		activeWorker = th
 		currentTID = th.tid
+		threadMu.Lock()
 		th.parked = false
 		th.parkCond = 0
+		threadMu.Unlock()
+		th.hasParkedSteps = false
 
 		rt.RunDispatchCallback(false, func() {
 			if err := rt.CPU.RunUntil(threadStopPC); err != nil && !strings.Contains(err.Error(), "step limit") {
 				rt.Log("[pthread] tid=%d stopped with err: %v", th.tid, err)
+				threadMu.Lock()
 				th.done = true
+				threadMu.Unlock()
 			}
 		})
 
+		if th.hasParkedSteps {
+			rt.CPU.Steps = th.parkedAtSteps
+			th.hasParkedSteps = false
+		}
 		deltaSteps := rt.CPU.Steps - stepsBefore
-		if rt.CPU.PC == threadStopPC {
+		if th.retryPC != 0 {
+			th.savedCPU = *rt.CPU
+			th.savedCPU.PC = th.retryPC
+			th.retryPC = 0
+		} else if rt.CPU.PC == threadStopPC {
+			threadMu.Lock()
 			th.done = true
+			threadMu.Unlock()
 			th.ret = rt.CPU.X[0]
 		} else {
 			th.savedCPU = *rt.CPU
@@ -371,8 +401,12 @@ func (e *Env) RegisterLibSystem() {
 	}
 	e.ParkCurrentWorker = func(cond uint64) {
 		if activeWorker != nil {
+			threadMu.Lock()
 			activeWorker.parked = true
 			activeWorker.parkCond = cond
+			threadMu.Unlock()
+			activeWorker.parkedAtSteps = rt.CPU.Steps
+			activeWorker.hasParkedSteps = true
 			rt.CPU.Steps = rt.CPU.MaxSteps + 1
 		}
 	}
@@ -383,7 +417,7 @@ func (e *Env) RegisterLibSystem() {
 			if th.done || !th.parked {
 				continue
 			}
-			if cond == 0 || th.parkCond == cond || th.parkCond == 1 {
+			if cond == 0 || th.parkCond == cond {
 				th.parked = false
 				th.parkCond = 0
 				if !all {
@@ -400,8 +434,13 @@ func (e *Env) RegisterLibSystem() {
 		}
 		for round := 0; round < maxRounds; round++ {
 			ran := false
-			for _, th := range threadOrder {
+			threadMu.Lock()
+			snapshot := append([]*darwinThread(nil), threadOrder...)
+			threadMu.Unlock()
+			for _, th := range snapshot {
+				threadMu.Lock()
 				if th.done {
+					threadMu.Unlock()
 					continue
 				}
 				if th.parked && round == 0 {
@@ -410,7 +449,9 @@ func (e *Env) RegisterLibSystem() {
 					th.parked = false
 					th.parkCond = 0
 				}
-				if th.parked {
+				parked := th.parked
+				threadMu.Unlock()
+				if parked {
 					continue
 				}
 				stepDarwinThread(th, 2_000_000)
@@ -450,8 +491,15 @@ func (e *Env) RegisterLibSystem() {
 		threadMu.Lock()
 		th := threads[tid]
 		threadMu.Unlock()
-		for i := 0; i < 8 && th != nil && !th.done; i++ {
+		for i := 0; i < 8 && th != nil; i++ {
+			threadMu.Lock()
+			if th.done {
+				threadMu.Unlock()
+				break
+			}
 			th.parked = false
+			th.parkCond = 0
+			threadMu.Unlock()
 			stepDarwinThread(th, 4_000_000)
 		}
 		if retPtr != 0 && th != nil {
@@ -585,12 +633,16 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_dispatch_get_specific", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_dispatch_assert_queue$V2", func(rt *objc.Runtime) {})
 	type dispSem struct {
+		mu    sync.Mutex
 		Count int64
 	}
+	var semMapMu sync.Mutex
 	getSem := func(ptr uint64) *dispSem {
 		if ptr == 0 {
 			return nil
 		}
+		semMapMu.Lock()
+		defer semMapMu.Unlock()
 		ho := rt.EnsureHostObj(ptr)
 		if sm, ok := ho.Data.(*dispSem); ok {
 			return sm
@@ -605,26 +657,155 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_dispatch_semaphore_signal", func(rt *objc.Runtime) {
 		semPtr := rt.CPU.X[0]
 		if sm := getSem(semPtr); sm != nil {
+			sm.mu.Lock()
 			sm.Count++
+			sm.mu.Unlock()
 		}
 		wakeThreadsForCond(semPtr, false)
 		rt.CPU.X[0] = 1
 	})
 	rt.RegisterSymbol("_dispatch_semaphore_wait", func(rt *objc.Runtime) {
 		semPtr, timeout := rt.CPU.X[0], rt.CPU.X[1]
-		if sm := getSem(semPtr); sm != nil && sm.Count > 0 {
-			sm.Count--
+		sm := getSem(semPtr)
+		if sm == nil {
 			rt.CPU.X[0] = 0
 			return
 		}
-		if activeWorker != nil && timeout != 0 {
-			e.ParkCurrentWorker(semPtr)
+		tryAcquire := func() bool {
+			sm.mu.Lock()
+			ok := sm.Count > 0
+			if ok {
+				sm.Count--
+			}
+			sm.mu.Unlock()
+			return ok
+		}
+		if tryAcquire() {
+			rt.CPU.X[0] = 0
+			return
 		}
 		if timeout == 0 {
 			rt.CPU.X[0] = 49
-		} else {
-			rt.CPU.X[0] = 0
+			return
 		}
+		expired := func() bool {
+			return timeout != ^uint64(0) && time.Now().After(dispatchDue(timeout))
+		}
+		if expired() {
+			rt.CPU.X[0] = 49
+			return
+		}
+		hasPendingAsyncWork := func(skip *darwinThread) bool {
+			if len(rt.MainQueue) > 0 || len(rt.AsyncQueue) > 0 {
+				return true
+			}
+			if atomic.LoadInt32(&e.activeNetOps) > 0 {
+				return true
+			}
+			for _, td := range e.Timers {
+				if td != nil && td.Valid {
+					return true
+				}
+			}
+			threadMu.Lock()
+			defer threadMu.Unlock()
+			for _, th := range threadOrder {
+				if th == nil || th.done || th == skip {
+					continue
+				}
+				if !th.parked {
+					return true
+				}
+			}
+			return false
+		}
+		if activeWorker != nil {
+			if rt.CPU.CallDepth == 0 {
+				if rt.CPU.PC >= mem.ImportBase {
+					activeWorker.retryPC = rt.CPU.PC
+				}
+				e.ParkCurrentWorker(semPtr)
+				return
+			}
+			// Nested synchronous rt.CPU.Call inside a worker: do NOT overwrite retryPC or trip MaxSteps.
+			// Cooperatively pump sibling threads, timers, and dispatch queues while preserving caller CPU state.
+			curWorker := activeWorker
+			savedNestedCPU := *rt.CPU
+			savedTID := currentTID
+			activeWorker = nil
+			acquired := false
+			for i := 0; i < 32; i++ {
+				e.TickTimers()
+				ranOther := false
+				threadMu.Lock()
+				snapshot := append([]*darwinThread(nil), threadOrder...)
+				threadMu.Unlock()
+				for _, th := range snapshot {
+					if th == nil || th == curWorker {
+						continue
+					}
+					threadMu.Lock()
+					if th.done {
+						threadMu.Unlock()
+						continue
+					}
+					if th.parked && i == 0 {
+						th.parked = false
+						th.parkCond = 0
+					}
+					parked := th.parked
+					threadMu.Unlock()
+					if parked {
+						continue
+					}
+					stepDarwinThread(th, 2_000_000)
+					ranOther = true
+				}
+				drained := rt.DrainQueues(64) > 0
+				if tryAcquire() {
+					acquired = true
+					break
+				}
+				if expired() {
+					break
+				}
+				if !ranOther && !drained {
+					if !hasPendingAsyncWork(curWorker) {
+						break
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+			*rt.CPU = savedNestedCPU
+			currentTID = savedTID
+			activeWorker = curWorker
+			if acquired {
+				rt.CPU.X[0] = 0
+			} else {
+				rt.CPU.X[0] = 49
+			}
+			return
+		}
+		if e.PumpThreads != nil {
+			for i := 0; i < 64; i++ {
+				e.TickTimers()
+				worked := e.PumpThreads(2)
+				if tryAcquire() {
+					rt.CPU.X[0] = 0
+					return
+				}
+				if expired() {
+					break
+				}
+				if !worked {
+					if !hasPendingAsyncWork(nil) {
+						break
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+		}
+		rt.CPU.X[0] = 49
 	})
 	type groupNotification struct {
 		queue uint64
@@ -859,10 +1040,6 @@ func (e *Env) RegisterLibSystem() {
 		if f != nil && f.Dirty {
 			e.VFS.WriteFile(f.Path, f.Buf)
 		}
-		rt.CPU.X[0] = 0
-	})
-	rt.RegisterSymbol("_unlink", func(rt *objc.Runtime) {
-		e.VFS.Remove(rt.Mem.ReadCString(rt.CPU.X[0]))
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_statfs", func(rt *objc.Runtime) {
@@ -1312,55 +1489,6 @@ func (e *Env) RegisterLibSystem() {
 		if macOut != 0 {
 			rt.Mem.WriteBytes(macOut, sum)
 		}
-	})
-
-	// Security.framework Keychain (in-memory store per sandbox session)
-	keychainStore := make(map[string][]byte)
-	dictGet := func(dictPtr uint64, k string) uint64 {
-		if ho := rt.GetHostObj(dictPtr); ho != nil {
-			if d, ok := ho.Data.(*nsDictData); ok && d != nil {
-				return d.Vals[k]
-			}
-		}
-		return 0
-	}
-	keychainKey := func(qPtr uint64) string {
-		svc := rt.GoString(dictGet(qPtr, "svce"))
-		acct := rt.GoString(dictGet(qPtr, "acct"))
-		if svc == "" && acct == "" {
-			svc = "default"
-		}
-		return svc + "::" + acct
-	}
-	rt.RegisterSymbol("_SecItemAdd", func(rt *objc.Runtime) {
-		k := keychainKey(rt.CPU.X[0])
-		if vPtr := dictGet(rt.CPU.X[0], "v_Data"); vPtr != 0 {
-			keychainStore[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
-		}
-		rt.CPU.X[0] = 0 // errSecSuccess
-	})
-	rt.RegisterSymbol("_SecItemUpdate", func(rt *objc.Runtime) {
-		k := keychainKey(rt.CPU.X[0])
-		if vPtr := dictGet(rt.CPU.X[1], "v_Data"); vPtr != 0 {
-			keychainStore[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
-		}
-		rt.CPU.X[0] = 0
-	})
-	rt.RegisterSymbol("_SecItemCopyMatching", func(rt *objc.Runtime) {
-		k := keychainKey(rt.CPU.X[0])
-		outPtr := rt.CPU.X[1]
-		if data, ok := keychainStore[k]; ok {
-			if outPtr != 0 {
-				rt.Mem.Write64(outPtr, e.MakeNSData(data))
-			}
-			rt.CPU.X[0] = 0
-			return
-		}
-		rt.CPU.X[0] = ^uint64(25299) // errSecItemNotFound (-25300)
-	})
-	rt.RegisterSymbol("_SecItemDelete", func(rt *objc.Runtime) {
-		delete(keychainStore, keychainKey(rt.CPU.X[0]))
-		rt.CPU.X[0] = 0
 	})
 
 	// Basic Swift ABI runtime primitives (safe memory / once / refcount support)
@@ -2500,32 +2628,16 @@ func (e *Env) RegisterLibSystem() {
 		rt.Mem.Write32(svPtr+4, uint32(fd1))
 		rt.CPU.X[0] = 0
 	})
-	rt.RegisterSymbol("_kqueue", func(rt *objc.Runtime) {
-		fdMu.Lock()
-		kfd := allocFD(&darwinFD{kind: "kqueue"})
-		fdMu.Unlock()
-		rt.CPU.X[0] = uint64(int64(kfd))
-	})
-	keventFn := func(rt *objc.Runtime) {
-		rt.CPU.X[0] = 0
-		if activeWorker != nil {
-			activeWorker.parked = true
-			activeWorker.parkCond = 1
-			rt.CPU.Steps = rt.CPU.MaxSteps + 1
-		}
-	}
-	rt.RegisterSymbol("_kevent", keventFn)
-	rt.RegisterSymbol("_kevent64", keventFn)
+
 	condWaitFn := func(rt *objc.Runtime) {
 		condAddr := rt.CPU.X[0]
 		rt.CPU.X[0] = 0
 		if activeWorker != nil {
-			activeWorker.parked = true
-			activeWorker.parkCond = condAddr
-			if activeWorker.parkCond == 0 {
-				activeWorker.parkCond = 2
+			c := condAddr
+			if c <= 1 {
+				c = 2
 			}
-			rt.CPU.Steps = rt.CPU.MaxSteps + 1
+			e.ParkCurrentWorker(c)
 		}
 	}
 	rt.RegisterSymbol("_pthread_cond_wait", condWaitFn)
@@ -2553,28 +2665,6 @@ func (e *Env) RegisterLibSystem() {
 			rt.CPU.X[0] = 4096
 		}
 	})
-	rt.RegisterSymbol("_dup", func(rt *objc.Runtime) {
-		oldFD := int32(rt.CPU.X[0])
-		fdMu.Lock()
-		ent := fdTable[oldFD]
-		if ent == nil {
-			ent = &darwinFD{kind: "stdout"}
-		}
-		nfd := allocFD(ent)
-		fdMu.Unlock()
-		rt.CPU.X[0] = uint64(int64(nfd))
-	})
-	rt.RegisterSymbol("_dup2", func(rt *objc.Runtime) {
-		oldFD, newFD := int32(rt.CPU.X[0]), int32(rt.CPU.X[1])
-		fdMu.Lock()
-		ent := fdTable[oldFD]
-		if ent == nil {
-			ent = &darwinFD{kind: "stdout"}
-		}
-		fdTable[newFD] = ent
-		fdMu.Unlock()
-		rt.CPU.X[0] = uint64(int64(newFD))
-	})
 	flockMap := map[string]map[int32]int{} // path -> fd -> LOCK_SH(1)|LOCK_EX(2)
 	releaseDarwinLocks := func(fd int32) {
 		for p, m := range flockMap {
@@ -2586,23 +2676,92 @@ func (e *Env) RegisterLibSystem() {
 			}
 		}
 	}
+	closeDarwinFD := func(ent *darwinFD) {
+		if ent == nil {
+			return
+		}
+		if ent.sock != nil {
+			ent.sock.Close()
+		}
+		if ent.pipe != nil && ent.kind == "pipe-w" {
+			ent.pipe.mu.Lock()
+			ent.pipe.closed = true
+			ent.pipe.mu.Unlock()
+			wakeThreadsForCond(1, true)
+		}
+	}
+	rt.RegisterSymbol("_dup", func(rt *objc.Runtime) {
+		oldFD := int32(rt.CPU.X[0])
+		if oldFD < 0 {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		fdMu.Lock()
+		ent := fdTable[oldFD]
+		if ent == nil {
+			fdMu.Unlock()
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		ent.retain()
+		nfd := e.allocPosixFDFromLocked(0, ent)
+		fdMu.Unlock()
+		rt.CPU.X[0] = uint64(int64(nfd))
+	})
+	rt.RegisterSymbol("_dup2", func(rt *objc.Runtime) {
+		oldFD, newFD := int32(rt.CPU.X[0]), int32(rt.CPU.X[1])
+		if oldFD < 0 || newFD < 0 {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		fdMu.Lock()
+		ent := fdTable[oldFD]
+		if ent == nil {
+			fdMu.Unlock()
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if oldFD == newFD {
+			fdMu.Unlock()
+			rt.CPU.X[0] = uint64(int64(newFD))
+			return
+		}
+		var closePrev *darwinFD
+		if prev := fdTable[newFD]; prev != nil {
+			delete(fdTable, newFD)
+			releaseDarwinLocks(newFD)
+			if prev.release() {
+				closePrev = prev
+			}
+		}
+		ent.retain()
+		fdTable[newFD] = ent
+		for fdTable[e.nextPosixFD] != nil {
+			e.nextPosixFD++
+		}
+		fdMu.Unlock()
+		if closePrev != nil {
+			closeDarwinFD(closePrev)
+		}
+		rt.CPU.X[0] = uint64(int64(newFD))
+	})
 	rt.RegisterSymbol("_close", func(rt *objc.Runtime) {
 		fd := int32(rt.CPU.X[0])
 		fdMu.Lock()
 		ent := fdTable[fd]
-		delete(fdTable, fd)
-		releaseDarwinLocks(fd)
-		fdMu.Unlock()
+		var last bool
 		if ent != nil {
-			if ent.sock != nil {
-				ent.sock.Close()
-			}
-			if ent.pipe != nil && ent.kind == "pipe-w" {
-				ent.pipe.mu.Lock()
-				ent.pipe.closed = true
-				ent.pipe.mu.Unlock()
-				wakeThreadsForCond(1, true)
-			}
+			delete(fdTable, fd)
+			releaseDarwinLocks(fd)
+			last = ent.release()
+		}
+		fdMu.Unlock()
+		if last {
+			closeDarwinFD(ent)
 		}
 		rt.CPU.X[0] = 0
 	})
@@ -2714,10 +2873,21 @@ func (e *Env) RegisterLibSystem() {
 		fdMu.Lock()
 		ent := fdTable[fd]
 		if cmd == 0 || cmd == 67 { // F_DUPFD (0) / Darwin F_DUPFD_CLOEXEC (67)
-			if ent == nil {
-				ent = &darwinFD{kind: "stdout"}
+			minFD := int32(rt.CPU.X[2])
+			if fd < 0 || ent == nil {
+				fdMu.Unlock()
+				e.setDarwinErrno(darwinEBADF)
+				rt.CPU.X[0] = ^uint64(0)
+				return
 			}
-			nfd := allocFD(ent)
+			if minFD < 0 {
+				fdMu.Unlock()
+				e.setDarwinErrno(darwinEINVAL)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			ent.retain()
+			nfd := e.allocPosixFDFromLocked(minFD, ent)
 			fdMu.Unlock()
 			rt.CPU.X[0] = uint64(int64(nfd))
 			return

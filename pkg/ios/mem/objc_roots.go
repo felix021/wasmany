@@ -31,6 +31,23 @@ func (m *Memory) VisitObjCRoots(sp, classEnd uint64, isObject func(uint64) bool,
 		if isObject(ptr) {
 			continue
 		}
+		if ptr >= LargeBase {
+			found := false
+			for _, r := range m.Regions {
+				if r.Name == "large-alloc" && ptr >= r.Start && ptr < r.Start+uint64(len(r.Data)) {
+					off := ptr - r.Start
+					if size <= uint64(len(r.Data))-off {
+						visit(r.Data[off : off+size])
+						found = true
+					}
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+			continue
+		}
 		if ptr-HeapBase >= HeapSize || m.segments == nil {
 			return false
 		}

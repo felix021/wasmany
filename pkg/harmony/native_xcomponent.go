@@ -99,16 +99,29 @@ func (ctx *pandaExecCtx) bindXComponent(surface *arkNativeSurface) bool {
 	if m == nil {
 		return false
 	}
-	component.module, component.handle = m, m.window.newHandle()
+	handle := m.window.newHandle()
+	component.module, component.handle = m, handle
 	if m.xcomponents == nil {
 		m.xcomponents = make(map[uint64]*arkNativeSurface)
 	}
-	m.xcomponents[component.handle] = surface
+	m.xcomponents[handle] = surface
+	rollback := func() {
+		delete(m.xcomponents, handle)
+		component.module = nil
+		component.handle = 0
+		component.callbacks = [4]uint64{}
+		component.exports = pandaVal{}
+	}
 	props := map[string]pandaVal{
-		"__NATIVE_XCOMPONENT_OBJ__": {kind: pvNativeXComponent, s: m.name, i: int64(component.handle)},
+		"__NATIVE_XCOMPONENT_OBJ__": {kind: pvNativeXComponent, s: m.name, i: int64(handle)},
 	}
 	exports, err := m.initialize(ctx, pandaVal{kind: pvObj, props: props})
 	if err != nil {
+		rollback()
+		if !m.initialized && len(m.xcomponents) == 0 {
+			m.failure = err
+			m.releaseFailedStart()
+		}
 		ctx.unsupported = fmt.Sprintf("XComponent %s module %s: %v", component.name, m.name, err)
 		return false
 	}
@@ -117,11 +130,13 @@ func (ctx *pandaExecCtx) bindXComponent(surface *arkNativeSurface) bool {
 	if win == nil {
 		var out [8]byte
 		if status := m.createWindow(surface.id, out[:]); status != 0 {
+			rollback()
 			ctx.unsupported = fmt.Sprintf("XComponent %s native window: %d", component.name, status)
 			return false
 		}
 		win = surface.producer
 	} else if win.module != m {
+		rollback()
 		ctx.unsupported = "XComponent surface already has a producer"
 		return false
 	} else {
@@ -173,12 +188,12 @@ func (m *nativeModule) xcomponentNativeCall(name string, c *arm64.CPU) {
 	le := binary.LittleEndian
 	switch name {
 	case "OH_NativeXComponent_GetXComponentId":
-		length, ok := c.Mem.Slice(x[2], 8)
+		length, ok := c.Mem.WritableSlice(x[2], 8)
 		required := uint64(len(component.name) + 1)
 		if !ok || le.Uint64(length) < required {
 			return
 		}
-		out, ok := c.Mem.Slice(x[1], required)
+		out, ok := c.Mem.WritableSlice(x[1], required)
 		if !ok {
 			return
 		}
@@ -200,15 +215,15 @@ func (m *nativeModule) xcomponentNativeCall(name string, c *arm64.CPU) {
 		}
 		component.callbacks = callbacks
 	case "OH_NativeXComponent_GetXComponentSize":
-		w, wok := c.Mem.Slice(x[2], 8)
-		h, hok := c.Mem.Slice(x[3], 8)
+		w, wok := c.Mem.WritableSlice(x[2], 8)
+		h, hok := c.Mem.WritableSlice(x[3], 8)
 		if surface.producer == nil || x[1] != surface.producer.handle || !wok || !hok {
 			return
 		}
 		le.PutUint64(w, uint64(component.width))
 		le.PutUint64(h, uint64(component.height))
 	case "OH_NativeXComponent_GetTouchEvent":
-		out, ok := c.Mem.Slice(x[2], xcomponentTouchSize)
+		out, ok := c.Mem.WritableSlice(x[2], xcomponentTouchSize)
 		if surface.producer == nil || x[1] != surface.producer.handle || !ok {
 			return
 		}
@@ -218,7 +233,7 @@ func (m *nativeModule) xcomponentNativeCall(name string, c *arm64.CPU) {
 		}
 		component.touch.encode(out)
 	case "OH_NativeXComponent_GetTouchPointToolType":
-		out, ok := c.Mem.Slice(x[2], 4)
+		out, ok := c.Mem.WritableSlice(x[2], 4)
 		if !ok || uint32(x[1]) != 0 {
 			return
 		}

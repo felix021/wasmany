@@ -48,7 +48,44 @@
     return { count, named };
   }
 
+  function verifyPatchedSQL(SQL) {
+    if (!SQL || typeof SQL.Database !== 'function') {
+      throw new Error('WasmAny SQLite bridge: invalid sql.js module');
+    }
+    if (SQL.__wasmAnyVerified) return;
+    const proto = SQL.Database.prototype;
+    if (typeof proto.wasmAnyFileView !== 'function' || typeof proto.wasmAnyRestoreWAL !== 'function') {
+      throw new Error('WasmAny SQLite bridge: sql-wasm.js is missing wasmAnyFileView / wasmAnyRestoreWAL patches');
+    }
+    const probe = new SQL.Database();
+    let recovery = null;
+    try {
+      probe.exec('CREATE TABLE __wasmany_probe(v INTEGER); PRAGMA journal_mode=WAL; INSERT INTO __wasmany_probe VALUES (42);');
+      const mainView = probe.wasmAnyFileView();
+      const walView = probe.wasmAnyFileView('-wal');
+      if (!(mainView instanceof Uint8Array) || mainView.byteLength < 100 || mainView[18] !== 2) {
+        throw new Error('WasmAny SQLite bridge: wasmAnyFileView() failed WAL header smoke check');
+      }
+      if (!(walView instanceof Uint8Array) || walView.byteLength <= 32) {
+        throw new Error('WasmAny SQLite bridge: wasmAnyFileView("-wal") failed sidecar smoke check');
+      }
+      recovery = new SQL.Database(mainView.slice());
+      recovery.wasmAnyRestoreWAL(walView);
+      const rows = recovery.exec('SELECT v FROM __wasmany_probe');
+      if (rows[0]?.values?.[0]?.[0] !== 42) {
+        throw new Error('WasmAny SQLite bridge: wasmAnyRestoreWAL() failed WAL recovery smoke check');
+      }
+    } finally {
+      if (recovery) {
+        try { recovery.close(); } catch (_) {}
+      }
+      try { probe.close(); } catch (_) {}
+    }
+    Object.defineProperty(SQL, '__wasmAnyVerified', { value: true, configurable: true });
+  }
+
   function createBridge(SQL) {
+    verifyPatchedSQL(SQL);
     const dbsByPath = new Map();
     const handles = new Map();
     const stmts = new Map();

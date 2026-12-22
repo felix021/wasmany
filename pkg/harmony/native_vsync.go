@@ -79,7 +79,7 @@ func (m *nativeModule) vsyncCall(name string, c *arm64.CPU) {
 	case "OH_NativeVSync_Destroy":
 		v.destroy(owner)
 	case "OH_NativeVSync_GetPeriod":
-		if out, ok := c.Mem.Slice(x[1], 8); ok && owner.periodNS > 0 {
+		if out, ok := c.Mem.WritableSlice(x[1], 8); ok && owner.periodNS > 0 {
 			binary.LittleEndian.PutUint64(out, uint64(owner.periodNS))
 			x[0] = 0
 		}

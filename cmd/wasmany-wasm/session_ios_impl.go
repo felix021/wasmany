@@ -16,10 +16,18 @@ import (
 )
 
 type iosSessionState struct {
-	mem *mem.Memory
-	rt  *objc.Runtime
-	vfs *iosfw.VFS
-	env *iosfw.Env
+	mem       *mem.Memory
+	rt        *objc.Runtime
+	vfs       *iosfw.VFS
+	env       *iosfw.Env
+	netDialer netbus.Dialer
+}
+
+// setIOSAuthToken must be called with s.authMu held.
+func (s *appSession) setIOSAuthToken(tok string) {
+	if dialer := s.ios.netDialer; dialer != nil {
+		dialer.SetAuthToken(tok)
+	}
 }
 
 func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim.State, gpuSink *jsGPUSink) error {
@@ -40,8 +48,12 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	env := iosfw.NewEnv(rt, vfs)
 	env.RestorePreferences(bopts.savedPrefs)
 	env.SavePreferences = bopts.savePrefs
-	env.NetDialer = netbus.NewDefaultDialer(bopts.origin)
-	env.NetDialer.SetAuthToken(s.getAuthToken())
+	dialer := netbus.NewDefaultDialer(bopts.origin)
+	s.authMu.Lock()
+	dialer.SetAuthToken(s.authToken)
+	s.ios.netDialer = dialer
+	s.authMu.Unlock()
+	env.NetDialer = dialer
 	env.HW = sharedHW
 	s.ios.env = env
 	s.bundleID = env.BundleID

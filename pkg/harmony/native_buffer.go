@@ -69,7 +69,7 @@ func (m *nativeModule) bufferCall(name string, c *arm64.CPU) {
 	if name == "OH_NativeBuffer_FromNativeWindowBuffer" {
 		buffer := w.buffers[x[0]]
 		x[0] = windowInvalid
-		if out, ok := c.Mem.Slice(x[1], 8); ok && buffer != nil {
+		if out, ok := c.Mem.WritableSlice(x[1], 8); ok && buffer != nil {
 			// Conversion borrows the backing object from the window buffer.
 			binary.LittleEndian.PutUint64(out, buffer.nativeBufferStorage.handle)
 			x[0] = 0
@@ -102,7 +102,7 @@ func (m *nativeModule) bufferCall(name string, c *arm64.CPU) {
 		storage.nativeRefs--
 		m.releaseNativeBuffer(storage)
 	case "OH_NativeBuffer_GetConfig":
-		out, ok := c.Mem.Slice(x[1], nativeBufferConfigSize)
+		out, ok := c.Mem.WritableSlice(x[1], nativeBufferConfigSize)
 		if !ok {
 			return
 		}
@@ -113,7 +113,7 @@ func (m *nativeModule) bufferCall(name string, c *arm64.CPU) {
 		le.PutUint32(out[12:], uint32(cfg.usage))
 		le.PutUint32(out[16:], uint32(cfg.width*4))
 	case "OH_NativeBuffer_Map":
-		out, ok := c.Mem.Slice(x[1], 8)
+		out, ok := c.Mem.WritableSlice(x[1], 8)
 		if !ok {
 			return
 		}

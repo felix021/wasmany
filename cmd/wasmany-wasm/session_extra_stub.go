@@ -6,6 +6,8 @@ import "fmt"
 
 type extraSessionState struct{}
 
+func (s *appSession) setExtraAuthToken(tok string) {}
+
 func detectExtraPlatform(pkgBytes []byte, fileName string) string {
 	return ""
 }

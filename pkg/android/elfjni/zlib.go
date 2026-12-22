@@ -687,8 +687,9 @@ func (r *Runtime) initZlibAndExtraBionic() {
 			case <-ch:
 			case <-r.closedCh:
 				removeSemWaiter(addr, ch)
-				cpu.X[0] = 0
-				return nil
+				r.setErrno(cpu, errEINTR)
+				cpu.X[0] = ^uint64(0)
+				return errRuntimeClosed
 			}
 		}
 	})

@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"net"
 	"strings"
+	"fmt"
 	"testing"
+
+	"github.com/felix021/wasmany/pkg/cpu/x86"
 )
 
 // buildTinyAMD64SocketELF synthesizes a minimal static 64-bit x86_64 Linux ELF binary
@@ -160,5 +163,116 @@ func TestLinuxAMD64SocketAndRestartWithArgs(t *testing.T) {
 	ui2 := rt2.ExportUI()
 	if len(ui2.Args) != 2 || ui2.Args[1] != "--mode=tailnet" || !strings.Contains(ui2.Stdout, "ELF_NET_OK:PING64") {
 		t.Fatalf("RestartWithArgs unexpected output: args=%v stdout=%q", ui2.Args, ui2.Stdout)
+	}
+}
+
+func TestLinuxGetAddrInfoFreeAndDNSCap(t *testing.T) {
+	elfBytes := buildTinyAMD64SocketELF(8080)
+	rt, err := NewRuntime(elfBytes, "dnstest", []string{"dnstest"}, nil)
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+
+	// 1. Bounded DNS cache (<= 1024 entries)
+	for i := 0; i < 1500; i++ {
+		host := fmt.Sprintf("host-%d.example.invalid", i)
+		ip := rt.hostToIPv4(host)
+		if ip == 0 {
+			t.Fatalf("unexpected zero ip for %s", host)
+		}
+	}
+	rt.mu.Lock()
+	hLen, ipLen := len(rt.dnsHostIP), len(rt.dnsIPHost)
+	rt.mu.Unlock()
+	if hLen > 1024 || ipLen > 1024 || hLen != ipLen {
+		t.Fatalf("DNS cache exceeded cap or drifted: dnsHostIP=%d dnsIPHost=%d", hLen, ipLen)
+	}
+
+	// 2. getaddrinfo + freeaddrinfo reclaims guest heap blocks without leak
+	nodePtr := rt.Mem.Calloc(1, 32)
+	rt.Mem.WriteBytes(nodePtr, []byte("api.example.invalid\x00"))
+	servPtr := rt.Mem.Calloc(1, 16)
+	rt.Mem.WriteBytes(servPtr, []byte("https\x00"))
+	resPtr := rt.Mem.Calloc(1, 8)
+
+	callLibc := func(name string, a0, a1, a2, a3 uint64) uint64 {
+		rt.CPU.Push(64, 0x400100)
+		rt.CPU.Reg[x86.RDI] = a0
+		rt.CPU.Reg[x86.RSI] = a1
+		rt.CPU.Reg[x86.RDX] = a2
+		rt.CPU.Reg[x86.RCX] = a3
+		if !rt.handleNetLibcSym(rt.CPU, name) {
+			t.Fatalf("handleNetLibcSym(%s) not handled", name)
+		}
+		return rt.CPU.Reg[x86.RAX]
+	}
+
+	if rc := callLibc("getaddrinfo", nodePtr, servPtr, 0, resPtr); rc != 0 {
+		t.Fatalf("getaddrinfo returned %d", rc)
+	}
+	firstAI := rt.Mem.Read64(resPtr)
+	if firstAI == 0 {
+		t.Fatal("getaddrinfo wrote nil addrinfo")
+	}
+	callLibc("freeaddrinfo", firstAI, 0, 0, 0)
+
+	// Subsequent getaddrinfo allocations must reuse freed blocks rather than growing monotonically
+	seenReuse := false
+	for i := 0; i < 64; i++ {
+		if rc := callLibc("getaddrinfo", nodePtr, servPtr, 0, resPtr); rc != 0 {
+			t.Fatalf("getaddrinfo iter %d returned %d", i, rc)
+		}
+		ai := rt.Mem.Read64(resPtr)
+		if ai == firstAI {
+			seenReuse = true
+		}
+		callLibc("freeaddrinfo", ai, 0, 0, 0)
+	}
+	if !seenReuse {
+		t.Fatal("expected freeaddrinfo to return addrinfo blocks to the guest allocator free list")
+	}
+}
+
+func TestV063LinuxDNSFIFOEvictionAndRFC2544Wraparound(t *testing.T) {
+	elfBytes := buildTinyAMD64SocketELF(8080)
+	rt, err := NewRuntime(elfBytes, "dnsfifo", []string{"dnsfifo"}, nil)
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+
+	// Insert exactly 1024 hosts: host-0 is oldest, host-1023 is newest.
+	ips := make([]uint32, 1025)
+	for i := 0; i < 1024; i++ {
+		ips[i] = rt.hostToIPv4(fmt.Sprintf("fifo-%d.example.invalid", i))
+	}
+	// Inserting host-1024 MUST deterministically evict fifo-0 (FIFO) while preserving ALL of fifo-1..fifo-1023!
+	ips[1024] = rt.hostToIPv4("fifo-1024.example.invalid")
+
+	rt.mu.Lock()
+	_, hasZero := rt.dnsHostIP["fifo-0.example.invalid"]
+	rt.mu.Unlock()
+	if hasZero {
+		t.Fatal("expected oldest entry fifo-0.example.invalid to be evicted first (FIFO)")
+	}
+	for i := 1; i <= 1024; i++ {
+		wantHost := fmt.Sprintf("fifo-%d.example.invalid", i)
+		if got := rt.ipv4ToHost(ips[i]); got != wantHost {
+			t.Fatalf("recent entry %s lost or corrupted after FIFO eviction: ipv4ToHost(0x%x) = %q", wantHost, ips[i], got)
+		}
+	}
+
+	// Force nextSynthIP near 198.19.255.254 upper boundary and verify wraparound stays inside 198.18.0.0/15 without colliding!
+	rt.mu.Lock()
+	rt.nextSynthIP = 0xC613FFFD
+	rt.mu.Unlock()
+	for i := 0; i < 8; i++ {
+		h := fmt.Sprintf("wrap-%d.example.invalid", i)
+		ip := rt.hostToIPv4(h)
+		if ip < 0xC6120001 || ip > 0xC613FFFE {
+			t.Fatalf("synthetic IP 0x%x escaped RFC 2544 198.18.0.0/15 range", ip)
+		}
+		if got := rt.ipv4ToHost(ip); got != h {
+			t.Fatalf("wrapped IP 0x%x collided: got %q, want %q", ip, got, h)
+		}
 	}
 }

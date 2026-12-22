@@ -9,7 +9,7 @@ output=$1
 if [[ "$output" != /* ]]; then output="$PWD/$output"; fi
 cd "$(dirname "$0")"
 
-task_dir=${TMPDIR:-$HOME/tmp/wasmany-070-review/stack-baseline}
+task_dir="${TMPDIR:-/tmp}/wasmany-tests/stack-baseline"
 mkdir -p "$task_dir"
 work=$(mktemp -d "$task_dir/sdk.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -18,7 +18,7 @@ darwin=${DARWIN_SDK:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}
 sdk=${IOS_SDK:-$darwin/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk}
 compilers=("$HOME"/.local/share/swiftly/toolchains/*/usr/bin/clang)
 cc=${CLANG_BIN:-${compilers[-1]}}
-if [[ ! -x "$cc" ]]; then cc=clang; fi
+if [[ ! -x "$cc" ]]; then cc=$(command -v clang || echo clang); fi
 ld=${LD64_LLD:-$darwin/toolset/bin/ld64.lld}
 
 "$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -fobjc-arc -O2 -c main.m -o "$work/main.o"

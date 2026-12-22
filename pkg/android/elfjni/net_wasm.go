@@ -423,6 +423,13 @@ func (d *WSNetDialer) SetAuthToken(token string) {
 	d.authMu.Unlock()
 }
 
+func (d *WSNetDialer) AuthToken() string {
+	d.authMu.RLock()
+	tok := d.authToken
+	d.authMu.RUnlock()
+	return tok
+}
+
 func (d *WSNetDialer) openWebSocket(wsURL string) js.Value {
 	d.authMu.RLock()
 	tok := d.authToken

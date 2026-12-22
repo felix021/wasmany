@@ -1085,12 +1085,17 @@ func (r *Runtime) registerGLES() {
 
 	r.regSym("glGetShaderPrecisionFormat", func(c *arm64.CPU) error {
 		// void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint *range, GLint *precision)
+		precType := r.argU32(c, 1)
+		rngLo, rngHi, prec := uint32(127), uint32(127), uint32(23) // IEEE-754 float32
+		if precType >= 0x8DF3 && precType <= 0x8DF5 {               // GL_LOW_INT..GL_HIGH_INT
+			rngLo, rngHi, prec = 31, 30, 0
+		}
 		if c.X[2] != 0 {
-			r.Mem.Write32(c.X[2], 0x7FFF)
-			r.Mem.Write32(c.X[2]+4, 0x7FFF)
+			r.Mem.Write32(c.X[2], rngLo)
+			r.Mem.Write32(c.X[2]+4, rngHi)
 		}
 		if c.X[3] != 0 {
-			r.Mem.Write32(c.X[3], 23)
+			r.Mem.Write32(c.X[3], prec)
 		}
 		return nil
 	})

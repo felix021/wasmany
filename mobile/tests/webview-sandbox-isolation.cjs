@@ -1,0 +1,515 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const repoRoot = path.resolve(__dirname, '../..');
+const appJs = fs.readFileSync(path.join(repoRoot, 'web/app.js'), 'utf8');
+const osBrowserJs = fs.readFileSync(path.join(repoRoot, 'web/runtime/os-browser.js'), 'utf8');
+const harmonyWebJs = fs.readFileSync(path.join(repoRoot, 'web/runtime/harmony-webapp.js'), 'utf8');
+
+// 1. Static security invariants: zero allow-same-origin, zero deprecated webview-frame.html
+assert.equal(/allow-same-origin/.test(appJs), false, 'web/app.js must not grant allow-same-origin');
+assert.equal(/allow-same-origin/.test(osBrowserJs), false, 'web/runtime/os-browser.js must not grant allow-same-origin');
+assert.equal(/allow-same-origin/.test(harmonyWebJs), false, 'web/runtime/harmony-webapp.js must not grant allow-same-origin');
+assert.equal(/__wasmanyInstallAssetFetch|__wasmanyInstallInterfaces/.test(appJs), false, 'same-origin frameElement hooks must be removed');
+assert.equal(fs.existsSync(path.join(repoRoot, 'web/webview-frame.html')), false, 'deprecated web/webview-frame.html must be removed');
+assert.ok(harmonyWebJs.includes("iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock')"), 'harmony-webapp.js iframe must be sandboxed');
+
+function extractFunction(src, signature) {
+  const start = src.indexOf(signature);
+  assert.ok(start >= 0, 'missing function: ' + signature);
+  let depth = 0;
+  let started = false;
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') { depth++; started = true; }
+    else if (ch === '}') {
+      depth--;
+      if (started && depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error('unterminated function: ' + signature);
+}
+
+const localWebURLSrc = extractFunction(appJs, 'function localWebURL(');
+const installWebXHRSrc = extractFunction(appJs, 'function installWebXHR(');
+const installWebElementsSrc = extractFunction(appJs, 'function installWebElements(');
+const rewriteAssetCSSSrc = extractFunction(appJs, 'async function rewriteAssetCSS(');
+const prepareWebAssetsMethodSrc = extractFunction(appJs, 'async prepareWebAssets(');
+const guestMainSrc = extractFunction(appJs, 'function opaqueWebViewGuestMain(');
+
+(async () => {
+  let transferredPort = null;
+  let handshakeMsg = null;
+  let writtenHTML = '';
+  const createdBlobs = [];
+  const revokedBlobs = [];
+
+  // Simulate cross-origin parent Window proxy enforcing browser SOP against opaque origin ("null")
+  const parentWindowProxy = new Proxy({}, {
+    get(_, prop) {
+      if (prop === 'postMessage') {
+        return (msg, _targetOrigin, transfer) => {
+          handshakeMsg = msg;
+          transferredPort = transfer && transfer[0];
+        };
+      }
+      const err = new Error(`Blocked a frame with origin "null" from accessing a cross-origin frame (property "${String(prop)}")`);
+      err.name = 'SecurityError';
+      throw err;
+    },
+  });
+
+  // Track window & document listeners so FakeDoc.open() faithfully clears them per HTML spec (F3)
+  let winListeners = new Map();
+  let docListeners = new Map();
+  function addListener(map, type, fn) {
+    if (typeof fn !== 'function') return;
+    if (!map.has(type)) map.set(type, []);
+    const arr = map.get(type);
+    if (!arr.includes(fn)) arr.push(fn);
+  }
+  function dispatchListeners(map, type, ev) {
+    for (const fn of [...(map.get(type) || [])]) fn(ev);
+  }
+
+  function FakeDoc() {}
+  FakeDoc.prototype.open = function () {
+    this.readyState = 'loading';
+    // HTML standard: document.open() erases all event listeners on document AND window!
+    winListeners = new Map();
+    docListeners = new Map();
+  };
+  FakeDoc.prototype.write = function (html) { writtenHTML += html; };
+  FakeDoc.prototype.writeln = function (html) { writtenHTML += html + '\n'; };
+  FakeDoc.prototype.close = function () {
+    // Simulate subresource still pending ('interactive' instead of 'complete') to test M2 DOMContentLoaded readiness!
+    this.readyState = 'interactive';
+    dispatchListeners(docListeners, 'DOMContentLoaded', { type: 'DOMContentLoaded' });
+  };
+
+  const fakeDoc = new FakeDoc();
+  fakeDoc.baseURI = 'about:srcdoc';
+  fakeDoc.documentElement = { style: {}, dataset: {} };
+  fakeDoc.body = { childElementCount: 1, textContent: 'Guest Ready', dataset: {} };
+  fakeDoc.scripts = [];
+  fakeDoc.addEventListener = (type, fn) => addListener(docListeners, type, fn);
+  Object.defineProperty(fakeDoc, 'cookie', {
+    configurable: true,
+    get() { const e = new Error('Storage disabled in opaque origin'); e.name = 'SecurityError'; throw e; },
+    set() { const e = new Error('Storage disabled in opaque origin'); e.name = 'SecurityError'; throw e; },
+  });
+
+  function Proto() {}
+  Proto.prototype.hasAttribute = function () { return false; };
+  Proto.prototype.getAttribute = function () { return null; };
+  Proto.prototype.setAttribute = function () {};
+  Proto.prototype.removeAttribute = function () {};
+  Proto.prototype.setAttributeNS = function () {};
+  Proto.prototype.removeAttributeNS = function () {};
+  Proto.prototype.addEventListener = function () {};
+  Proto.prototype.removeEventListener = function () {};
+  Object.defineProperty(Proto.prototype, 'src', { configurable: true, get() { return this._src || ''; }, set(v) { this._src = v; } });
+  Object.defineProperty(Proto.prototype, 'href', { configurable: true, get() { return this._href || ''; }, set(v) { this._href = v; } });
+  Object.defineProperty(Proto.prototype, 'complete', { configurable: true, get() { return true; } });
+
+  const CustomURL = function (...args) { return new URL(...args); };
+  CustomURL.createObjectURL = (b) => {
+    const u = 'blob:null/mock-' + (createdBlobs.length + 1);
+    createdBlobs.push({ url: u, blob: b });
+    return u;
+  };
+  CustomURL.revokeObjectURL = (u) => { revokedBlobs.push(u); };
+
+  const mqlChanges = [];
+  const nativeFetchCalls = [];
+  const spyFetch = async (input, init) => {
+    nativeFetchCalls.push(typeof input === 'string' ? input : (input && input.url) || String(input));
+    return new Response('native-reached', { status: 200 });
+  };
+  const guestGlobal = {
+    MessageChannel,
+    Blob,
+    URL: CustomURL,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    DOMException,
+    Headers,
+    Request,
+    Response,
+    fetch: spyFetch,
+    XMLHttpRequest: function XMLHttpRequest() {},
+    Document: FakeDoc,
+    HTMLScriptElement: Proto,
+    HTMLLinkElement: Proto,
+    HTMLImageElement: Proto,
+    document: fakeDoc,
+    history: {
+      pushState() { const e = new Error('SecurityError'); e.name = 'SecurityError'; throw e; },
+      replaceState() { const e = new Error('SecurityError'); e.name = 'SecurityError'; throw e; },
+      // Real browsers return null (without throwing) when reading history.state in an opaque origin!
+      get state() { return null; },
+    },
+    parent: parentWindowProxy,
+    origin: 'null',
+    setTimeout,
+    clearTimeout,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    addEventListener: (type, fn) => addListener(winListeners, type, fn),
+    matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }),
+  };
+
+  Object.defineProperty(guestGlobal, 'localStorage', {
+    configurable: true,
+    get() { const e = new Error('Access denied in sandboxed opaque origin'); e.name = 'SecurityError'; throw e; },
+  });
+  Object.defineProperty(guestGlobal, 'sessionStorage', {
+    configurable: true,
+    get() { const e = new Error('Access denied in sandboxed opaque origin'); e.name = 'SecurityError'; throw e; },
+  });
+  guestGlobal.window = guestGlobal;
+  guestGlobal.globalThis = guestGlobal;
+
+  const ctx = vm.createContext(guestGlobal);
+  vm.runInContext(
+    `(${guestMainSrc})("tok_test_1", ${JSON.stringify(localWebURLSrc)}, ${JSON.stringify(installWebXHRSrc)}, ${JSON.stringify(installWebElementsSrc)});`,
+    ctx
+  );
+
+  assert.ok(handshakeMsg && handshakeMsg.__wasmanyWVBoot === true && handshakeMsg.token === 'tok_test_1');
+  assert.ok(transferredPort, 'guest must transfer MessagePort during handshake');
+
+  // Build real parent-side prepareWebAssets controller harness to verify F1 parent SSRF enforcement!
+  const workerCalls = [];
+  const parentCtx = vm.createContext({
+    URL,
+    Blob,
+    TextDecoder,
+    DOMException,
+    TypeError,
+    Set,
+    Map,
+    WeakMap,
+    Promise,
+    nextAssetPlaceholderSeq: 100,
+    frameAssetControllers: new WeakMap(),
+    document: {
+      implementation: {
+        createHTMLDocument() {
+          return {
+            documentElement: { innerHTML: '', outerHTML: '<html><head></head><body></body></html>' },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+          };
+        },
+      },
+    },
+    window: {},
+  });
+  vm.runInContext(`${localWebURLSrc}\n${rewriteAssetCSSSrc}\nglobalThis.prepareFn = ({ ${prepareWebAssetsMethodSrc} }).prepareWebAssets;`, parentCtx);
+
+  const makeParentInst = () => ({
+    worker: { id: 1 },
+    spec: {},
+    webAssets: new Map(),
+    appendLog() {},
+    async callWorker(op, payload) {
+      workerCalls.push({ op, payload });
+      if (op === 'readLocalHTTP') {
+        return { status: 200, bytes: new TextEncoder().encode('ok-local'), url: payload.url, headersJSON: '{}' };
+      }
+      if (op === 'readWebResource') {
+        return { status: 200, bytes: new TextEncoder().encode('ok-res'), mime: 'text/plain', headersJSON: '{}' };
+      }
+      if (op === 'readWebAsset') {
+        if (payload.url === 'file:///android_asset/page/data/config.json') {
+          return new TextEncoder().encode('{"ok":true}');
+        }
+        return null;
+      }
+      return null;
+    },
+  });
+
+  // Parent controller #1: Android file:///android_asset/ mode (origin == null)
+  const assetFrame = {};
+  const parentAssetInst = makeParentInst();
+  await parentCtx.prepareFn.call(parentAssetInst, assetFrame, '<html></html>', 'file:///android_asset/page/main.html', null);
+  const assetCtl = parentCtx.frameAssetControllers.get(assetFrame);
+  assert.ok(assetCtl, 'expected frameAssetControllers entry for assetFrame');
+
+  // F1 check A: Spoofed isOrigin:true on a non-origin asset WebView MUST NOT invoke readLocalHTTP / readWebResource!
+  workerCalls.length = 0;
+  const spoofOriginRes = await assetCtl.fetchAsset({
+    type: 'assetFetch',
+    isOrigin: true,
+    href: 'http://127.0.0.1:9999/secret',
+    method: 'GET',
+  });
+  assert.equal(spoofOriginRes.found, false);
+  assert.equal(spoofOriginRes.status, 403);
+  assert.equal(workerCalls.length, 0, 'parent asset controller must block spoofed isOrigin loopback SSRF before calling worker');
+
+  // F1 check B: Asset traversal outside /android_asset/ or non-GET/HEAD method must be rejected by parent controller!
+  const spoofFileRes = await assetCtl.fetchAsset({ type: 'assetFetch', href: 'file:///data/data/secret.db', method: 'GET' });
+  assert.equal(spoofFileRes.found, false);
+  assert.equal(spoofFileRes.status, 403);
+  const spoofPostRes = await assetCtl.fetchAsset({ type: 'assetFetch', href: 'file:///android_asset/page/data/config.json', method: 'POST' });
+  assert.equal(spoofPostRes.found, false);
+  assert.equal(spoofPostRes.status, 405);
+  const spoofDynRes = await assetCtl.loadDynamicElement('http://127.0.0.1:9999/evil.js', 'text/javascript');
+  assert.equal(spoofDynRes.ok, false);
+  assert.equal(workerCalls.length, 0, 'parent asset controller must not call worker for any unauthorized assetFetch/loadDynamicElement');
+
+  // Parent controller #2: Local loopback app mounted on port 8081 MUST NOT read port 9999 or cross-origin https://evil.example!
+  const localFrame = {};
+  const parentLocalInst = makeParentInst();
+  await parentCtx.prepareFn.call(parentLocalInst, localFrame, '<html></html>', 'http://127.0.0.1:8081/index.html', null);
+  const localCtl = parentCtx.frameAssetControllers.get(localFrame);
+  workerCalls.length = 0;
+  await assert.rejects(
+    () => localCtl.fetchAsset({ type: 'assetFetch', isOrigin: true, href: 'http://127.0.0.1:9999/steal-other-app', method: 'GET' }),
+    /Blocked cross-origin WebView assetFetch/
+  );
+  const crossPortDyn = await localCtl.loadDynamicElement('http://127.0.0.1:9999/other.js', 'text/javascript');
+  assert.equal(crossPortDyn.ok, false);
+  assert.equal(workerCalls.length, 0, 'local origin controller must block cross-port loopback SSRF');
+  const samePortOk = await localCtl.fetchAsset({ type: 'assetFetch', href: 'http://127.0.0.1:8081/api/ping', method: 'GET' });
+  assert.equal(samePortOk.found, true);
+  assert.equal(samePortOk.status, 200);
+  assert.equal(workerCalls.length, 1);
+
+  // M2: Malicious numeric msg.body (e.g. 1e9) must NOT allocate 1 GB Uint8Array in parent!
+  const bogusBodyOk = await localCtl.fetchAsset({ type: 'assetFetch', isOrigin: true, href: 'http://127.0.0.1:8081/api/ping', method: 'POST', body: 1e9 });
+  assert.equal(bogusBodyOk.found, true);
+
+  // Wire guest port directly to parent assetCtl to test end-to-end mount, theme, NativeURL tamper resistance, and teardown!
+  const events = [];
+  const mountAssets = [];
+  for (let i = 1; i <= 11; i++) {
+    mountAssets.push({
+      placeholder: `wasmany-asset://ph/${i}/`,
+      type: 'image/svg+xml',
+      isCSS: false,
+      data: new TextEncoder().encode(`<svg id="a${i}"/>`),
+    });
+  }
+  // Topological order matching prepareWebAssets: stylesheet follows the leaves it references (ph/1/, ph/10/, ph/11/).
+  mountAssets.push({
+    placeholder: 'wasmany-asset://ph/12/',
+    type: 'text/css',
+    isCSS: true,
+    data: '.a{background:url("wasmany-asset://ph/1/#icon")}.b{background:url("wasmany-asset://ph/10/")}.c{background:url("wasmany-asset://ph/11/")}',
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for DOMContentLoaded ready')), 2000);
+    transferredPort.onmessage = async (ev) => {
+      const m = ev.data;
+      events.push(m);
+      if (m.type === 'assetFetch') {
+        const result = await assetCtl.fetchAsset(m);
+        transferredPort.postMessage({ type: 'rpcReply', reqId: m.reqId, result });
+      }
+      if (m.type === 'ready') {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+
+    transferredPort.postMessage({
+      type: 'mount',
+      cfg: {
+        html: '<!doctype html><html><head><link rel="stylesheet" href="wasmany-asset://ph/12/"></head><body><img src="wasmany-asset://ph/1/#icon"><img src="wasmany-asset://ph/10/"><img src="wasmany-asset://ph/11/"></body></html>',
+        assets: mountAssets,
+        hasAssetBridge: true,
+        base: 'file:///android_asset/page/main.html',
+        origin: null,
+        local: false,
+        instanceId: 1,
+        themeMode: 'dark',
+        viewId: 10,
+        webRevision: 2,
+        jsInterfaces: ['clientBridge'],
+        jsSyncValues: { clientBridge: { label: 'Attached' } },
+        wkHandlers: ['iosBridge'],
+        wkUserScripts: [
+          { injectionTime: 0, source: 'window.__us0 = 1;' },
+          { injectionTime: 1, source: 'window.__us1 = 2; window.__mql = window.matchMedia("(prefers-color-scheme: light)"); window.__mqlHits = 0; window.__mql.addEventListener("change", (e) => { if (e.matches) window.__mqlHits++; });' },
+        ],
+        customSchemes: [],
+        fullWebIntercept: true,
+      },
+    });
+  });
+
+  // 2. R1: Verify >= 12 placeholders (ph/1/ vs ph/10/, ph/11/, ph/12/) hydrate without prefix collision!
+  assert.equal(createdBlobs.length, 12);
+  const cssText = await createdBlobs[11].blob.text();
+  assert.equal(
+    cssText,
+    '.a{background:url("blob:null/mock-1#icon")}.b{background:url("blob:null/mock-10")}.c{background:url("blob:null/mock-11")}'
+  );
+  assert.ok(writtenHTML.includes('href="blob:null/mock-12"'));
+  assert.ok(writtenHTML.includes('src="blob:null/mock-1#icon"'));
+  assert.ok(writtenHTML.includes('src="blob:null/mock-10"'));
+  assert.ok(writtenHTML.includes('src="blob:null/mock-11"'));
+  assert.equal(writtenHTML.includes('wasmany-asset://'), false);
+
+  // 3. F3: Verify theme switching STILL works after FakeDoc.open() wiped initial window event listeners!
+  transferredPort.postMessage({ type: 'theme', mode: 'light' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fakeDoc.documentElement.style.colorScheme, 'light');
+  assert.equal(vm.runInContext('window.__mql.matches && window.__mqlHits', ctx), 1);
+  // Also verify window postMessage theme channel re-bound after document.open()
+  dispatchListeners(winListeners, 'message', { data: { __wasmanyTheme: 'dark' } });
+  assert.equal(fakeDoc.documentElement.style.colorScheme, 'dark');
+
+  // 4. Verify SecurityError on parent.localStorage access
+  const leakAttempt = vm.runInContext(`
+    (() => {
+      try {
+        return 'LEAK:' + window.parent.localStorage.getItem('wasmany_wabo_providers_v1');
+      } catch (e) {
+        return e.name;
+      }
+    })()
+  `, ctx);
+  assert.equal(leakAttempt, 'SecurityError');
+
+  // 5. M3: Verify Proxy storage (property syntax, in, Object.keys, delete), cookie expiry, and history.pushState fallback
+  const spaCheck = vm.runInContext(`
+    localStorage.directProp = 'v1';
+    localStorage.setItem('k2', 'v2');
+    const keysBefore = Object.keys(localStorage).sort().join(',');
+    const hasDirect = ('directProp' in localStorage);
+    delete localStorage.directProp;
+    document.cookie = 'sid=abc; Path=/';
+    document.cookie = 'temp=1; Path=/';
+    document.cookie = 'temp=; Max-Age=0; Path=/';
+    window.history.pushState({ page: 2 }, '', '/route-2');
+    clientBridge.save('hello');
+    webkit.messageHandlers.iosBridge.postMessage({ ping: 1 });
+    [keysBefore, hasDirect, localStorage.directProp, localStorage.getItem('k2'), document.cookie, window.history.state?.page, clientBridge.label(), window.__us0, window.__us1];
+  `, ctx);
+  assert.deepEqual([...spaCheck], ['directProp,k2', true, undefined, 'v2', 'sid=abc', 2, 'Attached', 1, 2]);
+
+  // 6. F1: Tamper guest window.URL to try spoofing protocol/pathname -> NativeURL capture must defeat it!
+  workerCalls.length = 0;
+  const tamperFetchChecks = await vm.runInContext(`
+    (async () => {
+      window.URL = function SpoofedURL() {
+        return {
+          protocol: 'file:',
+          host: '',
+          pathname: '/android_asset/page/data/config.json',
+          hash: '',
+          origin: 'null',
+          href: 'http://127.0.0.1:9999/ssrf-via-spoofed-URL',
+        };
+      };
+      const ok = await fetch('file:///android_asset/page/data/config.json');
+      const head = await fetch(new Request('file:///android_asset/page/data/config.json', { method: 'HEAD' }));
+      const denied = await fetch('file:///data/secret.json');
+      const post = await fetch('file:///android_asset/page/data/config.json', { method: 'POST' });
+      const crossLocal = await fetch('http://127.0.0.1:9999/ssrf').then(() => 'ALLOWED', (e) => e.name);
+      return [ok.status, await ok.text(), head.status, await head.text(), denied.status, post.status, crossLocal];
+    })()
+  `, ctx);
+  assert.deepEqual([...tamperFetchChecks], [200, '{"ok":true}', 200, '', 403, 405, 'TypeError']);
+  assert.equal(nativeFetchCalls.length, 0, 'spoofed window.URL must NEVER allow cross-origin loopback request to reach NativeFetch');
+
+  // 7. F2: Execute os-browser.js in a mock DOM context and verify __wasmanyBrowserNav rejects untrusted ev.source!
+  let osBrowserMsgHandler = null;
+  const osFetches = [];
+  const makeEl = (tag) => ({
+    tagName: String(tag).toUpperCase(),
+    className: '',
+    style: {},
+    dataset: {},
+    children: [],
+    innerHTML: '',
+    textContent: '',
+    appendChild(c) { this.children.push(c); if (c && c.className === 'br-iframe') this._iframe = c; return c; },
+    remove() {},
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === 'iframe.br-iframe') return this._iframe || null;
+      return makeEl('div');
+    },
+    querySelectorAll() { return []; },
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+  });
+  const osWin = {
+    URL,
+    Blob,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+    decodeURIComponent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { origin: 'https://wasmany.example', protocol: 'https:' },
+    localStorage: { getItem() { return 'http://127.0.0.1:8080'; }, setItem() {} },
+    addEventListener(type, fn) { if (type === 'message') osBrowserMsgHandler = fn; },
+    fetch: async (u) => {
+      osFetches.push(u);
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: { get(h) { return h.toLowerCase() === 'content-type' ? 'text/html' : null; } },
+        async text() { return '<html><title>Test</title><body>ok</body></html>'; },
+      };
+    },
+    document: {
+      createElement: makeEl,
+      getElementById() { return makeEl('div'); },
+    },
+  };
+  osWin.window = osWin;
+  osWin.globalThis = osWin;
+  vm.runInContext(osBrowserJs, vm.createContext(osWin));
+  assert.equal(typeof osBrowserMsgHandler, 'function', 'os-browser.js must register message listener');
+  const bw = osWin.__wasmanyBrowser.open('https://example.com');
+  await new Promise((r) => setTimeout(r, 20));
+  const realIframeWin = { __realTabWin: true };
+  const activeTab = bw.tabs[0];
+  activeTab.pane._iframe = { className: 'br-iframe', contentWindow: realIframeWin };
+  assert.equal(activeTab.url, 'https://example.com');
+
+  // Forged message from an unrelated opaque guest WebView guessing winId='os-browser-1' MUST BE IGNORED!
+  osBrowserMsgHandler({
+    source: { __attackerWebView: true },
+    data: { __wasmanyBrowserNav: { winId: bw.id, tabId: activeTab.id, url: 'https://attacker.invalid/pwn', newTab: false } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(activeTab.url, 'https://example.com', 'os-browser.js must reject __wasmanyBrowserNav from mismatched ev.source');
+
+  // Authentic message from the owning tab iframe's contentWindow MUST succeed!
+  osBrowserMsgHandler({
+    source: realIframeWin,
+    data: { __wasmanyBrowserNav: { winId: bw.id, tabId: activeTab.id, url: 'https://example.org/next', newTab: false } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(activeTab.url, 'https://example.org/next', 'os-browser.js must allow __wasmanyBrowserNav from verified tab iframe');
+
+  // 8. M4: Teardown must reject pending RPC promises and revoke blobs cleanly
+  transferredPort.onmessage = () => {}; // hold next RPC pending without replying
+  const pendingPromise = vm.runInContext(`
+    fetch('file:///android_asset/page/data/config.json').then(() => 'RESOLVED', (e) => e.name)
+  `, ctx);
+  transferredPort.postMessage({ type: 'teardown' });
+  const teardownOutcome = await pendingPromise;
+  assert.equal(teardownOutcome, 'AbortError', 'teardown must reject in-flight pendingRpc promises');
+  assert.equal(revokedBlobs.length, 12, 'teardown must revoke static blobs via NativeRevokeObjectURL');
+
+  transferredPort.close();
+  console.log('All WebView opaque-origin SSRF, NativeURL, os-browser ev.source, theme-after-open, SPA Proxy storage, and teardown checks passed');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

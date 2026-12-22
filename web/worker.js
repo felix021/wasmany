@@ -395,6 +395,12 @@ async function ensureRuntimeReady(runtimeBase, platform, arm64Mode, dalvikMode, 
       if (!rawBytes) {
         const rRaw = await fetchBytesWithProgress(primaryRawKey, onProgress);
         if (!rRaw.ok) {
+          if (!canGz && (rRaw.status === 404 || gzStatus === 0)) {
+            throw new Error(
+              'Failed to load ' + file + ' (raw HTTP ' + (rRaw.status || 0) +
+              '): this deployment serves gzipped WebAssembly (.wasm.gz) only and requires a modern browser with DecompressionStream support (Chrome 80+, Edge 80+, Safari 16.4+, Firefox 113+).'
+            );
+          }
           throw new Error('Failed to load ' + file + ' (gz ' + gzStatus + ' / raw ' + (rRaw.status || 0) + ')');
         }
         rawBytes = rRaw.bytes;

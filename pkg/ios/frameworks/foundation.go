@@ -386,9 +386,6 @@ func (e *Env) registerFoundationCFunctions() {
 	})
 	rt.RegisterSymbol("_NSGetUncaughtExceptionHandler", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_NSSetUncaughtExceptionHandler", func(rt *objc.Runtime) {})
-	rt.RegisterSymbol("_CFStringCreateWithCString", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = rt.MakeNSString(rt.Mem.ReadCString(rt.CPU.X[1]))
-	})
 	rt.RegisterSymbol("_CFURLCreateStringByAddingPercentEscapes", func(rt *objc.Runtime) {
 		s := rt.GoString(rt.CPU.X[1])
 		rt.CPU.X[0] = rt.MakeNSString(url.QueryEscape(s))
@@ -396,26 +393,6 @@ func (e *Env) registerFoundationCFunctions() {
 	rt.RegisterSymbol("_CFURLCreateWithFileSystemPath", func(rt *objc.Runtime) {
 		p := rt.GoString(rt.CPU.X[1])
 		rt.CPU.X[0] = rt.AllocHostObj("NSURL", e.fileURLForPath(p, rt.CPU.X[3] != 0))
-	})
-	rt.RegisterSymbol("_CFArrayCreate", func(rt *objc.Runtime) {
-		vals, cnt := rt.CPU.X[1], rt.CPU.X[2]
-		items := make([]uint64, cnt)
-		for i := uint64(0); i < cnt; i++ {
-			items[i] = rt.Mem.Read64(vals + i*8)
-		}
-		rt.CPU.X[0] = e.MakeNSArray(items)
-	})
-	rt.RegisterSymbol("_CFArrayGetCount", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = uint64(len(e.ReadNSArray(rt.CPU.X[0])))
-	})
-	rt.RegisterSymbol("_CFArrayGetValueAtIndex", func(rt *objc.Runtime) {
-		items := e.ReadNSArray(rt.CPU.X[0])
-		idx := int(rt.CPU.X[1])
-		if idx >= 0 && idx < len(items) {
-			rt.CPU.X[0] = items[idx]
-		} else {
-			rt.CPU.X[0] = 0
-		}
 	})
 	rt.RegisterSymbol("_CFRunLoopGetMain", func(rt *objc.Runtime) { rt.CPU.X[0] = 1 })
 	rt.RegisterSymbol("_CFRunLoopGetCurrent", func(rt *objc.Runtime) { rt.CPU.X[0] = 1 })

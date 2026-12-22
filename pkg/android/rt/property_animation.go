@@ -60,15 +60,20 @@ func (e *Env) registerPropertyAnimator() {
 		})
 		method := []string{"alpha", "translationX", "translationY"}[i]
 		v.RegisterNative(anim, method, "(F)"+anim, func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-			p := o.Data.(*propertyAnimator)
+			p := getPropertyAnimator(o)
+			if p == nil {
+				return vm.RefVal(o), nil
+			}
 			if x := a[0].Float(); finiteProperty(x) {
 				p.target[i] = x
-				p.mask |= 1 << i
-				if e.propertyRuns == nil {
-					e.propertyRuns = make(map[*propertyAnimator]*propertyRun)
-				}
-				if _, active := e.propertyRuns[p]; !active {
-					e.propertyRuns[p] = nil
+				if p.view != nil {
+					p.mask |= 1 << i
+					if e.propertyRuns == nil {
+						e.propertyRuns = make(map[*propertyAnimator]*propertyRun)
+					}
+					if _, active := e.propertyRuns[p]; !active {
+						e.propertyRuns[p] = nil
+					}
 				}
 			}
 			return vm.RefVal(o), nil
@@ -76,8 +81,11 @@ func (e *Env) registerPropertyAnimator() {
 	}
 	for _, method := range []string{"setDuration", "setStartDelay"} {
 		v.RegisterNative(anim, method, "(J)"+anim, func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-			p := o.Data.(*propertyAnimator)
-			t := max(time.Duration(0), time.Duration(a[0].Long())*time.Millisecond)
+			p := getPropertyAnimator(o)
+			if p == nil {
+				return vm.RefVal(o), nil
+			}
+			t := clampMillisDuration(a[0].Long())
 			if method == "setDuration" {
 				p.duration = t
 			} else {
@@ -87,7 +95,9 @@ func (e *Env) registerPropertyAnimator() {
 		})
 	}
 	v.RegisterNative(anim, "setListener", "(Landroid/animation/Animator$AnimatorListener;)"+anim, func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		o.Data.(*propertyAnimator).listener = a[0].Ref
+		if p := getPropertyAnimator(o); p != nil {
+			p.listener = a[0].Ref
+		}
 		return vm.RefVal(o), nil
 	})
 	v.RegisterNative(anim, "setInterpolator", "(Landroid/animation/TimeInterpolator;)"+anim, func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -95,15 +105,41 @@ func (e *Env) registerPropertyAnimator() {
 		return vm.RefVal(o), nil
 	})
 	v.RegisterNative(anim, "start", "()V", func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		e.beginProperties(o.Data.(*propertyAnimator), time.Now())
+		if p := getPropertyAnimator(o); p != nil && p.view != nil {
+			e.beginProperties(p, time.Now())
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative(anim, "cancel", "()V", func(v *vm.VM, o *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		p := o.Data.(*propertyAnimator)
-		p.mask = 0
-		e.stopProperties(p, true)
+		if p := getPropertyAnimator(o); p != nil {
+			p.mask = 0
+			e.stopProperties(p, true)
+		}
 		return vm.NullVal(), nil
 	})
+}
+
+func getPropertyAnimator(o *vm.Object) *propertyAnimator {
+	if o == nil {
+		return nil
+	}
+	if p, ok := o.Data.(*propertyAnimator); ok && p != nil {
+		return p
+	}
+	p := &propertyAnimator{target: [3]float32{1, 0, 0}, duration: 300 * time.Millisecond}
+	o.Data = p
+	return p
+}
+
+func clampMillisDuration(ms int64) time.Duration {
+	if ms <= 0 {
+		return 0
+	}
+	const maxMillis = int64(math.MaxInt64 / int64(time.Millisecond))
+	if ms > maxMillis {
+		ms = maxMillis
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func finiteProperty(x float32) bool { return !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0) }
@@ -133,6 +169,10 @@ func (e *Env) stopProperties(p *propertyAnimator, cancel bool) {
 }
 
 func (e *Env) beginProperties(p *propertyAnimator, now time.Time) {
+	if p == nil || p.view == nil {
+		delete(e.propertyRuns, p)
+		return
+	}
 	if p.mask == 0 {
 		return
 	}
@@ -151,6 +191,10 @@ func (e *Env) beginProperties(p *propertyAnimator, now time.Time) {
 
 func (e *Env) tickProperties(now time.Time) {
 	for p, r := range e.propertyRuns {
+		if p == nil || p.view == nil {
+			delete(e.propertyRuns, p)
+			continue
+		}
 		if p.mask != 0 {
 			e.beginProperties(p, now)
 			r = e.propertyRuns[p]

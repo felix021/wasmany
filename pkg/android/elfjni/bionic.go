@@ -7,7 +7,6 @@ import (
 	"math"
 	"path"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2043,6 +2042,8 @@ func (r *Runtime) initBionic() {
 				d = 50 * time.Millisecond
 			}
 			guesttime.Sleep(d, r.closedCh)
+		} else {
+			r.cooperativeYield()
 		}
 		cpu.X[0] = 0
 		return nil
@@ -2715,9 +2716,11 @@ func (r *Runtime) initBionic() {
 			}
 			if d > 0 {
 				guesttime.Sleep(d, r.closedCh)
+			} else {
+				r.cooperativeYield()
 			}
 		} else {
-			runtime.Gosched()
+			r.cooperativeYield()
 		}
 		cpu.X[0] = 0
 		return nil
@@ -2733,15 +2736,17 @@ func (r *Runtime) initBionic() {
 			}
 			if d > 0 {
 				guesttime.Sleep(d, r.closedCh)
+			} else {
+				r.cooperativeYield()
 			}
 		} else {
-			runtime.Gosched()
+			r.cooperativeYield()
 		}
 		cpu.X[0] = 0
 		return nil
 	})
 	r.regSym("sched_yield", func(cpu *arm64.CPU) error {
-		runtime.Gosched()
+		r.cooperativeYield()
 		cpu.X[0] = 0
 		return nil
 	})
@@ -2857,10 +2862,12 @@ func (r *Runtime) initBionic() {
 		}
 		r.mu.Lock()
 		va, ok := r.ExportSyms[name]
-		if !ok {
-			va = r.symTramp[name]
-		}
 		r.mu.Unlock()
+		if !ok {
+			r.trapMu.RLock()
+			va = r.symTramp[name]
+			r.trapMu.RUnlock()
+		}
 		cpu.X[0] = va
 		return nil
 	})
@@ -2918,11 +2925,20 @@ func (r *Runtime) initBionic() {
 			return nil
 		}
 		// Snapshot loaded ELF modules sorted by load base for deterministic walk.
+		// Cache persistent dlpi_name C-string on LoadedELF.NameAddr (matching Bionic soinfo lifetime).
 		type modInfo struct {
-			name  string
-			bias  uint64
-			phdr  uint64
-			phnum uint16
+			nameAddr uint64
+			bias     uint64
+			phdr     uint64
+			phnum    uint16
+		}
+		pkg := "app"
+		if r.Env != nil {
+			if r.Env.PkgName != "" {
+				pkg = r.Env.PkgName
+			} else if r.Env.HW != nil && r.Env.HW.AppPackage() != "" {
+				pkg = r.Env.HW.AppPackage()
+			}
 		}
 		r.mu.Lock()
 		mods := make([]modInfo, 0, len(r.LoadedLibs))
@@ -2930,7 +2946,17 @@ func (r *Runtime) initBionic() {
 			if m == nil || m.PhdrAddr == 0 || m.Phnum == 0 {
 				continue
 			}
-			mods = append(mods, modInfo{name: m.Name, bias: m.Bias, phdr: m.PhdrAddr, phnum: m.Phnum})
+			if m.NameAddr == 0 {
+				libFile := m.Name
+				if !strings.HasPrefix(libFile, "lib") {
+					libFile = "lib" + libFile
+				}
+				if !strings.HasSuffix(libFile, ".so") {
+					libFile += ".so"
+				}
+				m.NameAddr = r.Mem.AllocCString("/data/app/" + pkg + "/lib/arm64/" + libFile)
+			}
+			mods = append(mods, modInfo{nameAddr: m.NameAddr, bias: m.Bias, phdr: m.PhdrAddr, phnum: m.Phnum})
 		}
 		r.mu.Unlock()
 		sort.Slice(mods, func(i, j int) bool { return mods[i].bias < mods[j].bias })
@@ -2939,11 +2965,12 @@ func (r *Runtime) initBionic() {
 		//   uint64 dlpi_addr; char *dlpi_name; Elf64_Phdr *dlpi_phdr; uint16 dlpi_phnum; pad
 		const infoSize = 32
 		infoPtr := r.Mem.Calloc(1, infoSize)
+		defer r.Mem.Free(infoPtr)
+		var zeroInfo [infoSize]byte
 		for _, m := range mods {
-			_ = r.Mem.WriteBytes(infoPtr, make([]byte, infoSize))
-			namePtr := r.Mem.AllocCString("/data/app/" + m.name + "/lib/arm64/lib" + m.name + ".so")
+			_ = r.Mem.WriteBytes(infoPtr, zeroInfo[:])
 			r.Mem.Write64(infoPtr+0, m.bias)
-			r.Mem.Write64(infoPtr+8, namePtr)
+			r.Mem.Write64(infoPtr+8, m.nameAddr)
 			r.Mem.Write64(infoPtr+16, m.phdr)
 			r.Mem.Write16(infoPtr+24, m.phnum)
 			res, err := cpu.Call(cb, infoPtr, infoSize, data)

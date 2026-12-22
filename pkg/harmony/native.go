@@ -125,6 +125,15 @@ func (ctx *pandaExecCtx) loadNative(name string) *nativeModule {
 }
 
 func (m *nativeModule) releaseFailedStart() {
+	for _, surface := range m.xcomponents {
+		if surface != nil && surface.component != nil && surface.component.module == m {
+			surface.component.created = false
+			surface.component.module = nil
+			surface.component.handle = 0
+			surface.component.exports = pandaVal{}
+		}
+	}
+	m.xcomponents = nil
 	m.releasePthreads()
 	m.closeHiTrace()
 	m.releaseImageState()

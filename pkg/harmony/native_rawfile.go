@@ -306,8 +306,13 @@ func (m *nativeModule) openRawDir(names []string) uint64 {
 			dir.offsets[i] = pos
 			pos += uint32(copy(buf[pos:], name) + 1)
 		}
+		aligned := (size + 4095) &^ 4095
+		const maxRawDirMapping = uvDefaultAddr - rawDirMappingBase
+		if aligned > maxRawDirMapping || state.mapping > maxRawDirMapping-aligned {
+			return 0
+		}
 		dir.addr = rawDirMappingBase + state.mapping
-		state.mapping += (size + 4095) &^ 4095
+		state.mapping += aligned
 		m.cpu.Mem.Map(dir.addr, buf, "rawfile directory names").ROEnd = size
 	}
 	if state.dirs == nil {

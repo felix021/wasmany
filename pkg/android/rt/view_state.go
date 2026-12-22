@@ -169,9 +169,9 @@ func (e *Env) registerViewState() {
 	})
 	v.RegisterNative(activity, "onRestoreInstanceState", activityStateCallback, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		root := self.GetField("_contentView").Ref
-		hierarchy := bundleValues(args[0].Ref)[hierarchyKey].Ref
+		hierarchy := bundleUnwrapVal(bundleValues(args[0].Ref)[hierarchyKey]).Ref
 		if root != nil && hierarchy != nil {
-			if items := bundleValues(hierarchy)[viewsKey]; items.Ref != nil {
+			if items := bundleUnwrapVal(bundleValues(hierarchy)[viewsKey]); items.Ref != nil {
 				return v.CallVirtual(root, "restoreHierarchyState", viewStateContainer, items)
 			}
 		}

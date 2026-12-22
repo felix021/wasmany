@@ -129,10 +129,50 @@ func (r *Runtime) hostToIPv4(host string) uint32 {
 	if ip, ok := r.dnsHostIP[h]; ok {
 		return ip
 	}
+	const (
+		maxLinuxDNSEntries = 1024
+		synthIPMin         = uint32(0xC6120001) // 198.18.0.1 (RFC 2544 198.18.0.0/15)
+		synthIPMax         = uint32(0xC613FFFE) // 198.19.255.254
+	)
+	for len(r.dnsHostIP) >= maxLinuxDNSEntries {
+		if len(r.dnsFIFO) > 0 {
+			oldHost := r.dnsFIFO[0]
+			r.dnsFIFO = r.dnsFIFO[1:]
+			if len(r.dnsFIFO) == 0 {
+				r.dnsFIFO = nil
+			}
+			if oldIP, exists := r.dnsHostIP[oldHost]; exists {
+				delete(r.dnsHostIP, oldHost)
+				delete(r.dnsIPHost, oldIP)
+			}
+			continue
+		}
+		for oldHost, oldIP := range r.dnsHostIP {
+			delete(r.dnsHostIP, oldHost)
+			delete(r.dnsIPHost, oldIP)
+			break
+		}
+	}
+	if r.nextSynthIP < synthIPMin || r.nextSynthIP > synthIPMax {
+		r.nextSynthIP = synthIPMin
+	}
 	ip := r.nextSynthIP
-	r.nextSynthIP++
+	for {
+		if _, used := r.dnsIPHost[ip]; !used {
+			break
+		}
+		ip++
+		if ip > synthIPMax {
+			ip = synthIPMin
+		}
+	}
+	r.nextSynthIP = ip + 1
+	if r.nextSynthIP > synthIPMax {
+		r.nextSynthIP = synthIPMin
+	}
 	r.dnsHostIP[h] = ip
 	r.dnsIPHost[ip] = h
+	r.dnsFIFO = append(r.dnsFIFO, h)
 	return ip
 }
 
@@ -1034,12 +1074,21 @@ func (r *Runtime) handleNetLibcSym(c *x86.CPU, sym string) bool {
 		}
 		ip4 := r.hostToIPv4(node)
 		sa := r.Mem.Calloc(1, 16)
+		if sa == 0 {
+			r.cRet(c, ^uint64(9)) // EAI_MEMORY (-10)
+			return true
+		}
 		r.writeLinuxSockaddrIn(sa, 0, ip4, port)
 		// glibc struct addrinfo:
 		// 64-bit (48B): flags@0, family@4, socktype@8, proto@12, addrlen@16, ai_addr@24, ai_canonname@32, ai_next@40
 		// 32-bit (32B): flags@0, family@4, socktype@8, proto@12, addrlen@16, ai_addr@20, ai_canonname@24, ai_next@28
 		if r.Mode64 {
 			ai := r.Mem.Calloc(1, 48)
+			if ai == 0 {
+				r.Mem.Free(sa)
+				r.cRet(c, ^uint64(9)) // EAI_MEMORY (-10)
+				return true
+			}
 			r.Mem.Write32(ai+4, linuxAFInet)
 			r.Mem.Write32(ai+8, sockType)
 			r.Mem.Write32(ai+12, proto)
@@ -1048,6 +1097,11 @@ func (r *Runtime) handleNetLibcSym(c *x86.CPU, sym string) bool {
 			r.Mem.Write64(resPtr, ai)
 		} else {
 			ai := r.Mem.Calloc(1, 32)
+			if ai == 0 {
+				r.Mem.Free(sa)
+				r.cRet(c, ^uint64(9)) // EAI_MEMORY (-10)
+				return true
+			}
 			r.Mem.Write32(ai+4, linuxAFInet)
 			r.Mem.Write32(ai+8, sockType)
 			r.Mem.Write32(ai+12, proto)
@@ -1058,6 +1112,27 @@ func (r *Runtime) handleNetLibcSym(c *x86.CPU, sym string) bool {
 		r.cRet(c, 0)
 		return true
 	case "freeaddrinfo":
+		cur := r.cArg(c, 0)
+		for steps := 0; cur != 0 && steps < 64; steps++ {
+			var sa, canon, next uint64
+			if r.Mode64 {
+				sa = r.Mem.Read64(cur + 24)
+				canon = r.Mem.Read64(cur + 32)
+				next = r.Mem.Read64(cur + 40)
+			} else {
+				sa = uint64(r.Mem.Read32(cur + 20))
+				canon = uint64(r.Mem.Read32(cur + 24))
+				next = uint64(r.Mem.Read32(cur + 28))
+			}
+			if sa != 0 {
+				r.Mem.Free(sa)
+			}
+			if canon != 0 {
+				r.Mem.Free(canon)
+			}
+			r.Mem.Free(cur)
+			cur = next
+		}
 		r.cRet(c, 0)
 		return true
 	case "gai_strerror":

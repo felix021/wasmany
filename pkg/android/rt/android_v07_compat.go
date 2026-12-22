@@ -740,6 +740,9 @@ func (e *Env) RegisterAndroidV07Compat() {
 	v.RegisterNative("Ljava/nio/CharBuffer;", "rewind", "()Ljava/nio/CharBuffer;", cbRewind)
 	v.RegisterNative("Ljava/nio/CharBuffer;", "compact", "()Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
 		rem := cb.lim - cb.pos
 		for i := 0; i < rem; i++ {
 			cb.setAt(i, cb.getAt(cb.pos+i))
@@ -827,6 +830,9 @@ func (e *Env) RegisterAndroidV07Compat() {
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "put", "(C)Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
 		if cb.pos >= cb.lim {
 			return vm.NullVal(), v.NewThrowable("Ljava/nio/BufferOverflowException;", "")
 		}
@@ -836,6 +842,9 @@ func (e *Env) RegisterAndroidV07Compat() {
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "put", "(IC)Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
 		idx := int(args[0].Int())
 		if idx < 0 || idx >= cb.lim {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "")
@@ -844,13 +853,49 @@ func (e *Env) RegisterAndroidV07Compat() {
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "put", "(Ljava/lang/String;)Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		u := charSeqUTF16(args[0].Ref)
 		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "")
+		}
+		u := charSeqUTF16(args[0].Ref)
 		if len(u) > cb.lim-cb.pos {
 			return vm.NullVal(), v.NewThrowable("Ljava/nio/BufferOverflowException;", "")
 		}
 		for _, ch := range u {
 			cb.setAt(cb.pos, ch)
+			cb.pos++
+		}
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Ljava/nio/CharBuffer;", "put", "([C)Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		src := args[0].Ref
+		if src == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "")
+		}
+		return v.CallVirtual(self, "put", "([CII)Ljava/nio/CharBuffer;", args[0], vm.IntVal(0), vm.IntVal(int32(len(src.Ints()))))
+	})
+	v.RegisterNative("Ljava/nio/CharBuffer;", "put", "([CII)Ljava/nio/CharBuffer;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
+		src := args[0].Ref
+		if src == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "")
+		}
+		off, length := int(args[1].Int()), int(args[2].Int())
+		ints := src.Ints()
+		if off < 0 || length < 0 || off+length > len(ints) {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "")
+		}
+		if length > cb.lim-cb.pos {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/BufferOverflowException;", "")
+		}
+		for i := 0; i < length; i++ {
+			cb.setAt(cb.pos, uint16(ints[off+i]))
 			cb.pos++
 		}
 		return vm.RefVal(self), nil
@@ -861,13 +906,23 @@ func (e *Env) RegisterAndroidV07Compat() {
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "array", "()[C", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
 		if cb.arrObj == nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "")
 		}
 		return vm.RefVal(cb.arrObj), nil
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "arrayOffset", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(int32(getCB(self).offset)), nil
+		cb := getCB(self)
+		if cb.readOnly {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/ReadOnlyBufferException;", "")
+		}
+		if cb.arrObj == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "")
+		}
+		return vm.IntVal(int32(cb.offset)), nil
 	})
 	v.RegisterNative("Ljava/nio/CharBuffer;", "isReadOnly", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(getCB(self).readOnly), nil
@@ -1486,14 +1541,111 @@ func (e *Env) RegisterAndroidV07Compat() {
 	v.RegisterNative("Landroid/net/NetworkInfo;", "isRoaming", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.BoolVal(false), nil })
 
 	// 15. Configuration.equals/diff & Thread.getAllStackTraces
+	configRefEq := func(a, b *vm.Object) bool {
+		if a == b {
+			return true
+		}
+		if a == nil || b == nil {
+			return false
+		}
+		res, exc := v.CallVirtual(a, "equals", "(Ljava/lang/Object;)Z", vm.RefVal(b))
+		return exc == nil && res.Bool()
+	}
+	configDiff := func(a, delta *vm.Object) int32 {
+		const (
+			configLocale             = 0x0004
+			configOrientation        = 0x0080
+			configScreenLayout       = 0x0100
+			configUIMode             = 0x0200
+			configScreenSize         = 0x0400
+			configSmallestScreenSize = 0x0800
+			configDensity            = 0x1000
+			configLayoutDirection    = 0x2000
+			configFontScale          = 0x40000000
+		)
+		if a == delta || a == nil || delta == nil {
+			return 0
+		}
+		var mask int32
+		if df := delta.GetField("fontScale").Float(); df > 0 && math.Float32bits(a.GetField("fontScale").Float()) != math.Float32bits(df) {
+			mask |= configFontScale
+		}
+		if do := delta.GetField("orientation").Int(); do != 0 && a.GetField("orientation").Int() != do {
+			mask |= configOrientation
+		}
+		slA, slD := a.GetField("screenLayout").Int(), delta.GetField("screenLayout").Int()
+		for _, sub := range [...]int32{0x0f, 0x30, 0x300, 0x0c} {
+			if (slD&sub) != 0 && (slA&sub) != (slD&sub) {
+				mask |= configScreenLayout
+			}
+		}
+		ldA, ldD := a.GetField("layoutDirection").Int(), delta.GetField("layoutDirection").Int()
+		if ((slD&0xc0) != 0 && (slA&0xc0) != (slD&0xc0)) || (ldD != 0 && ldA != ldD) {
+			mask |= configLayoutDirection
+		}
+		uiA, uiD := a.GetField("uiMode").Int(), delta.GetField("uiMode").Int()
+		if ((uiD&0x0f) != 0 && (uiA&0x0f) != (uiD&0x0f)) || ((uiD&0x30) != 0 && (uiA&0x30) != (uiD&0x30)) {
+			mask |= configUIMode
+		}
+		wD, hD := delta.GetField("screenWidthDp").Int(), delta.GetField("screenHeightDp").Int()
+		if (wD != 0 && a.GetField("screenWidthDp").Int() != wD) || (hD != 0 && a.GetField("screenHeightDp").Int() != hD) {
+			mask |= configScreenSize
+		}
+		if swD := delta.GetField("smallestScreenWidthDp").Int(); swD != 0 && a.GetField("smallestScreenWidthDp").Int() != swD {
+			mask |= configSmallestScreenSize
+		}
+		if dpiD := delta.GetField("densityDpi").Int(); dpiD != 0 && a.GetField("densityDpi").Int() != dpiD {
+			mask |= configDensity
+		}
+		dLoc := delta.GetField("locale").Ref
+		dList := delta.GetField("_locales").Ref
+		if (dLoc != nil && !configRefEq(a.GetField("locale").Ref, dLoc)) ||
+			(dList != nil && len(localeListOf(dList).locales) > 0 && !configRefEq(a.GetField("_locales").Ref, dList)) {
+			mask |= configLocale
+		}
+		return mask
+	}
+	configEquals := func(self, other *vm.Object) bool {
+		if self == other {
+			return true
+		}
+		if self == nil || other == nil {
+			return false
+		}
+		if !v.IsAssignableFrom(other.Class, v.ResolveClass("Landroid/content/res/Configuration;")) {
+			return false
+		}
+		if math.Float32bits(self.GetField("fontScale").Float()) != math.Float32bits(other.GetField("fontScale").Float()) {
+			return false
+		}
+		for _, intField := range [...]string{
+			"orientation", "screenLayout", "layoutDirection", "uiMode",
+			"screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi",
+		} {
+			if self.GetField(intField).Int() != other.GetField(intField).Int() {
+				return false
+			}
+		}
+		return configRefEq(self.GetField("locale").Ref, other.GetField("locale").Ref) &&
+			configRefEq(self.GetField("_locales").Ref, other.GetField("_locales").Ref)
+	}
 	v.RegisterNative("Landroid/content/res/Configuration;", "equals", "(Landroid/content/res/Configuration;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(len(args) > 0 && args[0].Ref != nil), nil
+		if len(args) == 0 {
+			return vm.BoolVal(false), nil
+		}
+		return vm.BoolVal(configEquals(self, args[0].Ref)), nil
 	})
 	v.RegisterNative("Landroid/content/res/Configuration;", "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(len(args) > 0 && args[0].Ref != nil), nil
+		if len(args) == 0 {
+			return vm.BoolVal(false), nil
+		}
+		return vm.BoolVal(configEquals(self, args[0].Ref)), nil
 	})
 	v.RegisterNative("Landroid/content/res/Configuration;", "diff", "(Landroid/content/res/Configuration;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.IntVal(0), nil
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/NullPointerException;", "delta must not be null")
+		}
+		return vm.IntVal(configDiff(self, args[0].Ref)), nil
 	})
 	v.RegisterNative("Ljava/lang/Thread;", "getAllStackTraces", "()Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		m := &javaMap{}

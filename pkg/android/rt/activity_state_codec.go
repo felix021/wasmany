@@ -65,6 +65,10 @@ func (c *activityStateCodec) save(val vm.Val, depth int) (out activityStateValue
 		out.Type, out.Number = "raw", val.I
 		return out, nil
 	}
+	if obj == bundleNullSentinel {
+		out.Type = "null"
+		return out, nil
+	}
 	if c.active[obj] {
 		return out, fmt.Errorf("cyclic activity state")
 	}
@@ -236,6 +240,8 @@ func (c *activityStateCodec) restore(in activityStateValue, depth int) (vm.Val, 
 	switch in.Type {
 	case "intent":
 		return c.restoreIntent(in.Intent, depth)
+	case "null":
+		return vm.NullVal(), nil
 	case "raw":
 		return vm.LongVal(in.Number), nil
 	case "string":
@@ -277,6 +283,9 @@ func (c *activityStateCodec) restore(in activityStateValue, depth int) (vm.Val, 
 			item, err := c.restore(x, depth+1)
 			if err != nil {
 				return vm.NullVal(), fmt.Errorf("Bundle key %q: %w", key, err)
+			}
+			if x.Type != "raw" {
+				item = bundleWrapRef(item)
 			}
 			out[key] = item
 		}

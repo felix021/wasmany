@@ -237,8 +237,43 @@
     const mode = window.__wasmanyTheme ? window.__wasmanyTheme.getTheme() : 'dark';
     const baseTag = `<base href="${esc(baseUrl)}" target="_self">`;
     const shim = `<meta name="color-scheme" content="${mode}"><script>(function(){
-      var W=${JSON.stringify(winId)}, T=${JSON.stringify(tabId)}, B=${JSON.stringify(baseUrl)};
-      function nav(u, nt){ try { var abs=new URL(u, B).href; parent.postMessage({__wasmanyBrowserNav:{winId:W,tabId:T,url:abs,newTab:!!nt}}, '*'); } catch(e){} }
+      var W=${JSON.stringify(winId)}, T=${JSON.stringify(tabId)}, B=${JSON.stringify(baseUrl)}, NativeURL=window.URL;
+      function mkStore(){
+        var m=Object.create(null);
+        var api={
+          get length(){return Object.keys(m).length;},
+          key:function(n){var k=Object.keys(m);return n>=0&&n<k.length?k[n]:null;},
+          getItem:function(k){var s=String(k);return Object.prototype.hasOwnProperty.call(m,s)?m[s]:null;},
+          setItem:function(k,v){m[String(k)]=String(v);},
+          removeItem:function(k){delete m[String(k)];},
+          clear:function(){m=Object.create(null);}
+        };
+        return typeof Proxy==='function'?new Proxy(api,{
+          get:function(t,p,r){if(typeof p==='string'&&!(p in t))return Object.prototype.hasOwnProperty.call(m,p)?m[p]:undefined;var v=Reflect.get(t,p,r);return typeof v==='function'?v.bind(t):v;},
+          set:function(t,p,v){if(typeof p==='string'&&!(p in t)){m[p]=String(v);return true;}return Reflect.set(t,p,v);},
+          deleteProperty:function(t,p){if(typeof p==='string'&&!(p in t)){delete m[p];return true;}return true;},
+          has:function(t,p){return (p in t)||(typeof p==='string'&&Object.prototype.hasOwnProperty.call(m,p));},
+          ownKeys:function(){return Object.keys(m);},
+          getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&Object.prototype.hasOwnProperty.call(m,p))return{value:m[p],writable:true,enumerable:true,configurable:true};return Object.getOwnPropertyDescriptor(t,p);}
+        }):api;
+      }
+      try{void window.localStorage.length;}catch(_){try{Object.defineProperty(window,'localStorage',{value:mkStore(),configurable:true});}catch(__){}}
+      try{void window.sessionStorage.length;}catch(_){try{Object.defineProperty(window,'sessionStorage',{value:mkStore(),configurable:true});}catch(__){}}
+      try{void document.cookie;}catch(_){
+        var cj=Object.create(null);
+        try{Object.defineProperty(document,'cookie',{configurable:true,
+          get:function(){return Object.keys(cj).map(function(k){return k+'='+cj[k];}).join('; ');},
+          set:function(v){var parts=String(v||'').split(';');var eq=parts[0].indexOf('=');if(eq<=0)return;var k=parts[0].slice(0,eq).trim(),val=parts[0].slice(eq+1).trim(),del=false;for(var i=1;i<parts.length;i++){var a=parts[i].trim(),ae=a.indexOf('='),ak=(ae>0?a.slice(0,ae):a).trim().toLowerCase(),av=ae>0?a.slice(ae+1).trim():'';if(ak==='max-age'&&Number(av)<=0)del=true;if(ak==='expires'&&Date.parse(av)<=Date.now())del=true;}if(del)delete cj[k];else cj[k]=val;}
+        });}catch(__){}
+      }
+      if(window.history){
+        var origPush=window.history.pushState,origRep=window.history.replaceState,vState=null,useVState=false;
+        var origStateDesc=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window.history)||{},'state')||Object.getOwnPropertyDescriptor(window.history,'state');
+        if(typeof origPush==='function')window.history.pushState=function(st,ti,u){vState=st;try{return origPush.call(this,st,ti,u);}catch(_){useVState=true;}};
+        if(typeof origRep==='function')window.history.replaceState=function(st,ti,u){vState=st;try{return origRep.call(this,st,ti,u);}catch(_){useVState=true;}};
+        try{Object.defineProperty(window.history,'state',{configurable:true,get:function(){if(useVState)return vState;if(origStateDesc&&typeof origStateDesc.get==='function'){try{return origStateDesc.get.call(this);}catch(_){useVState=true;return vState;}}return vState;}});}catch(__){}
+      }
+      function nav(u, nt){ try { var abs=new NativeURL(u, B).href; parent.postMessage({__wasmanyBrowserNav:{winId:W,tabId:T,url:abs,newTab:!!nt}}, '*'); } catch(e){} }
       document.addEventListener('click', function(e){
         var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
         if (!a) return;
@@ -260,16 +295,28 @@
   const browserWindows = new Map();
   let lastFocusedWinId = null;
 
-  // Listen for in-iframe link navigation events
+  // Listen for in-iframe link navigation events (strictly bound to owning BrowserWindow iframe via ev.source)
   window.addEventListener('message', (ev) => {
     const d = ev.data && ev.data.__wasmanyBrowserNav;
-    if (!d || !d.winId || !d.url) return;
-    const bw = browserWindows.get(d.winId);
-    if (!bw) return;
+    if (!d || !d.url || !ev.source) return;
+    let matchedBW = null;
+    let matchedTab = null;
+    for (const bw of browserWindows.values()) {
+      for (const tab of bw.tabs) {
+        const ifr = tab.pane && tab.pane.querySelector('iframe.br-iframe');
+        if (ifr && ifr.contentWindow === ev.source) {
+          matchedBW = bw;
+          matchedTab = tab;
+          break;
+        }
+      }
+      if (matchedBW) break;
+    }
+    if (!matchedBW || !matchedTab) return;
     if (d.newTab) {
-      bw.createTab(d.url, true);
+      matchedBW.createTab(d.url, true);
     } else {
-      bw.navigateTab(d.tabId || bw.activeTabId, d.url, true);
+      matchedBW.navigateTab(matchedTab.id, d.url, true);
     }
   });
 
@@ -680,7 +727,7 @@
             tab.title = tm ? tm[1].trim() : hostLabel(finalUrl);
             const ifr = document.createElement('iframe');
             ifr.className = 'br-iframe';
-            ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+            ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups');
             ifr.srcdoc = buildRelayedHTML(html, finalUrl, this.id, tab.id);
             tab.pane.innerHTML = '';
             tab.pane.appendChild(ifr);
@@ -711,7 +758,7 @@
       }
       const ifr = document.createElement('iframe');
       ifr.className = 'br-iframe';
-      ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+      ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups');
       ifr.src = url;
       ifr.onload = () => {
         tab.loading = false;

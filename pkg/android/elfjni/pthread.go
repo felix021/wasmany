@@ -150,30 +150,105 @@ func (r *Runtime) pthreadJoin(c *arm64.CPU) error {
 	case ts.detached || ts.joining:
 		c.X[0] = errEINVAL
 	default:
-		ts.joining = true
-		r.thMu.Unlock()
-		var timeout <-chan time.Time
-		if !r.booted.Load() {
-			timer := time.NewTimer(3 * time.Second)
-			defer timer.Stop()
-			timeout = timer.C
+		// Detect join wait cycles immediately (POSIX EDEADLK).
+		visited := map[uint64]bool{c.ThreadID: true}
+		for cur := tid; cur != 0; {
+			if visited[cur] {
+				if cur == c.ThreadID {
+					c.X[0] = errEDEADLK
+					r.thMu.Unlock()
+					return nil
+				}
+				break
+			}
+			visited[cur] = true
+			nextTS := r.threads[cur]
+			if nextTS == nil {
+				break
+			}
+			cur = nextTS.waitingJoin
 		}
-		select {
-		case <-ts.doneCh:
+		callerTS := r.threads[c.ThreadID]
+		if callerTS != nil {
+			callerTS.waitingJoin = tid
+		}
+		ts.joining = true
+		stallWin := r.joinStallTimeout
+		if stallWin <= 0 {
+			stallWin = 15 * time.Second
+		}
+		targetCPU := ts.cpu
+		r.thMu.Unlock()
+
+		var joinErr uint64
+		completed := false
+		waitFn := func() {
+			lastProg := targetCPU.ProgressSteps()
+			for {
+				if r.booted.Load() {
+					select {
+					case <-ts.doneCh:
+						completed = true
+					case <-r.closedCh:
+						joinErr = errEINTR
+					}
+					return
+				}
+				timer := time.NewTimer(stallWin)
+				select {
+				case <-ts.doneCh:
+					timer.Stop()
+					completed = true
+					return
+				case <-r.closedCh:
+					timer.Stop()
+					joinErr = errEINTR
+					return
+				case <-timer.C:
+					// Prefer completion if doneCh became ready simultaneously with timer.C.
+					select {
+					case <-ts.doneCh:
+						completed = true
+						return
+					default:
+					}
+					if r.booted.Load() {
+						continue
+					}
+					curProg := targetCPU.ProgressSteps()
+					if curProg != lastProg {
+						lastProg = curProg
+						continue
+					}
+					// Only break if unbooted and the joined thread itself made zero instruction/trap progress.
+					joinErr = errEDEADLK
+					return
+				}
+			}
+		}
+		if r.VM != nil && r.VM.HasGIL() {
+			r.VM.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if completed {
 			if out != 0 {
 				r.Mem.Write64(out, ts.retVal)
 			}
 			r.thMu.Lock()
+			if callerTS != nil && callerTS.waitingJoin == tid {
+				callerTS.waitingJoin = 0
+			}
 			r.reapPthread(ts)
 			r.thMu.Unlock()
 			c.X[0] = 0
 			return nil
-		case <-timeout:
-			c.X[0] = errETIMEDOUT
-		case <-r.closedCh:
-			c.X[0] = errEINTR
 		}
+		c.X[0] = joinErr
 		r.thMu.Lock()
+		if callerTS != nil && callerTS.waitingJoin == tid {
+			callerTS.waitingJoin = 0
+		}
 		ts.joining = false
 	}
 	r.thMu.Unlock()

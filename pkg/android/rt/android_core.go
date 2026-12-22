@@ -1134,19 +1134,42 @@ func (e *Env) RegisterAndroidCore() {
 		id.comp, id.componentPkg = vm.ClassNameToDescriptor(v.GoString(args[1].Ref)), e.PkgName
 		return vm.RefVal(self), nil
 	})
+	for _, primitive := range bundlePrimitives {
+		v.RegisterNative("Landroid/content/Intent;", "putExtra", "(Ljava/lang/String;"+primitive.kind+")Landroid/content/Intent;",
+			func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				getIntent(self).extras[v.GoString(args[0].Ref)] = vm.RefVal(vm.BoxValue(v, primitive.kind, args[1]))
+				return vm.RefVal(self), nil
+			})
+		v.RegisterNative("Landroid/content/Intent;", "get"+primitive.name+"Extra", "(Ljava/lang/String;"+primitive.kind+")"+primitive.kind,
+			func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				if val, ok := getIntent(self).extras[v.GoString(args[0].Ref)]; ok {
+					if val.Ref == nil {
+						return val, nil
+					}
+					if val.Ref.Class.Descriptor == primitive.box {
+						return vm.UnboxValue(primitive.kind, val.Ref), nil
+					}
+				}
+				return args[1], nil
+			})
+	}
 	v.RegisterNative("Landroid/content/Intent;", "putExtra", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if len(args) >= 2 {
 			k := v.GoString(args[0].Ref)
-			getIntent(self).extras[k] = args[1]
+			getIntent(self).extras[k] = bundleWrapRef(args[1])
 		}
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "putParcelableArrayListExtra", "(Ljava/lang/String;Ljava/util/ArrayList;)Landroid/content/Intent;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		getIntent(self).extras[v.GoString(args[0].Ref)] = args[1]
+		getIntent(self).extras[v.GoString(args[0].Ref)] = bundleWrapRef(args[1])
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getParcelableArrayListExtra", "(Ljava/lang/String;)Ljava/util/ArrayList;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+		val := bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)])
+		if val.Ref != nil && !v.IsAssignableFrom(val.Ref.Class, v.ResolveClass("Ljava/util/ArrayList;")) {
+			return vm.NullVal(), nil
+		}
+		return val, nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "putExtras", "(Landroid/os/Bundle;)Landroid/content/Intent;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
@@ -1161,36 +1184,35 @@ func (e *Env) RegisterAndroidCore() {
 		return vm.BoolVal(exists), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+		val := bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)])
+		if val.Ref != nil && val.Ref.Class.Descriptor != "Ljava/lang/String;" {
+			return vm.NullVal(), nil
+		}
+		return val, nil
+	})
+	v.RegisterNative("Landroid/content/Intent;", "getBundleExtra", "(Ljava/lang/String;)Landroid/os/Bundle;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		val := bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)])
+		if val.Ref == nil || !v.IsAssignableFrom(val.Ref.Class, v.ResolveClass(bundleClass)) {
+			return vm.NullVal(), nil
+		}
+		return val, nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getStringArrayListExtra", "(Ljava/lang/String;)Ljava/util/ArrayList;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+		val := bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)])
+		if val.Ref != nil && !v.IsAssignableFrom(val.Ref.Class, v.ResolveClass("Ljava/util/ArrayList;")) {
+			return vm.NullVal(), nil
+		}
+		return val, nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "putStringArrayListExtra", "(Ljava/lang/String;Ljava/util/ArrayList;)Landroid/content/Intent;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		getIntent(self).extras[v.GoString(args[0].Ref)] = args[1]
+		getIntent(self).extras[v.GoString(args[0].Ref)] = bundleWrapRef(args[1])
 		return vm.RefVal(self), nil
 	})
-	for _, primitive := range [...]struct{ name, kind, box string }{
-		{"Boolean", "Z", "Ljava/lang/Boolean;"}, {"Int", "I", "Ljava/lang/Integer;"}, {"Long", "J", "Ljava/lang/Long;"},
-	} {
-		v.RegisterNative("Landroid/content/Intent;", "get"+primitive.name+"Extra", "(Ljava/lang/String;"+primitive.kind+")"+primitive.kind,
-			func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-				if val, ok := getIntent(self).extras[v.GoString(args[0].Ref)]; ok {
-					if val.Ref == nil {
-						return val, nil
-					}
-					if val.Ref.Class.Descriptor == primitive.box {
-						return vm.UnboxValue(primitive.kind, val.Ref), nil
-					}
-				}
-				return args[1], nil
-			})
-	}
 	v.RegisterNative("Landroid/content/Intent;", "getSerializableExtra", "(Ljava/lang/String;)Ljava/io/Serializable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+		return bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)]), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getParcelableExtra", "(Ljava/lang/String;)Landroid/os/Parcelable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return getIntent(self).extras[v.GoString(args[0].Ref)], nil
+		return bundleUnwrapVal(getIntent(self).extras[v.GoString(args[0].Ref)]), nil
 	})
 	v.RegisterNative("Landroid/content/Intent;", "getExtras", "()Landroid/os/Bundle;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		b := v.NewObjectWithData("Landroid/os/Bundle;", getIntent(self).extras)

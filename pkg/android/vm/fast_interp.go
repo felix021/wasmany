@@ -64,6 +64,7 @@ type compiledMethod struct {
 	nRegs          uint16
 	argBase        uint16
 	hasPureCppLoop bool
+	noTier2        atomic.Bool
 }
 
 type dexCallFrame struct {
@@ -602,7 +603,7 @@ func quickenFieldOp(in fastInsn, dc *dexCache) fastInsn {
 //   - `return` + `move-result` register fusion
 //   - Zero-overhead basic-block step accounting (`in.regC` on block terminators)
 func (v *VM) compileTier2(m *Method, t1 *compiledMethod, dc *dexCache) *compiledMethod {
-	if dc == nil || m.Dex == nil || m.Code == nil || len(m.Code.Tries) > 0 || t1.nRegs > 160 {
+	if (m.Dex != nil && dc == nil) || m.Code == nil || len(m.Code.Tries) > 0 || t1.nRegs > 160 {
 		return nil
 	}
 	gen := atomic.LoadUint32(&v.overrideGen)
@@ -660,7 +661,7 @@ func (v *VM) compileTier2(m *Method, t1 *compiledMethod, dc *dexCache) *compiled
 			in = quickenFieldOp(in, dc)
 
 			// Attempt profile-guided inlining up to depth 2
-			if depth < 2 && (in.op == 0x70 || in.op == 0x71 || in.op == 0x6e) && int(in.idx) < len(dc.methods) {
+			if depth < 2 && dc != nil && m.Dex != nil && (in.op == 0x70 || in.op == 0x71 || in.op == 0x6e) && int(in.idx) < len(dc.methods) {
 				rm := &dc.methods[in.idx]
 				var callee *Method
 				var guardCls *Class
@@ -1202,20 +1203,19 @@ func fuseTier2Peepholes(ins []fastInsn, oldToNew []int32, dc *dexCache, inlines 
 	return fused, newOldToNew
 }
 
-// runTier2Hot executes Tier-2 bytecode with a small register file (regBase == 0).
-// Resolved allocations can stay in the loop without spilling the guest registers.
+// runTier2Hot executes pure Tier-2 bytecode in a zero-call leaf function (regBase == 0)
+// so Go's SSA compiler allocates zero call-clobbered stack spills in hot loops.
 func runTier2Hot(
 	cm *compiledMethod,
 	dc *dexCache,
 	regIPtr *[fastRegCap + 256]int64,
 	regRPtr *[fastRegCap + 256]*Object,
-	v *VM,
+	gilWaiters *int32,
 	startIP int,
 	initResI int64,
 	initResR *Object,
 	remSteps uint64,
 ) (outIP int, resI int64, resR *Object, steps uint64, status uint8) {
-	gilWaiters := &v.gilWaiters
 	var ri [32]int64
 	var rr [32]*Object
 	nLocs := int(cm.nRegs)
@@ -1368,11 +1368,6 @@ func runTier2Hot(
 					return ip, resI, resR, steps, 0
 				}
 			}
-			ip++
-
-		case opNewInstanceFast:
-			rr[in.regA&31] = v.allocObject(dcTypes[in.idx])
-			ri[in.regA&31] = 0
 			ip++
 
 		case opNullCheckOnly:
@@ -1817,10 +1812,14 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 	gen := v.overrideGen
 	if t2 := m.tier2.Load(); t2 != nil && t2.ownerVM == v && t2.compiledGen == gen {
 		cm = t2
-	} else if cnt := atomic.AddUint32(&m.execCount, 1); cnt == 2 && dc != nil {
-		if t2 := v.compileTier2(m, cm, dc); t2 != nil {
-			m.tier2.Store(t2)
-			cm = t2
+	} else if !cm.noTier2.Load() && (dc != nil || m.Dex == nil) {
+		if t2 != nil || atomic.AddUint32(&m.execCount, 1) >= 2 {
+			if nt2 := v.compileTier2(m, cm, dc); nt2 != nil {
+				m.tier2.Store(nt2)
+				cm = nt2
+			} else {
+				cm.noTier2.Store(true)
+			}
 		}
 	}
 
@@ -1892,7 +1891,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 	isTier2 := cm.ownerVM == v
 	for {
 		if isTier2 && cm.nRegs <= 32 && sp == 0 && len(enteredMonitors) == 0 && cm.maxLinearSteps > 0 && localSteps+uint64(cm.maxLinearSteps) < stepLimit {
-			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, v, ip, lastResI, lastResR, stepLimit-localSteps)
+			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, &v.gilWaiters, ip, lastResI, lastResR, stepLimit-localSteps)
 			localSteps += hSteps
 			if st == 1 {
 				v.Steps += localSteps

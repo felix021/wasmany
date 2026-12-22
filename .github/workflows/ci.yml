@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Vet (native & js/wasm)
+        run: |
+          go vet ./...
+          GOOS=js GOARCH=wasm go vet ./cmd/wasmany-wasm ./pkg/... ./internal/...
+          GOOS=js GOARCH=wasm go vet -tags wasmany_android ./cmd/wasmany-wasm
+          GOOS=js GOARCH=wasm go vet -tags wasmany_ios ./cmd/wasmany-wasm
+
+      - name: Unit & race tests (native)
+        run: |
+          go test -race -count=1 ./internal/... ./pkg/android/... ./pkg/ios/... ./pkg/harmony ./pkg/linux ./pkg/gpu ./pkg/server ./pkg/hwsim ./pkg/win32 ./pkg/cpu/x86
+          go test -count=1 ./pkg/playstore
+
+      - name: Unit tests (js/wasm via Node)
+        run: |
+          GOOS=js GOARCH=wasm go test -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasmany-wasm ./internal/guesttime ./pkg/netbus
+
+      - name: Frontend JS syntax, SQLite WAL bridge, WebView sandbox & shell checks
+        run: |
+          for f in web/*.js web/runtime/*.js; do node --check "$f"; done
+          node mobile/tests/database/check.cjs
+          node mobile/tests/webview-sandbox-isolation.cjs
+          for f in $(find mobile/tests -name '*.sh'); do bash -n "$f" || exit 1; done

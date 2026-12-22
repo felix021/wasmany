@@ -18,7 +18,7 @@ darwin=${DARWIN_SDK:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}
 ios=${IOS_SDK:-$darwin/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk}
 compilers=("$HOME"/.local/share/swiftly/toolchains/*/usr/bin/clang)
 cc=${CLANG_BIN:-${compilers[-1]}}
-if [[ ! -x "$cc" ]]; then cc=clang; fi
+if [[ ! -x "$cc" ]]; then cc=$(command -v clang || echo clang); fi
 ld=${LD64_LLD:-$darwin/toolset/bin/ld64.lld}
 "$cc" -target arm64-apple-ios16.0 -isysroot "$ios" -fobjc-arc -O2 -c "$src/main.m" -o "$work/main.o"
 "$ld" -arch arm64 -platform_version ios 16.0.0 26.5 -syslibroot "$ios" \

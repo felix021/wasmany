@@ -11,7 +11,7 @@ WasmAny runs unmodified mobile binaries (`.ipa` and `.apk`) directly inside a st
 3. **Shared AArch64 CPU engine across iOS and Android native `.so` libraries**:
    WasmAny's clean-room 64-bit AArch64 interpreter (`pkg/ios/arm64`) powers both iOS Mach-O binaries and Android `lib/arm64-v8a/*.so` ELF libraries (loaded via `pkg/android/elfjni`), complete with multi-threaded `pthread`/`futex`/`epoll`/`ALooper` support and JNI bridging to the Dalvik VM.
 4. **Browser-native GPU media and full-bleed interactive WebViews**:
-   Instead of software-decoding H.264/HEVC or bundling Chromium inside Wasm, WasmAny intercepts `AVPlayer` / `MediaPlayer` and streams VFS bytes via `Blob` URLs to hardware-accelerated `<video>`, and hosts `WKWebView` / `WebView` apps (including hybrid Tauri / Rust / WebView shells) in a same-origin `<iframe>` (`web/webview-frame.html`) with bidirectional `@JavascriptInterface` / `shouldInterceptRequest` / `evaluateJavascript` IPC.
+   Instead of software-decoding H.264/HEVC or bundling Chromium inside Wasm, WasmAny intercepts `AVPlayer` / `MediaPlayer` and streams VFS bytes via `Blob` URLs to hardware-accelerated `<video>`, and hosts `WKWebView` / `WebView` apps (including hybrid Tauri / Rust / WebView shells) in an opaque-origin sandboxed `<iframe srcdoc>` (`web/app.js`) with bidirectional `@JavascriptInterface` / `shouldInterceptRequest` / `evaluateJavascript` IPC.
 
 ## Directory Layout
 
@@ -34,7 +34,7 @@ WasmAny runs unmodified mobile binaries (`.ipa` and `.apk`) directly inside a st
 | `cmd/wasmany-wasm` | Unified `js/wasm` entrypoint auto-detecting `.ipa`, `.apk`, Linux ELF, `.exe`, and Harmony HAP/HPA |
 | `cmd/wasmany-cli` | Headless native CLI runner for `.ipa`, `.apk`, `.hap`/`.hpa`, Linux ELF, and Win32 PE |
 | `cmd/wasmany-server` | Zero-dependency Go HTTP/WebSocket server: `.gz` passthrough, policy-enforced `/api/fetch` (HTTP) and `/api/net` (TCP+UDP), `/api/net-policy` |
-| `web/` | WasmAny OS desktop & Multi-App Studio frontend (`index.html`, `webview-frame.html`, `styles.css`, `app.js`, `worker.js`, `runtime/os-*.js`, `runtime/harmony-webapp.js`) |
+| `web/` | WasmAny OS desktop & Multi-App Studio frontend (`index.html`, `styles.css`, `app.js`, `worker.js`, `runtime/os-*.js`, `runtime/harmony-webapp.js`) |
 
 ## Multi-Platform & OS Layers (v0.6.1)
 

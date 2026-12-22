@@ -50,7 +50,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO_BIN" build -ldflags="-s -w" \
 # 3. Stage web assets (ship pre-gzipped .wasm.gz only to keep APK compact!)
 echo "==> Staging web/ + split Wasm + C++ DBT core assets..."
 mkdir -p "$WORK/assets/web/runtime"
-cp web/index.html web/styles.css web/app.js web/worker.js web/webview-frame.html web/version.js "$WORK/assets/web/"
+cp web/index.html web/styles.css web/app.js web/worker.js web/version.js "$WORK/assets/web/"
 cp web/runtime/wasm_exec.js web/runtime/sql-wasm.js web/runtime/sqlite-bridge.js \
    web/runtime/arm64-engine.js web/runtime/gpu-webgl2.js web/runtime/gpu-canvas2d.js \
    web/runtime/audio-bridge.js web/runtime/hw-panel.js web/runtime/os-wm.js web/runtime/os-fs.js \

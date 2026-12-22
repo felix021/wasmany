@@ -18,11 +18,19 @@ import (
 
 type extraSessionState struct {
 	linuxRT       *linux.Runtime
+	netDialer     netbus.Dialer
 	win32RT       *win32.Runtime
 	harmonyRT     *harmony.Runtime
 	harmonyBuffer []byte // JSON envelope prefix plus spare encoding capacity, guarded by appSession.mu
 	harmonyDirty  bool
 	harmonyJSON   atomic.Pointer[string] // last complete snapshot for synchronous getUI
+}
+
+// setExtraAuthToken must be called with s.authMu held.
+func (s *appSession) setExtraAuthToken(tok string) {
+	if dialer := s.extra.netDialer; dialer != nil {
+		dialer.SetAuthToken(tok)
+	}
 }
 
 func detectExtraPlatform(pkgBytes []byte, fileName string) string {
@@ -53,8 +61,12 @@ func (s *appSession) bootExtra(platform string, pkgBytes []byte, bopts bootOptio
 		if err != nil {
 			return err
 		}
-		rt.NetDialer = netbus.NewDefaultDialer(bopts.origin)
-		rt.NetDialer.SetAuthToken(s.getAuthToken())
+		dialer := netbus.NewDefaultDialer(bopts.origin)
+		s.authMu.Lock()
+		dialer.SetAuthToken(s.authToken)
+		s.extra.netDialer = dialer
+		s.authMu.Unlock()
+		rt.NetDialer = dialer
 		rt.LogFunc = s.logLine
 		if rt.Canvas2D != nil {
 			rt.Canvas2D.SetSink(gpuSink)

@@ -1,7 +1,11 @@
-name: Deploy WasmAny Site & Demo (Manual)
+name: Deploy WasmAny Site & Demo
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '!v*-*'
 
 permissions:
   contents: read
@@ -23,6 +27,11 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install clang, lld & Binaryen wasm-opt
         run: |

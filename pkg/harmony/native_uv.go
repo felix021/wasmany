@@ -201,7 +201,7 @@ func uvResult(c *arm64.CPU, n int32) {
 func (m *nativeModule) getNapiUVLoop(c *arm64.CPU) {
 	env, out := c.X[0], c.X[1]
 	c.X[0] = 1 // napi_invalid_arg
-	if _, ok := c.Mem.Slice(out, 8); env != napiEnv || out == 0 || !ok {
+	if _, ok := c.Mem.WritableSlice(out, 8); env != napiEnv || out == 0 || !ok {
 		return
 	}
 	loop := m.getOwnedUVLoop(uvNapiAddr, true)

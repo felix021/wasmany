@@ -156,22 +156,39 @@ func (r *Runtime) allocateMmap(size uint64) (uint64, []byte, int32) {
 }
 
 func (r *Runtime) guestMremap(oldAddr, oldSize, newSize uint64) (uint64, int32) {
+	oldAligned := mmapLength(oldSize)
 	size := mmapLength(newSize)
-	if size == 0 {
+	if oldAddr == 0 || oldAddr&(mmapPage-1) != 0 || oldAligned == 0 || size == 0 {
 		return 0, errEINVAL
 	}
 	if size > mmapAllocMax {
 		return 0, errENOMEM
 	}
+	copyLen := min(oldSize, newSize)
 	r.mmapMu.Lock()
 	defer r.mmapMu.Unlock()
-	addr, dst, errno := r.allocateMmap(size)
-	if errno == 0 && oldAddr != 0 {
-		if src, ok := r.Mem.Slice(oldAddr, min(oldSize, newSize)); ok {
-			copy(dst, src)
+
+	if copyLen > 0 {
+		if _, ok := r.Mem.Slice(oldAddr, copyLen); !ok {
+			return 0, errEINVAL
 		}
 	}
-	return addr, errno
+	addr, dst, errno := r.allocateMmap(size)
+	if errno != 0 {
+		return 0, errno
+	}
+	if copyLen > 0 {
+		src, ok := r.Mem.Slice(oldAddr, copyLen)
+		if !ok {
+			_ = r.guestMunmapLocked(addr, size)
+			return 0, errEINVAL
+		}
+		copy(dst, src)
+	}
+	if oldAddr != addr {
+		_ = r.guestMunmapLocked(oldAddr, oldSize)
+	}
+	return addr, 0
 }
 
 // add merges a fixed remap back into the heap backing's live subranges.
@@ -212,13 +229,17 @@ func (m *mmapBacking) remove(start, end uint64) {
 // guestMunmap is shared by libc and direct SVC. Unmapped pages within the
 // range are allowed, and storage owned by malloc, JNI or ELF stays intact.
 func (r *Runtime) guestMunmap(addr, length uint64) int32 {
+	r.mmapMu.Lock()
+	defer r.mmapMu.Unlock()
+	return r.guestMunmapLocked(addr, length)
+}
+
+func (r *Runtime) guestMunmapLocked(addr, length uint64) int32 {
 	size := mmapLength(length)
 	end := addr + size
 	if addr&(mmapPage-1) != 0 || size == 0 || end <= addr {
 		return errEINVAL
 	}
-	r.mmapMu.Lock()
-	defer r.mmapMu.Unlock()
 
 	if addr < mem.LargeBase {
 		if mapping := r.mmapBackings[addr]; mapping != nil && mapping.end == end {

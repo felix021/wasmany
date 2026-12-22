@@ -57,3 +57,7 @@ else:
   await expect(restored);
   console.log(platform, 'SQLite commit, rollback, restart, integrity, clone and reload passed', snapshot.length, 'bytes');
 };
+
+if (require.main === module) {
+  require('./bridge.cjs');
+}

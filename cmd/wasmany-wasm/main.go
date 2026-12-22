@@ -189,11 +189,27 @@ func (s *appSession) getAuthToken() string {
 }
 
 func (s *appSession) setAuthToken(tok string) {
+	if s == nil {
+		return
+	}
 	tok = strings.TrimSpace(tok)
 	s.authMu.Lock()
 	s.authToken = tok
-	s.authMu.Unlock()
 	s.setAndroidAuthToken(tok)
+	s.setIOSAuthToken(tok)
+	s.setExtraAuthToken(tok)
+	s.authMu.Unlock()
+}
+
+func applyGlobalAuthToken(tok string) {
+	s1 := sess
+	s2 := bootingSession
+	if s1 != nil {
+		s1.setAuthToken(tok)
+	}
+	if s2 != nil && s2 != s1 {
+		s2.setAuthToken(tok)
+	}
 }
 
 func webResourceResult(status int, mime string, headers map[string]string, data []byte) map[string]any {
@@ -1167,8 +1183,8 @@ func main() {
 	}))
 
 	api.Set("setAuthToken", js.FuncOf(func(this js.Value, args []js.Value) any {
-		if sess != nil && len(args) >= 1 && args[0].Type() == js.TypeString {
-			sess.setAuthToken(args[0].String())
+		if len(args) >= 1 && args[0].Type() == js.TypeString {
+			applyGlobalAuthToken(args[0].String())
 		}
 		return nil
 	}))

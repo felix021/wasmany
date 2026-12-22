@@ -763,6 +763,16 @@ func (m *Memory) Slice(addr, size uint64) ([]byte, bool) {
 	return r.Data[off : off+size], true
 }
 
+// WritableSlice borrows a contiguous writable backing buffer, rejecting
+// addresses inside a region's read-only prefix (off < r.ROEnd).
+func (m *Memory) WritableSlice(addr, size uint64) ([]byte, bool) {
+	r, off := m.find(addr)
+	if r == nil || off < r.ROEnd || size > uint64(len(r.Data))-off {
+		return nil, false
+	}
+	return r.Data[off : off+size], true
+}
+
 func (m *Memory) ReadBytes(addr, size uint64) []byte {
 	sl, ok := m.Slice(addr, size)
 	if ok {

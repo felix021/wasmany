@@ -99,6 +99,28 @@ func registerLocaleList(v *vm.VM) func() *vm.Object {
 	v.RegisterNative(localeListClass, "toLanguageTags", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewString(localeListOf(self).tags)), nil
 	})
+	v.RegisterNative(localeListClass, "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString("[" + localeListOf(self).tags + "]")), nil
+	})
+	v.RegisterNative(localeListClass, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.BoolVal(false), nil
+		}
+		if self == args[0].Ref {
+			return vm.BoolVal(true), nil
+		}
+		if args[0].Ref.Class == nil || args[0].Ref.Class.Descriptor != localeListClass {
+			return vm.BoolVal(false), nil
+		}
+		return vm.BoolVal(localeListOf(self).tags == localeListOf(args[0].Ref).tags), nil
+	})
+	v.RegisterNative(localeListClass, "hashCode", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		var h int32
+		for i := 0; i < len(localeListOf(self).tags); i++ {
+			h = 31*h + int32(localeListOf(self).tags[i])
+		}
+		return vm.IntVal(h), nil
+	})
 	v.RegisterNative(localeListClass, "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(int32(len(localeListOf(self).locales))), nil
 	})

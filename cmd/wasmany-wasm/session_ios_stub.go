@@ -10,6 +10,8 @@ import (
 
 type iosSessionState struct{}
 
+func (s *appSession) setIOSAuthToken(tok string) {}
+
 func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim.State, gpuSink *jsGPUSink) error {
 	return fmt.Errorf("iOS runtime is not included in wasmany-android.wasm")
 }

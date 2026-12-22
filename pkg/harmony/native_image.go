@@ -529,7 +529,7 @@ func (m *nativeModule) pixelMapCall(name string, c *arm64.CPU) uint64 {
 		}
 	case "ReadPixels":
 		size := uint64(len(pix.storage.pixels))
-		length, ok := c.Mem.Slice(x[2], 8)
+		length, ok := c.Mem.WritableSlice(x[2], 8)
 		if !ok || binary.LittleEndian.Uint64(length) < size {
 			return imageBadParameter
 		}

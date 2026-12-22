@@ -11,18 +11,18 @@
   <a href="docs/self-host-backend.md">自建后端文档</a>
 </p>
 
-**WasmAny v0.6.2** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）、Android（`.apk` / `.aab`）、POSIX Linux x86 / x86_64 ELF、Win32 / Win64 DirectX 9–12 可执行文件以及 HarmonyOS NEXT（`.hap` / `.hpa`）应用**，支持在同一页面同时打开多个应用实例，不需要为应用运行下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
+**WasmAny v0.6.3** 是一个轻量级、纯自研的 WebAssembly 运行时，可以直接在浏览器里原生运行 **iOS（`.ipa`）、Android（`.apk` / `.aab`）、POSIX Linux x86 / x86_64 ELF、Win32 / Win64 DirectX 9–12 可执行文件以及 HarmonyOS NEXT（`.hap` / `.hpa`）应用**，支持在同一页面同时打开多个应用实例，不需要为应用运行下载几百 MB 的虚拟机镜像，也不依赖云端真机推流。
 
-**v0.6.2 更新**　Android 新增按 `ClassLoader` 隔离同名类、双遍 `RelativeLayout`、`TreeSet` 范围视图、`SharedPreferences` XML 导入与监听、WebView `<meta charset>` 嗅探，并修复 `glSamplerParameteriv` ABI 与 `SYS_fallocate` 边界。iOS 新增 `safeAreaInsets`/`adjustedContentInset`、`UITableView` 分区头尾复用、`UICollectionViewFlowLayout` 分区边距、`bplist00` `NSKeyedArchiver` nib 解码、Swift `Set`/`Array` 双向桥接，并同步 ARM64 C++ SIMD 舍入移位指令。鸿蒙新增 `@Watch`/`@ObjectLink`、完整 `Slider` 模式、N-API `DataView`、`libqos.so`、`libimage_ndk.z.so`、`librawfile` 虚拟 FD 及 `libuv` 定时器/轮询。同时加固了回环隔离、SQLite WAL 持久化、Wabo Agent 工具协议以及多端网络/解压边界防护。
+**v0.6.3 更新**　恢复 Dalvik `runTier2Hot` 纯叶子函数热循环吞吐（耗时较 v0.6.2 降低 43%，保留独立对象回收语义）；移除全部 guest WebView `<iframe>` 的 `allow-same-origin`，改用 opaque origin + `MessageChannel` 资产/IPC 桥接彻底隔离主站敏感存储；为鸿蒙 Native Shims 全面接入 `WritableSlice` `ROEnd` 只读段写保护与 `bindXComponent` 失败回滚；修复 Android `Configuration.equals/diff`、`Bundle` 显式 `null` 默认值、`CharBuffer` 只读检查、`Parcel.unmarshall` 光标复位、`deleteDatabase` 连接池驱逐及 ELF/JNI `dl_iterate_phdr`/`mremap`/循环 `DT_NEEDED`/`pthread_join` 泄漏与死锁；修复 iOS `_dispatch_semaphore_wait` 计数移交、`dup`/`dup2`/`close` 引用计数、`munmap` 内存回收、大块分配下 ObjC 循环根扫描及运行期 `AuthToken` 实时同步；补齐 Linux `freeaddrinfo`/DNS 缓存上限、SQLite WAL 补丁启动自检以及 GitHub Actions CI 与 `v*` tag 自动部署。
 
 - **轻量级 Wasm 运行时（gzip 后约 4.3 MB iOS / 5.8 MB Android / 7.9 MB 统一包）+ ~37 KB C++ ARM64 DBT 核心**：
   - **iOS**：ARM64 Mach-O + Objective-C 运行时 + UIKit / WebKit / AVFoundation + **Metal（`MTKView` + MSL→GLSL ES 3.00）/ OpenGL ES / `CADisplayLink` / CoreGraphics**。
   - **Android**：Multi-DEX Dalvik 虚拟机 + **64 位 ARM64 ELF `.so` / JNI / `ANativeActivity` / `libEGL` / `libGLESv2`/`v3` / `libOpenSLES` / 多线程 `pthread` / `futex` / `epoll` / `ALooper`** + Java `GLSurfaceView`/`GLES20`/`Canvas` + AppCompat + 全屏交互式 WebView 双向 IPC。
-- **硬件加速 3D/2D 图形与音频**：零拷贝二进制 GPU 命令流直连 Web Worker 内的 **WebGL2（`OffscreenCanvas`）**、**2D Canvas** 与 **Web Audio API**，配合 VSync 节拍、NEON 浮点 SIMD 动态二进制翻译与多点触控转发，桌面与移动端均可稳定 60 FPS 流畅运行 3D/2D 游戏；同时支持原生 GPU `<video>` 解码和同源交互式 WebView。
+- **硬件加速 3D/2D 图形与音频**：零拷贝二进制 GPU 命令流直连 Web Worker 内的 **WebGL2（`OffscreenCanvas`）**、**2D Canvas** 与 **Web Audio API**，配合 VSync 节拍、NEON 浮点 SIMD 动态二进制翻译与多点触控转发，桌面与移动端均可稳定 60 FPS 流畅运行 3D/2D 游戏；同时支持原生 GPU `<video>` 解码和独立沙箱源交互式 WebView。
 - **真实 TCP + UDP 网络、浏览器内回环总线与可配置安全策略**：
   - 应用访问回环地址（`127.0.0.0/8`、`::1`、`localhost`）时**绝不经由后端代理**，直接在同一浏览器内通过内存管道或跨 Worker 的 `BroadcastChannel("wasmany-loopback-v1")` 互通。
   - 外部 HTTP(S)（`/api/fetch`）与原生 TCP / UDP（`/api/net?proto=tcp|udp`）通过零第三方依赖的 Go 后端（`cmd/wasmany-server`）转发，统一受防 DNS 重绑定的 `NetPolicy` 安全策略管控（默认禁止回环、云元数据与局域网私网段，支持按 CIDR、域名、端口、HTTP 方法按需放行或拦截）。
-- **WasmAny OS 桌面与多平台运行时（v0.6.2）**：
+- **WasmAny OS 桌面与多平台运行时（v0.6.3）**：
   - 浏览器桌面工作区：多窗口管理器、Dock / Launchpad、Control Center、内置 **Wabo** 智能体、持久化 IndexedDB 文件系统、共享目录、SMB / NFS 挂载，以及真彩色 WebAssembly Unix 终端（BusyBox / Bash / Zsh）。
   - Google Play 多账号（AES-256-GCM 加密保险库，支持直接安装 `.aab` / `.apks` / `.xapk`，纯 Go 解析 `resources.pb` → AXML / ARSC）；纯自研 x86 / x86_64 Linux 运行时；Win32 / Win64 PE 加载器与 DirectX 9 / DXGI / 11 / 12 软件光栅器；HarmonyOS NEXT HAP / HPA 运行时（JSON5 `module.json5`、`restool` `resources.index`、Panda `.abc` 字节码、ArkUI 渲染器与 WebApp 快速路径）。
 - **性能与虚拟机** 支持 Java 对象独立回收、紧凑的基本类型和引用字段存储，以及 Tier-2 Dalvik 热循环执行。详见[虚拟机设计演进](docs/perf-vm-object-design.md)。
@@ -32,7 +32,7 @@
 ## 整体架构
 
 ```
-浏览器主线程（60 fps UI + GPU <video> + 同源交互式 WebView <iframe>）
+浏览器主线程（60 fps UI + GPU <video> + 独立沙箱源交互式 WebView <iframe>）
   │
   ├── 实例 #1（iOS .ipa）     ──► 独立 Web Worker
   │                                └── wasmany.wasm（ARM64 + Mach-O + ObjC + UIKit + WebKit + AVFoundation）
@@ -55,7 +55,7 @@ wasmany-server（零第三方依赖 Go HTTP / WebSocket 服务）
   └── /api/catalog                  （可选外部 JSON 目录，挂载预置应用）
 ```
 
-### WasmAny OS 与多平台运行时（v0.6.2）
+### WasmAny OS 与多平台运行时（v0.6.3）
 
 WasmAny OS（`web/index.html` + `web/runtime/*.js`）把工作台扩展为浏览器桌面：
 
@@ -203,7 +203,7 @@ make build-ios
 
 ## 兼容性说明
 
-WasmAny 仍在持续完善，部分应用可能会遇到未实现的框架 API 或架构差异。v0.6.2 已知限制：
+WasmAny 仍在持续完善，部分应用可能会遇到未实现的框架 API 或架构差异。v0.6.3 已知限制：
 
 - 带 FairPlay DRM 加密的 App Store `.ipa` 会被拒绝，这是预期行为；开源 / 未加密 / 已解密 IPA 可运行。
 - 依赖系统 `libc++` / `libSystem` 符号的部分 iOS 游戏或二进制（如 PPSSPP、Delta）会在 `PC=0x0` 中止；简单 WebView / UIKit 应用（如 Oh My Term）可在浏览器中完整渲染。

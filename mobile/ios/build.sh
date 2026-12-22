@@ -83,7 +83,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     "$IOS_DIR/Sources/WasmAnyObjC/main.m" \
     "$IOS_DIR/Vendor/libwasmany_ios.a" \
     -framework UIKit -framework WebKit -framework Foundation -framework CoreGraphics \
-    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lresolv \
+    -framework CoreMotion -framework CoreLocation -framework Security -framework CoreFoundation -lresolv -lc++ \
     -o "$APP_DIR/WasmAny"
 else
   "$CLANG_BIN" -target "$IOS_TARGET" -isysroot "$IOS_SDK" \
@@ -111,7 +111,7 @@ chmod 0755 "$APP_DIR/WasmAny"
 cp "$IOS_DIR/Info.plist" "$APP_DIR/Info.plist"
 printf 'APPL????' > "$APP_DIR/PkgInfo"
 cp "$ROOT/web/index.html" "$ROOT/web/styles.css" "$ROOT/web/app.js" \
-   "$ROOT/web/worker.js" "$ROOT/web/webview-frame.html" "$ROOT/web/version.js" "$APP_DIR/web/"
+   "$ROOT/web/worker.js" "$ROOT/web/version.js" "$APP_DIR/web/"
 cp "$ROOT/web/runtime/wasm_exec.js" "$ROOT/web/runtime/sql-wasm.js" \
    "$ROOT/web/runtime/sqlite-bridge.js" "$ROOT/web/runtime/arm64-engine.js" \
    "$ROOT/web/runtime/gpu-webgl2.js" "$ROOT/web/runtime/gpu-canvas2d.js" \

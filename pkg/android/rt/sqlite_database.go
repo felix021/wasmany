@@ -160,6 +160,51 @@ func (d *sqliteDatabase) Close() error {
 	return nil
 }
 
+// deleteSQLiteDatabase closes and evicts any pooled open connection for rawPath
+// and deletes the main database file along with any SQLite sidecar files.
+func (e *Env) deleteSQLiteDatabase(rawPath string) bool {
+	if rawPath == "" || rawPath == sqliteMemoryPath {
+		return false
+	}
+	norm := e.VFS.Norm(rawPath)
+	if exists, isDir := e.VFS.Exists(norm); exists && isDir {
+		return false
+	}
+	evicted := false
+	if pool := e.sqliteDBs; pool != nil {
+		var openHandles []*sqliteDatabase
+		for db := range pool.databases {
+			if db.path == norm {
+				openHandles = append(openHandles, db)
+			}
+		}
+		for _, db := range openHandles {
+			_ = db.Close()
+			if db.conn != nil {
+				db.releaseTransaction()
+				db.conn = nil
+			}
+			delete(pool.databases, db)
+			evicted = true
+		}
+		if conn := pool.files[norm]; conn != nil {
+			if conn.txnDone != nil {
+				done := conn.txnDone
+				conn.owner, conn.txnDone = nil, nil
+				close(done)
+			}
+			_ = conn.backend.Close()
+			delete(pool.files, norm)
+			evicted = true
+		}
+	}
+	removedMain := e.VFS.Remove(norm)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_ = e.VFS.Remove(norm + suffix)
+	}
+	return removedMain || evicted
+}
+
 // CloseSQLite disposes every database opened by this Env. The host should
 // call it before replacing the process or resetting the SQLite bridge.
 func (e *Env) CloseSQLite() error {
