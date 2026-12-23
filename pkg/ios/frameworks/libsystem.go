@@ -3236,10 +3236,12 @@ func (e *Env) RegisterLibSystem() {
 	})
 	rt.RegisterSymbol("_fcntl", func(rt *objc.Runtime) {
 		fd, cmd := int32(rt.CPU.X[0]), int32(rt.CPU.X[1])
+		// Apple ARM64 ABI passes variadic arguments on the stack at [SP], not in X2.
+		varArg := rt.Mem.Read64(rt.CPU.SP)
 		fdMu.Lock()
 		ent := fdTable[fd]
 		if cmd == 0 || cmd == 67 { // F_DUPFD (0) / Darwin F_DUPFD_CLOEXEC (67)
-			minFD := int32(rt.CPU.X[2])
+			minFD := int32(varArg)
 			if fd < 0 || ent == nil {
 				fdMu.Unlock()
 				e.setDarwinErrno(darwinEBADF)
@@ -3265,7 +3267,7 @@ func (e *Env) RegisterLibSystem() {
 			return
 		}
 		if cmd == 4 && ent != nil { // F_SETFL
-			flags := int32(rt.CPU.X[2])
+			flags := int32(varArg)
 			ent.flags = flags&^darwinAccessMask | ent.flags&darwinAccessMask
 			if ent.sock != nil {
 				nb := (ent.flags & darwinONonBlock) != 0
@@ -3275,7 +3277,7 @@ func (e *Env) RegisterLibSystem() {
 			}
 		}
 		if (cmd == 7 || cmd == 8 || cmd == 9) && ent != nil && ent.path != "" { // Darwin F_GETLK=7, F_SETLK=8, F_SETLKW=9
-			flPtr := rt.CPU.X[2]
+			flPtr := varArg
 			if flPtr != 0 {
 				// Darwin struct flock: l_start(0..8), l_len(8..16), l_pid(16..20), l_type(20..22), l_whence(22..24)
 				// Darwin F_RDLCK=1, F_UNLCK=2, F_WRLCK=3

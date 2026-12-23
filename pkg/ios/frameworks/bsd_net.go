@@ -2480,7 +2480,8 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 	rt.RegisterSymbol("_ioctl", func(rt *objc.Runtime) {
 		fd := int32(rt.CPU.X[0])
 		req := uint32(rt.CPU.X[1])
-		argPtr := rt.CPU.X[2]
+		// Apple ARM64 ABI passes variadic arguments on the stack at [SP], not in X2.
+		argPtr := rt.Mem.Read64(rt.CPU.SP)
 		ent := e.getPosixFD(fd)
 		if ent == nil {
 			e.setDarwinErrno(darwinEBADF)

@@ -148,7 +148,9 @@ func TestV063DupDup2CloseRefCount(t *testing.T) {
 	rfd := uint64(m.Read32(fdsPtr))
 	wfd := uint64(m.Read32(fdsPtr + 4))
 	// Make rfd non-blocking so _read returns EAGAIN while a writer replica remains open, and 0 (EOF) once all writers close.
-	call("_fcntl", rfd, 4, darwinONonBlock)
+	// Apple ARM64 passes variadic args of _fcntl on [SP], not X2.
+	m.Write64(rt.CPU.SP, darwinONonBlock)
+	call("_fcntl", rfd, 4, 0)
 
 	wfdDup := call("_dup", wfd)
 	if int64(wfdDup) < 3 {
@@ -304,17 +306,39 @@ func TestV063Dup2CollisionFcntlMinFDAndClosedStdio(t *testing.T) {
 		t.Fatalf("FD 3 entry was corrupted by subsequent allocFD: %+v", ent3)
 	}
 
-	// 2. _fcntl(F_DUPFD=0 / F_DUPFD_CLOEXEC=67) honors minFD and rejects negative minFD with EINVAL.
-	dup50 := call("_fcntl", sfd, 0, 50)
+	// 2. _fcntl(F_DUPFD=0 / F_DUPFD_CLOEXEC=67) honors minFD from [SP] (Apple ARM64 variadic ABI) and rejects negative minFD with EINVAL.
+	callVar := func(name string, a0, a1, varArg uint64) uint64 {
+		t.Helper()
+		m.Write64(rt.CPU.SP, varArg)
+		return call(name, a0, a1, 0xdeadbeef)
+	}
+	dup50 := callVar("_fcntl", sfd, 0, 50)
 	if dup50 != 50 {
 		t.Fatalf("_fcntl(F_DUPFD, 50) = %d, want 50", dup50)
 	}
-	dup50b := call("_fcntl", sfd, 67, 50)
+	dup50b := callVar("_fcntl", sfd, 67, 50)
 	if dup50b != 51 {
 		t.Fatalf("_fcntl(F_DUPFD_CLOEXEC, 50) with 50 taken = %d, want 51", dup50b)
 	}
-	if bad := call("_fcntl", sfd, 0, math.MaxUint64); bad != math.MaxUint64 {
+	if bad := callVar("_fcntl", sfd, 0, math.MaxUint64); bad != math.MaxUint64 {
 		t.Fatalf("expected _fcntl negative minFD to fail, got %d", bad)
+	}
+
+	// Verify _ioctl(FIONBIO) reads argPtr from [SP] even when X2 is garbage, setting socket nonBlock.
+	nbPtr := m.Calloc(1, 4)
+	m.Write32(nbPtr, 1)
+	if got := callVar("_ioctl", sfd, darwinFIONBIO, nbPtr); got != 0 {
+		t.Fatalf("_ioctl(FIONBIO, &1) = %d, want 0", got)
+	}
+	if ent := env.getPosixFD(int32(sfd)); ent == nil || ent.sock == nil || !ent.sock.nonBlock || (ent.flags&darwinONonBlock) == 0 {
+		t.Fatalf("expected _ioctl(FIONBIO, &1) via [SP] to set nonBlock=true, got ent=%+v", ent)
+	}
+	m.Write32(nbPtr, 0)
+	if got := callVar("_ioctl", sfd, darwinFIONBIO, nbPtr); got != 0 {
+		t.Fatalf("_ioctl(FIONBIO, &0) = %d, want 0", got)
+	}
+	if ent := env.getPosixFD(int32(sfd)); ent == nil || ent.sock == nil || ent.sock.nonBlock || (ent.flags&darwinONonBlock) != 0 {
+		t.Fatalf("expected _ioctl(FIONBIO, &0) via [SP] to clear nonBlock, got ent=%+v", ent)
 	}
 
 	// 3. Explicit _close(2) must cause _dup(2), _dup2(2, 12), and _fcntl(2, 0, 12) to fail with EBADF rather than resurrecting stdio.
@@ -325,7 +349,7 @@ func TestV063Dup2CollisionFcntlMinFDAndClosedStdio(t *testing.T) {
 	if got := call("_dup2", 2, 12); got != math.MaxUint64 {
 		t.Fatalf("expected _dup2(2, 12) after _close(2) to return -1 (EBADF), got %d", got)
 	}
-	if got := call("_fcntl", 2, 0, 12); got != math.MaxUint64 {
+	if got := callVar("_fcntl", 2, 0, 12); got != math.MaxUint64 {
 		t.Fatalf("expected _fcntl(2, F_DUPFD, 12) after _close(2) to return -1 (EBADF), got %d", got)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -198,17 +199,40 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 		case "tcp":
 			host := strings.TrimSpace(r.URL.Query().Get("host"))
 			port, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("port")))
+			ackMode := r.URL.Query().Get("ack") == "1"
 			var (
+				ws      *wsConn
 				tcpConn net.Conn
 				target  string
 				err     error
 			)
+			sendAckErr := func(status int, msg string) {
+				if ackMode && ws != nil {
+					payload, _ := json.Marshal(struct {
+						OK    bool   `json:"ok"`
+						Error string `json:"error"`
+					}{OK: false, Error: msg})
+					_ = ws.WriteFrame(1, payload)
+					ws.Close()
+					return
+				}
+				http.Error(w, msg, status)
+			}
+			// In ack=1 mode, complete the HTTP 101 WebSocket upgrade BEFORE DNS/TCP dial
+			// so slow or blackholed dials (e.g. TCP STUN probes) never block subsequent
+			// browser WebSocket handshakes to the same origin (RFC 6455 §4.1).
+			if ackMode {
+				ws, err = upgradeWebSocket(w, r)
+				if err != nil {
+					return
+				}
+			}
 			if tsMgr != nil && tsMgr.ShouldRoute(host) {
 				target = net.JoinHostPort(host, strconv.Itoa(port))
 				tcpConn, err = tsMgr.DialContext(r.Context(), "tcp", target)
 				if err != nil {
 					audit.Record("tcp", target, false, err.Error())
-					http.Error(w, "tailscale tcp dial failed: "+err.Error(), http.StatusBadGateway)
+					sendAckErr(http.StatusBadGateway, "tailscale tcp dial failed: "+err.Error())
 					return
 				}
 				audit.Record("tcp", target, true, "tailscale")
@@ -216,22 +240,30 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 				ip, perr := policy.ResolveAndValidate(r.Context(), "tcp", host, port)
 				if perr != nil {
 					audit.Record("tcp", net.JoinHostPort(host, strconv.Itoa(port)), false, perr.Error())
-					http.Error(w, perr.Error(), http.StatusForbidden)
+					sendAckErr(http.StatusForbidden, perr.Error())
 					return
 				}
 				target = net.JoinHostPort(ip.String(), strconv.Itoa(port))
 				tcpConn, err = net.DialTimeout("tcp", target, 10*time.Second)
 				if err != nil {
 					audit.Record("tcp", target, false, err.Error())
-					http.Error(w, "tcp dial failed: "+err.Error(), http.StatusBadGateway)
+					sendAckErr(http.StatusBadGateway, "tcp dial failed: "+err.Error())
 					return
 				}
 				audit.Record("tcp", net.JoinHostPort(host, strconv.Itoa(port)), true, "connected")
 			}
-			ws, err := upgradeWebSocket(w, r)
-			if err != nil {
-				_ = tcpConn.Close()
-				return
+			if ackMode {
+				if err := ws.WriteFrame(1, []byte(`{"ok":true}`)); err != nil {
+					_ = tcpConn.Close()
+					ws.Close()
+					return
+				}
+			} else {
+				ws, err = upgradeWebSocket(w, r)
+				if err != nil {
+					_ = tcpConn.Close()
+					return
+				}
 			}
 			log.Printf("[netrelay/tcp] connected %s (%s)", host, target)
 			defer func() {

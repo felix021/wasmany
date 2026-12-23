@@ -78,3 +78,54 @@ func TestNetRelayUncleanWSDisconnectClosesBackendTCPImmediately(t *testing.T) {
 		t.Fatal("H11 regression: unclean WebSocket disconnect leaked backend tcpConn and blocked Read goroutine!")
 	}
 }
+
+func TestNetRelayTCPAckModeImmediateUpgradeAndStatusFrames(t *testing.T) {
+	// 1. Success path: ack=1 upgrades immediately, sends {"ok":true}, then relays binary stream.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	backendPort := backendLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		c, err := backendLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 32)
+		n, err := c.Read(buf)
+		if err == nil && n > 0 {
+			_, _ = c.Write(buf[:n])
+		}
+	}()
+
+	policy := &NetPolicy{AllowLoopback: true, EnableTCP: true}
+	srv := httptest.NewServer(handleNetRelay(func() *NetPolicy { return policy }, nil, nil, newAuditLog(16)))
+	defer srv.Close()
+
+	ws, raw := dialTestWS(t, srv.URL, fmt.Sprintf("/api/net?proto=tcp&host=127.0.0.1&port=%d&ack=1", backendPort))
+	defer raw.Close()
+	op, payload, err := ws.ReadFrame()
+	if err != nil || op != 1 || string(payload) != `{"ok":true}` {
+		t.Fatalf("expected text ack {\"ok\":true}, got op=%d payload=%q err=%v", op, string(payload), err)
+	}
+	if err := ws.WriteFrame(2, []byte("ping")); err != nil {
+		t.Fatalf("ws write failed: %v", err)
+	}
+	op, payload, err = ws.ReadFrame()
+	if err != nil || op != 2 || string(payload) != "ping" {
+		t.Fatalf("expected echoed binary \"ping\", got op=%d payload=%q err=%v", op, string(payload), err)
+	}
+
+	// 2. Policy deny path under ack=1: upgrades immediately and returns {"ok":false,...} text frame.
+	denyPolicy := &NetPolicy{AllowLoopback: false, EnableTCP: true}
+	srvDeny := httptest.NewServer(handleNetRelay(func() *NetPolicy { return denyPolicy }, nil, nil, newAuditLog(16)))
+	defer srvDeny.Close()
+	ws2, raw2 := dialTestWS(t, srvDeny.URL, fmt.Sprintf("/api/net?proto=tcp&host=127.0.0.1&port=%d&ack=1", backendPort))
+	defer raw2.Close()
+	op2, payload2, err2 := ws2.ReadFrame()
+	if err2 != nil || op2 != 1 || !strings.Contains(string(payload2), `"ok":false`) {
+		t.Fatalf("expected text ack {\"ok\":false,...} on policy deny, got op=%d payload=%q err=%v", op2, string(payload2), err2)
+	}
+}

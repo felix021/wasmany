@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -552,7 +553,7 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 	if isLoopbackHost(host) {
 		return getLoopbackBus().DialTCP(port)
 	}
-	wsURL := fmt.Sprintf("%s?proto=tcp&host=%s&port=%d", d.BaseWSURL, url.QueryEscape(host), port)
+	wsURL := fmt.Sprintf("%s?proto=tcp&host=%s&port=%d&ack=1", d.BaseWSURL, url.QueryEscape(host), port)
 	ws := d.openWebSocket(wsURL)
 	ws.Set("binaryType", "arraybuffer")
 
@@ -572,17 +573,12 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 		sc.mu.Unlock()
 		releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
 	}
-	opened := false
+	ackDone := false
 	sc.onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
-		opened = true
-		select {
-		case openCh <- nil:
-		default:
-		}
 		return nil
 	})
 	sc.onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
-		if !opened {
+		if !ackDone {
 			select {
 			case openCh <- fmt.Errorf("websocket tcp connect failed (%s:%d)", host, port):
 			default:
@@ -591,7 +587,7 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 		return nil
 	})
 	sc.onClose = js.FuncOf(func(this js.Value, args []js.Value) any {
-		if !opened {
+		if !ackDone {
 			select {
 			case openCh <- fmt.Errorf("websocket tcp closed before open (%s:%d)", host, port):
 			default:
@@ -602,6 +598,41 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 	})
 	sc.onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {
 		data := args[0].Get("data")
+		if !ackDone && data.Type() == js.TypeString {
+			ackDone = true
+			var ack struct {
+				OK    bool   `json:"ok"`
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(data.String()), &ack); err != nil {
+				select {
+				case openCh <- fmt.Errorf("websocket tcp invalid ack (%s:%d): %v", host, port, err):
+				default:
+				}
+			} else if ack.OK {
+				select {
+				case openCh <- nil:
+				default:
+				}
+			} else {
+				msg := ack.Error
+				if msg == "" {
+					msg = "connect failed"
+				}
+				select {
+				case openCh <- fmt.Errorf("websocket tcp connect failed (%s:%d): %s", host, port, msg):
+				default:
+				}
+			}
+			return nil
+		}
+		if !ackDone {
+			ackDone = true
+			select {
+			case openCh <- nil:
+			default:
+			}
+		}
 		u8 := js.Global().Get("Uint8Array").New(data)
 		n := u8.Get("byteLength").Int()
 		if n <= 0 {
@@ -629,6 +660,7 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 	select {
 	case err := <-openCh:
 		if err != nil {
+			ws.Call("close")
 			finish()
 			return nil, err
 		}

@@ -117,7 +117,8 @@ func TestDarwinBSDSocketKqueueAndKeychain(t *testing.T) {
 	}
 	rt.CPU.X[0] = uint64(kqFD)
 	rt.CPU.X[1] = 67 // Darwin F_DUPFD_CLOEXEC
-	rt.CPU.X[2] = 3
+	rt.CPU.X[2] = 0xdeadbeef // garbage in X2: Apple ARM64 variadic arg comes from [SP]
+	m.Write64(rt.CPU.SP, 3)
 	rt.SymbolHandlers["_fcntl"](rt)
 	dupKQ := int32(rt.CPU.X[0])
 	if dupKQ <= kqFD {
