@@ -9,8 +9,12 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall/js"
+	"time"
 )
+
+const wsHandshakeTimeout = 10 * time.Second
 
 type WSDialer struct {
 	BaseWSURL string
@@ -129,15 +133,16 @@ func (d *WSDialer) DialTCP(host string, port int) (NetConn, error) {
 
 	sc := &wsStreamConn{ws: ws, rxCh: make(chan []byte, 256)}
 	openCh := make(chan error, 1)
-	var closeOnce sync.Once
+	var finished atomic.Bool
 	finish := func() {
-		closeOnce.Do(func() {
-			sc.mu.Lock()
-			sc.closed = true
-			sc.mu.Unlock()
-			close(sc.rxCh)
-			releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
-		})
+		if !finished.CompareAndSwap(false, true) {
+			return
+		}
+		sc.mu.Lock()
+		sc.closed = true
+		close(sc.rxCh)
+		sc.mu.Unlock()
+		releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
 	}
 	opened := false
 	sc.onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -177,14 +182,13 @@ func (d *WSDialer) DialTCP(host string, port int) (NetConn, error) {
 		buf := make([]byte, n)
 		js.CopyBytesToGo(buf, u8)
 		sc.mu.Lock()
-		closed := sc.closed
-		sc.mu.Unlock()
-		if !closed {
+		if !sc.closed {
 			select {
 			case sc.rxCh <- buf:
 			default:
 			}
 		}
+		sc.mu.Unlock()
 		return nil
 	})
 	ws.Call("addEventListener", "open", sc.onOpen)
@@ -192,9 +196,18 @@ func (d *WSDialer) DialTCP(host string, port int) (NetConn, error) {
 	ws.Call("addEventListener", "error", sc.onErr)
 	ws.Call("addEventListener", "close", sc.onClose)
 
-	if err := <-openCh; err != nil {
+	timer := time.NewTimer(wsHandshakeTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-openCh:
+		if err != nil {
+			finish()
+			return nil, err
+		}
+	case <-timer.C:
+		ws.Call("close")
 		finish()
-		return nil, err
+		return nil, fmt.Errorf("websocket tcp connect timeout (%s:%d)", host, port)
 	}
 	return sc, nil
 }
@@ -207,13 +220,16 @@ type wsUDPConn struct {
 	ws        js.Value
 	wsReady   bool
 	rxCh      chan UDPPacket
+	closeCh   chan struct{}
 	closed    bool
 	mu        sync.Mutex
-	onOpen    js.Func
-	onMsg     js.Func
-	onErr     js.Func
-	onClose   js.Func
+	dialMu    sync.Mutex
+	releaseWS func()
 	closeOne  sync.Once
+}
+
+func (u *wsUDPConn) LocalPort() int {
+	return u.localPort
 }
 
 func (u *wsUDPConn) deliverLocal(pkt UDPPacket) {
@@ -229,6 +245,9 @@ func (u *wsUDPConn) deliverLocal(pkt UDPPacket) {
 }
 
 func (u *wsUDPConn) ensureRemoteWS() error {
+	u.dialMu.Lock()
+	defer u.dialMu.Unlock()
+
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
@@ -245,8 +264,22 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 	u.mu.Unlock()
 
 	openCh := make(chan error, 1)
+	var relDone atomic.Bool
+	var wsClosed atomic.Bool
+	var onOpen, onMsg, onErr, onClose js.Func
+	releaseThisWS := func() {
+		if relDone.CompareAndSwap(false, true) {
+			releaseWSListeners(ws, onOpen, onMsg, onErr, onClose)
+		}
+	}
+	abortThisWS := func() {
+		releaseThisWS()
+		if wsClosed.CompareAndSwap(false, true) {
+			ws.Call("close")
+		}
+	}
 	opened := false
-	u.onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
 		opened = true
 		select {
 		case openCh <- nil:
@@ -254,7 +287,7 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		}
 		return nil
 	})
-	u.onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
 		if !opened {
 			select {
 			case openCh <- fmt.Errorf("websocket udp open failed"):
@@ -263,7 +296,7 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		}
 		return nil
 	})
-	u.onClose = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onClose = js.FuncOf(func(this js.Value, args []js.Value) any {
 		if !opened {
 			select {
 			case openCh <- fmt.Errorf("websocket udp closed before open"):
@@ -271,14 +304,14 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 			}
 		}
 		u.mu.Lock()
-		u.wsReady = false
-		u.mu.Unlock()
-		if opened {
-			releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
+		if u.ws.Equal(ws) {
+			u.wsReady = false
 		}
+		u.mu.Unlock()
+		releaseThisWS()
 		return nil
 	})
-	u.onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {
 		data := args[0].Get("data")
 		u8 := js.Global().Get("Uint8Array").New(data)
 		n := u8.Get("byteLength").Int()
@@ -297,16 +330,42 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		u.deliverLocal(UDPPacket{Data: payload, Host: host, Port: port})
 		return nil
 	})
-	ws.Call("addEventListener", "open", u.onOpen)
-	ws.Call("addEventListener", "message", u.onMsg)
-	ws.Call("addEventListener", "error", u.onErr)
-	ws.Call("addEventListener", "close", u.onClose)
+	ws.Call("addEventListener", "open", onOpen)
+	ws.Call("addEventListener", "message", onMsg)
+	ws.Call("addEventListener", "error", onErr)
+	ws.Call("addEventListener", "close", onClose)
 
-	if err := <-openCh; err != nil {
-		releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
-		return err
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		abortThisWS()
+		return io.ErrClosedPipe
+	}
+	u.releaseWS = abortThisWS
+	closeCh := u.closeCh
+	u.mu.Unlock()
+
+	timer := time.NewTimer(wsHandshakeTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-openCh:
+		if err != nil {
+			releaseThisWS()
+			return err
+		}
+	case <-closeCh:
+		abortThisWS()
+		return io.ErrClosedPipe
+	case <-timer.C:
+		abortThisWS()
+		return fmt.Errorf("websocket udp open timeout")
 	}
 	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		abortThisWS()
+		return io.ErrClosedPipe
+	}
 	u.wsReady = true
 	u.mu.Unlock()
 	return nil
@@ -355,8 +414,13 @@ func (u *wsUDPConn) Close() error {
 	u.closeOne.Do(func() {
 		u.mu.Lock()
 		u.closed = true
-		wsReady := u.wsReady
+		u.wsReady = false
 		ws := u.ws
+		rel := u.releaseWS
+		u.releaseWS = nil
+		if u.closeCh != nil {
+			close(u.closeCh)
+		}
 		close(u.rxCh)
 		u.mu.Unlock()
 		u.bus.mu.Lock()
@@ -364,9 +428,10 @@ func (u *wsUDPConn) Close() error {
 			delete(u.bus.udpListen, u.localPort)
 		}
 		u.bus.mu.Unlock()
-		if wsReady && !ws.IsUndefined() && !ws.IsNull() {
+		if rel != nil {
+			rel()
+		} else if !ws.IsUndefined() && !ws.IsNull() {
 			ws.Call("close")
-			releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
 		}
 	})
 	return nil
@@ -395,6 +460,7 @@ func (d *WSDialer) OpenUDP(localPort int) (UDPConn, error) {
 		localPort: localPort,
 		bus:       bus,
 		rxCh:      make(chan UDPPacket, 256),
+		closeCh:   make(chan struct{}),
 	}
 	bus.udpListen[localPort] = uc
 	return uc, nil

@@ -78,6 +78,7 @@ type appSession struct {
 	files           sessionFiles
 	closeSQLite     func()
 	backgrounded    bool
+	bgMu            sync.Mutex
 	setBackgrounded func(bool)
 	dialogActions   chan func()
 	bootDone        chan struct{}
@@ -134,6 +135,18 @@ func inputPromise(apply func(*appSession) error) js.Value {
 	return makePromise(func() (any, error) {
 		if s == nil {
 			return nil, fmt.Errorf("not booted")
+		}
+		if s.platform == "android" {
+			s.mu.Lock()
+			inactive := s != sess || s.backgrounded
+			s.mu.Unlock()
+			if inactive {
+				return "{}", nil
+			}
+			if err := apply(s); err != nil {
+				return nil, err
+			}
+			return s.snapshotJSON(), nil
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -807,6 +820,22 @@ func main() {
 			if s != sess {
 				return nil, fmt.Errorf("session unavailable")
 			}
+			if s.platform == "android" {
+				tm := time.NewTimer(50 * time.Millisecond)
+				select {
+				case s.dialogActions <- action:
+					tm.Stop()
+					return <-done, nil
+				case <-tm.C:
+				}
+				s.mu.Lock()
+				inactive := (s != sess && s != bootingSession) || s.backgrounded
+				s.mu.Unlock()
+				if inactive || !s.tapDialogAndroid(id, idx, values) {
+					return "{}", nil
+				}
+				return s.snapshotJSON(), nil
+			}
 			for !s.mu.TryLock() {
 				select {
 				case s.dialogActions <- action:
@@ -837,14 +866,22 @@ func main() {
 			if sess == nil {
 				return nil, fmt.Errorf("not booted")
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.platform == "ios" {
-				sess.videoEndedIOS()
-			} else {
-				sess.videoEndedAndroid()
+			s := sess
+			if s == nil {
+				return nil, fmt.Errorf("not booted")
 			}
-			return sess.snapshotJSON(), nil
+			if s.platform == "android" {
+				s.videoEndedAndroid()
+				return s.snapshotJSON(), nil
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.platform == "ios" {
+				s.videoEndedIOS()
+			} else {
+				s.videoEndedAndroid()
+			}
+			return s.snapshotJSON(), nil
 		})
 	}))
 
@@ -882,6 +919,22 @@ func main() {
 			if s == nil || s.setBackgrounded == nil {
 				return "{}", nil
 			}
+			if s.platform == "android" {
+				s.bgMu.Lock()
+				defer s.bgMu.Unlock()
+				s.mu.Lock()
+				if s.backgrounded == hidden {
+					s.mu.Unlock()
+					return "{}", nil
+				}
+				s.backgrounded = hidden
+				s.mu.Unlock()
+				s.setBackgrounded(hidden)
+				if hidden {
+					return "{}", nil
+				}
+				return s.snapshotJSON(), nil
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.backgrounded == hidden {
@@ -904,19 +957,31 @@ func main() {
 			if sess == nil {
 				return "{}", nil
 			}
-			sess.mu.Lock()
-			defer sess.mu.Unlock()
-			if sess.backgrounded {
+			s := sess
+			if s == nil {
 				return "{}", nil
 			}
-			if sess.platform == "ios" {
-				sess.tickTimersIOS()
-			} else if sess.platform == "android" {
-				sess.tickTimersAndroid()
-			} else {
-				sess.tickTimersExtra()
+			if s.platform == "android" {
+				s.mu.Lock()
+				inactive := s != sess || s.backgrounded
+				s.mu.Unlock()
+				if inactive {
+					return "{}", nil
+				}
+				s.tickTimersAndroid()
+				return s.snapshotJSON(), nil
 			}
-			return sess.snapshotJSON(), nil
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s != sess || s.backgrounded {
+				return "{}", nil
+			}
+			if s.platform == "ios" {
+				s.tickTimersIOS()
+			} else {
+				s.tickTimersExtra()
+			}
+			return s.snapshotJSON(), nil
 		})
 	}))
 
@@ -1069,8 +1134,6 @@ func main() {
 			if s == nil || s.platform != "android" {
 				return nil, fmt.Errorf("Android session required")
 			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
 			state, err := s.saveActivityState()
 			if err != nil {
 				return nil, err
@@ -1211,6 +1274,19 @@ func main() {
 			if s == nil {
 				return nil, nil
 			}
+			if s.platform == "android" {
+				s.mu.Lock()
+				inactive := s != sess || s.backgrounded
+				s.mu.Unlock()
+				if inactive {
+					return nil, nil
+				}
+				s.onVSyncAndroid(ts)
+				if javaFrame {
+					return s.snapshotJSON(), nil
+				}
+				return nil, nil
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s != sess || s.backgrounded {
@@ -1219,11 +1295,6 @@ func main() {
 			switch s.platform {
 			case "ios":
 				s.onVSyncIOS(ts)
-			case "android":
-				s.onVSyncAndroid(ts)
-				if javaFrame {
-					return s.snapshotJSON(), nil
-				}
 			case "harmony":
 				s.onVSyncHarmony(ts)
 			}

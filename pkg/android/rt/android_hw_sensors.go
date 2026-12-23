@@ -108,6 +108,8 @@ func (e *Env) PumpSensors() {
 		return
 	}
 	v := e.VM
+	v.LockGIL()
+	defer v.UnlockGIL()
 	now := time.Now()
 	if len(e.sensorRegs) > 0 {
 		sample := e.HW.SampleSensors(now)

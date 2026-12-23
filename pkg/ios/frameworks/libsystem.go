@@ -12,11 +12,13 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/binary"
 	"hash"
 	"hash/crc32"
 	"io"
 	"math"
 	"math/rand"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,16 +180,63 @@ func (e *Env) RegisterLibSystem() {
 	})
 
 	// Math & Random & Time
+	rt.AllocDataSymbol("_kSecRandomDefault", 8)
+	fillCryptoRandom := func(dstPtr, n uint64) bool {
+		if n == 0 {
+			return true
+		}
+		if dstPtr == 0 || n > 64<<20 {
+			return false
+		}
+		tmp := make([]byte, n)
+		_, _ = crand.Read(tmp)
+		return rt.Mem.WriteBytes(dstPtr, tmp)
+	}
 	rt.RegisterSymbol("_arc4random", func(rt *objc.Runtime) {
+		var b [4]byte
+		if _, err := crand.Read(b[:]); err == nil {
+			rt.CPU.X[0] = uint64(binary.LittleEndian.Uint32(b[:]))
+			return
+		}
 		rt.CPU.X[0] = uint64(rand.Uint32())
+	})
+	rt.RegisterSymbol("_arc4random_buf", func(rt *objc.Runtime) {
+		_ = fillCryptoRandom(rt.CPU.X[0], rt.CPU.X[1])
 	})
 	rt.RegisterSymbol("_arc4random_uniform", func(rt *objc.Runtime) {
 		bound := uint32(rt.CPU.X[0])
-		if bound == 0 {
+		if bound <= 1 {
 			rt.CPU.X[0] = 0
-		} else {
-			rt.CPU.X[0] = uint64(rand.Intn(int(bound)))
+			return
 		}
+		var b [4]byte
+		if _, err := crand.Read(b[:]); err == nil {
+			rt.CPU.X[0] = uint64(binary.LittleEndian.Uint32(b[:]) % bound)
+			return
+		}
+		rt.CPU.X[0] = uint64(rand.Intn(int(bound)))
+	})
+	rt.RegisterSymbol("_getentropy", func(rt *objc.Runtime) {
+		bufPtr, length := rt.CPU.X[0], rt.CPU.X[1]
+		if length > 256 {
+			e.setDarwinErrno(darwinEIO)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if !fillCryptoRandom(bufPtr, length) {
+			e.setDarwinErrno(darwinEFAULT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_SecRandomCopyBytes", func(rt *objc.Runtime) {
+		count, bytesPtr := rt.CPU.X[1], rt.CPU.X[2]
+		if !fillCryptoRandom(bytesPtr, count) {
+			rt.CPU.X[0] = uint64(^uint64(49)) // errSecParam (-50)
+			return
+		}
+		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_rand", func(rt *objc.Runtime) {
 		rt.CPU.X[0] = uint64(rand.Int31())
@@ -211,17 +260,68 @@ func (e *Env) RegisterLibSystem() {
 		}
 		rt.CPU.X[0] = 0
 	})
+	machBoot := time.Now()
+	var machMu sync.Mutex
+	var lastMachNs uint64 = 1_000_000_000
+	nextMachJitter := func(prev uint64) uint64 {
+		z := prev + 0x9E3779B97F4A7C15
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		z = z ^ (z >> 31)
+		return prev + 17 + (z & 0x3FF)
+	}
+	machNowNs := func() uint64 {
+		ns := time.Since(machBoot).Nanoseconds()
+		if ns < 0 {
+			ns = 0
+		}
+		realMono := uint64(ns) + 1_000_000_000
+		machMu.Lock()
+		jittered := nextMachJitter(lastMachNs)
+		if realMono > jittered {
+			lastMachNs = realMono
+		} else {
+			lastMachNs = jittered
+		}
+		out := lastMachNs
+		machMu.Unlock()
+		return out
+	}
 	rt.RegisterSymbol("_clock_gettime", func(rt *objc.Runtime) {
+		clkID := uint32(rt.CPU.X[0])
 		tp := rt.CPU.X[1]
 		if tp != 0 {
-			now := time.Now()
-			rt.Mem.Write64(tp, uint64(now.Unix()))
-			rt.Mem.Write64(tp+8, uint64(now.Nanosecond()))
+			if clkID == 0 { // CLOCK_REALTIME
+				now := time.Now()
+				rt.Mem.Write64(tp, uint64(now.Unix()))
+				rt.Mem.Write64(tp+8, uint64(now.Nanosecond()))
+			} else {
+				ns := machNowNs()
+				rt.Mem.Write64(tp, ns/1_000_000_000)
+				rt.Mem.Write64(tp+8, ns%1_000_000_000)
+			}
 		}
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_clock_gettime_nsec_np", func(rt *objc.Runtime) {
-		rt.CPU.X[0] = uint64(time.Now().UnixNano())
+		if uint32(rt.CPU.X[0]) == 0 { // CLOCK_REALTIME
+			rt.CPU.X[0] = uint64(time.Now().UnixNano())
+			return
+		}
+		rt.CPU.X[0] = machNowNs()
+	})
+	rt.RegisterSymbol("_mach_timebase_info", func(rt *objc.Runtime) {
+		if infoPtr := rt.CPU.X[0]; infoPtr != 0 {
+			rt.Mem.Write32(infoPtr+0, 1) // numer = 1
+			rt.Mem.Write32(infoPtr+4, 1) // denom = 1
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_mach_absolute_time", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = machNowNs()
+	})
+	rt.RegisterSymbol("_mach_continuous_time", func(rt *objc.Runtime) {
+		rt.CPU.X[0] = machNowNs()
 	})
 	arm64math.Register(func(name string, fn func(*arm64.CPU)) {
 		rt.RegisterSymbol("_"+name, func(rt *objc.Runtime) { fn(rt.CPU) })
@@ -511,6 +611,155 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_pthread_setname_np", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("__tlv_atexit", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
+	// Cooperative preemptible _pthread_once / _dispatch_once / _dispatch_once_f:
+	// Runs multi-million-step initializers (such as AWS-LC bcm_cpucap_init + jitterentropy
+	// health self-tests) directly inside the active worker's RunUntil loop across multiple
+	// 2M-step cooperative time slices without nested CPU.Call step-budget truncation, while
+	// parking concurrent threads waiting on the same once predicate until completion.
+	type darwinOnceFrame struct {
+		oncePtr        uint64
+		savedLR        uint64
+		isDispatchOnce bool
+	}
+	type darwinOnceEntry struct {
+		state    uint8 // 0 = uninit, 1 = inProgress, 2 = done
+		ownerTID uint64
+	}
+	var onceMu sync.Mutex
+	onceMap := map[uint64]*darwinOnceEntry{}
+	onceFrames := map[uint64][]darwinOnceFrame{}
+	markOnceCompletedLocked := func(ptr uint64, isDispatchOnce bool) {
+		ent := onceMap[ptr]
+		if ent == nil {
+			ent = &darwinOnceEntry{}
+			onceMap[ptr] = ent
+		}
+		ent.state = 2
+		ent.ownerTID = 0
+		if isDispatchOnce {
+			rt.Mem.Write64(ptr, ^uint64(0)) // Darwin dispatch_once_t completed = ~0l
+		} else if rt.Mem.Read64(ptr) == 0x30B1BCBA {
+			rt.Mem.Write64(ptr+8, ^uint64(0)) // Darwin 16B PTHREAD_ONCE_INIT os_once_t slot
+		}
+	}
+	onceDonePC := rt.HostFunction(func(rt *objc.Runtime) {
+		tid := threadID()
+		onceMu.Lock()
+		stack := onceFrames[tid]
+		if len(stack) == 0 {
+			onceMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
+		frm := stack[len(stack)-1]
+		onceFrames[tid] = stack[:len(stack)-1]
+		markOnceCompletedLocked(frm.oncePtr, frm.isDispatchOnce)
+		onceMu.Unlock()
+		wakeThreadsForCond(frm.oncePtr, true)
+		rt.CPU.X[0] = 0
+		rt.CPU.X[30] = frm.savedLR
+		rt.CPU.PC = frm.savedLR
+	})
+	runCooperativeOnce := func(ptr uint64, targetPC uint64, hasArg bool, arg0 uint64, isDispatchOnce bool) {
+		if ptr == 0 || targetPC == 0 {
+			rt.CPU.X[0] = 0
+			return
+		}
+		if isDispatchOnce && rt.Mem.Read64(ptr) == ^uint64(0) {
+			rt.CPU.X[0] = 0
+			return
+		}
+		guestReset := false
+		if isDispatchOnce {
+			guestReset = rt.Mem.Read64(ptr) == 0
+		} else {
+			// Darwin pthread_once_t: PTHREAD_ONCE_INIT has sig == 0x30B1BCBA and zero opaque[0].
+			sig := rt.Mem.Read64(ptr)
+			op0 := rt.Mem.Read64(ptr + 8)
+			guestReset = sig == 0x30B1BCBA && op0 == 0
+		}
+		tid := threadID()
+		onceMu.Lock()
+		ent := onceMap[ptr]
+		if ent == nil || (ent.state == 2 && guestReset) {
+			ent = &darwinOnceEntry{}
+			onceMap[ptr] = ent
+		}
+		switch ent.state {
+		case 2:
+			onceMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		case 1:
+			owner := ent.ownerTID
+			onceMu.Unlock()
+			if owner == tid {
+				rt.CPU.X[0] = 0
+				return
+			}
+			if activeWorker != nil && rt.CPU.CallDepth == 0 {
+				activeWorker.retryPC = rt.CPU.PC
+				e.ParkCurrentWorker(ptr)
+				return
+			}
+			// Main thread or nested CallDepth>0 waiting on a worker thread executing the once callback:
+			// pump worker threads cooperatively until the initializer completes.
+			for round := 0; round < 512; round++ {
+				onceMu.Lock()
+				done := ent.state == 2
+				onceMu.Unlock()
+				if done {
+					break
+				}
+				if e.PumpThreads != nil {
+					e.PumpThreads(2)
+				} else {
+					break
+				}
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		ent.state = 1
+		ent.ownerTID = tid
+		trapMode := rt.CPU.PC >= mem.ImportBase && rt.CPU.CallDepth == 0
+		if trapMode {
+			onceFrames[tid] = append(onceFrames[tid], darwinOnceFrame{
+				oncePtr:        ptr,
+				savedLR:        rt.CPU.X[30],
+				isDispatchOnce: isDispatchOnce,
+			})
+			onceMu.Unlock()
+			if hasArg {
+				rt.CPU.X[0] = arg0
+			}
+			rt.CPU.X[30] = onceDonePC
+			rt.CPU.PC = targetPC
+			return
+		}
+		onceMu.Unlock()
+		// Fallback for nested CallDepth>0 or direct Go test invocations: give enough step budget
+		// so heavy initializers (e.g. crypto DRBG) complete instead of truncating mid-flight.
+		savedMax := rt.CPU.MaxSteps
+		if savedMax > 0 && savedMax < rt.CPU.Steps+80_000_000 {
+			rt.CPU.MaxSteps = rt.CPU.Steps + 80_000_000
+		}
+		if hasArg {
+			_, _ = rt.CPU.Call(targetPC, arg0)
+		} else {
+			_, _ = rt.CPU.Call(targetPC)
+		}
+		rt.CPU.MaxSteps = savedMax
+		onceMu.Lock()
+		markOnceCompletedLocked(ptr, isDispatchOnce)
+		onceMu.Unlock()
+		wakeThreadsForCond(ptr, true)
+		rt.CPU.X[0] = 0
+	}
+	rt.RegisterSymbol("_pthread_once", func(rt *objc.Runtime) {
+		runCooperativeOnce(rt.CPU.X[0], rt.CPU.X[1], false, 0, false)
+	})
+
 	// GCD (Grand Central Dispatch)
 	rt.RegisterSymbol("_dispatch_once", func(rt *objc.Runtime) {
 		predPtr := rt.CPU.X[0]
@@ -518,20 +767,12 @@ func (e *Env) RegisterLibSystem() {
 		if predPtr == 0 || blockPtr == 0 {
 			return
 		}
-		if rt.Mem.Read64(predPtr) == 0 {
-			rt.Mem.Write64(predPtr, ^uint64(0)) // -1 = done
-			rt.InvokeBlock(blockPtr)
-		}
+		invoke := rt.Mem.Read64(blockPtr + 16)
+		runCooperativeOnce(predPtr, invoke, true, blockPtr, true)
 	})
 	rt.RegisterSymbol("_dispatch_once_f", func(rt *objc.Runtime) {
 		predPtr, ctx, fn := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
-		if predPtr == 0 || fn == 0 {
-			return
-		}
-		if rt.Mem.Read64(predPtr) == 0 {
-			rt.Mem.Write64(predPtr, ^uint64(0))
-			_, _ = rt.CPU.Call(fn, ctx)
-		}
+		runCooperativeOnce(predPtr, fn, true, ctx, true)
 	})
 	enqueue := func(queue uint64, task objc.DispatchTask) {
 		if queue == e.MainQueueAddr {
@@ -550,14 +791,20 @@ func (e *Env) RegisterLibSystem() {
 		queue, block := rt.CPU.X[0], rt.CopyBlock(rt.CPU.X[1])
 		enqueue(queue, objc.DispatchTask{Block: block})
 	})
-	// dispatch_time values are absolute nanoseconds on a per-runtime
-	// monotonic clock. Zero denotes now, all bits set denotes forever.
-	epoch := time.Now()
+	// dispatch_time values share the unified monotonic nanosecond timeline with
+	// mach_absolute_time / clock_gettime(CLOCK_MONOTONIC). Zero denotes now, ~0 denotes forever.
 	dispatchDue := func(when uint64) time.Time {
 		if when == 0 {
 			return time.Time{}
 		}
-		return epoch.Add(time.Duration(min(when, uint64(1<<63-1))))
+		if when == ^uint64(0) {
+			return machBoot.Add(time.Duration(1<<63 - 1))
+		}
+		cur := machNowNs()
+		if when <= cur {
+			return time.Now()
+		}
+		return time.Now().Add(time.Duration(min(when-cur, uint64(1<<63-1))))
 	}
 	rt.RegisterSymbol("_dispatch_after", func(rt *objc.Runtime) {
 		when, queue, block := rt.CPU.X[0], rt.CPU.X[1], rt.CopyBlock(rt.CPU.X[2])
@@ -591,7 +838,7 @@ func (e *Env) RegisterLibSystem() {
 			return
 		}
 		if when == 0 {
-			when = uint64(time.Since(epoch))
+			when = machNowNs()
 		}
 		if delta < 0 && uint64(-delta) >= when {
 			rt.CPU.X[0] = 1
@@ -1151,8 +1398,92 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_dlsym", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_backtrace", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_backtrace_symbols", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
-	rt.RegisterSymbol("_getifaddrs", func(rt *objc.Runtime) { rt.CPU.X[0] = ^uint64(0) })
-	rt.RegisterSymbol("_freeifaddrs", func(rt *objc.Runtime) {})
+	rt.RegisterSymbol("_getifaddrs", func(rt *objc.Runtime) {
+		outPtr := rt.CPU.X[0]
+		if outPtr == 0 {
+			e.setDarwinErrno(darwinEINVAL)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		// Contiguous 512-byte allocation holding 4 LP64 Darwin struct ifaddrs (56B each = 224B),
+		// 6 struct sockaddr_in (16B each = 96B), 5 struct sockaddr_in6 (28B each = 140B), and names.
+		base := rt.Mem.Calloc(1, 512)
+		if base == 0 {
+			e.setDarwinErrno(darwinENOMEM)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if0, if1, if2, if3 := base+0, base+56, base+112, base+168
+		saLoAddr, saLoMask, saLoDst := base+224, base+240, base+256
+		saEnAddr, saEnMask, saEnDst := base+272, base+288, base+304
+		saLo6Addr, saLo6Mask, saLo6Dst := base+320, base+352, base+384
+		saEn6Addr, saEn6Mask := base+416, base+448
+		nameLo, nameEn := base+480, base+488
+		_ = rt.Mem.WriteBytes(nameLo, []byte("lo0\x00"))
+		_ = rt.Mem.WriteBytes(nameEn, []byte("en0\x00"))
+
+		e.writeDarwinSockaddrIn(saLoAddr, 0, 0x7f000001, 0)       // 127.0.0.1
+		e.writeDarwinSockaddrIn(saLoMask, 0, 0xff000000, 0)       // 255.0.0.0
+		e.writeDarwinSockaddrIn(saLoDst, 0, 0x7f000001, 0)
+		e.writeDarwinSockaddrIn(saEnAddr, 0, darwinVirtualIPv4, 0) // 192.168.1.108 (matches hwsim WifiIP)
+		e.writeDarwinSockaddrIn(saEnMask, 0, 0xffffff00, 0)        // 255.255.255.0
+		e.writeDarwinSockaddrIn(saEnDst, 0, (darwinVirtualIPv4&0xffffff00)|0xff, 0)
+
+		var lo6, mask128, en6, mask64 [16]byte
+		lo6[15] = 1
+		for i := range mask128 {
+			mask128[i] = 0xff
+		}
+		en6[0], en6[13], en6[15] = 0xfd, 0x01, 0x6c // fd00::1:6c
+		for i := 0; i < 8; i++ {
+			mask64[i] = 0xff
+		}
+		e.writeDarwinSockaddrIn6(saLo6Addr, 0, lo6, 0)
+		e.writeDarwinSockaddrIn6(saLo6Mask, 0, mask128, 0)
+		e.writeDarwinSockaddrIn6(saLo6Dst, 0, lo6, 0)
+		e.writeDarwinSockaddrIn6(saEn6Addr, 0, en6, 0)
+		e.writeDarwinSockaddrIn6(saEn6Mask, 0, mask64, 0)
+
+		// ifaddrs[0]: lo0 AF_INET
+		rt.Mem.Write64(if0+0, if1)
+		rt.Mem.Write64(if0+8, nameLo)
+		rt.Mem.Write32(if0+16, 0x8049)
+		rt.Mem.Write64(if0+24, saLoAddr)
+		rt.Mem.Write64(if0+32, saLoMask)
+		rt.Mem.Write64(if0+40, saLoDst)
+
+		// ifaddrs[1]: en0 AF_INET
+		rt.Mem.Write64(if1+0, if2)
+		rt.Mem.Write64(if1+8, nameEn)
+		rt.Mem.Write32(if1+16, 0x8043)
+		rt.Mem.Write64(if1+24, saEnAddr)
+		rt.Mem.Write64(if1+32, saEnMask)
+		rt.Mem.Write64(if1+40, saEnDst)
+
+		// ifaddrs[2]: lo0 AF_INET6 (::1)
+		rt.Mem.Write64(if2+0, if3)
+		rt.Mem.Write64(if2+8, nameLo)
+		rt.Mem.Write32(if2+16, 0x8049)
+		rt.Mem.Write64(if2+24, saLo6Addr)
+		rt.Mem.Write64(if2+32, saLo6Mask)
+		rt.Mem.Write64(if2+40, saLo6Dst)
+
+		// ifaddrs[3]: en0 AF_INET6 (fd00::1:6c)
+		rt.Mem.Write64(if3+0, 0)
+		rt.Mem.Write64(if3+8, nameEn)
+		rt.Mem.Write32(if3+16, 0x8043)
+		rt.Mem.Write64(if3+24, saEn6Addr)
+		rt.Mem.Write64(if3+32, saEn6Mask)
+		rt.Mem.Write64(if3+40, 0)
+
+		rt.Mem.Write64(outPtr, if0)
+		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_freeifaddrs", func(rt *objc.Runtime) {
+		if ptr := rt.CPU.X[0]; ptr != 0 {
+			rt.Mem.Free(ptr)
+		}
+	})
 	rt.RegisterSymbol("___stack_chk_fail", func(rt *objc.Runtime) {
 		rt.Log("[sys] WARNING: __stack_chk_fail ignored")
 	})
@@ -2507,6 +2838,18 @@ func (e *Env) RegisterLibSystem() {
 	}
 	rt.RegisterSymbol("_open", openFn)
 	rt.RegisterSymbol("_open$NOCANCEL", openFn)
+	writeDarwinCharDevStat := func(statPtr uint64) {
+		if statPtr == 0 {
+			return
+		}
+		for off := uint64(0); off < 144; off += 8 {
+			rt.Mem.Write64(statPtr+off, 0)
+		}
+		rt.Mem.Write16(statPtr+4, 0020666) // S_IFCHR | 0666
+		rt.Mem.Write16(statPtr+6, 1)
+		rt.Mem.Write32(statPtr+24, (14<<24)|1) // st_rdev (Darwin random major 14, minor 1)
+		rt.Mem.Write32(statPtr+112, 4096)
+	}
 	statPathFn := func(rt *objc.Runtime) {
 		p := rt.Mem.ReadCString(rt.CPU.X[0])
 		stPtr := rt.CPU.X[1]
@@ -2517,6 +2860,11 @@ func (e *Env) RegisterLibSystem() {
 		}
 		if !strings.HasPrefix(p, "/") {
 			p = homeDir + "/" + p
+		}
+		if cleanDev := path.Clean(p); cleanDev == "/dev/urandom" || cleanDev == "/dev/random" {
+			writeDarwinCharDevStat(stPtr)
+			rt.CPU.X[0] = 0
+			return
 		}
 		exists, isDir := e.VFS.Exists(p)
 		if !exists {
@@ -2541,6 +2889,11 @@ func (e *Env) RegisterLibSystem() {
 		ent := fdTable[int32(rt.CPU.X[0])]
 		if ent == nil {
 			files.result(rt, 0, darwinEBADF)
+			return
+		}
+		if ent.kind == "urandom" {
+			writeDarwinCharDevStat(rt.CPU.X[1])
+			rt.CPU.X[0] = 0
 			return
 		}
 		var size int64
@@ -2686,6 +3039,7 @@ func (e *Env) RegisterLibSystem() {
 		if ent.pipe != nil && ent.kind == "pipe-w" {
 			ent.pipe.mu.Lock()
 			ent.pipe.closed = true
+			ent.pipe.readGen++
 			ent.pipe.mu.Unlock()
 			wakeThreadsForCond(1, true)
 		}
@@ -2798,6 +3152,7 @@ func (e *Env) RegisterLibSystem() {
 			ent.pipe.mu.Lock()
 			if len(ent.pipe.buf) < 1<<20 {
 				ent.pipe.buf = append(ent.pipe.buf, data...)
+				ent.pipe.readGen++
 			}
 			ent.pipe.mu.Unlock()
 			wakeThreadsForCond(1, true)
@@ -2823,6 +3178,17 @@ func (e *Env) RegisterLibSystem() {
 		fdMu.Unlock()
 		if count == 0 || bufPtr == 0 {
 			rt.CPU.X[0] = 0
+			return
+		}
+		if ent != nil && ent.kind == "urandom" {
+			n := count
+			if n > 1<<20 {
+				n = 1 << 20
+			}
+			tmp := make([]byte, n)
+			_, _ = crand.Read(tmp)
+			_ = rt.Mem.WriteBytes(bufPtr, tmp)
+			rt.CPU.X[0] = n
 			return
 		}
 		if ent != nil && ent.sock != nil {
@@ -3063,6 +3429,10 @@ func (e *Env) RegisterLibSystem() {
 	})
 	rt.RegisterSymbol("_access", func(rt *objc.Runtime) {
 		p := rt.Mem.ReadCString(rt.CPU.X[0])
+		if cleanDev := path.Clean(p); cleanDev == "/dev/urandom" || cleanDev == "/dev/random" {
+			rt.CPU.X[0] = 0
+			return
+		}
 		if p != "" && e.VFS != nil {
 			if !strings.HasPrefix(p, "/") {
 				p = homeDir + "/" + p

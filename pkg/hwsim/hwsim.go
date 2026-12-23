@@ -851,6 +851,12 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 		return []byte(b.String()), true
 	case "/proc/self/cmdline":
 		return []byte(s.AppPackage() + "\x00"), true
+	case "/proc/net/route", "/proc/self/net/route":
+		return []byte(
+			"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
+				"wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n" +
+				"wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+		), true
 	case "/proc/self/mountinfo":
 		pkg := s.AppPackage()
 		if pkg == "" {

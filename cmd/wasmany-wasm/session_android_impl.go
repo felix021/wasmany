@@ -183,12 +183,19 @@ func (s *appSession) pumpAndroidALooper() {
 		case <-ticker.C:
 			yieldAndroidLooper()
 			nat.PumpALooper()
-			if s.mu.TryLock() {
+			// DrainQueues and LayoutIfNeeded synchronize on the reentrant VM GIL,
+			// so UI/evaluateJavascript callbacks posted while a JNI WebView request
+			// (e.g. p2p_start) yields the GIL are serviced without deadlocking on s.mu.
+			s.mu.Lock()
+			active := s == sess && !s.backgrounded
+			s.mu.Unlock()
+			if active {
+				v.LockGIL()
 				if env.ActiveWebHTML != "" {
 					v.DrainQueues(24)
 					env.LayoutIfNeeded()
 				}
-				s.mu.Unlock()
+				v.UnlockGIL()
 			}
 		case <-s.stopCh:
 			return
@@ -321,51 +328,64 @@ func (s *appSession) getVfsInfoAndroid() map[string]any {
 }
 
 func (s *appSession) webInterceptAndroid(reqURL, method string, hdrs map[string]string, viewID, revision uint64, allowCookies bool) (int, string, map[string]string, []byte, bool) {
-	if s.android.env == nil {
-		return 0, "", nil, nil, false
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s != sess {
+	if s != sess || s.android.env == nil {
+		s.mu.Unlock()
 		return 0, "", nil, nil, false
 	}
+	env := s.android.env
+	s.mu.Unlock()
+
 	if viewID != 0 || revision != 0 {
-		return s.android.env.InterceptWebResourceWithCredentials(viewID, revision, reqURL, method, hdrs, allowCookies)
+		return env.InterceptWebResourceWithCredentials(viewID, revision, reqURL, method, hdrs, allowCookies)
 	}
-	return s.android.env.InterceptWebRequest(reqURL, method, hdrs, nil, false)
+	return env.InterceptWebRequest(reqURL, method, hdrs, nil, false)
 }
 
 func (s *appSession) webEvaluationResult(viewID, revision, request uint64, value string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s != sess || s.android.env == nil || !s.android.env.CompleteWebEvaluation(viewID, revision, request, value) {
+	if s != sess || s.android.env == nil || s.android.vm == nil {
+		s.mu.Unlock()
 		return false
 	}
-	s.android.vm.DrainQueues(0)
+	env := s.android.env
+	v := s.android.vm
+	s.mu.Unlock()
+
+	if !env.CompleteWebEvaluation(viewID, revision, request, value) {
+		return false
+	}
+	v.DrainQueues(0)
 	return true
 }
 
 func (s *appSession) webCallJSInterfaceAndroid(iface, meth string, callArgs []string, viewID, revision uint64) (string, error) {
-	if s.android.env == nil {
-		return "", fmt.Errorf("not booted")
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s != sess {
+		s.mu.Unlock()
 		return "", fmt.Errorf("session closed")
 	}
+	if s.android.env == nil {
+		s.mu.Unlock()
+		return "", fmt.Errorf("not booted")
+	}
+	env := s.android.env
+	nat := s.android.nat
+	v := s.android.vm
+	s.mu.Unlock()
+
 	var res string
 	var err error
 	if viewID != 0 || revision != 0 {
-		res, err = s.android.env.CallDocumentInterface(viewID, revision, iface, meth, callArgs)
+		res, err = env.CallDocumentInterface(viewID, revision, iface, meth, callArgs)
 	} else {
-		res, err = s.android.env.CallWebJSInterface(iface, meth, callArgs)
+		res, err = env.CallWebJSInterface(iface, meth, callArgs)
 	}
-	if s.android.nat != nil {
-		s.android.nat.PumpALooper()
+	if nat != nil {
+		nat.PumpALooper()
 	}
-	if s.android.vm != nil {
-		s.android.vm.DrainQueues(200)
+	if v != nil {
+		v.DrainQueues(200)
 	}
 	if err != nil {
 		return "", err

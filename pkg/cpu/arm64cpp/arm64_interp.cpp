@@ -135,6 +135,224 @@ static inline uint32_t fp_to_u32(double d) {
     return static_cast<uint32_t>(d);
 }
 
+static inline uint64_t next_cntvct(uint64_t prev) {
+    if (prev == 0) prev = 1000000000ULL;
+    uint64_t z = prev + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return prev + 17ULL + (z & 0x3FFULL);
+}
+
+static inline uint32_t crc32_step(uint32_t crc, uint64_t val, uint32_t nbytes, uint32_t poly) {
+    uint32_t c = crc;
+    for (uint32_t i = 0; i < nbytes; i++) {
+        c ^= static_cast<uint32_t>(static_cast<uint8_t>(val >> (i * 8u)));
+        for (uint32_t b = 0; b < 8u; b++) {
+            c = (c & 1u) ? ((c >> 1) ^ poly) : (c >> 1);
+        }
+    }
+    return c;
+}
+
+static inline uint32_t fp16_to_fp32_bits(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h) >> 15) & 1u;
+    uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1fu;
+    uint32_t frac = static_cast<uint32_t>(h) & 0x3ffu;
+    if (exp == 0u) {
+        if (frac == 0u) return sign << 31;
+        uint32_t e = 127u - 14u;
+        while ((frac & 0x400u) == 0u) {
+            frac <<= 1;
+            e--;
+        }
+        frac &= 0x3ffu;
+        return (sign << 31) | (e << 23) | (frac << 13);
+    }
+    if (exp == 0x1fu) {
+        if (frac == 0u) return (sign << 31) | 0x7f800000u;
+        return (sign << 31) | 0x7fc00000u | (frac << 13);
+    }
+    return (sign << 31) | ((exp + 112u) << 23) | (frac << 13);
+}
+
+static inline uint64_t fp16_to_fp64_bits(uint16_t h) {
+    if (((h >> 10) & 0x1fu) == 0x1fu && (h & 0x3ffu) != 0u) {
+        uint64_t sign = (static_cast<uint64_t>(h) >> 15) & 1ULL;
+        uint64_t frac = static_cast<uint64_t>(h) & 0x3ffULL;
+        return (sign << 63) | 0x7ff8000000000000ULL | (frac << 42);
+    }
+    return f64_to_u64(static_cast<double>(u32_to_f32(fp16_to_fp32_bits(h))));
+}
+
+static inline uint16_t fp64_to_fp16_bits(uint64_t d) {
+    uint16_t sign = static_cast<uint16_t>((d >> 63) & 1ULL);
+    int32_t exp = static_cast<int32_t>((d >> 52) & 0x7ffULL);
+    uint64_t frac = d & 0x000fffffffffffffULL;
+    if (exp == 0x7ff) {
+        if (frac == 0ULL) return static_cast<uint16_t>((sign << 15) | 0x7c00u);
+        return static_cast<uint16_t>((sign << 15) | 0x7e00u | static_cast<uint16_t>(frac >> 42));
+    }
+    if (exp == 0) return static_cast<uint16_t>(sign << 15);
+    int32_t unbiased = exp - 1023;
+    uint64_t sig = frac | (1ULL << 52);
+    int32_t hExp = unbiased + 15;
+    if (hExp >= 31) return static_cast<uint16_t>((sign << 15) | 0x7c00u);
+    if (hExp <= 0) {
+        uint32_t sh = static_cast<uint32_t>(42 + (1 - hExp));
+        if (sh > 63u) return static_cast<uint16_t>(sign << 15);
+        uint64_t q = sig >> sh;
+        uint64_t rem = sig & ((1ULL << sh) - 1ULL);
+        uint64_t half = 1ULL << (sh - 1u);
+        if (rem > half || (rem == half && (q & 1ULL) != 0ULL)) q++;
+        return static_cast<uint16_t>((sign << 15) | static_cast<uint16_t>(q));
+    }
+    uint64_t q = sig >> 42;
+    uint64_t rem = sig & ((1ULL << 42) - 1ULL);
+    constexpr uint64_t half = 1ULL << 41;
+    if (rem > half || (rem == half && (q & 1ULL) != 0ULL)) {
+        q++;
+        if (q >= (1ULL << 11)) {
+            q >>= 1;
+            hExp++;
+            if (hExp >= 31) return static_cast<uint16_t>((sign << 15) | 0x7c00u);
+        }
+    }
+    return static_cast<uint16_t>((sign << 15) | (static_cast<uint16_t>(hExp) << 10) | static_cast<uint16_t>(q & 0x3ffULL));
+}
+
+static inline uint16_t fp32_to_fp16_bits(uint32_t s) {
+    uint16_t sign = static_cast<uint16_t>((s >> 31) & 1u);
+    uint32_t exp = (s >> 23) & 0xffu;
+    uint32_t frac = s & 0x7fffffu;
+    if (exp == 0xffu) {
+        if (frac == 0u) return static_cast<uint16_t>((sign << 15) | 0x7c00u);
+        return static_cast<uint16_t>((sign << 15) | 0x7e00u | static_cast<uint16_t>(frac >> 13));
+    }
+    return fp64_to_fp16_bits(f64_to_u64(static_cast<double>(u32_to_f32(s))));
+}
+
+static inline uint32_t fp64_to_fp32_rodd_bits(uint64_t d) {
+    uint32_t sign = static_cast<uint32_t>((d >> 63) & 1ULL);
+    int32_t exp = static_cast<int32_t>((d >> 52) & 0x7ffULL);
+    uint64_t frac = d & 0x000fffffffffffffULL;
+    if (exp == 0x7ff) {
+        if (frac == 0ULL) return (sign << 31) | 0x7f800000u;
+        return (sign << 31) | 0x7fc00000u | static_cast<uint32_t>(frac >> 29);
+    }
+    if (exp == 0 && frac == 0ULL) return sign << 31;
+    int32_t unbiased;
+    uint64_t sig;
+    if (exp == 0) {
+        unbiased = -1022;
+        sig = frac;
+        while ((sig & (1ULL << 52)) == 0ULL) {
+            sig <<= 1;
+            unbiased--;
+        }
+    } else {
+        unbiased = exp - 1023;
+        sig = frac | (1ULL << 52);
+    }
+    int32_t sExp = unbiased + 127;
+    if (sExp >= 255) return (sign << 31) | 0x7f7fffffu;
+    if (sExp <= 0) {
+        uint32_t sh = static_cast<uint32_t>(29 + (1 - sExp));
+        if (sh >= 64u) return (sign << 31) | (sig != 0ULL ? 1u : 0u);
+        uint64_t q = sig >> sh;
+        if ((sig & ((1ULL << sh) - 1ULL)) != 0ULL) q |= 1ULL;
+        return (sign << 31) | static_cast<uint32_t>(q);
+    }
+    uint64_t q = sig >> 29;
+    if ((sig & ((1ULL << 29) - 1ULL)) != 0ULL) q |= 1ULL;
+    return (sign << 31) | (static_cast<uint32_t>(sExp) << 23) | static_cast<uint32_t>(q & 0x7fffffULL);
+}
+
+static inline uint32_t fjcvtzs_eval(uint64_t d, bool* out_exact) {
+    bool neg = (d >> 63) != 0ULL;
+    int32_t biased = static_cast<int32_t>((d >> 52) & 0x7ffULL);
+    uint64_t frac = d & ((1ULL << 52) - 1ULL);
+    if (biased == 0x7ff) { *out_exact = false; return 0u; }
+    if (biased < 1023) { *out_exact = (biased == 0 && frac == 0ULL && !neg); return 0u; }
+    uint64_t mant = frac | (1ULL << 52);
+    int32_t shift = biased - 1075;
+    uint64_t mag = 0ULL;
+    bool inexact = false;
+    if (shift >= 0) {
+        if (shift < 64) mag = mant << static_cast<uint32_t>(shift);
+    } else {
+        uint32_t rsh = static_cast<uint32_t>(-shift);
+        mag = mant >> rsh;
+        inexact = (mant & ((1ULL << rsh) - 1ULL)) != 0ULL;
+    }
+    uint32_t val = static_cast<uint32_t>(mag);
+    if (neg) val = 0u - val;
+    int32_t unbiased = biased - 1023;
+    bool inRange = (unbiased < 31) || (unbiased == 31 && neg && frac == 0ULL);
+    *out_exact = inRange && !inexact && !(neg && val == 0u);
+    return val;
+}
+
+static inline uint64_t sat_signed(int64_t val, uint32_t esize) {
+    int64_t maxV = static_cast<int64_t>((1ULL << (esize - 1u)) - 1ULL);
+    int64_t minV = -maxV - 1LL;
+    if (val > maxV) val = maxV;
+    else if (val < minV) val = minV;
+    return (esize == 64u) ? static_cast<uint64_t>(val) : (static_cast<uint64_t>(val) & ((1ULL << esize) - 1ULL));
+}
+
+static inline uint64_t sat_unsigned(uint64_t val, uint32_t esize) {
+    if (esize == 64u) return val;
+    uint64_t maxV = (1ULL << esize) - 1ULL;
+    return (val > maxV) ? maxV : val;
+}
+
+// Zero-table algebraic GF(2^8) AES S-box & InvS-box (emits ZERO .rodata / DATA segments in Wasm!).
+static inline uint8_t aes_gf_mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1u) p ^= a;
+        uint8_t hi = a & 0x80u;
+        a = static_cast<uint8_t>(a << 1);
+        if (hi) a ^= 0x1bu;
+        b >>= 1;
+    }
+    return p;
+}
+
+static inline uint8_t aes_gf_inv(uint8_t a) {
+    uint8_t a2   = aes_gf_mul(a, a);
+    uint8_t a4   = aes_gf_mul(a2, a2);
+    uint8_t a8   = aes_gf_mul(a4, a4);
+    uint8_t a16  = aes_gf_mul(a8, a8);
+    uint8_t a32  = aes_gf_mul(a16, a16);
+    uint8_t a64  = aes_gf_mul(a32, a32);
+    uint8_t a128 = aes_gf_mul(a64, a64);
+    return aes_gf_mul(aes_gf_mul(aes_gf_mul(a2, a4), aes_gf_mul(a8, a16)),
+                      aes_gf_mul(aes_gf_mul(a32, a64), a128));
+}
+
+static inline uint8_t rotl8_u(uint8_t x, uint32_t n) {
+    return static_cast<uint8_t>((x << n) | (x >> (8u - n)));
+}
+
+static inline uint8_t aes_sbox_calc(uint8_t x) {
+    uint8_t y = aes_gf_inv(x);
+    return static_cast<uint8_t>(y ^ rotl8_u(y, 1) ^ rotl8_u(y, 2) ^ rotl8_u(y, 3) ^ rotl8_u(y, 4) ^ 0x63u);
+}
+
+static inline uint8_t aes_inv_sbox_calc(uint8_t x) {
+    uint8_t y = static_cast<uint8_t>(rotl8_u(x, 1) ^ rotl8_u(x, 3) ^ rotl8_u(x, 6) ^ 0x05u);
+    return aes_gf_inv(y);
+}
+
+static inline uint32_t rotr32_c(uint32_t x, uint32_t n) {
+    return (n == 0u) ? x : ((x >> n) | (x << (32u - n)));
+}
+static inline uint64_t rotr64_c(uint64_t x, uint32_t n) {
+    return (n == 0u) ? x : ((x >> n) | (x << (64u - n)));
+}
+
 // Pure 64x64 -> high 64 bits multiply (avoids __multi3 in freestanding wasm32).
 static inline uint64_t umul64_hi(uint64_t a, uint64_t b) {
     uint64_t a0 = static_cast<uint32_t>(a), a1 = a >> 32;
@@ -789,8 +1007,24 @@ struct Interp {
                     setX(cpu, rt, cpu->tpidr);
                 } else if (sysreg == 0x5a10u) {
                     setX(cpu, rt, static_cast<uint64_t>(nzcv & 0xf0000000u));
+                } else if (sysreg == 0x5f00u) {
+                    setX(cpu, rt, 1000000000ULL);
+                } else if (sysreg == 0x5f01u || sysreg == 0x5f02u || sysreg == 0x5f05u || sysreg == 0x5f06u) {
+                    cpu->last_cntvct = next_cntvct(cpu->last_cntvct);
+                    setX(cpu, rt, cpu->last_cntvct);
+                } else if (sysreg == 0x5807u) {
+                    setX(cpu, rt, 0x04ULL);
+                } else if (sysreg == 0x5801u) {
+                    setX(cpu, rt, 0x9444c004ULL);
                 } else {
                     setX(cpu, rt, 0);
+                }
+                return 0;
+            }
+            if ((ins & 0xffffffe0u) == 0xd50b7420u) { // DC ZVA, Xt
+                uint64_t base = getX(cpu, ins & 31u) & ~63ULL;
+                for (uint64_t off = 0; off < 64ULL; off += 8ULL) {
+                    write64(base + off, 0ULL);
                 }
                 return 0;
             }
@@ -821,14 +1055,24 @@ struct Interp {
         uint32_t rt = ins & 31u;
         uint64_t addr = getXSP(cpu, rn);
         [[maybe_unused]] AtomicGuard guard;
-        uint64_t old = readSized(addr, size);
-        uint64_t val = getX(cpu, rs);
+        if ((ins & 0x3ffffc00u) == 0x38bfc000u) { // LDAPR / LDAPRB / LDAPRH
+            setX(cpu, rt, readSized(addr, size));
+            return 0;
+        }
+        uint32_t esize = 8u << size;
+        uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
+        uint64_t old = readSized(addr, size) & mask;
+        uint64_t val = getX(cpu, rs) & mask;
         uint64_t nv = 0;
         switch (opc) {
             case 0: nv = old + val; break;     // LDADD
             case 1: nv = old & ~val; break;    // LDCLR
             case 2: nv = old ^ val; break;     // LDEOR
             case 3: nv = old | val; break;     // LDSET
+            case 4: nv = (sext(old, esize) >= sext(val, esize)) ? old : val; break; // LDSMAX
+            case 5: nv = (sext(old, esize) <= sext(val, esize)) ? old : val; break; // LDSMIN
+            case 6: nv = (old >= val) ? old : val; break; // LDUMAX
+            case 7: nv = (old <= val) ? old : val; break; // LDUMIN
             case 8: nv = val; break;           // SWP
             default: return WASMANY_EXIT_UNHANDLED_INS;
         }
@@ -849,19 +1093,44 @@ struct Interp {
         uint64_t addr = getXSP(cpu, rn);
 
         [[maybe_unused]] AtomicGuard guard;
-        // CAS / CASA / CASL / CASAL
-        if (o2 == 0 && o1 == 1 && ((ins >> 24) & 1u) == 0 && ((ins >> 25) & 7u) == 4u) {
+        // CAS / CASA / CASL / CASAL / CASB / CASH (o2=1, o1=1, rt2=31)
+        if (o2 == 1u && o1 == 1u && ((ins >> 24) & 1u) == 0u && ((ins >> 25) & 7u) == 4u && rt2 == 31u) {
             uint64_t old = readSized(addr, size);
             uint64_t cmp = getX(cpu, rs);
             uint64_t mask = (size < 3u) ? ((1ULL << (8u << size)) - 1ULL) : ~0ULL;
             if ((old & mask) == (cmp & mask)) {
                 writeSized(addr, size, getX(cpu, rt));
             }
-            setX(cpu, rs, old);
+            setX(cpu, rs, old & mask);
             return 0;
         }
-        // LDXP / STXP / LDAXP / STLXP
-        if (o1 == 1 && o2 == 0) {
+        // CASP / CASPA / CASPL / CASPAL (bit31=0, o2=0, o1=1, rt2=31)
+        if ((ins >> 31) == 0u && o2 == 0u && o1 == 1u && ((ins >> 24) & 1u) == 0u && ((ins >> 25) & 7u) == 4u && rt2 == 31u) {
+            if ((rs & 1u) != 0u || (rt & 1u) != 0u) return WASMANY_EXIT_UNHANDLED_INS;
+            if ((size & 1u) == 1u) {
+                uint64_t old0 = read64(addr);
+                uint64_t old1 = read64(addr + 8);
+                if (old0 == getX(cpu, rs) && old1 == getX(cpu, rs + 1u)) {
+                    write64(addr, getX(cpu, rt));
+                    write64(addr + 8, getX(cpu, rt + 1u));
+                }
+                setX(cpu, rs, old0);
+                setX(cpu, rs + 1u, old1);
+            } else {
+                uint64_t old0 = read32(addr);
+                uint64_t old1 = read32(addr + 4);
+                if (static_cast<uint32_t>(old0) == static_cast<uint32_t>(getX(cpu, rs)) &&
+                    static_cast<uint32_t>(old1) == static_cast<uint32_t>(getX(cpu, rs + 1u))) {
+                    write32(addr, static_cast<uint32_t>(getX(cpu, rt)));
+                    write32(addr + 4, static_cast<uint32_t>(getX(cpu, rt + 1u)));
+                }
+                setX(cpu, rs, old0);
+                setX(cpu, rs + 1u, old1);
+            }
+            return 0;
+        }
+        // LDXP / STXP / LDAXP / STLXP (bit31=1, o1=1, o2=0)
+        if ((ins >> 31) == 1u && o1 == 1u && o2 == 0u) {
             uint64_t step = (size == 3u) ? 8ULL : 4ULL;
             if (L == 1) {
                 uint64_t v1 = readSized(addr, size);
@@ -1462,6 +1731,14 @@ struct Interp {
                                       : static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u))); break;
                     case 11: res = sf ? ror64(a, static_cast<uint32_t>(b))
                                       : static_cast<uint64_t>(ror32(static_cast<uint32_t>(a), static_cast<uint32_t>(b))); break;
+                    case 16: case 17: case 18: case 19:
+                    case 20: case 21: case 22: case 23: {
+                        uint32_t sz = opc & 3u;
+                        if ((sz == 3u) != sf) return WASMANY_EXIT_UNHANDLED_INS;
+                        uint32_t poly = (opc >= 20u) ? 0x82F63B78u : 0xEDB88320u;
+                        res = crc32_step(static_cast<uint32_t>(a), b, 1u << sz, poly);
+                        break;
+                    }
                     default: return WASMANY_EXIT_UNHANDLED_INS;
                 }
                 setX(cpu, rd, res);
@@ -1528,11 +1805,13 @@ struct Interp {
                         case 2: setD(rd, -v); return 0;
                         case 3: setD(rd, fp_sqrt(v)); return 0;
                         case 4: setS(rd, static_cast<float>(v)); return 0;
+                        case 7: cpu->v_lo[rd] = fp64_to_fp16_bits(cpu->v_lo[rn]); cpu->v_hi[rd] = 0; return 0;
                         case 8: setD(rd, fp_rint(v)); return 0;
                         case 9: setD(rd, fp_ceil(v)); return 0;
                         case 10: setD(rd, fp_floor(v)); return 0;
                         case 11: setD(rd, fp_trunc(v)); return 0;
                         case 12: setD(rd, fp_round_away(v)); return 0;
+                        case 14: case 15: setD(rd, fp_rint(v)); return 0;
                         default: return WASMANY_EXIT_UNHANDLED_INS;
                     }
                 }
@@ -1544,14 +1823,34 @@ struct Interp {
                         case 2: setS(rd, static_cast<float>(-v)); return 0;
                         case 3: setS(rd, static_cast<float>(fp_sqrt(v))); return 0;
                         case 5: setD(rd, v); return 0;
+                        case 7: cpu->v_lo[rd] = fp32_to_fp16_bits(static_cast<uint32_t>(cpu->v_lo[rn])); cpu->v_hi[rd] = 0; return 0;
                         case 8: setS(rd, static_cast<float>(fp_rint(v))); return 0;
                         case 9: setS(rd, static_cast<float>(fp_ceil(v))); return 0;
                         case 10: setS(rd, static_cast<float>(fp_floor(v))); return 0;
                         case 11: setS(rd, static_cast<float>(fp_trunc(v))); return 0;
                         case 12: setS(rd, static_cast<float>(fp_round_away(v))); return 0;
+                        case 14: case 15: setS(rd, static_cast<float>(fp_rint(v))); return 0;
                         default: return WASMANY_EXIT_UNHANDLED_INS;
                     }
                 }
+                if (ftype == 3u) {
+                    uint16_t h = static_cast<uint16_t>(cpu->v_lo[rn]);
+                    switch (opc) {
+                        case 0: cpu->v_lo[rd] = h; cpu->v_hi[rd] = 0; return 0;
+                        case 1: cpu->v_lo[rd] = h & 0x7fffu; cpu->v_hi[rd] = 0; return 0;
+                        case 2: cpu->v_lo[rd] = h ^ 0x8000u; cpu->v_hi[rd] = 0; return 0;
+                        case 4: cpu->v_lo[rd] = fp16_to_fp32_bits(h); cpu->v_hi[rd] = 0; return 0;
+                        case 5: cpu->v_lo[rd] = fp16_to_fp64_bits(h); cpu->v_hi[rd] = 0; return 0;
+                        default: return WASMANY_EXIT_UNHANDLED_INS;
+                    }
+                }
+            }
+            if ((ins & 0xfffffc00u) == 0x1e7e0000u) { // FJCVTZS Wd, Dn
+                bool exact = false;
+                uint32_t val = fjcvtzs_eval(cpu->v_lo[rn], &exact);
+                setX(cpu, rd, val);
+                nzcv = exact ? 0x40000000u : 0u;
+                return 0;
             }
 
             // FP Compare
@@ -1631,10 +1930,23 @@ struct Interp {
 
             // FP <-> Int & FMOV GPR<->FP
             if ((ins & 0x5f20fc00u) == 0x1e200000u) {
+                if (ftype == 2u) {
+                    if (sf && rmode == 1u && opcode == 6u) {
+                        setX(cpu, rd, cpu->v_hi[rn]);
+                        return 0;
+                    }
+                    if (sf && rmode == 1u && opcode == 7u) {
+                        cpu->v_hi[rd] = getX(cpu, rn);
+                        return 0;
+                    }
+                    return WASMANY_EXIT_UNHANDLED_INS;
+                }
                 switch (opcode) {
                     case 0:
                     case 1: {
-                        double f = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
+                        double f = (ftype == 1u) ? getD(rn)
+                                 : ((ftype == 0u) ? static_cast<double>(getS(rn))
+                                                  : u64_to_f64(fp16_to_fp64_bits(static_cast<uint16_t>(cpu->v_lo[rn]))));
                         switch (rmode) {
                             case 0: f = fp_rint(f); break;
                             case 1: f = fp_ceil(f); break;
@@ -1678,10 +1990,16 @@ struct Interp {
                         return 0;
                     }
                     case 6: // FMOV GPR <- FP
-                        setX(cpu, rd, (ftype == 1u) ? cpu->v_lo[rn] : static_cast<uint32_t>(cpu->v_lo[rn]));
+                        if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
+                        setX(cpu, rd, (ftype == 1u) ? cpu->v_lo[rn]
+                                    : ((ftype == 0u) ? static_cast<uint32_t>(cpu->v_lo[rn])
+                                                     : static_cast<uint16_t>(cpu->v_lo[rn])));
                         return 0;
                     case 7: // FMOV FP <- GPR
-                        cpu->v_lo[rd] = (ftype == 1u) ? getX(cpu, rn) : static_cast<uint32_t>(getX(cpu, rn));
+                        if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
+                        cpu->v_lo[rd] = (ftype == 1u) ? getX(cpu, rn)
+                                      : ((ftype == 0u) ? static_cast<uint32_t>(getX(cpu, rn))
+                                                       : static_cast<uint16_t>(getX(cpu, rn)));
                         cpu->v_hi[rd] = 0;
                         return 0;
                 }
@@ -1704,15 +2022,21 @@ struct Interp {
             return 0;
         }
 
-        // SIMD scalar FCVTZS / FCVTZU
-        if ((ins & 0x5fbffc00u) == 0x5ea1b800u) {
+        // SIMD scalar FCVT{N,P,M,Z,A}{S,U}
+        if ((ins & 0x5f3ffc00u) == 0x5e21a800u || (ins & 0x5f3ffc00u) == 0x5e21b800u || (ins & 0x5fbffc00u) == 0x5e21c800u) {
             uint32_t u = (ins >> 29) & 1u;
             uint32_t sz = (ins >> 22) & 1u;
+            uint32_t hi = (ins >> 23) & 1u;
+            uint32_t op = (ins >> 12) & 0x1fu;
+            double f = (sz == 1u) ? getD(rn) : static_cast<double>(getS(rn));
+            if (op == 0x1au && hi == 0u) f = fp_rint(f);
+            else if (op == 0x1au && hi == 1u) f = fp_ceil(f);
+            else if (op == 0x1bu && hi == 0u) f = fp_floor(f);
+            else if (op == 0x1bu && hi == 1u) f = fp_trunc(f);
+            else if (op == 0x1cu && hi == 0u) f = fp_round_away(f);
             if (sz == 1u) {
-                double f = fp_trunc(getD(rn));
                 cpu->v_lo[rd] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
             } else {
-                double f = fp_trunc(static_cast<double>(getS(rn)));
                 cpu->v_lo[rd] = (u == 0u) ? static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f)))
                                           : static_cast<uint64_t>(fp_to_u32(f));
             }
@@ -1871,7 +2195,8 @@ struct Interp {
                         } else {
                             uint32_t keep = esize - rsh;
                             uint64_t loKeep = (keep == 64u) ? ~0ULL : ((1ULL << keep) - 1ULL);
-                            r = ((a >> rsh) | (d & (mask & ~loKeep))) & mask;
+                            uint64_t shifted = (rsh < esize) ? (a >> rsh) : 0ULL;
+                            r = (shifted | (d & (mask & ~loKeep))) & mask;
                         }
                         res |= (r & mask) << sh;
                     }
@@ -1887,8 +2212,9 @@ struct Interp {
         if ((ins & 0x9fe0fc00u) == 0x0e000c00u) {
             uint32_t q = (ins >> 30) & 1u;
             uint32_t imm5 = (ins >> 16) & 0x1fu;
-            uint64_t v = getX(cpu, rn);
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u || (q == 0u && tz == 3u)) return WASMANY_EXIT_UNHANDLED_INS;
+            uint64_t v = getX(cpu, rn);
             uint64_t out = v;
             if (tz == 0u) out = (v & 0xffULL) * 0x0101010101010101ULL;
             else if (tz == 1u) out = (v & 0xffffULL) * 0x0001000100010001ULL;
@@ -1897,10 +2223,25 @@ struct Interp {
             cpu->v_hi[rd] = q ? out : 0;
             return 0;
         }
+        // SMOV
+        if ((ins & 0xbfe0fc00u) == 0x0e002c00u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t imm5 = (ins >> 16) & 0x1fu;
+            uint32_t tz = ctz32(imm5);
+            if (tz > 2u || (q == 0u && tz == 2u)) return WASMANY_EXIT_UNHANDLED_INS;
+            uint32_t idx = imm5 >> (tz + 1u);
+            uint32_t esize = 8u << tz;
+            uint32_t bitOff = idx * esize;
+            uint64_t word = (bitOff < 64u) ? (cpu->v_lo[rn] >> bitOff) : (cpu->v_hi[rn] >> (bitOff - 64u));
+            int64_t sval = sext(word, esize);
+            setX(cpu, rd, q ? static_cast<uint64_t>(sval) : static_cast<uint64_t>(static_cast<uint32_t>(sval)));
+            return 0;
+        }
         // UMOV
         if ((ins & 0xbfe0fc00u) == 0x0e003c00u) {
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t bitOff = idx * (8u << tz);
             uint64_t word = (bitOff < 64u) ? (cpu->v_lo[rn] >> bitOff) : (cpu->v_hi[rn] >> (bitOff - 64u));
@@ -1912,6 +2253,7 @@ struct Interp {
         if ((ins & 0xffe0fc00u) == 0x4e001c00u) {
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t esize = 8u << tz;
             uint32_t bitOff = idx * esize;
@@ -1930,6 +2272,7 @@ struct Interp {
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t imm4 = (ins >> 11) & 0xfu;
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t dstIdx = imm5 >> (tz + 1u);
             uint32_t srcIdx = imm4 >> tz;
             uint32_t esize = 8u << tz;
@@ -1951,6 +2294,7 @@ struct Interp {
         if ((ins & 0xffe0fc00u) == 0x5e000400u) {
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t esize = 8u << tz;
             uint32_t bitOff = idx * esize;
@@ -1967,6 +2311,7 @@ struct Interp {
             uint32_t q = (ins >> 30) & 1u;
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t tz = ctz32(imm5);
+            if (tz > 3u || (q == 0u && tz == 3u)) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t esize = 8u << tz;
             uint32_t bitOff = idx * esize;
@@ -2109,6 +2454,59 @@ struct Interp {
                     return 0;
                 }
             }
+            if (op == 0x13u && u == 1u && size <= 2u) { // SHLL / SHLL2
+                uint64_t src = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                uint32_t esize = 8u << size;
+                uint32_t dstEsize = esize * 2u;
+                uint32_t laneCnt = 64u / esize;
+                uint64_t mask = (1ULL << esize) - 1ULL;
+                uint64_t lo = 0ULL, hi = 0ULL;
+                for (uint32_t l = 0; l < laneCnt; l++) {
+                    uint64_t v = ((src >> (l * esize)) & mask) << esize;
+                    uint32_t bp = l * dstEsize;
+                    if (bp < 64u) lo |= v << bp;
+                    else hi |= v << (bp - 64u);
+                }
+                cpu->v_lo[rd] = lo;
+                cpu->v_hi[rd] = hi;
+                return 0;
+            }
+            if (op == 0x16u && size <= 1u) { // FCVTN / FCVTN2 & FCVTXN / FCVTXN2
+                if (u == 0u && size == 0u) {
+                    uint64_t packed = 0ULL;
+                    for (uint32_t i = 0; i < 4u; i++) {
+                        uint64_t w = (i < 2u) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                        uint32_t s = static_cast<uint32_t>(w >> ((i & 1u) * 32u));
+                        packed |= static_cast<uint64_t>(fp32_to_fp16_bits(s)) << (i * 16u);
+                    }
+                    if (q) cpu->v_hi[rd] = packed;
+                    else { cpu->v_lo[rd] = packed; cpu->v_hi[rd] = 0; }
+                    return 0;
+                }
+                if (size == 1u) {
+                    uint32_t f0 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v_lo[rn])
+                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v_lo[rn])));
+                    uint32_t f1 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v_hi[rn])
+                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v_hi[rn])));
+                    uint64_t packed = static_cast<uint64_t>(f0) | (static_cast<uint64_t>(f1) << 32);
+                    if (q) cpu->v_hi[rd] = packed;
+                    else { cpu->v_lo[rd] = packed; cpu->v_hi[rd] = 0; }
+                    return 0;
+                }
+            }
+            if (op == 0x17u && u == 0u && size <= 1u) { // FCVTL / FCVTL2
+                uint64_t src = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                if (size == 0u) {
+                    cpu->v_lo[rd] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src))) |
+                                    (static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 16))) << 32);
+                    cpu->v_hi[rd] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 32))) |
+                                    (static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 48))) << 32);
+                } else {
+                    cpu->v_lo[rd] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src))));
+                    cpu->v_hi[rd] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src >> 32))));
+                }
+                return 0;
+            }
             if (op == 0x05u && u == 1u && size == 0u) { // NOT
                 cpu->v_lo[rd] = ~cpu->v_lo[rn];
                 cpu->v_hi[rd] = q ? ~cpu->v_hi[rn] : 0;
@@ -2183,7 +2581,20 @@ struct Interp {
                     else if (u == 0u && op == 0x0au) r = (sa < 0) ? mask : 0;
                     else if (u == 0u && op == 0x0bu) r = (sa < 0) ? (static_cast<uint64_t>(-sa) & mask) : a;
                     else if (u == 1u && op == 0x0bu) r = static_cast<uint64_t>(-sa) & mask;
-                    else if (u == 1u && op == 0x04u) r = clz64(a << (64u - esize));
+                    else if (u == 0u && op == 0x07u) {
+                        if (sa < 0) r = (esize == 64u && static_cast<uint64_t>(sa) == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
+                        else r = a;
+                    }
+                    else if (u == 1u && op == 0x07u) {
+                        r = (esize == 64u && static_cast<uint64_t>(sa) == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
+                    }
+                    else if (u == 0u && op == 0x04u && esize <= 32u) {
+                        uint64_t v = (a & (1ULL << (esize - 1u))) ? ((~a) & mask) : a;
+                        r = (v == 0ULL) ? (esize - 1u) : (clz64(v << (64u - esize)) - 1u);
+                    }
+                    else if (u == 1u && op == 0x04u && esize <= 32u) {
+                        r = (a == 0ULL) ? esize : clz64(a << (64u - esize));
+                    }
                     else { ok = false; break; }
                     res |= (r & mask) << sh;
                 }
@@ -2346,9 +2757,98 @@ struct Interp {
                             r = (u == 0u) ? ((d + a * b) & mask) : ((d - a * b) & mask);
                             break;
                         }
-                        case 0x13u:
-                            if (u == 0u) r = (a * b) & mask;
+                        case 0x00u:
+                            if (esize < 64u) r = (u == 0u) ? (static_cast<uint64_t>((sext(a, esize) + sext(b, esize)) >> 1) & mask)
+                                                           : (((a + b) >> 1) & mask);
                             else ok = false;
+                            break;
+                        case 0x01u:
+                            if (u == 0u) {
+                                if (esize == 64u) {
+                                    int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+                                    int64_t s = static_cast<int64_t>(a + b);
+                                    if (((sa ^ s) & (sb ^ s)) < 0) r = (sa < 0) ? 0x8000000000000000ULL : 0x7fffffffffffffffULL;
+                                    else r = static_cast<uint64_t>(s);
+                                } else r = sat_signed(sext(a, esize) + sext(b, esize), esize);
+                            } else {
+                                if (esize == 64u) { uint64_t s = a + b; r = (s < a) ? ~0ULL : s; }
+                                else r = sat_unsigned(a + b, esize);
+                            }
+                            break;
+                        case 0x02u:
+                            if (esize < 64u) r = (u == 0u) ? (static_cast<uint64_t>((sext(a, esize) + sext(b, esize) + 1LL) >> 1) & mask)
+                                                           : (((a + b + 1ULL) >> 1) & mask);
+                            else ok = false;
+                            break;
+                        case 0x04u:
+                            if (esize < 64u) r = (u == 0u) ? (static_cast<uint64_t>((sext(a, esize) - sext(b, esize)) >> 1) & mask)
+                                                           : (static_cast<uint64_t>((static_cast<int64_t>(a) - static_cast<int64_t>(b)) >> 1) & mask);
+                            else ok = false;
+                            break;
+                        case 0x05u:
+                            if (u == 0u) {
+                                if (esize == 64u) {
+                                    int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+                                    int64_t d = static_cast<int64_t>(a - b);
+                                    if (((sa ^ sb) & (sa ^ d)) < 0) r = (sa < 0) ? 0x8000000000000000ULL : 0x7fffffffffffffffULL;
+                                    else r = static_cast<uint64_t>(d);
+                                } else r = sat_signed(sext(a, esize) - sext(b, esize), esize);
+                            } else {
+                                r = (a < b) ? 0ULL : ((a - b) & mask);
+                            }
+                            break;
+                        case 0x0au: {
+                            int8_t s = static_cast<int8_t>(b & 0xffu);
+                            if (s >= 0) {
+                                r = (static_cast<uint32_t>(s) >= esize) ? 0ULL : ((a << static_cast<uint32_t>(s)) & mask);
+                            } else {
+                                uint32_t rsh = static_cast<uint32_t>(-static_cast<int>(s));
+                                if (rsh > esize) r = 0ULL;
+                                else if (u == 0u) {
+                                    int64_t sa = sext(a, esize);
+                                    r = (rsh == 64u) ? 0ULL : (static_cast<uint64_t>((sa >> rsh) + ((sa >> (rsh - 1u)) & 1LL)) & mask);
+                                } else {
+                                    r = (rsh == 64u) ? (a >> 63) : (((a >> rsh) + ((a >> (rsh - 1u)) & 1ULL)) & mask);
+                                }
+                            }
+                            break;
+                        }
+                        case 0x0eu:
+                            if (esize < 64u) {
+                                if (u == 0u) { int64_t d = sext(a, esize) - sext(b, esize); r = static_cast<uint64_t>(d < 0 ? -d : d) & mask; }
+                                else r = (a >= b) ? (a - b) : (b - a);
+                            } else ok = false;
+                            break;
+                        case 0x0fu:
+                            if (esize < 64u) {
+                                uint64_t d0 = (dw >> sh) & mask;
+                                uint64_t diff;
+                                if (u == 0u) { int64_t d = sext(a, esize) - sext(b, esize); diff = static_cast<uint64_t>(d < 0 ? -d : d); }
+                                else diff = (a >= b) ? (a - b) : (b - a);
+                                r = (d0 + diff) & mask;
+                            } else ok = false;
+                            break;
+                        case 0x13u:
+                            if (u == 0u && esize < 64u) r = (a * b) & mask;
+                            else if (u == 1u && esize == 8u) {
+                                uint64_t p = 0;
+                                for (uint32_t bit = 0; bit < 8u; bit++) if ((b >> bit) & 1ULL) p ^= (a << bit);
+                                r = p & 0xffULL;
+                            } else ok = false;
+                            break;
+                        case 0x16u:
+                            if (esize == 16u || esize == 32u) {
+                                int64_t sa = sext(a, esize);
+                                int64_t sb = sext(b, esize);
+                                int64_t minVal = -(1LL << (esize - 1u));
+                                if (sa == minVal && sb == minVal) {
+                                    r = (1ULL << (esize - 1u)) - 1ULL;
+                                } else {
+                                    int64_t prod = 2LL * sa * sb;
+                                    if (u == 1u) prod += (1LL << (esize - 1u));
+                                    r = sat_signed(prod >> esize, esize);
+                                }
+                            } else ok = false;
                             break;
                         case 0x11u: r = ((u == 1u) ? (a == b) : ((a & b) != 0)) ? mask : 0; break;
                         case 0x06u: r = ((u == 1u) ? (a > b) : (sext(a, esize) > sext(b, esize))) ? mask : 0; break;
@@ -2682,7 +3182,350 @@ struct Interp {
             }
         }
 
+        // ARMv8.2 DotProd vector: SDOT (U=0) / UDOT (U=1)
+        if ((ins & 0x9fe0fc00u) == 0x0e809400u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t u = (ins >> 29) & 1u;
+            int words = q ? 2 : 1;
+            uint64_t out[2] = {0, 0};
+            for (int w = 0; w < words; w++) {
+                uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                uint64_t bw = (w == 0) ? cpu->v_lo[rm] : cpu->v_hi[rm];
+                uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                uint64_t res = 0;
+                for (uint32_t l = 0; l < 2u; l++) {
+                    uint32_t acc = static_cast<uint32_t>(dw >> (l * 32u));
+                    for (uint32_t k = 0; k < 4u; k++) {
+                        uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
+                        uint8_t bb = static_cast<uint8_t>(bw >> ((l * 4u + k) * 8u));
+                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
+                    }
+                    res |= static_cast<uint64_t>(acc) << (l * 32u);
+                }
+                out[w] = res;
+            }
+            cpu->v_lo[rd] = out[0];
+            cpu->v_hi[rd] = out[1];
+            return 0;
+        }
+        // ARMv8.2 DotProd by element
+        if ((ins & 0x9f80fc00u) == 0x0f80e000u) {
+            uint32_t q = (ins >> 30) & 1u;
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t lBit = (ins >> 21) & 1u;
+            uint32_t mBit = (ins >> 20) & 1u;
+            uint32_t rmLow = (ins >> 16) & 0xfu;
+            uint32_t hBit = (ins >> 11) & 1u;
+            uint32_t vrm = (mBit << 4) | rmLow;
+            uint32_t idx = (hBit << 1) | lBit;
+            uint64_t vw = (idx >= 2u) ? cpu->v_hi[vrm] : cpu->v_lo[vrm];
+            uint32_t elem32 = static_cast<uint32_t>(vw >> ((idx & 1u) * 32u));
+            int words = q ? 2 : 1;
+            uint64_t out[2] = {0, 0};
+            for (int w = 0; w < words; w++) {
+                uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                uint64_t res = 0;
+                for (uint32_t l = 0; l < 2u; l++) {
+                    uint32_t acc = static_cast<uint32_t>(dw >> (l * 32u));
+                    for (uint32_t k = 0; k < 4u; k++) {
+                        uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
+                        uint8_t bb = static_cast<uint8_t>(elem32 >> (k * 8u));
+                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
+                    }
+                    res |= static_cast<uint64_t>(acc) << (l * 32u);
+                }
+                out[w] = res;
+            }
+            cpu->v_lo[rd] = out[0];
+            cpu->v_hi[rd] = out[1];
+            return 0;
+        }
+
+        // Scalar 64-bit / saturating AdvSIMD 2-reg misc
+        if ((ins & 0xdf3e0c00u) == 0x5e200800u) {
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t size = (ins >> 22) & 3u;
+            uint32_t op = (ins >> 12) & 0x1fu;
+            uint32_t esize = 8u << size;
+            uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
+            uint64_t a = cpu->v_lo[rn] & mask;
+            int64_t sa = sext(a, esize);
+            if (size == 3u && op == 0x08u) { cpu->v_lo[rd] = ((u == 0u) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && op == 0x09u) { cpu->v_lo[rd] = ((u == 0u) ? (a == 0ULL) : (sa <= 0)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && u == 0u && op == 0x0au) { cpu->v_lo[rd] = (sa < 0) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && op == 0x0bu) { cpu->v_lo[rd] = (u == 0u) ? (sa < 0 ? static_cast<uint64_t>(-sa) : a) : static_cast<uint64_t>(-sa); cpu->v_hi[rd] = 0; return 0; }
+            if (op == 0x07u) {
+                if (u == 0u) cpu->v_lo[rd] = (sa < 0) ? ((esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize)) : a;
+                else cpu->v_lo[rd] = (esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
+                cpu->v_hi[rd] = 0;
+                return 0;
+            }
+            if (size <= 2u && op == 0x14u) {
+                uint32_t srcBits = 16u << size;
+                uint64_t srcMask = (srcBits == 64u) ? ~0ULL : ((1ULL << srcBits) - 1ULL);
+                uint64_t sv = cpu->v_lo[rn] & srcMask;
+                cpu->v_lo[rd] = (u == 0u) ? sat_signed(sext(sv, srcBits), esize) : sat_unsigned(sv, esize);
+                cpu->v_hi[rd] = 0;
+                return 0;
+            }
+            if (size <= 2u && u == 1u && op == 0x12u) {
+                uint32_t srcBits = 16u << size;
+                uint64_t srcMask = (srcBits == 64u) ? ~0ULL : ((1ULL << srcBits) - 1ULL);
+                int64_t ssa = sext(cpu->v_lo[rn] & srcMask, srcBits);
+                cpu->v_lo[rd] = (ssa < 0) ? 0ULL : sat_unsigned(static_cast<uint64_t>(ssa), esize);
+                cpu->v_hi[rd] = 0;
+                return 0;
+            }
+        }
+
+        // Scalar AdvSIMD integer 3-same
+        if ((ins & 0xdf200400u) == 0x5e200400u) {
+            uint32_t u = (ins >> 29) & 1u;
+            uint32_t size = (ins >> 22) & 3u;
+            uint32_t opcode = (ins >> 11) & 0x1fu;
+            uint32_t esize = 8u << size;
+            uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
+            uint64_t a = cpu->v_lo[rn] & mask;
+            uint64_t b = cpu->v_lo[rm] & mask;
+            int64_t sa = sext(a, esize);
+            int64_t sb = sext(b, esize);
+            if (size == 3u && opcode == 0x10u) { cpu->v_lo[rd] = (u == 0u) ? (a + b) : (a - b); cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && opcode == 0x11u) { cpu->v_lo[rd] = ((u == 1u) ? (a == b) : ((a & b) != 0ULL)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && opcode == 0x06u) { cpu->v_lo[rd] = ((u == 1u) ? (a > b) : (sa > sb)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && opcode == 0x07u) { cpu->v_lo[rd] = ((u == 1u) ? (a >= b) : (sa >= sb)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && opcode == 0x08u) {
+                int8_t sh = static_cast<int8_t>(b & 0xffu);
+                uint64_t r = 0ULL;
+                if (sh >= 0) { if (static_cast<uint32_t>(sh) < 64u) r = a << static_cast<uint32_t>(sh); }
+                else {
+                    uint32_t rsh = static_cast<uint32_t>(-static_cast<int>(sh));
+                    if (rsh >= 64u) r = (u == 0u && sa < 0) ? ~0ULL : 0ULL;
+                    else r = (u == 0u) ? static_cast<uint64_t>(sa >> rsh) : (a >> rsh);
+                }
+                cpu->v_lo[rd] = r; cpu->v_hi[rd] = 0; return 0;
+            }
+            if (opcode == 0x01u) {
+                if (u == 0u) {
+                    if (esize == 64u) { int64_t s = static_cast<int64_t>(a + b); cpu->v_lo[rd] = (((sa ^ s) & (sb ^ s)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(s); }
+                    else cpu->v_lo[rd] = sat_signed(sa + sb, esize);
+                } else {
+                    if (esize == 64u) { uint64_t s = a + b; cpu->v_lo[rd] = (s < a) ? ~0ULL : s; }
+                    else cpu->v_lo[rd] = sat_unsigned(a + b, esize);
+                }
+                cpu->v_hi[rd] = 0; return 0;
+            }
+            if (opcode == 0x05u) {
+                if (u == 0u) {
+                    if (esize == 64u) { int64_t d = static_cast<int64_t>(a - b); cpu->v_lo[rd] = (((sa ^ sb) & (sa ^ d)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(d); }
+                    else cpu->v_lo[rd] = sat_signed(sa - sb, esize);
+                } else {
+                    cpu->v_lo[rd] = (a < b) ? 0ULL : ((a - b) & mask);
+                }
+                cpu->v_hi[rd] = 0; return 0;
+            }
+        }
+
+        // Inline zero-table ARMv8.0-v8.2 Crypto (AES, SHA1, SHA256, SHA512, SHA3) — zero Go exits, zero DATA segments!
+        if (execCrypto(ins)) return 0;
+
         return WASMANY_EXIT_UNHANDLED_INS;
+    }
+
+    bool execCrypto(uint32_t ins) {
+        uint32_t rd = ins & 31u;
+        uint32_t rn = (ins >> 5) & 31u;
+        uint32_t rm = (ins >> 16) & 31u;
+
+        // AES: AESE (4), AESD (5), AESMC (6), AESIMC (7)
+        if ((ins & 0xff3e0c00u) == 0x4e280800u) {
+            uint32_t op = (ins >> 12) & 0x1fu;
+            if (op >= 4u && op <= 7u) {
+                uint8_t d[16], n[16], out[16];
+                st64_le(d, cpu->v_lo[rd]); st64_le(d + 8, cpu->v_hi[rd]);
+                st64_le(n, cpu->v_lo[rn]); st64_le(n + 8, cpu->v_hi[rn]);
+                if (op == 4u) { // AESE: ShiftRows(SubBytes(d ^ n))
+                    uint8_t s[16];
+                    for (int i = 0; i < 16; i++) s[i] = d[i] ^ n[i];
+                    out[0]  = aes_sbox_calc(s[0]);  out[1]  = aes_sbox_calc(s[5]);  out[2]  = aes_sbox_calc(s[10]); out[3]  = aes_sbox_calc(s[15]);
+                    out[4]  = aes_sbox_calc(s[4]);  out[5]  = aes_sbox_calc(s[9]);  out[6]  = aes_sbox_calc(s[14]); out[7]  = aes_sbox_calc(s[3]);
+                    out[8]  = aes_sbox_calc(s[8]);  out[9]  = aes_sbox_calc(s[13]); out[10] = aes_sbox_calc(s[2]);  out[11] = aes_sbox_calc(s[7]);
+                    out[12] = aes_sbox_calc(s[12]); out[13] = aes_sbox_calc(s[1]);  out[14] = aes_sbox_calc(s[6]);  out[15] = aes_sbox_calc(s[11]);
+                } else if (op == 5u) { // AESD: InvShiftRows(InvSubBytes(d ^ n))
+                    uint8_t s[16];
+                    for (int i = 0; i < 16; i++) s[i] = d[i] ^ n[i];
+                    out[0]  = aes_inv_sbox_calc(s[0]);  out[1]  = aes_inv_sbox_calc(s[13]); out[2]  = aes_inv_sbox_calc(s[10]); out[3]  = aes_inv_sbox_calc(s[7]);
+                    out[4]  = aes_inv_sbox_calc(s[4]);  out[5]  = aes_inv_sbox_calc(s[1]);  out[6]  = aes_inv_sbox_calc(s[14]); out[7]  = aes_inv_sbox_calc(s[11]);
+                    out[8]  = aes_inv_sbox_calc(s[8]);  out[9]  = aes_inv_sbox_calc(s[5]);  out[10] = aes_inv_sbox_calc(s[2]);  out[11] = aes_inv_sbox_calc(s[15]);
+                    out[12] = aes_inv_sbox_calc(s[12]); out[13] = aes_inv_sbox_calc(s[9]);  out[14] = aes_inv_sbox_calc(s[6]);  out[15] = aes_inv_sbox_calc(s[3]);
+                } else if (op == 6u) { // AESMC
+                    for (int col = 0; col < 4; col++) {
+                        uint8_t a0 = n[col * 4], a1 = n[col * 4 + 1], a2 = n[col * 4 + 2], a3 = n[col * 4 + 3];
+                        out[col * 4 + 0] = aes_gf_mul(a0, 2) ^ aes_gf_mul(a1, 3) ^ a2 ^ a3;
+                        out[col * 4 + 1] = a0 ^ aes_gf_mul(a1, 2) ^ aes_gf_mul(a2, 3) ^ a3;
+                        out[col * 4 + 2] = a0 ^ a1 ^ aes_gf_mul(a2, 2) ^ aes_gf_mul(a3, 3);
+                        out[col * 4 + 3] = aes_gf_mul(a0, 3) ^ a1 ^ a2 ^ aes_gf_mul(a3, 2);
+                    }
+                } else { // AESIMC
+                    for (int col = 0; col < 4; col++) {
+                        uint8_t a0 = n[col * 4], a1 = n[col * 4 + 1], a2 = n[col * 4 + 2], a3 = n[col * 4 + 3];
+                        out[col * 4 + 0] = aes_gf_mul(a0, 0x0e) ^ aes_gf_mul(a1, 0x0b) ^ aes_gf_mul(a2, 0x0d) ^ aes_gf_mul(a3, 0x09);
+                        out[col * 4 + 1] = aes_gf_mul(a0, 0x09) ^ aes_gf_mul(a1, 0x0e) ^ aes_gf_mul(a2, 0x0b) ^ aes_gf_mul(a3, 0x0d);
+                        out[col * 4 + 2] = aes_gf_mul(a0, 0x0d) ^ aes_gf_mul(a1, 0x09) ^ aes_gf_mul(a2, 0x0e) ^ aes_gf_mul(a3, 0x0b);
+                        out[col * 4 + 3] = aes_gf_mul(a0, 0x0b) ^ aes_gf_mul(a1, 0x0d) ^ aes_gf_mul(a2, 0x09) ^ aes_gf_mul(a3, 0x0e);
+                    }
+                }
+                cpu->v_lo[rd] = ld64_le(out);
+                cpu->v_hi[rd] = ld64_le(out + 8);
+                return true;
+            }
+        }
+
+        // SHA1 / SHA256 3-register
+        if ((ins & 0xffe08c00u) == 0x5e000000u) {
+            uint32_t op = (ins >> 12) & 7u;
+            uint32_t d[4] = {static_cast<uint32_t>(cpu->v_lo[rd]), static_cast<uint32_t>(cpu->v_lo[rd] >> 32),
+                             static_cast<uint32_t>(cpu->v_hi[rd]), static_cast<uint32_t>(cpu->v_hi[rd] >> 32)};
+            uint32_t n[4] = {static_cast<uint32_t>(cpu->v_lo[rn]), static_cast<uint32_t>(cpu->v_lo[rn] >> 32),
+                             static_cast<uint32_t>(cpu->v_hi[rn]), static_cast<uint32_t>(cpu->v_hi[rn] >> 32)};
+            uint32_t m[4] = {static_cast<uint32_t>(cpu->v_lo[rm]), static_cast<uint32_t>(cpu->v_lo[rm] >> 32),
+                             static_cast<uint32_t>(cpu->v_hi[rm]), static_cast<uint32_t>(cpu->v_hi[rm] >> 32)};
+            auto pack4s = [&](const uint32_t w[4]) {
+                cpu->v_lo[rd] = static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
+                cpu->v_hi[rd] = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+            };
+            if (op <= 2u) {
+                uint32_t y = n[0];
+                for (int i = 0; i < 4; i++) {
+                    uint32_t f = (op == 0u) ? (((d[2] ^ d[3]) & d[1]) ^ d[3])
+                               : ((op == 1u) ? (d[1] ^ d[2] ^ d[3])
+                                             : ((d[1] & d[2]) | ((d[1] | d[2]) & d[3])));
+                    uint32_t t = rotr32_c(d[0], 27) + f + y + m[i];
+                    y = d[3]; d[3] = d[2]; d[2] = rotr32_c(d[1], 2); d[1] = d[0]; d[0] = t;
+                }
+                pack4s(d);
+                return true;
+            }
+            if (op == 3u) {
+                uint32_t out[4] = {d[0] ^ d[2] ^ m[0], d[1] ^ d[3] ^ m[1], d[2] ^ n[0] ^ m[2], d[3] ^ n[1] ^ m[3]};
+                pack4s(out);
+                return true;
+            }
+            if (op == 4u || op == 5u) {
+                uint32_t x[4], y[4];
+                for (int i = 0; i < 4; i++) { x[i] = (op == 4u) ? d[i] : n[i]; y[i] = (op == 4u) ? n[i] : d[i]; }
+                for (int i = 0; i < 4; i++) {
+                    uint32_t ch  = ((y[1] ^ y[2]) & y[0]) ^ y[2];
+                    uint32_t maj = (x[0] & x[1]) | ((x[0] | x[1]) & x[2]);
+                    uint32_t s1  = rotr32_c(y[0], 6) ^ rotr32_c(y[0], 11) ^ rotr32_c(y[0], 25);
+                    uint32_t s0  = rotr32_c(x[0], 2) ^ rotr32_c(x[0], 13) ^ rotr32_c(x[0], 22);
+                    uint32_t t1 = y[3] + ch + s1 + m[i];
+                    uint32_t t2 = maj + s0;
+                    y[3] = y[2]; y[2] = y[1]; y[1] = y[0]; y[0] = x[3] + t1;
+                    x[3] = x[2]; x[2] = x[1]; x[1] = x[0]; x[0] = t1 + t2;
+                }
+                pack4s(op == 4u ? x : y);
+                return true;
+            }
+            if (op == 6u) {
+                auto sig1 = [](uint32_t v) { return rotr32_c(v, 17) ^ rotr32_c(v, 19) ^ (v >> 10); };
+                uint32_t out[4];
+                out[0] = d[0] + n[1] + sig1(m[2]);
+                out[1] = d[1] + n[2] + sig1(m[3]);
+                out[2] = d[2] + n[3] + sig1(out[0]);
+                out[3] = d[3] + m[0] + sig1(out[1]);
+                pack4s(out);
+                return true;
+            }
+        }
+
+        // SHA1 / SHA256 2-register
+        if ((ins & 0xff3e0c00u) == 0x5e280800u) {
+            uint32_t op = (ins >> 12) & 0x1fu;
+            if (op == 0u) {
+                cpu->v_lo[rd] = rotr32_c(static_cast<uint32_t>(cpu->v_lo[rn]), 2);
+                cpu->v_hi[rd] = 0;
+                return true;
+            }
+            if (op == 1u || op == 2u) {
+                uint32_t d[4] = {static_cast<uint32_t>(cpu->v_lo[rd]), static_cast<uint32_t>(cpu->v_lo[rd] >> 32),
+                                 static_cast<uint32_t>(cpu->v_hi[rd]), static_cast<uint32_t>(cpu->v_hi[rd] >> 32)};
+                uint32_t n[4] = {static_cast<uint32_t>(cpu->v_lo[rn]), static_cast<uint32_t>(cpu->v_lo[rn] >> 32),
+                                 static_cast<uint32_t>(cpu->v_hi[rn]), static_cast<uint32_t>(cpu->v_hi[rn] >> 32)};
+                uint32_t out[4];
+                if (op == 1u) {
+                    out[0] = rotr32_c(d[0] ^ n[1], 31);
+                    out[1] = rotr32_c(d[1] ^ n[2], 31);
+                    out[2] = rotr32_c(d[2] ^ n[3], 31);
+                    out[3] = rotr32_c(d[3] ^ out[0], 31);
+                } else {
+                    auto sig0 = [](uint32_t v) { return rotr32_c(v, 7) ^ rotr32_c(v, 18) ^ (v >> 3); };
+                    out[0] = d[0] + sig0(d[1]);
+                    out[1] = d[1] + sig0(d[2]);
+                    out[2] = d[2] + sig0(d[3]);
+                    out[3] = d[3] + sig0(n[0]);
+                }
+                cpu->v_lo[rd] = static_cast<uint64_t>(out[0]) | (static_cast<uint64_t>(out[1]) << 32);
+                cpu->v_hi[rd] = static_cast<uint64_t>(out[2]) | (static_cast<uint64_t>(out[3]) << 32);
+                return true;
+            }
+        }
+
+        // SHA3 & SHA512
+        if ((ins & 0xffe08000u) == 0xce000000u) { // EOR3
+            uint32_t ra = (ins >> 10) & 31u;
+            cpu->v_lo[rd] = cpu->v_lo[rn] ^ cpu->v_lo[rm] ^ cpu->v_lo[ra];
+            cpu->v_hi[rd] = cpu->v_hi[rn] ^ cpu->v_hi[rm] ^ cpu->v_hi[ra];
+            return true;
+        }
+        if ((ins & 0xffe08000u) == 0xce200000u) { // BCAX
+            uint32_t ra = (ins >> 10) & 31u;
+            cpu->v_lo[rd] = cpu->v_lo[rn] ^ (cpu->v_lo[rm] & ~cpu->v_lo[ra]);
+            cpu->v_hi[rd] = cpu->v_hi[rn] ^ (cpu->v_hi[rm] & ~cpu->v_hi[ra]);
+            return true;
+        }
+        if ((ins & 0xffe00000u) == 0xce800000u) { // XAR
+            uint32_t imm6 = (ins >> 10) & 0x3fu;
+            cpu->v_lo[rd] = rotr64_c(cpu->v_lo[rn] ^ cpu->v_lo[rm], imm6);
+            cpu->v_hi[rd] = rotr64_c(cpu->v_hi[rn] ^ cpu->v_hi[rm], imm6);
+            return true;
+        }
+        if ((ins & 0xffe0f000u) == 0xce608000u) { // SHA512H (0), SHA512H2 (1), SHA512SU1 (2), RAX1 (3)
+            uint32_t op = (ins >> 10) & 3u;
+            uint64_t w0 = cpu->v_lo[rd], w1 = cpu->v_hi[rd];
+            uint64_t x0 = cpu->v_lo[rn], x1 = cpu->v_hi[rn];
+            uint64_t y0 = cpu->v_lo[rm], y1 = cpu->v_hi[rm];
+            auto cap0 = [](uint64_t v) { return rotr64_c(v, 28) ^ rotr64_c(v, 34) ^ rotr64_c(v, 39); };
+            auto cap1 = [](uint64_t v) { return rotr64_c(v, 14) ^ rotr64_c(v, 18) ^ rotr64_c(v, 41); };
+            auto sig1 = [](uint64_t v) { return rotr64_c(v, 19) ^ rotr64_c(v, 61) ^ (v >> 6); };
+            if (op == 0u) {
+                uint64_t hi = ((y1 & x0) ^ (~y1 & x1)) + cap1(y1) + w1;
+                uint64_t t = hi + y0;
+                uint64_t lo = ((t & y1) ^ (~t & x0)) + cap1(t) + w0;
+                cpu->v_lo[rd] = lo; cpu->v_hi[rd] = hi;
+            } else if (op == 1u) {
+                uint64_t hi = ((x0 & y1) ^ (x0 & y0) ^ (y1 & y0)) + cap0(y0) + w1;
+                uint64_t lo = ((hi & y0) ^ (hi & y1) ^ (y1 & y0)) + cap0(hi) + w0;
+                cpu->v_lo[rd] = lo; cpu->v_hi[rd] = hi;
+            } else if (op == 2u) {
+                cpu->v_lo[rd] = w0 + sig1(x0) + y0;
+                cpu->v_hi[rd] = w1 + sig1(x1) + y1;
+            } else {
+                cpu->v_lo[rd] = x0 ^ rotr64_c(y0, 63);
+                cpu->v_hi[rd] = x1 ^ rotr64_c(y1, 63);
+            }
+            return true;
+        }
+        if ((ins & 0xfffffc00u) == 0xcec08000u) { // SHA512SU0
+            uint64_t w0 = cpu->v_lo[rd], w1 = cpu->v_hi[rd], x0 = cpu->v_lo[rn];
+            auto sig0 = [](uint64_t v) { return rotr64_c(v, 1) ^ rotr64_c(v, 8) ^ (v >> 7); };
+            cpu->v_lo[rd] = w0 + sig0(w1);
+            cpu->v_hi[rd] = w1 + sig0(x0);
+            return true;
+        }
+        return false;
     }
 };
 

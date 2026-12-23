@@ -190,6 +190,14 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     configurable: true,
     get() { const e = new Error('Access denied in sandboxed opaque origin'); e.name = 'SecurityError'; throw e; },
   });
+  guestGlobal.indexedDB = {
+    open() {
+      // Real WebKit/Chromium behaviour in opaque origin: returns a broken request object or async SecurityError
+      const r = { onsuccess: null, onerror: null };
+      Promise.resolve().then(() => { if (r.onerror) r.onerror({ type: 'error' }); });
+      return r;
+    },
+  };
   guestGlobal.window = guestGlobal;
   guestGlobal.globalThis = guestGlobal;
 
@@ -425,6 +433,39 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     [keysBefore, hasDirect, localStorage.directProp, localStorage.getItem('k2'), document.cookie, window.history.state?.page, clientBridge.label(), window.__us0, window.__us1];
   `, ctx);
   assert.deepEqual([...spaCheck], ['directProp,k2', true, undefined, 'v2', 'sid=abc', 2, 'Attached', 1, 2]);
+
+  // 5b. Verify opaque-origin indexedDB fallback prevents SecurityError (e.g. signed_meta max_rev store)
+  const idbRev = await vm.runInContext(`
+    (async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = window.indexedDB.open('signed_meta', 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains('meta')) {
+            req.result.createObjectStore('meta');
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('idb open error'));
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').put(42, 'max_rev');
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('idb tx error'));
+      });
+      const db2 = await new Promise((resolve, reject) => {
+        const req = window.indexedDB.open('signed_meta', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('idb reopen error'));
+      });
+      return await new Promise((resolve, reject) => {
+        const req = db2.transaction('meta', 'readonly').objectStore('meta').get('max_rev');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('idb get error'));
+      });
+    })()
+  `, ctx);
+  assert.equal(idbRev, 42, 'opaque-origin indexedDB shim must persist values across transactions without SecurityError');
 
   // 6. F1: Tamper guest window.URL to try spoofing protocol/pathname -> NativeURL capture must defeat it!
   workerCalls.length = 0;
@@ -738,9 +779,111 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
   assert.equal(frame.src, undefined);
   assert.ok(String(frame.srcdoc).includes('boot:'));
 
+
+  // H13: Verify opaque-origin indexedDB shim spec compliance (unconditional install on origin==='null',
+  // TypeError on version 0, upgradeneeded tx completion BEFORE open onsuccess, add() ConstraintError,
+  // downgrade VersionError, and tx.abort() canceling queued microtasks).
+  assert.throws(() => guestGlobal.indexedDB.open('h13db', 0), /TypeError|Invalid version/);
+  const h13Events = [];
+  await new Promise((resolve, reject) => {
+    const req = guestGlobal.indexedDB.open('h13db', 2);
+    req.onupgradeneeded = (ev) => {
+      h13Events.push('upgradeneeded:' + ev.oldVersion + '->' + ev.newVersion);
+      const db = req.result;
+      const store = db.createObjectStore('kv', { keyPath: 'id' });
+      assert.equal(store.transaction, req.transaction, 'createObjectStore handle must bind to versionchange tx');
+      const putReq = store.put({ id: 'k1', v: 'init' });
+      putReq.onsuccess = () => h13Events.push('upgrade-put-done');
+    };
+    req.onsuccess = () => {
+      h13Events.push('open-success');
+      resolve();
+    };
+    req.onerror = () => reject(req.error || new Error('open failed'));
+  });
+  assert.deepEqual(h13Events, ['upgradeneeded:0->2', 'upgrade-put-done', 'open-success'],
+    'open success MUST fire strictly after versionchange transaction operations complete');
+
+  // Verify duplicate store.add() fires ConstraintError without clobbering existing record,
+  // and tx.abort() prevents queued store.put() from mutating store data.
+  await new Promise((resolve, reject) => {
+    const req = guestGlobal.indexedDB.open('h13db');
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx1 = db.transaction(['kv'], 'readwrite');
+      const addReq = tx1.objectStore('kv').add({ id: 'k1', v: 'clobbered' });
+      addReq.onerror = (ev) => {
+        ev.preventDefault(); // prevent auto-abort so we can check error name
+        try {
+          assert.equal(addReq.error && addReq.error.name, 'ConstraintError');
+        } catch (e) { reject(e); }
+      };
+      tx1.oncomplete = () => {
+        // Now queue a put() and immediately abort() the transaction
+        const tx2 = db.transaction(['kv'], 'readwrite');
+        tx2.objectStore('kv').put({ id: 'k1', v: 'aborted-write' });
+        tx2.abort();
+        tx2.onabort = () => {
+          const tx3 = db.transaction(['kv'], 'readonly');
+          const getReq = tx3.objectStore('kv').get('k1');
+          getReq.onsuccess = () => {
+            try {
+              assert.deepEqual(getReq.result, { id: 'k1', v: 'init' });
+              resolve();
+            } catch (e) { reject(e); }
+          };
+        };
+      };
+    };
+  });
+
+  // Verify downgrade version < existing fires async VersionError
+  const downgradeErr = await new Promise((resolve) => {
+    const req = guestGlobal.indexedDB.open('h13db', 1);
+    req.onerror = () => resolve(req.error && req.error.name);
+    req.onsuccess = () => resolve('UNEXPECTED_SUCCESS');
+  });
+  assert.equal(downgradeErr, 'VersionError');
+
+  // Verify readonly transactions reject writes and readwrite tx.abort() rolls back earlier committed ops in the same tx
+  await new Promise((resolve, reject) => {
+    const req = guestGlobal.indexedDB.open('h13db');
+    req.onsuccess = () => {
+      const db = req.result;
+      try {
+        const roTx = db.transaction(['kv'], 'readonly');
+        assert.throws(() => roTx.objectStore('kv').put({ id: 'ro', v: 1 }), (err) => err && err.name === 'ReadOnlyError');
+      } catch (e) { return reject(e); }
+      const rwTx = db.transaction(['kv'], 'readwrite');
+      const p1 = rwTx.objectStore('kv').put({ id: 'k_rb', v: 'temp' });
+      p1.onsuccess = () => {
+        // Now trigger auto-abort via duplicate add() after p1 already succeeded
+        rwTx.objectStore('kv').add({ id: 'k1', v: 'dup' });
+      };
+      rwTx.onabort = () => {
+        const checkTx = db.transaction(['kv'], 'readonly');
+        const g = checkTx.objectStore('kv').get('k_rb');
+        g.onsuccess = () => {
+          try {
+            assert.equal(g.result, undefined, 'readwrite abort must roll back earlier writes in the same transaction');
+            resolve();
+          } catch (e) { reject(e); }
+        };
+      };
+    };
+  });
+
   transferredPort.close();
+  globalThis.__wasmanySandboxTestsCompleted = true;
   console.log('All WebView opaque-origin SSRF, NativeURL, os-browser ev.source, theme-after-open, document.open hook, needsBoot handshake, src-path mount, SPA Proxy storage, and teardown checks passed');
 })().catch((err) => {
   console.error(err);
   process.exit(1);
+});
+
+process.on('beforeExit', () => {
+  if (!globalThis.__wasmanySandboxTestsCompleted) {
+    console.error('FAIL: webview-sandbox-isolation.cjs drained event loop before completing all async assertions');
+    process.exit(1);
+  }
 });

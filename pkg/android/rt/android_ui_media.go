@@ -4341,6 +4341,8 @@ func (e *Env) resolveDrawableDataURI(resName string) string {
 
 // ExportUI exports the live Android view hierarchy, active dialog, and fullscreen overlay as JSON.
 func (e *Env) ExportUI() *UISnapshot {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	var walk func(*ViewNode, *viewportClip) *UINodeSnap
 	walk = func(n *ViewNode, inherited *viewportClip) *UINodeSnap {
 		if n == nil {
@@ -4572,6 +4574,8 @@ func (e *Env) snapshotInterfaces(wv *UIWebViewSnap, interfaces map[string]*vm.Ob
 // InterceptWebRequest invokes the active WebViewClient.shouldInterceptRequest(webView, req)
 // so virtual app origins (e.g. http://tauri.localhost/...) serve real guest assets and IPC.
 func (e *Env) InterceptWebRequest(targetURL, method string, headers map[string]string, body []byte, mainFrame bool) (status int, mime string, respHeaders map[string]string, data []byte, handled bool) {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	return e.interceptWebRequest(e.ActiveWebView, e.ActiveWebClient, targetURL, method, headers, mainFrame, true)
 }
 
@@ -4584,6 +4588,8 @@ func (e *Env) InterceptWebResource(id, revision uint64, targetURL, method string
 // InterceptWebResourceWithCredentials excludes automatic cookies when the
 // document requests credential-free interception.
 func (e *Env) InterceptWebResourceWithCredentials(id, revision uint64, targetURL, method string, headers map[string]string, allowCookies bool) (int, string, map[string]string, []byte, bool) {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	n := findNodeByID(e.RootView, id)
 	if n == nil && e.ActiveWebView != nil {
 		if active, ok := e.ActiveWebView.Data.(*ViewNode); ok && active != nil && active.ID == id {
@@ -4722,6 +4728,8 @@ func (e *Env) webDocument(id, revision uint64) *ViewNode {
 
 // CallDocumentInterface rejects queued calls from a detached document.
 func (e *Env) CallDocumentInterface(id, revision uint64, iface, method string, args []string) (string, error) {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	if n := e.webDocument(id, revision); n != nil {
 		return e.callWebInterface(n.webBindings[iface], iface, method, args)
 	}
@@ -4730,6 +4738,8 @@ func (e *Env) CallDocumentInterface(id, revision uint64, iface, method string, a
 
 // CallWebJSInterface invokes a @JavascriptInterface method exposed on WebView (e.g. ipc.postMessage).
 func (e *Env) CallWebJSInterface(iface, method string, args []string) (string, error) {
+	e.VM.LockGIL()
+	defer e.VM.UnlockGIL()
 	return e.callWebInterface(e.WebJSInterfaces[iface], iface, method, args)
 }
 

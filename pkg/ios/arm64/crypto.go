@@ -119,7 +119,7 @@ func (c *CPU) execCrypto(ins uint32) bool {
 	rn := (ins >> 5) & 0x1f
 
 	// Crypto 3-register SHA1/SHA256: 0101 1110 000 Rm[4:0] 0 op[2:0] 00 Rn Rd
-	if (ins & 0xff208c00) == 0x5e000000 {
+	if (ins & 0xffe08c00) == 0x5e000000 {
 		rm := (ins >> 16) & 0x1f
 		op := (ins >> 12) & 0x7
 		switch op {
@@ -312,6 +312,63 @@ func (c *CPU) execCrypto(ins uint32) bool {
 			}
 		}
 		c.V[rd] = [2]uint64{lo, hi}
+		return true
+	}
+
+	// ARMv8.2 SHA3 & SHA512: EOR3, BCAX, XAR, RAX1, SHA512H, SHA512H2, SHA512SU0, SHA512SU1
+	if (ins & 0xffe08000) == 0xce000000 { // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+		rm := (ins >> 16) & 31
+		ra := (ins >> 10) & 31
+		c.V[rd] = [2]uint64{
+			c.V[rn][0] ^ c.V[rm][0] ^ c.V[ra][0],
+			c.V[rn][1] ^ c.V[rm][1] ^ c.V[ra][1],
+		}
+		return true
+	}
+	if (ins & 0xffe08000) == 0xce200000 { // BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B
+		rm := (ins >> 16) & 31
+		ra := (ins >> 10) & 31
+		c.V[rd] = [2]uint64{
+			c.V[rn][0] ^ (c.V[rm][0] & ^c.V[ra][0]),
+			c.V[rn][1] ^ (c.V[rm][1] & ^c.V[ra][1]),
+		}
+		return true
+	}
+	if (ins & 0xffe00000) == 0xce800000 { // XAR Vd.2D, Vn.2D, Vm.2D, #imm6
+		rm := (ins >> 16) & 31
+		imm6 := int((ins >> 10) & 0x3f)
+		c.V[rd] = [2]uint64{
+			bits.RotateLeft64(c.V[rn][0]^c.V[rm][0], -imm6),
+			bits.RotateLeft64(c.V[rn][1]^c.V[rm][1], -imm6),
+		}
+		return true
+	}
+	if (ins & 0xffe0f000) == 0xce608000 { // SHA512H (0), SHA512H2 (1), SHA512SU1 (2), RAX1 (3)
+		rm := (ins >> 16) & 31
+		op := (ins >> 10) & 3
+		w0, w1 := c.V[rd][0], c.V[rd][1]
+		x0, x1 := c.V[rn][0], c.V[rn][1]
+		y0, y1 := c.V[rm][0], c.V[rm][1]
+		switch op {
+		case 0: // SHA512H
+			hi := ((y1 & x0) ^ (^y1 & x1)) + sha512CapSigma1(y1) + w1
+			t := hi + y0
+			lo := ((t & y1) ^ (^t & x0)) + sha512CapSigma1(t) + w0
+			c.V[rd] = [2]uint64{lo, hi}
+		case 1: // SHA512H2
+			hi := ((x0 & y1) ^ (x0 & y0) ^ (y1 & y0)) + sha512CapSigma0(y0) + w1
+			lo := ((hi & y0) ^ (hi & y1) ^ (y1 & y0)) + sha512CapSigma0(hi) + w0
+			c.V[rd] = [2]uint64{lo, hi}
+		case 2: // SHA512SU1
+			c.V[rd] = [2]uint64{w0 + sha512Sigma1(x0) + y0, w1 + sha512Sigma1(x1) + y1}
+		case 3: // RAX1
+			c.V[rd] = [2]uint64{x0 ^ bits.RotateLeft64(y0, 1), x1 ^ bits.RotateLeft64(y1, 1)}
+		}
+		return true
+	}
+	if (ins & 0xfffffc00) == 0xcec08000 { // SHA512SU0 Vd.2D, Vn.2D
+		w0, w1, x0 := c.V[rd][0], c.V[rd][1], c.V[rn][0]
+		c.V[rd] = [2]uint64{w0 + sha512Sigma0(w1), w1 + sha512Sigma0(x0)}
 		return true
 	}
 

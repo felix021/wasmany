@@ -399,3 +399,71 @@ func TestLoopbackAcrossWorkers(t *testing.T) {
 		t.Fatalf("worker reply=%q, %v", got, err)
 	}
 }
+
+func TestWSUDPCloseDuringPendingHandshakeAndConcurrentDeliver(t *testing.T) {
+	// Install a mock JS WebSocket that never fires 'open', then verify Close()
+	// unblocks SendTo/ensureRemoteWS immediately via closeCh (H1) and concurrent
+	// deliverLocal + Close() never panics with send-on-closed-channel (B1).
+	prevWS := js.Global().Get("WebSocket")
+	defer js.Global().Set("WebSocket", prevWS)
+
+	mockCtor := js.FuncOf(func(this js.Value, args []js.Value) any {
+		obj := js.Global().Get("Object").New()
+		listeners := map[string][]js.Value{}
+		addFn := js.FuncOf(func(_ js.Value, a []js.Value) any {
+			ev := a[0].String()
+			listeners[ev] = append(listeners[ev], a[1])
+			return nil
+		})
+		remFn := js.FuncOf(func(_ js.Value, a []js.Value) any {
+			return nil
+		})
+		closeFn := js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			for _, fn := range listeners["close"] {
+				fn.Invoke(js.Global().Get("Object").New())
+			}
+			return nil
+		})
+		obj.Set("addEventListener", addFn)
+		obj.Set("removeEventListener", remFn)
+		obj.Set("close", closeFn)
+		return obj
+	})
+	defer mockCtor.Release()
+	js.Global().Set("WebSocket", mockCtor)
+
+	dialer := &WSDialer{BaseWSURL: "ws://127.0.0.1:1/api/net"}
+	uc, err := dialer.OpenUDP(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		_, serr := uc.SendTo([]byte("stun"), "198.51.100.1", 3478)
+		sendDone <- serr
+	}()
+	// Concurrent deliverLocal spam while Close() runs
+	spamDone := make(chan struct{})
+	go func() {
+		defer close(spamDone)
+		u := uc.(*wsUDPConn)
+		for i := 0; i < 500; i++ {
+			u.deliverLocal(UDPPacket{Data: []byte("x"), Host: "127.0.0.1", Port: 9})
+		}
+	}()
+	time.Sleep(15 * time.Millisecond)
+	startClose := time.Now()
+	_ = uc.Close()
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatal("expected SendTo error on closed UDP socket")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("H1 regression: Close() did not abort pending 10s WebSocket UDP handshake!")
+	}
+	if elapsed := time.Since(startClose); elapsed > 500*time.Millisecond {
+		t.Fatalf("Close() took %v (>500ms)", elapsed)
+	}
+	<-spamDone
+}

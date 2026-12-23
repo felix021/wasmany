@@ -51,6 +51,7 @@ static constexpr uint32_t OFF_STEPS       = 0x120;
 static constexpr uint32_t OFF_SENTINEL    = 0x128;
 static constexpr uint32_t OFF_VLO         = 0x130;
 static constexpr uint32_t OFF_VHI         = 0x230;
+static constexpr uint32_t OFF_LAST_CNTVCT = 0x348;
 
 // MemMap field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_IMG_BASE   = 0;
@@ -302,7 +303,7 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
             return in;
         }
         if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / HINT / barriers)
-            if (ins == 0xd5033f5fu) return in; // CLREX -> Tier-1
+            if (ins == 0xd5033f5fu || (ins & 0xffffffe0u) == 0xd50b7420u) return in; // CLREX / DC ZVA -> Tier-1
             in.supported = true;
             if ((ins & 0xfff00000u) == 0xd5300000u) {
                 uint32_t sysreg = (ins >> 5) & 0x7fffu;
@@ -504,6 +505,18 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
         uint32_t rn = (ins >> 5) & 31u;
         if ((ins & 0x5f200000u) == 0x1e200000u) {
             uint32_t ftype = (ins >> 22) & 3u;
+            // FMOV Xd, Vn.D[1] (0x9eae0000) and FMOV Vd.D[1], Xn (0x9eaf0000)
+            if (ftype == 2u) {
+                uint32_t sf = (ins >> 31) & 1u;
+                uint32_t rmode = (ins >> 19) & 3u;
+                uint32_t opcode = (ins >> 16) & 7u;
+                if ((ins & 0x5f20fc00u) == 0x1e200000u && sf == 1u && rmode == 1u && (opcode == 6u || opcode == 7u)) {
+                    in.supported = true;
+                    if (opcode == 6u) mark_w(in, rd);
+                    else mark_r(in, rn);
+                }
+                return in;
+            }
             if (ftype > 1u) return in;
             // FP 1-src (FMOV, FABS, FNEG, FSQRT, FCVT S<->D)
             if (((ins >> 21) & 1u) == 1u && (ins & 0x00007c00u) == 0x00004000u && ((ins >> 31) & 1u) == 0u) {
@@ -614,8 +627,12 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
                 return in;
             }
         }
-        // SIMD scalar FCVTZS / FCVTZU (0x5ea1b800) & DUP scalar (0x5e000400)
-        if ((ins & 0x5fbffc00u) == 0x5ea1b800u || ((ins & 0xffe0fc00u) == 0x5e000400u && (((ins >> 16) & 0x1fu) != 0u))) {
+        // SIMD scalar FCVTZS / FCVTZU (0x5ea1b800) & DUP scalar (0x5e000400, imm5!=0 && imm5!=16) & scalar ADD/SUB Dd, Dn, Dm (0x5ee08400)
+        if ((ins & 0x5fbffc00u) == 0x5ea1b800u ||
+            ((ins & 0xffe0fc00u) == 0x5e000400u && (((ins >> 16) & 0x1fu) != 0u) && (((ins >> 16) & 0x1fu) != 16u)) ||
+            (ins & 0xdfe0fc00u) == 0x5ee08400u ||
+            (ins & 0xffe08000u) == 0xce000000u || (ins & 0xffe08000u) == 0xce200000u ||
+            (ins & 0xffe00000u) == 0xce800000u || (ins & 0xffe0fc00u) == 0xce608c00u) {
             in.supported = true;
             return in;
         }
@@ -1898,7 +1915,48 @@ struct DBTCompiler {
                 if ((ins & 0xfff00000u) == 0xd5300000u) {
                     uint32_t rt = ins & 31u;
                     uint32_t sysreg = (ins >> 5) & 0x7fffu;
-                    if (rt != 31u) {
+                    if (sysreg == 0x5f01u || sysreg == 0x5f02u || sysreg == 0x5f05u || sysreg == 0x5f06u) {
+                        // prev = cpu->last_cntvct; if (prev == 0) prev = 1000000000;
+                        w.i64_const(1000000000LL);
+                        w.local_get(L_CPU);
+                        w.mem_op(wasm::OP_I64_LOAD, 3, OFF_LAST_CNTVCT);
+                        w.local_tee(loc_t0);
+                        w.local_get(loc_t0);
+                        w.u8(wasm::OP_I64_EQZ);
+                        w.u8(wasm::OP_SELECT);
+                        w.local_set(loc_t0); // loc_t0 = prev
+                        // z = prev + 0x9E3779B97F4A7C15
+                        w.local_get(loc_t0);
+                        w.i64_const(static_cast<int64_t>(0x9E3779B97F4A7C15ULL));
+                        w.u8(wasm::OP_I64_ADD);
+                        w.local_tee(loc_t1);
+                        w.local_get(loc_t1); w.i64_const(30); w.u8(wasm::OP_I64_SHR_U);
+                        w.u8(wasm::OP_I64_XOR);
+                        w.i64_const(static_cast<int64_t>(0xBF58476D1CE4E5B9ULL));
+                        w.u8(wasm::OP_I64_MUL);
+                        w.local_tee(loc_t1);
+                        w.local_get(loc_t1); w.i64_const(27); w.u8(wasm::OP_I64_SHR_U);
+                        w.u8(wasm::OP_I64_XOR);
+                        w.i64_const(static_cast<int64_t>(0x94D049BB133111EBULL));
+                        w.u8(wasm::OP_I64_MUL);
+                        w.local_tee(loc_t1);
+                        w.local_get(loc_t1); w.i64_const(31); w.u8(wasm::OP_I64_SHR_U);
+                        w.u8(wasm::OP_I64_XOR);
+                        w.i64_const(0x3FF);
+                        w.u8(wasm::OP_I64_AND);
+                        w.i64_const(17);
+                        w.u8(wasm::OP_I64_ADD);
+                        w.local_get(loc_t0);
+                        w.u8(wasm::OP_I64_ADD);
+                        w.local_set(loc_t0); // loc_t0 = next
+                        w.local_get(L_CPU);
+                        w.local_get(loc_t0);
+                        w.mem_op(wasm::OP_I64_STORE, 3, OFF_LAST_CNTVCT);
+                        if (rt != 31u) {
+                            w.local_get(loc_t0);
+                            emit_setX(rt);
+                        }
+                    } else if (rt != 31u) {
                         if (sysreg == 0x5e83u || sysreg == 0x5e82u) {
                             w.local_get(L_CPU);
                             w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TPIDR);
@@ -1907,6 +1965,12 @@ struct DBTCompiler {
                             w.i32_const(static_cast<int32_t>(0xf0000000u));
                             w.u8(wasm::OP_I32_AND);
                             w.u8(wasm::OP_I64_EXTEND_I32_U);
+                        } else if (sysreg == 0x5f00u) {
+                            w.i64_const(1000000000LL);
+                        } else if (sysreg == 0x5807u) {
+                            w.i64_const(0x04LL);
+                        } else if (sysreg == 0x5801u) {
+                            w.i64_const(static_cast<int64_t>(0x9444c004ULL));
                         } else {
                             w.i64_const(0);
                         }
@@ -2680,6 +2744,20 @@ struct DBTCompiler {
                 if ((ins & 0x5f20fc00u) == 0x1e200000u) {
                     uint32_t rmode = (ins >> 19) & 3u;
                     uint32_t opcode = (ins >> 16) & 7u;
+                    if (ftype == 2u) {
+                        if (opcode == 6u) { // FMOV Xd, Vn.D[1]
+                            if (rd != 31u) {
+                                w.local_get(L_CPU);
+                                w.mem_op(wasm::OP_I64_LOAD, 3, OFF_VHI + rn * 8u);
+                                emit_setX(rd);
+                            }
+                        } else { // FMOV Vd.D[1], Xn (preserves V_LO!)
+                            w.local_get(L_CPU);
+                            emit_getX(rn);
+                            w.mem_op(wasm::OP_I64_STORE, 3, OFF_VHI + rd * 8u);
+                        }
+                        return;
+                    }
                     if (rmode == 3u && (opcode == 0u || opcode == 1u)) {
                         if (rd != 31u) {
                             if (ftype == 1u) load_fp_d(rn);
@@ -3023,6 +3101,64 @@ struct DBTCompiler {
                     emit_s_pair(OFF_VLO);
                     if (q) emit_s_pair(OFF_VHI);
                     else zero_vhi(rd);
+                }
+                return;
+            }
+            // Scalar ADD/SUB Dd, Dn, Dm (0x5ee08400 / 0x7ee08400)
+            if ((ins & 0xdfe0fc00u) == 0x5ee08400u) {
+                uint32_t u = (ins >> 29) & 1u;
+                w.local_get(L_CPU);
+                w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_VLO + rn * 8u);
+                w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_VLO + rm * 8u);
+                w.u8(u ? wasm::OP_I64_SUB : wasm::OP_I64_ADD);
+                w.mem_op(wasm::OP_I64_STORE, 3, OFF_VLO + rd * 8u);
+                zero_vhi(rd);
+                return;
+            }
+            // ARMv8.2 SHA3: EOR3 / BCAX / XAR / RAX1
+            if ((ins & 0xffe08000u) == 0xce000000u || (ins & 0xffe08000u) == 0xce200000u) {
+                bool isBcax = (ins & 0x00200000u) != 0u;
+                uint32_t ra = (ins >> 10) & 31u;
+                for (uint32_t p = 0; p < 2u; p++) {
+                    uint32_t voff = p ? OFF_VHI : OFF_VLO;
+                    w.local_get(L_CPU);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rn * 8u);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rm * 8u);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + ra * 8u);
+                    if (isBcax) {
+                        w.i64_const(-1LL);
+                        w.u8(wasm::OP_I64_XOR);
+                        w.u8(wasm::OP_I64_AND);
+                    } else {
+                        w.u8(wasm::OP_I64_XOR);
+                    }
+                    w.u8(wasm::OP_I64_XOR);
+                    w.mem_op(wasm::OP_I64_STORE, 3, voff + rd * 8u);
+                }
+                return;
+            }
+            if ((ins & 0xffe00000u) == 0xce800000u) { // XAR
+                uint32_t imm6 = (ins >> 10) & 0x3fu;
+                for (uint32_t p = 0; p < 2u; p++) {
+                    uint32_t voff = p ? OFF_VHI : OFF_VLO;
+                    w.local_get(L_CPU);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rn * 8u);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rm * 8u);
+                    w.u8(wasm::OP_I64_XOR);
+                    if (imm6 != 0u) { w.i64_const(imm6); w.u8(wasm::OP_I64_ROTR); }
+                    w.mem_op(wasm::OP_I64_STORE, 3, voff + rd * 8u);
+                }
+                return;
+            }
+            if ((ins & 0xffe0fc00u) == 0xce608c00u) { // RAX1
+                for (uint32_t p = 0; p < 2u; p++) {
+                    uint32_t voff = p ? OFF_VHI : OFF_VLO;
+                    w.local_get(L_CPU);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rn * 8u);
+                    w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, voff + rm * 8u);
+                    w.i64_const(63); w.u8(wasm::OP_I64_ROTR);
+                    w.u8(wasm::OP_I64_XOR);
+                    w.mem_op(wasm::OP_I64_STORE, 3, voff + rd * 8u);
                 }
                 return;
             }

@@ -37,8 +37,9 @@ type CPU struct {
 	// Per-CPU exclusive monitor for LL/SC (LDXR/STXR)
 	exclValid bool
 	exclAddr  uint64
-	exclVal   uint64
-	exclVal2  uint64
+	exclVal    uint64
+	exclVal2   uint64
+	lastCntvct uint64
 
 	// C++ Tier-1 / Tier-2 DBT acceleration state
 	DisableCpp bool
@@ -221,6 +222,7 @@ func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
 	st.ExclAddr = c.exclAddr
 	st.ExclVal = c.exclVal
 	st.ExclVal2 = c.exclVal2
+	st.LastCntvct = c.lastCntvct
 }
 
 func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
@@ -243,6 +245,9 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 	c.exclAddr = st.ExclAddr
 	c.exclVal = st.ExclVal
 	c.exclVal2 = st.ExclVal2
+	if st.LastCntvct > c.lastCntvct {
+		c.lastCntvct = st.LastCntvct
+	}
 }
 
 func (c *CPU) btChain() string {
@@ -269,7 +274,10 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 		c.cppCtx = &arm64cpp.ExecContext{}
 	}
 	ctx := c.cppCtx
-	const defaultQuantum uint64 = 2_000_000
+	defaultQuantum := uint64(2_000_000)
+	if runtime.GOOS == "js" {
+		defaultQuantum = 500_000
+	}
 	const maxTrampBeforeYield uint64 = 1024
 	yieldNow := func() {
 		if runtime.GOOS == "js" {
@@ -392,7 +400,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			atomic.AddUint64(&c.progressSteps, 1)
 		}
 		if (c.Steps & 0x3ffff) == 0 {
-			if runtime.GOOS == "js" && (c.Steps&0x3fffff) == 0 {
+			if runtime.GOOS == "js" && (c.Steps&0xfffff) == 0 {
 				time.Sleep(time.Millisecond)
 			} else {
 				runtime.Gosched()
@@ -1188,7 +1196,8 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				}
 				return nil
 			}
-			if sysreg == 0x5a10 { // NZCV
+			switch sysreg {
+			case 0x5a10: // NZCV
 				var nzcv uint64
 				if c.N {
 					nzcv |= 1 << 31
@@ -1204,8 +1213,28 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				}
 				c.setX(rt, nzcv)
 				return nil
+			case 0x5f00: // CNTFRQ_EL0 (1 GHz -> 1 tick = 1 ns)
+				c.setX(rt, 1_000_000_000)
+				return nil
+			case 0x5f01, 0x5f02, 0x5f05, 0x5f06: // CNTPCT_EL0 / CNTVCT_EL0 / CNTPCTSS_EL0 / CNTVCTSS_EL0
+				c.lastCntvct = nextCntvct(c.lastCntvct)
+				c.setX(rt, c.lastCntvct)
+				return nil
+			case 0x5807: // DCZID_EL0 (64-byte block size, DZP=0)
+				c.setX(rt, 0x04)
+				return nil
+			case 0x5801: // CTR_EL0 (IDC=1, DIC=0, ERG=4, CWG=4, DminLine=4, IminLine=4)
+				c.setX(rt, 0x9444c004)
+				return nil
 			}
 			c.setX(rt, 0)
+			return nil
+		}
+		if (ins & 0xffffffe0) == 0xd50b7420 { // DC ZVA, Xt
+			base := c.getX(ins&31) &^ 63
+			for off := uint64(0); off < 64; off += 8 {
+				c.Mem.Write64(base+off, 0)
+			}
 			return nil
 		}
 		// MSR register (L=0)
@@ -1549,28 +1578,70 @@ func (c *CPU) execAtomic(ins uint32) error {
 	rn := (ins >> 5) & 31
 	rt := ins & 31
 	addr := c.getXSP(rn)
+	if (ins & 0x3ffffc00) == 0x38bfc000 { // LDAPR / LDAPRB / LDAPRH (FEAT_LRCPC)
+		c.Mem.AtomicMu.Lock()
+		v := c.readSized(addr, size)
+		c.Mem.AtomicMu.Unlock()
+		c.setX(rt, v)
+		return nil
+	}
 	c.Mem.AtomicMu.Lock()
 	old := c.readSized(addr, size)
 	val := c.getX(rs)
+	esize := uint(8 << size)
+	var mask uint64 = ^uint64(0)
+	if esize < 64 {
+		mask = (uint64(1) << esize) - 1
+	}
+	oldM := old & mask
+	valM := val & mask
+	signExt := func(v uint64) int64 {
+		sh := 64 - esize
+		return int64(v<<sh) >> sh
+	}
 	var nv uint64
 	switch opc {
 	case 0: // LDADD
-		nv = old + val
+		nv = oldM + valM
 	case 1: // LDCLR
-		nv = old &^ val
+		nv = oldM &^ valM
 	case 2: // LDEOR
-		nv = old ^ val
+		nv = oldM ^ valM
 	case 3: // LDSET
-		nv = old | val
+		nv = oldM | valM
+	case 4: // LDSMAX
+		if signExt(oldM) >= signExt(valM) {
+			nv = oldM
+		} else {
+			nv = valM
+		}
+	case 5: // LDSMIN
+		if signExt(oldM) <= signExt(valM) {
+			nv = oldM
+		} else {
+			nv = valM
+		}
+	case 6: // LDUMAX
+		if oldM >= valM {
+			nv = oldM
+		} else {
+			nv = valM
+		}
+	case 7: // LDUMIN
+		if oldM <= valM {
+			nv = oldM
+		} else {
+			nv = valM
+		}
 	case 8: // SWP
-		nv = val
+		nv = valM
 	default:
 		c.Mem.AtomicMu.Unlock()
 		return fmt.Errorf("unhandled atomic opc=%d", opc)
 	}
 	c.writeSized(addr, size, nv)
 	c.Mem.AtomicMu.Unlock()
-	c.setX(rt, old)
+	c.setX(rt, oldM)
 	return nil
 }
 
@@ -1588,8 +1659,8 @@ func (c *CPU) execExclusive(ins uint32) error {
 	c.Mem.AtomicMu.Lock()
 	defer c.Mem.AtomicMu.Unlock()
 
-	// CAS / CASA / CASL / CASAL: (ins & 0x3fa00000) == 0x08a00000
-	if o2 == 0 && o1 == 1 && ((ins>>24)&1) == 0 && ((ins>>25)&7) == 4 {
+	// CAS / CASA / CASL / CASAL / CASB / CASH: (ins & 0x3fa07c00) == 0x08a07c00 (o2=1, o1=1, rt2=31)
+	if o2 == 1 && o1 == 1 && ((ins>>24)&1) == 0 && ((ins>>25)&7) == 4 && rt2 == 31 {
 		old := c.readSized(addr, size)
 		cmp := c.getX(rs)
 		mask := uint64(0xffffffffffffffff)
@@ -1599,11 +1670,37 @@ func (c *CPU) execExclusive(ins uint32) error {
 		if (old & mask) == (cmp & mask) {
 			c.writeSized(addr, size, c.getX(rt))
 		}
-		c.setX(rs, old)
+		c.setX(rs, old&mask)
 		return nil
 	}
-	// LDXP / STXP / LDAXP / STLXP (o1=1, o2=0)
-	if o1 == 1 && o2 == 0 {
+	// CASP / CASPA / CASPL / CASPAL: (ins & 0xbfa07c00) == 0x08207c00 (bit31=0, o2=0, o1=1, rt2=31)
+	if (ins>>31) == 0 && o2 == 0 && o1 == 1 && ((ins>>24)&1) == 0 && ((ins>>25)&7) == 4 && rt2 == 31 {
+		if (rs&1) != 0 || (rt&1) != 0 {
+			return fmt.Errorf("unallocated CASP odd register rs=%d rt=%d", rs, rt)
+		}
+		if (size & 1) == 1 {
+			old0 := c.Mem.Read64(addr)
+			old1 := c.Mem.Read64(addr + 8)
+			if old0 == c.getX(rs) && old1 == c.getX(rs+1) {
+				c.Mem.Write64(addr, c.getX(rt))
+				c.Mem.Write64(addr+8, c.getX(rt+1))
+			}
+			c.setX(rs, old0)
+			c.setX(rs+1, old1)
+		} else {
+			old0 := uint64(c.Mem.Read32(addr))
+			old1 := uint64(c.Mem.Read32(addr + 4))
+			if uint32(old0) == uint32(c.getX(rs)) && uint32(old1) == uint32(c.getX(rs+1)) {
+				c.Mem.Write32(addr, uint32(c.getX(rt)))
+				c.Mem.Write32(addr+4, uint32(c.getX(rt+1)))
+			}
+			c.setX(rs, old0)
+			c.setX(rs+1, old1)
+		}
+		return nil
+	}
+	// LDXP / STXP / LDAXP / STLXP (bit31=1, o1=1, o2=0)
+	if (ins>>31) == 1 && o1 == 1 && o2 == 0 {
 		step := uint64(4)
 		if size == 3 {
 			step = 8
@@ -2196,6 +2293,16 @@ func (c *CPU) execDPReg(ins uint32) error {
 				} else {
 					res = uint64(bits.RotateLeft32(uint32(a), -int(b&31)))
 				}
+			case 16, 17, 18, 19, 20, 21, 22, 23: // CRC32{,C}{B,H,W,X}
+				sz := int(opc & 3)
+				if (sz == 3) != sf {
+					return fmt.Errorf("unallocated CRC32 sf=%v sz=%d", sf, sz)
+				}
+				poly := uint32(0xEDB88320)
+				if opc >= 20 {
+					poly = 0x82F63B78
+				}
+				res = uint64(crc32Step(uint32(a), b, 1<<sz, poly))
 			default:
 				return fmt.Errorf("unhandled 2-src opc=%d", opc)
 			}
@@ -2251,15 +2358,15 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			f = math.Trunc(math.Ldexp(f, scale))
 			if opcode == 0 {
 				if sf {
-					c.setX(rd, uint64(int64(f)))
+					c.setX(rd, fpSatI64(f))
 				} else {
-					c.setX(rd, uint64(uint32(int32(f))))
+					c.setX(rd, fpSatI32(f))
 				}
 			} else {
 				if sf {
-					c.setX(rd, uint64(f))
+					c.setX(rd, fpSatU64(f))
 				} else {
-					c.setX(rd, uint64(uint32(f)))
+					c.setX(rd, fpSatU32(f))
 				}
 			}
 			return nil
@@ -2289,6 +2396,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					c.SetD(rd, math.Sqrt(v))
 				case 4: // FCVT S<-D
 					c.SetS(rd, float32(v))
+				case 7: // FCVT H<-D
+					c.V[rd][0] = uint64(fp64ToFp16Bits(c.V[rn][0]))
+					c.V[rd][1] = 0
 				case 8:
 					c.SetD(rd, math.RoundToEven(v))
 				case 9:
@@ -2299,6 +2409,8 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					c.SetD(rd, math.Trunc(v))
 				case 12:
 					c.SetD(rd, math.Round(v))
+				case 14, 15: // FRINTX / FRINTI
+					c.SetD(rd, math.RoundToEven(v))
 				default:
 					return fmt.Errorf("unhandled FP 1-src D opc=%d", opc)
 				}
@@ -2317,6 +2429,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					c.SetS(rd, float32(math.Sqrt(v)))
 				case 5: // FCVT D<-S
 					c.SetD(rd, v)
+				case 7: // FCVT H<-S
+					c.V[rd][0] = uint64(fp32ToFp16Bits(uint32(c.V[rn][0])))
+					c.V[rd][1] = 0
 				case 8:
 					c.SetS(rd, float32(math.RoundToEven(v)))
 				case 9:
@@ -2327,11 +2442,37 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					c.SetS(rd, float32(math.Trunc(v)))
 				case 12:
 					c.SetS(rd, float32(math.Round(v)))
+				case 14, 15: // FRINTX / FRINTI
+					c.SetS(rd, float32(math.RoundToEven(v)))
 				default:
 					return fmt.Errorf("unhandled FP 1-src S opc=%d", opc)
 				}
 				return nil
 			}
+			if ftype == 3 {
+				h := uint16(c.V[rn][0])
+				switch opc {
+				case 0:
+					c.V[rd][0], c.V[rd][1] = uint64(h), 0
+				case 1:
+					c.V[rd][0], c.V[rd][1] = uint64(h&0x7fff), 0
+				case 2:
+					c.V[rd][0], c.V[rd][1] = uint64(h^0x8000), 0
+				case 4: // FCVT S<-H
+					c.V[rd][0], c.V[rd][1] = uint64(fp16ToFp32Bits(h)), 0
+				case 5: // FCVT D<-H
+					c.V[rd][0], c.V[rd][1] = fp16ToFp64Bits(h), 0
+				default:
+					return fmt.Errorf("unhandled FP 1-src H opc=%d", opc)
+				}
+				return nil
+			}
+		}
+		if (ins & 0xfffffc00) == 0x1e7e0000 { // FJCVTZS Wd, Dn
+			val, exact := fjcvtzs(c.V[rn][0])
+			c.setX(rd, uint64(val))
+			c.N, c.Z, c.C, c.O = false, exact, false, false
+			return nil
 		}
 
 		// FP Compare: (ins & 0x7f20fc00) == 0x1e202000
@@ -2454,13 +2595,27 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 
 		// FP <-> Integer conversion & FMOV GPR<->FP: (ins & 0x5f20fc00) == 0x1e200000
 		if (ins & 0x5f20fc00) == 0x1e200000 {
+			// FMOV Xd, Vn.D[1] (0x9eae0000) and FMOV Vd.D[1], Xn (0x9eaf0000): sf=1, ftype=2, rmode=1, opcode=6/7
+			if ftype == 2 {
+				if sf && rmode == 1 && opcode == 6 {
+					c.setX(rd, c.V[rn][1])
+					return nil
+				}
+				if sf && rmode == 1 && opcode == 7 {
+					c.V[rd][1] = c.getX(rn)
+					return nil
+				}
+				return fmt.Errorf("unhandled FP<->Int ftype=2 ins=0x%08x", ins)
+			}
 			switch opcode {
 			case 0, 1: // FCVTNS/FCVTPS/FCVTMS/FCVTZS (signed=0, unsigned=1)
 				var f float64
 				if ftype == 1 {
 					f = c.GetD(rn)
-				} else {
+				} else if ftype == 0 {
 					f = float64(c.GetS(rn))
+				} else {
+					f = math.Float64frombits(fp16ToFp64Bits(uint16(c.V[rn][0])))
 				}
 				switch rmode {
 				case 0:
@@ -2474,15 +2629,15 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				}
 				if opcode == 0 {
 					if sf {
-						c.setX(rd, uint64(int64(f)))
+						c.setX(rd, fpSatI64(f))
 					} else {
-						c.setX(rd, uint64(uint32(int32(f))))
+						c.setX(rd, fpSatI32(f))
 					}
 				} else {
 					if sf {
-						c.setX(rd, uint64(f))
+						c.setX(rd, fpSatU64(f))
 					} else {
-						c.setX(rd, uint64(uint32(f)))
+						c.setX(rd, fpSatU32(f))
 					}
 				}
 				return nil
@@ -2562,18 +2717,29 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				}
 				return nil
 			case 6: // FMOV GPR <- FP
+				if rmode != 0 {
+					return fmt.Errorf("unallocated FMOV rmode=%d", rmode)
+				}
 				if ftype == 1 {
 					c.setX(rd, c.V[rn][0])
-				} else {
+				} else if ftype == 0 {
 					c.setX(rd, uint64(uint32(c.V[rn][0])))
+				} else {
+					c.setX(rd, uint64(uint16(c.V[rn][0])))
 				}
 				return nil
 			case 7: // FMOV FP <- GPR
+				if rmode != 0 {
+					return fmt.Errorf("unallocated FMOV rmode=%d", rmode)
+				}
 				if ftype == 1 {
 					c.V[rd][0] = c.getX(rn)
 					c.V[rd][1] = 0
-				} else {
+				} else if ftype == 0 {
 					c.V[rd][0] = uint64(uint32(c.getX(rn)))
+					c.V[rd][1] = 0
+				} else {
+					c.V[rd][0] = uint64(uint16(c.getX(rn)))
 					c.V[rd][1] = 0
 				}
 				return nil
@@ -2610,27 +2776,44 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 
-	// Advanced SIMD scalar FCVTZS / FCVTZU: (ins & 0x5fbffc00) == 0x5ea1b800 (U=bit29, sz=bit22)
-	if (ins & 0x5fbffc00) == 0x5ea1b800 {
+	// Advanced SIMD scalar FCVTN{S,U} / FCVTP{S,U} / FCVTM{S,U} / FCVTZ{S,U} / FCVTA{S,U}
+	if (ins&0x5f3ffc00) == 0x5e21a800 || (ins&0x5f3ffc00) == 0x5e21b800 || (ins&0x5fbffc00) == 0x5e21c800 {
 		u := (ins >> 29) & 1
 		sz := (ins >> 22) & 1
-		if sz == 1 { // 64-bit D
-			f := math.Trunc(c.GetD(rn))
-			if u == 0 {
-				c.V[rd][0] = uint64(int64(f))
-			} else {
-				c.V[rd][0] = uint64(f)
-			}
-			c.V[rd][1] = 0
-		} else { // 32-bit S
-			f := math.Trunc(float64(c.GetS(rn)))
-			if u == 0 {
-				c.V[rd][0] = uint64(uint32(int32(f)))
-			} else {
-				c.V[rd][0] = uint64(uint32(f))
-			}
-			c.V[rd][1] = 0
+		hi := (ins >> 23) & 1
+		op := (ins >> 12) & 0x1f
+		var f float64
+		if sz == 1 {
+			f = c.GetD(rn)
+		} else {
+			f = float64(c.GetS(rn))
 		}
+		switch {
+		case op == 0x1a && hi == 0:
+			f = math.RoundToEven(f)
+		case op == 0x1a && hi == 1:
+			f = math.Ceil(f)
+		case op == 0x1b && hi == 0:
+			f = math.Floor(f)
+		case op == 0x1b && hi == 1:
+			f = math.Trunc(f)
+		case op == 0x1c && hi == 0:
+			f = math.Round(f)
+		}
+		if sz == 1 {
+			if u == 0 {
+				c.V[rd][0] = fpSatI64(f)
+			} else {
+				c.V[rd][0] = fpSatU64(f)
+			}
+		} else {
+			if u == 0 {
+				c.V[rd][0] = fpSatI32(f)
+			} else {
+				c.V[rd][0] = fpSatU32(f)
+			}
+		}
+		c.V[rd][1] = 0
 		return nil
 	}
 
@@ -2889,8 +3072,11 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 	if (ins & 0x9fe0fc00) == 0x0e000c00 { // DUP general
 		q := (ins >> 30) & 1
 		imm5 := (ins >> 16) & 0x1f
-		v := c.getX(rn)
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 || (q == 0 && tz == 3) {
+			return fmt.Errorf("unallocated DUP imm5=%d", imm5)
+		}
+		v := c.getX(rn)
 		var out uint64
 		switch tz {
 		case 0: // B
@@ -2917,9 +3103,36 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 		return nil
 	}
+	if (ins & 0xbfe0fc00) == 0x0e002c00 { // SMOV Rd, Vn.Ts[idx]
+		q := (ins >> 30) & 1
+		imm5 := (ins >> 16) & 0x1f
+		tz := bits.TrailingZeros32(imm5)
+		if tz > 2 || (q == 0 && tz == 2) {
+			return fmt.Errorf("unallocated SMOV imm5=%d q=%d", imm5, q)
+		}
+		idx := imm5 >> (tz + 1)
+		esize := uint(8 << tz)
+		bitOff := uint(idx) * esize
+		var word uint64
+		if bitOff < 64 {
+			word = c.V[rn][0] >> bitOff
+		} else {
+			word = c.V[rn][1] >> (bitOff - 64)
+		}
+		sval := int64(word<<(64-esize)) >> (64 - esize)
+		if q == 1 {
+			c.setX(rd, uint64(sval))
+		} else {
+			c.setX(rd, uint64(uint32(sval)))
+		}
+		return nil
+	}
 	if (ins & 0xbfe0fc00) == 0x0e003c00 { // UMOV / MOV (from element)
 		imm5 := (ins >> 16) & 0x1f
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 {
+			return fmt.Errorf("unallocated UMOV imm5=%d", imm5)
+		}
 		idx := imm5 >> (tz + 1)
 		bitOff := idx * (8 << tz)
 		var word uint64
@@ -2937,6 +3150,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 	if (ins & 0xffe0fc00) == 0x4e001c00 { // INS (general)
 		imm5 := (ins >> 16) & 0x1f
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 {
+			return fmt.Errorf("unallocated INS imm5=%d", imm5)
+		}
 		idx := imm5 >> (tz + 1)
 		esize := uint(8 << tz)
 		bitOff := uint(idx) * esize
@@ -2960,6 +3176,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		imm5 := (ins >> 16) & 0x1f
 		imm4 := (ins >> 11) & 0xf
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 {
+			return fmt.Errorf("unallocated INS elem imm5=%d", imm5)
+		}
 		dstIdx := imm5 >> (tz + 1)
 		srcIdx := imm4 >> tz
 		esize := uint(8 << tz)
@@ -2987,6 +3206,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 	if (ins & 0xffe0fc00) == 0x5e000400 {
 		imm5 := (ins >> 16) & 0x1f
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 {
+			return fmt.Errorf("unallocated DUP scalar imm5=%d", imm5)
+		}
 		idx := imm5 >> (tz + 1)
 		esize := uint(8 << tz)
 		bitOff := uint(idx) * esize
@@ -3009,6 +3231,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		q := (ins >> 30) & 1
 		imm5 := (ins >> 16) & 0x1f
 		tz := bits.TrailingZeros32(imm5)
+		if tz > 3 || (q == 0 && tz == 3) {
+			return fmt.Errorf("unallocated DUP elem imm5=%d", imm5)
+		}
 		idx := imm5 >> (tz + 1)
 		bitOff := uint(idx) * uint(8<<tz)
 		var elem uint64
@@ -3325,22 +3550,68 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			}
 			return nil
 		}
-		if op == 0x16 && u == 0 && size == 1 { // FCVTN / FCVTN2 (2xF64 -> 2xF32)
-			f0 := math.Float32bits(float32(math.Float64frombits(c.V[rn][0])))
-			f1 := math.Float32bits(float32(math.Float64frombits(c.V[rn][1])))
-			packed := uint64(f0) | (uint64(f1) << 32)
-			if q == 1 {
-				c.V[rd][1] = packed
-			} else {
-				c.V[rd][0] = packed
-				c.V[rd][1] = 0
+		if op == 0x13 && u == 1 && size <= 2 { // SHLL / SHLL2
+			src := c.V[rn][q]
+			esize := uint(8 << size)
+			dstEsize := esize * 2
+			laneCnt := uint(64) / esize
+			mask := (uint64(1) << esize) - 1
+			var lo, hi uint64
+			for l := uint(0); l < laneCnt; l++ {
+				v := ((src >> (l * esize)) & mask) << esize
+				bp := l * dstEsize
+				if bp < 64 {
+					lo |= v << bp
+				} else {
+					hi |= v << (bp - 64)
+				}
 			}
+			c.V[rd] = [2]uint64{lo, hi}
 			return nil
 		}
-		if op == 0x17 && u == 0 && size == 1 { // FCVTL / FCVTL2 (2xF32 -> 2xF64)
+		if op == 0x16 && size <= 1 { // FCVTN / FCVTN2 & FCVTXN / FCVTXN2
+			if u == 0 && size == 0 {
+				var packed uint64
+				for i := uint(0); i < 4; i++ {
+					w := c.V[rn][i/2]
+					s := uint32(w >> ((i % 2) * 32))
+					packed |= uint64(fp32ToFp16Bits(s)) << (i * 16)
+				}
+				if q == 1 {
+					c.V[rd][1] = packed
+				} else {
+					c.V[rd][0], c.V[rd][1] = packed, 0
+				}
+				return nil
+			}
+			if size == 1 {
+				var f0, f1 uint32
+				if u == 1 {
+					f0 = fp64ToFp32RoundOddBits(c.V[rn][0])
+					f1 = fp64ToFp32RoundOddBits(c.V[rn][1])
+				} else {
+					f0 = math.Float32bits(float32(math.Float64frombits(c.V[rn][0])))
+					f1 = math.Float32bits(float32(math.Float64frombits(c.V[rn][1])))
+				}
+				packed := uint64(f0) | (uint64(f1) << 32)
+				if q == 1 {
+					c.V[rd][1] = packed
+				} else {
+					c.V[rd][0], c.V[rd][1] = packed, 0
+				}
+				return nil
+			}
+		}
+		if op == 0x17 && u == 0 && size <= 1 { // FCVTL / FCVTL2
 			src := c.V[rn][q]
-			c.V[rd][0] = math.Float64bits(float64(math.Float32frombits(uint32(src))))
-			c.V[rd][1] = math.Float64bits(float64(math.Float32frombits(uint32(src >> 32))))
+			if size == 0 {
+				s0 := uint64(fp16ToFp32Bits(uint16(src))) | (uint64(fp16ToFp32Bits(uint16(src>>16))) << 32)
+				s1 := uint64(fp16ToFp32Bits(uint16(src>>32))) | (uint64(fp16ToFp32Bits(uint16(src>>48))) << 32)
+				c.V[rd] = [2]uint64{s0, s1}
+			} else {
+				c.V[rd][0] = math.Float64bits(float64(math.Float32frombits(uint32(src))))
+				c.V[rd][1] = math.Float64bits(float64(math.Float32frombits(uint32(src >> 32))))
+			}
 			return nil
 		}
 		// Bitwise NOT / RBIT (size=00, op=0x05)
@@ -3505,7 +3776,32 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				return a, true
 			case u == 1 && op == 0x0b: // NEG
 				return uint64(-sa) & mask, true
-			case u == 1 && op == 0x04: // CLZ
+			case u == 0 && op == 0x07: // SQABS
+				if sa < 0 {
+					if esize == 64 && sa == math.MinInt64 {
+						return 0x7fffffffffffffff, true
+					}
+					return satSigned(-sa, esize), true
+				}
+				return a, true
+			case u == 1 && op == 0x07: // SQNEG
+				if esize == 64 && sa == math.MinInt64 {
+					return 0x7fffffffffffffff, true
+				}
+				return satSigned(-sa, esize), true
+			case u == 0 && op == 0x04 && esize <= 32: // CLS
+				v := a
+				if (v & (uint64(1) << (esize - 1))) != 0 {
+					v = (^v) & mask
+				}
+				if v == 0 {
+					return uint64(esize - 1), true
+				}
+				return uint64(bits.LeadingZeros64(v<<(64-esize)) - 1), true
+			case u == 1 && op == 0x04 && esize <= 32: // CLZ
+				if a == 0 {
+					return uint64(esize), true
+				}
 				return uint64(bits.LeadingZeros64(a << (64 - esize))), true
 			}
 			return 0, false
@@ -3919,9 +4215,133 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					return (a + b) & mask, true
 				}
 				return (a - b) & mask, true
-			case 0x13: // MUL (u=0)
+			case 0x00: // SHADD (u=0) / UHADD (u=1)
+				if esize < 64 {
+					if u == 0 {
+						return uint64((signExt(a)+signExt(b))>>1) & mask, true
+					}
+					return ((a + b) >> 1) & mask, true
+				}
+			case 0x01: // SQADD (u=0) / UQADD (u=1)
 				if u == 0 {
+					if esize == 64 {
+						sa, sb := int64(a), int64(b)
+						s := sa + sb
+						if (sa^s)&(sb^s) < 0 {
+							if sa < 0 {
+								return 0x8000000000000000, true
+							}
+							return 0x7fffffffffffffff, true
+						}
+						return uint64(s), true
+					}
+					return satSigned(signExt(a)+signExt(b), esize), true
+				}
+				if esize == 64 {
+					s, carry := bits.Add64(a, b, 0)
+					if carry != 0 {
+						return ^uint64(0), true
+					}
+					return s, true
+				}
+				return satUnsigned(a+b, false, esize), true
+			case 0x02: // SRHADD (u=0) / URHADD (u=1)
+				if esize < 64 {
+					if u == 0 {
+						return uint64((signExt(a)+signExt(b)+1)>>1) & mask, true
+					}
+					return ((a + b + 1) >> 1) & mask, true
+				}
+			case 0x04: // SHSUB (u=0) / UHSUB (u=1)
+				if esize < 64 {
+					if u == 0 {
+						return uint64((signExt(a)-signExt(b))>>1) & mask, true
+					}
+					return uint64((int64(a)-int64(b))>>1) & mask, true
+				}
+			case 0x05: // SQSUB (u=0) / UQSUB (u=1)
+				if u == 0 {
+					if esize == 64 {
+						sa, sb := int64(a), int64(b)
+						d := sa - sb
+						if (sa^sb)&(sa^d) < 0 {
+							if sa < 0 {
+								return 0x8000000000000000, true
+							}
+							return 0x7fffffffffffffff, true
+						}
+						return uint64(d), true
+					}
+					return satSigned(signExt(a)-signExt(b), esize), true
+				}
+				if a < b {
+					return 0, true
+				}
+				return (a - b) & mask, true
+			case 0x0a: // SRSHL (u=0) / URSHL (u=1)
+				sh := int8(b & 0xff)
+				if sh >= 0 {
+					if uint(sh) >= esize {
+						return 0, true
+					}
+					return (a << uint(sh)) & mask, true
+				}
+				rsh := uint(-int(sh))
+				if rsh > esize {
+					return 0, true
+				}
+				if u == 0 {
+					sa := signExt(a)
+					if rsh == 64 {
+						return 0, true
+					}
+					rnd := (sa >> (rsh - 1)) & 1
+					return uint64((sa>>rsh)+rnd) & mask, true
+				}
+				if rsh == 64 {
+					return a >> 63, true
+				}
+				rnd := (a >> (rsh - 1)) & 1
+				return ((a >> rsh) + rnd) & mask, true
+			case 0x0e: // SABD (u=0) / UABD (u=1)
+				if esize < 64 {
+					if u == 0 {
+						d := signExt(a) - signExt(b)
+						if d < 0 {
+							d = -d
+						}
+						return uint64(d) & mask, true
+					}
+					if a >= b {
+						return a - b, true
+					}
+					return b - a, true
+				}
+			case 0x13: // MUL (u=0) / PMUL (u=1, size=0)
+				if u == 0 && esize < 64 {
 					return (a * b) & mask, true
+				}
+				if u == 1 && esize == 8 {
+					var p uint64
+					for bit := uint(0); bit < 8; bit++ {
+						if ((b >> bit) & 1) != 0 {
+							p ^= a << bit
+						}
+					}
+					return p & 0xff, true
+				}
+			case 0x16: // SQDMULH (u=0) / SQRDMULH (u=1)
+				if esize == 16 || esize == 32 {
+					sa, sb := signExt(a), signExt(b)
+					minVal := -(int64(1) << (esize - 1))
+					if sa == minVal && sb == minVal {
+						return (uint64(1) << (esize - 1)) - 1, true
+					}
+					prod := 2 * sa * sb
+					if u == 1 {
+						prod += int64(1) << (esize - 1)
+					}
+					return satSigned(prod>>esize, esize), true
 				}
 			case 0x11: // CMTST (u=0) / CMEQ (u=1)
 				cond := (a & b) != 0
@@ -4852,6 +5272,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 	}
 
+	if c.execScalarAndExtSIMD(ins) {
+		return nil
+	}
 	if c.execCrypto(ins) {
 		return nil
 	}

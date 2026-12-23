@@ -1,10 +1,10 @@
 GO ?= go
 CLANGXX ?= clang++
-CLANG_WASM_FLAGS ?= -mmutable-globals -msign-ext -mbulk-memory -mnontrapping-fptoint
+CLANG_WASM_FLAGS ?= -mmutable-globals -msign-ext -mbulk-memory -mnontrapping-fptoint -msimd128
 WASM_LD ?= wasm-ld
 LLVM_OBJDUMP ?= llvm-objdump
 WASM_OPT ?= $(shell command -v wasm-opt 2>/dev/null || { [ -x "$$HOME/.local/bin/wasm-opt" ] && echo "$$HOME/.local/bin/wasm-opt"; })
-WASM_OPT_FLAGS ?= -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
+WASM_OPT_FLAGS ?= -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd
 
 .PHONY: all build-version build-arm64-core build-dalvik-core build-wasm build-wasm-unified build-site deploy-cf build-server build-cli build-android build-ios test dev clean
 

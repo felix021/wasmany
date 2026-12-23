@@ -158,6 +158,16 @@ func (ws *wsConn) Close() {
 	_ = ws.conn.Close()
 }
 
+func canonicalUDPIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.String()
+}
+
 // handleNetRelay exposes /api/net?proto=tcp&host=H&port=P and /api/net?proto=udp over WebSocket.
 // TCP frames carry raw stream bytes.
 // UDP frames carry: [u16 hostLen][host UTF-8][u16 port][datagram payload].
@@ -231,7 +241,10 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 
 			done := make(chan struct{})
 			go func() {
-				defer close(done)
+				defer func() {
+					ws.Close()
+					close(done)
+				}()
 				buf := make([]byte, 32*1024)
 				for {
 					n, err := tcpConn.Read(buf)
@@ -264,6 +277,7 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 					_ = ws.WriteFrame(10, payload)
 				}
 			}
+			_ = tcpConn.Close()
 			<-done
 
 		case "udp":
@@ -283,6 +297,12 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 				ws.Close()
 			}()
 
+			// Guests that resolved a hostname via synthetic DNS send the hostname on
+			// outbound datagrams and expect replies from that peer to resolve back to
+			// the same synthetic IP (e.g. STUN/ICE source-address validation).
+			var aliasMu sync.RWMutex
+			peerHostAlias := make(map[string]string)
+
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -290,7 +310,15 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 				for {
 					n, raddr, err := udpConn.ReadFromUDP(buf)
 					if n > 0 && raddr != nil {
-						hbytes := []byte(raddr.IP.String())
+						peerHost := canonicalUDPIP(raddr.IP)
+						peerKey := net.JoinHostPort(peerHost, strconv.Itoa(raddr.Port))
+						aliasMu.RLock()
+						if alias, ok := peerHostAlias[peerKey]; ok && alias != "" {
+							peerHost = alias
+						}
+						aliasMu.RUnlock()
+
+						hbytes := []byte(peerHost)
 						frame := make([]byte, 2+len(hbytes)+2+n)
 						binary.BigEndian.PutUint16(frame[0:2], uint16(len(hbytes)))
 						copy(frame[2:2+len(hbytes)], hbytes)
@@ -320,7 +348,7 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 					if 4+hlen > len(payload) {
 						continue
 					}
-					host := string(payload[2 : 2+hlen])
+					host := strings.TrimSpace(string(payload[2 : 2+hlen]))
 					port := int(binary.BigEndian.Uint16(payload[2+hlen : 4+hlen]))
 					dgram := payload[4+hlen:]
 					ip, err := getPolicy().ResolveAndValidate(context.Background(), "udp", host, port)
@@ -328,13 +356,29 @@ func handleNetRelay(getPolicy func() *NetPolicy, auth *AuthManager, tsMgr *Tails
 						audit.Record("udp", net.JoinHostPort(host, strconv.Itoa(port)), false, err.Error())
 						continue
 					}
-					_, _ = udpConn.WriteToUDP(dgram, &net.UDPAddr{IP: ip, Port: port})
+					peerKey := net.JoinHostPort(canonicalUDPIP(ip), strconv.Itoa(port))
+					if host != "" && net.ParseIP(strings.Trim(host, "[]")) == nil {
+						aliasMu.Lock()
+						if len(peerHostAlias) >= 256 {
+							clear(peerHostAlias)
+						}
+						peerHostAlias[peerKey] = host
+						aliasMu.Unlock()
+					} else {
+						aliasMu.Lock()
+						delete(peerHostAlias, peerKey)
+						aliasMu.Unlock()
+					}
+					if _, werr := udpConn.WriteToUDP(dgram, &net.UDPAddr{IP: ip, Port: port}); werr != nil {
+						log.Printf("[netrelay/udp] write %s (%s:%d) failed: %v", host, ip, port, werr)
+					}
 				case 8:
 					return
 				case 9:
 					_ = ws.WriteFrame(10, payload)
 				}
 			}
+			_ = udpConn.Close()
 			<-done
 
 		default:

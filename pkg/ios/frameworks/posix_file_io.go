@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	stdpath "path"
 	"strings"
 
 	"github.com/felix021/wasmany/pkg/ios/objc"
@@ -314,6 +315,10 @@ func (f *darwinFileIO) open(rt *objc.Runtime, path string, flags int32) {
 	}
 	if flags&darwinAccessMask == darwinAccessMask {
 		f.result(rt, 0, darwinEINVAL)
+		return
+	}
+	if cleanDev := stdpath.Clean(path); cleanDev == "/dev/urandom" || cleanDev == "/dev/random" {
+		rt.CPU.X[0] = uint64(f.env.allocPosixFDLocked(&darwinFD{kind: "urandom", path: cleanDev, flags: flags}))
 		return
 	}
 	path = v.clean(path)

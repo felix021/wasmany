@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/felix021/wasmany/internal/guestcookie"
@@ -61,6 +62,8 @@ type Env struct {
 	ActiveAlert        uint64
 	alertSerial        uint64
 	OnAwaitAlert       func()
+	OnAwaitIPC         func()
+	Stopped            atomic.Bool
 	ActivePlayer       uint64
 	ActiveVideoURL     string
 	VideoEnded         bool
@@ -128,6 +131,7 @@ type Env struct {
 	dnsHostIP    map[string]uint32
 	dnsIPHost    map[uint32]string
 	nextSynthIP  uint32
+	nextEphPort  int
 	activeNetOps int32
 
 	// Queues & dispatch
@@ -316,7 +320,7 @@ func (td *NSTimerData) period() time.Duration {
 
 func (e *Env) TickTimers() { e.tickTimers(time.Now()) }
 
-func (e *Env) tickTimers(now time.Time) {
+func (e *Env) fireDueTimers(now time.Time) bool {
 	worked := false
 	// Callbacks may invalidate a later timer or append a new one. Only visit
 	// the original set, then compact the live list including new additions.
@@ -339,6 +343,11 @@ func (e *Env) tickTimers(now time.Time) {
 	}
 	clear(e.Timers[len(live):])
 	e.Timers = live
+	return worked
+}
+
+func (e *Env) tickTimers(now time.Time) {
+	worked := e.fireDueTimers(now)
 	if e.PumpThreads != nil && e.PumpThreads(2) {
 		worked = true
 	}

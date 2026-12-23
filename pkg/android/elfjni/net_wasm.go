@@ -12,12 +12,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall/js"
 	"time"
 )
 
 func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	h := strings.Trim(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")), "[]")
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "::1" || h == "0.0.0.0" {
 		return true
 	}
@@ -143,10 +144,9 @@ func (b *loopbackBus) handleBCMessage(msg js.Value) {
 		b.mu.Lock()
 		b.tcpConns[connID] = c
 		b.mu.Unlock()
-		select {
-		case ln.acceptCh <- acceptedConn{conn: c, host: "127.0.0.1", port: srcPort}:
+		if ln.enqueue(acceptedConn{conn: c, host: "127.0.0.1", port: srcPort}) {
 			b.postBC(map[string]any{"kind": "tcp-synack", "connId": connID, "to": from}, nil)
-		default:
+		} else {
 			_ = c.Close()
 		}
 	case "tcp-synack":
@@ -209,17 +209,15 @@ func (c *localLoopConn) deliver(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
-		return
-	}
 	cp := append([]byte(nil), data...)
-	select {
-	case c.rxCh <- cp:
-	default:
+	c.mu.Lock()
+	if !c.closed {
+		select {
+		case c.rxCh <- cp:
+		default:
+		}
 	}
+	c.mu.Unlock()
 }
 
 func (c *localLoopConn) Read(b []byte) (int, error) {
@@ -263,8 +261,8 @@ func (c *localLoopConn) closeLocal() {
 		return
 	}
 	c.closed = true
-	c.mu.Unlock()
 	close(c.rxCh)
+	c.mu.Unlock()
 }
 
 func (c *localLoopConn) Close() error {
@@ -274,8 +272,8 @@ func (c *localLoopConn) Close() error {
 		return nil
 	}
 	c.closed = true
-	c.mu.Unlock()
 	close(c.rxCh)
+	c.mu.Unlock()
 	if !c.remote && c.peer != nil {
 		c.peer.closeLocal()
 	} else if c.bus != nil {
@@ -305,6 +303,20 @@ func (l *localTCPListener) Accept() (NetConn, string, int, error) {
 
 func (l *localTCPListener) Port() int { return l.port }
 
+func (l *localTCPListener) enqueue(ac acceptedConn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	select {
+	case l.acceptCh <- ac:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *localTCPListener) Close() error {
 	l.mu.Lock()
 	if l.closed {
@@ -312,22 +324,42 @@ func (l *localTCPListener) Close() error {
 		return nil
 	}
 	l.closed = true
+	close(l.acceptCh)
 	l.mu.Unlock()
 	l.bus.mu.Lock()
 	if l.bus.tcpListen[l.port] == l {
 		delete(l.bus.tcpListen, l.port)
 	}
 	l.bus.mu.Unlock()
-	close(l.acceptCh)
 	return nil
+}
+
+func (b *loopbackBus) allocEphPortLocked() (int, error) {
+	for i := 0; i < 16384; i++ {
+		if b.nextEphPort < 49152 || b.nextEphPort >= 65535 {
+			b.nextEphPort = 49152
+		} else {
+			b.nextEphPort++
+		}
+		p := b.nextEphPort
+		if b.tcpListen[p] == nil && b.udpListen[p] == nil {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("no ephemeral loopback port available")
 }
 
 func (b *loopbackBus) ListenTCP(port int) (TCPListener, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if port == 0 {
-		b.nextEphPort++
-		port = b.nextEphPort
+		var err error
+		port, err = b.allocEphPortLocked()
+		if err != nil {
+			return nil, err
+		}
+	} else if b.tcpListen[port] != nil {
+		return nil, fmt.Errorf("address already in use (port %d)", port)
 	}
 	ln := &localTCPListener{
 		bus:      b,
@@ -342,7 +374,11 @@ func (b *loopbackBus) DialTCP(port int) (NetConn, error) {
 	// 1. Check same-process listener first (instant in-memory loopback).
 	b.mu.Lock()
 	ln := b.tcpListen[port]
-	b.nextEphPort++
+	if b.nextEphPort < 49152 || b.nextEphPort >= 65535 {
+		b.nextEphPort = 49152
+	} else {
+		b.nextEphPort++
+	}
 	srcPort := b.nextEphPort
 	b.mu.Unlock()
 	if ln != nil {
@@ -350,12 +386,10 @@ func (b *loopbackBus) DialTCP(port int) (NetConn, error) {
 		c2 := &localLoopConn{rxCh: make(chan []byte, 256)}
 		c1.peer = c2
 		c2.peer = c1
-		select {
-		case ln.acceptCh <- acceptedConn{conn: c2, host: "127.0.0.1", port: srcPort}:
+		if ln.enqueue(acceptedConn{conn: c2, host: "127.0.0.1", port: srcPort}) {
 			return c1, nil
-		default:
-			return nil, fmt.Errorf("loopback accept queue full on port %d", port)
 		}
+		return nil, fmt.Errorf("loopback accept queue full or closed on port %d", port)
 	}
 
 	// 2. Try other WasmAny app Workers in the same browser via BroadcastChannel.
@@ -527,15 +561,16 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 		rxCh: make(chan []byte, 256),
 	}
 	openCh := make(chan error, 1)
-	var closeOnce sync.Once
+	var finished atomic.Bool
 	finish := func() {
-		closeOnce.Do(func() {
-			sc.mu.Lock()
-			sc.closed = true
-			sc.mu.Unlock()
-			close(sc.rxCh)
-			releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
-		})
+		if !finished.CompareAndSwap(false, true) {
+			return
+		}
+		sc.mu.Lock()
+		sc.closed = true
+		close(sc.rxCh)
+		sc.mu.Unlock()
+		releaseWSListeners(ws, sc.onOpen, sc.onMsg, sc.onErr, sc.onClose)
 	}
 	opened := false
 	sc.onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -575,14 +610,13 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 		buf := make([]byte, n)
 		js.CopyBytesToGo(buf, u8)
 		sc.mu.Lock()
-		closed := sc.closed
-		sc.mu.Unlock()
-		if !closed {
+		if !sc.closed {
 			select {
 			case sc.rxCh <- buf:
 			default:
 			}
 		}
+		sc.mu.Unlock()
 		return nil
 	})
 	ws.Call("addEventListener", "open", sc.onOpen)
@@ -590,9 +624,18 @@ func (d *WSNetDialer) DialTCP(host string, port int) (NetConn, error) {
 	ws.Call("addEventListener", "error", sc.onErr)
 	ws.Call("addEventListener", "close", sc.onClose)
 
-	if err := <-openCh; err != nil {
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-openCh:
+		if err != nil {
+			finish()
+			return nil, err
+		}
+	case <-timer.C:
+		ws.Call("close")
 		finish()
-		return nil, err
+		return nil, fmt.Errorf("websocket tcp connect timeout (%s:%d)", host, port)
 	}
 	return sc, nil
 }
@@ -603,23 +646,25 @@ type wsUDPConn struct {
 	localPort int
 	bus       *loopbackBus
 
-	ws       js.Value
-	wsReady  bool
-	rxCh     chan UDPPacket
-	closed   bool
-	mu       sync.Mutex
-	onOpen   js.Func
-	onMsg    js.Func
-	onErr    js.Func
-	onClose  js.Func
-	closeOne sync.Once
+	ws        js.Value
+	wsReady   bool
+	rxCh      chan UDPPacket
+	closeCh   chan struct{}
+	closed    bool
+	mu        sync.Mutex
+	dialMu    sync.Mutex
+	releaseWS func()
+	closeOne  sync.Once
+}
+
+func (u *wsUDPConn) LocalPort() int {
+	return u.localPort
 }
 
 func (u *wsUDPConn) deliverLocal(pkt UDPPacket) {
 	u.mu.Lock()
-	closed := u.closed
-	u.mu.Unlock()
-	if closed {
+	defer u.mu.Unlock()
+	if u.closed {
 		return
 	}
 	select {
@@ -629,6 +674,9 @@ func (u *wsUDPConn) deliverLocal(pkt UDPPacket) {
 }
 
 func (u *wsUDPConn) ensureRemoteWS() error {
+	u.dialMu.Lock()
+	defer u.dialMu.Unlock()
+
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
@@ -650,8 +698,22 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 	u.mu.Unlock()
 
 	openCh := make(chan error, 1)
+	var relDone atomic.Bool
+	var wsClosed atomic.Bool
+	var onOpen, onMsg, onErr, onClose js.Func
+	releaseThisWS := func() {
+		if relDone.CompareAndSwap(false, true) {
+			releaseWSListeners(ws, onOpen, onMsg, onErr, onClose)
+		}
+	}
+	abortThisWS := func() {
+		releaseThisWS()
+		if wsClosed.CompareAndSwap(false, true) {
+			ws.Call("close")
+		}
+	}
 	opened := false
-	u.onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onOpen = js.FuncOf(func(this js.Value, args []js.Value) any {
 		opened = true
 		select {
 		case openCh <- nil:
@@ -659,7 +721,7 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		}
 		return nil
 	})
-	u.onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onErr = js.FuncOf(func(this js.Value, args []js.Value) any {
 		if !opened {
 			select {
 			case openCh <- fmt.Errorf("websocket udp open failed"):
@@ -668,7 +730,7 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		}
 		return nil
 	})
-	u.onClose = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onClose = js.FuncOf(func(this js.Value, args []js.Value) any {
 		if !opened {
 			select {
 			case openCh <- fmt.Errorf("websocket udp closed before open"):
@@ -676,11 +738,14 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 			}
 		}
 		u.mu.Lock()
-		u.wsReady = false
+		if u.ws.Equal(ws) {
+			u.wsReady = false
+		}
 		u.mu.Unlock()
+		releaseThisWS()
 		return nil
 	})
-	u.onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {
+	onMsg = js.FuncOf(func(this js.Value, args []js.Value) any {
 		data := args[0].Get("data")
 		u8 := js.Global().Get("Uint8Array").New(data)
 		n := u8.Get("byteLength").Int()
@@ -699,16 +764,42 @@ func (u *wsUDPConn) ensureRemoteWS() error {
 		u.deliverLocal(UDPPacket{Data: payload, Host: host, Port: port})
 		return nil
 	})
-	ws.Call("addEventListener", "open", u.onOpen)
-	ws.Call("addEventListener", "message", u.onMsg)
-	ws.Call("addEventListener", "error", u.onErr)
-	ws.Call("addEventListener", "close", u.onClose)
+	ws.Call("addEventListener", "open", onOpen)
+	ws.Call("addEventListener", "message", onMsg)
+	ws.Call("addEventListener", "error", onErr)
+	ws.Call("addEventListener", "close", onClose)
 
-	if err := <-openCh; err != nil {
-		releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
-		return err
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		abortThisWS()
+		return io.ErrClosedPipe
+	}
+	u.releaseWS = abortThisWS
+	closeCh := u.closeCh
+	u.mu.Unlock()
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-openCh:
+		if err != nil {
+			releaseThisWS()
+			return err
+		}
+	case <-closeCh:
+		abortThisWS()
+		return io.ErrClosedPipe
+	case <-timer.C:
+		abortThisWS()
+		return fmt.Errorf("websocket udp open timeout")
 	}
 	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		abortThisWS()
+		return io.ErrClosedPipe
+	}
 	u.wsReady = true
 	u.mu.Unlock()
 	return nil
@@ -758,29 +849,52 @@ func (u *wsUDPConn) Close() error {
 	u.closeOne.Do(func() {
 		u.mu.Lock()
 		u.closed = true
-		wsReady := u.wsReady
+		u.wsReady = false
 		ws := u.ws
+		rel := u.releaseWS
+		u.releaseWS = nil
+		if u.closeCh != nil {
+			close(u.closeCh)
+		}
+		close(u.rxCh)
 		u.mu.Unlock()
 		u.bus.mu.Lock()
 		if u.bus.udpListen[u.localPort] == u {
 			delete(u.bus.udpListen, u.localPort)
 		}
 		u.bus.mu.Unlock()
-		close(u.rxCh)
-		if wsReady && !ws.IsUndefined() && !ws.IsNull() {
+		if rel != nil {
+			rel()
+		} else if !ws.IsUndefined() && !ws.IsNull() {
 			ws.Call("close")
-			releaseWSListeners(ws, u.onOpen, u.onMsg, u.onErr, u.onClose)
 		}
 	})
 	return nil
 }
 
 func (d *WSNetDialer) OpenUDP(localPort int) (UDPConn, error) {
+	if localPort < 0 || localPort > 65535 {
+		return nil, fmt.Errorf("invalid udp local port: %d", localPort)
+	}
 	bus := getLoopbackBus()
 	bus.mu.Lock()
+	defer bus.mu.Unlock()
 	if localPort == 0 {
-		bus.nextEphPort++
-		localPort = bus.nextEphPort
+		for tries := 0; tries < 25535; tries++ {
+			bus.nextEphPort++
+			if bus.nextEphPort < 40001 || bus.nextEphPort > 65535 {
+				bus.nextEphPort = 40001
+			}
+			if bus.udpListen[bus.nextEphPort] == nil {
+				localPort = bus.nextEphPort
+				break
+			}
+		}
+		if localPort == 0 {
+			return nil, fmt.Errorf("no ephemeral udp ports available")
+		}
+	} else if bus.udpListen[localPort] != nil {
+		return nil, fmt.Errorf("address already in use: 127.0.0.1:%d", localPort)
 	}
 	uc := &wsUDPConn{
 		dialer:    d,
@@ -788,8 +902,8 @@ func (d *WSNetDialer) OpenUDP(localPort int) (UDPConn, error) {
 		localPort: localPort,
 		bus:       bus,
 		rxCh:      make(chan UDPPacket, 256),
+		closeCh:   make(chan struct{}),
 	}
 	bus.udpListen[localPort] = uc
-	bus.mu.Unlock()
 	return uc, nil
 }

@@ -1064,10 +1064,22 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 	// land once the guest runtime polls the command future (often past 120
 	// iterations). Keep pumping until didFinish/didFailWithError (or a short
 	// grace window once response bytes have arrived) up to a bounded deadline.
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	var bodyGrace time.Time
-	for i := 0; !td.done && (i < 120 || time.Now().Before(deadline)); i++ {
-		e.RT.DrainQueues(200)
+	var lastUIUpdate time.Time
+	for i := 0; !td.done && !e.Stopped.Load() && time.Now().Before(deadline); i++ {
+		now := time.Now()
+		worked := e.fireDueTimers(now)
+		if e.PumpThreads != nil && e.PumpThreads(2) {
+			worked = true
+		}
+		if e.RT.DrainQueues(200) > 0 {
+			worked = true
+		}
+		if worked && e.OnUIUpdate != nil && (lastUIUpdate.IsZero() || now.Sub(lastUIUpdate) >= 16*time.Millisecond) {
+			lastUIUpdate = now
+			e.OnUIUpdate()
+		}
 		if td.done {
 			break
 		}
@@ -1082,7 +1094,7 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 			if e.OnUIUpdate != nil {
 				e.OnUIUpdate()
 			}
-			for waitAlert := 0; waitAlert < 800 && !td.done && e.ActiveAlert != 0; waitAlert++ {
+			for waitAlert := 0; waitAlert < 800 && !td.done && !e.Stopped.Load() && e.ActiveAlert != 0; waitAlert++ {
 				e.webIpcMu.Unlock()
 				if e.OnAwaitAlert != nil {
 					e.OnAwaitAlert()
@@ -1100,12 +1112,14 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 				break
 			}
 		}
-		if e.PumpThreads != nil {
-			e.PumpThreads(2)
-		}
-		e.RT.DrainQueues(200)
-		if !td.done && i >= 2 {
-			time.Sleep(3 * time.Millisecond)
+		if !td.done && !e.Stopped.Load() && i >= 2 {
+			e.webIpcMu.Unlock()
+			if e.OnAwaitIPC != nil {
+				e.OnAwaitIPC()
+			} else {
+				time.Sleep(3 * time.Millisecond)
+			}
+			e.webIpcMu.Lock()
 		}
 	}
 	if td.status == 0 {

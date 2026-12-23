@@ -30,6 +30,31 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		eCONNREFUSED = 111
 	)
 	negErr := func(e int64) uint64 { return uint64(-e) }
+	callBionic := func(sym string) error {
+		r.trapMu.RLock()
+		tramp := r.symTramp[sym]
+		fn := r.traps[tramp]
+		r.trapMu.RUnlock()
+		if fn == nil {
+			cpu.X[0] = negErr(eNOSYS)
+			return nil
+		}
+		prevErrno := r.getErrno(cpu)
+		r.setErrno(cpu, 0)
+		if err := fn(cpu); err != nil {
+			r.setErrno(cpu, prevErrno)
+			return err
+		}
+		if int64(cpu.X[0]) == -1 {
+			e := int64(r.getErrno(cpu))
+			if e <= 0 {
+				e = eINVAL
+			}
+			cpu.X[0] = negErr(e)
+		}
+		r.setErrno(cpu, prevErrno)
+		return nil
+	}
 
 	resolveAt := func(dirfd int32, p string) string {
 		if !strings.HasPrefix(p, "/") && dirfd >= 0 {
@@ -122,40 +147,28 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		}
 	}
 	switch nr {
-	case 25: // fcntl(fd, cmd, arg)
-		fd := int32(cpu.X[0])
-		cmd := int32(cpu.X[1])
-		f := r.getFD(fd)
+	case 19: // eventfd2(initval, flags)
+		return callBionic("eventfd2")
+	case 20: // epoll_create1(flags)
+		return callBionic("epoll_create1")
+	case 21: // epoll_ctl(epfd, op, fd, event)
+		return callBionic("epoll_ctl")
+	case 22: // epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+		return callBionic("epoll_pwait")
+	case 23: // dup(oldfd)
+		f := r.getFD(int32(cpu.X[0]))
 		if f == nil {
 			cpu.X[0] = negErr(eBADF)
 			return nil
 		}
-		switch cmd {
-		case 0, 1030: // F_DUPFD, F_DUPFD_CLOEXEC
-			cpu.X[0] = uint64(int64(r.allocFD(f)))
-		case 3: // F_GETFL
-			f.mu.Lock()
-			fl := f.Flags
-			f.mu.Unlock()
-			cpu.X[0] = uint64(fl)
-		case 4: // F_SETFL
-			f.mu.Lock()
-			f.Flags = int(cpu.X[2])
-			f.mu.Unlock()
-			cpu.X[0] = 0
-		case 5, 6, 7, 36, 37, 38: // F_GETLK, F_SETLK, F_SETLKW, F_OFD_*
-			if errno := r.doFcntlLock(fd, f, cmd, cpu.X[2]); errno != 0 {
-				cpu.X[0] = negErr(int64(errno))
-			} else {
-				cpu.X[0] = 0
-			}
-		default:
-			cpu.X[0] = 0
-		}
+		cpu.X[0] = uint64(int64(r.allocFD(f)))
 		return nil
-	case 29: // ioctl
-		cpu.X[0] = 0
-		return nil
+	case 24: // dup3(oldfd, newfd, flags)
+		return callBionic("dup3")
+	case 25: // fcntl(fd, cmd, arg)
+		return callBionic("fcntl")
+	case 29: // ioctl(fd, req, arg)
+		return callBionic("ioctl")
 	case 32: // flock(fd, operation)
 		fd := int32(cpu.X[0])
 		op := int(cpu.X[1])
@@ -391,21 +404,16 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 
 	case 57: // close(fd)
 		fd := int32(cpu.X[0])
-		r.fdMu.Lock()
-		f := r.fds[fd]
-		delete(r.fds, fd)
-		r.fdMu.Unlock()
-		r.releaseFDLocks(fd)
-		if f != nil {
+		if f := r.getFD(fd); f != nil && f.Sock == nil && f.Kind == "" {
 			f.mu.Lock()
 			if f.Path != "" && (f.Flags&3) != 0 && r.Env != nil && r.Env.VFS != nil {
 				_ = r.Env.VFS.WriteFile(f.Path, append([]byte(nil), f.Data...))
 			}
-			f.Closed = true
 			f.mu.Unlock()
 		}
-		cpu.X[0] = 0
-		return nil
+		return callBionic("close")
+	case 59: // pipe2(pipefd, flags)
+		return callBionic("pipe2")
 
 	case 61: // getdents64(fd, dirp, count)
 		f := r.getFD(int32(cpu.X[0]))
@@ -478,6 +486,9 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 			cpu.X[0] = negErr(eBADF)
 			return nil
 		}
+		if f.Sock != nil || f.Kind == "pipe_r" || f.Kind == "eventfd" {
+			return callBionic("read")
+		}
 		if f.Kind == "devnull" {
 			cpu.X[0] = 0
 			return nil
@@ -513,6 +524,9 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 			cpu.X[0] = negErr(eBADF)
 			return nil
 		}
+		if f.Sock != nil || f.Kind == "pipe_w" || f.Kind == "eventfd" {
+			return callBionic("write")
+		}
 		data := r.Mem.ReadBytes(buf, uint64(count))
 		if f.Kind == "stdout" || f.Kind == "stderr" || f.Kind == "devnull" {
 			cpu.X[0] = uint64(len(data))
@@ -536,6 +550,18 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = uint64(len(data))
 		return nil
 
+	case 65: // readv(fd, iov, iovcnt)
+		return callBionic("readv")
+	case 66: // writev(fd, iov, iovcnt)
+		return callBionic("writev")
+	case 73: // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)
+		return callBionic("ppoll")
+	case 85: // timerfd_create(clockid, flags)
+		return callBionic("timerfd_create")
+	case 86: // timerfd_settime(fd, flags, new_value, old_value)
+		return callBionic("timerfd_settime")
+	case 87: // timerfd_gettime(fd, curr_value)
+		return callBionic("timerfd_gettime")
 	case 67: // pread64(fd, buf, count, offset)
 		f := r.getFD(int32(cpu.X[0]))
 		buf, count, off := cpu.X[1], int(cpu.X[2]), int64(cpu.X[3])
@@ -783,15 +809,40 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		}
 		return nil
 
-	case 198: // socket
-		cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: "socket", Kind: "devnull"}))
-		return nil
-	case 203: // connect
-		cpu.X[0] = negErr(eCONNREFUSED)
-		return nil
-	case 206, 207: // sendto, recvfrom
-		cpu.X[0] = negErr(eAGAIN)
-		return nil
+	case 198: // socket(domain, type, protocol)
+		return callBionic("socket")
+	case 199: // socketpair(domain, type, protocol, sv)
+		return callBionic("socketpair")
+	case 200: // bind(sockfd, addr, addrlen)
+		return callBionic("bind")
+	case 201: // listen(sockfd, backlog)
+		return callBionic("listen")
+	case 202: // accept(sockfd, addr, addrlen)
+		return callBionic("accept")
+	case 203: // connect(sockfd, addr, addrlen)
+		return callBionic("connect")
+	case 204: // getsockname(sockfd, addr, addrlen)
+		return callBionic("getsockname")
+	case 205: // getpeername(sockfd, addr, addrlen)
+		return callBionic("getpeername")
+	case 206: // sendto(sockfd, buf, len, flags, dest_addr, addrlen)
+		return callBionic("sendto")
+	case 207: // recvfrom(sockfd, buf, len, flags, src_addr, addrlen)
+		return callBionic("recvfrom")
+	case 208: // setsockopt(sockfd, level, optname, optval, optlen)
+		return callBionic("setsockopt")
+	case 209: // getsockopt(sockfd, level, optname, optval, optlen)
+		return callBionic("getsockopt")
+	case 210: // shutdown(sockfd, how)
+		return callBionic("shutdown")
+	case 211: // sendmsg(sockfd, msg, flags)
+		return callBionic("sendmsg")
+	case 212: // recvmsg(sockfd, msg, flags)
+		return callBionic("recvmsg")
+	case 242: // accept4(sockfd, addr, addrlen, flags)
+		return callBionic("accept4")
+	case 441: // epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+		return callBionic("epoll_pwait2")
 
 	case 215: // munmap
 		cpu.X[0] = negErr(int64(r.guestMunmap(cpu.X[0], cpu.X[1])))

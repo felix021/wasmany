@@ -22,6 +22,7 @@ const (
 	errENOENT       = 2
 	errEINTR        = 4
 	errEIO          = 5
+	errENXIO        = 6
 	errEBADF        = 9
 	errEAGAIN       = 11
 	errENOMEM       = 12
@@ -33,6 +34,7 @@ const (
 	errEINVAL       = 22
 	errENOSYS       = 38
 	errEOVERFLOW    = 75
+	errEMSGSIZE     = 90
 	errETIMEDOUT    = 110
 	errECONNREFUSED = 111
 )
@@ -40,6 +42,11 @@ const (
 func (r *Runtime) setErrno(cpu *arm64.CPU, e int32) {
 	ts := r.threadOf(cpu)
 	r.Mem.Write32(ts.errnoAddr, uint32(e))
+}
+
+func (r *Runtime) getErrno(cpu *arm64.CPU) int32 {
+	ts := r.threadOf(cpu)
+	return int32(r.Mem.Read32(ts.errnoAddr))
 }
 
 func (r *Runtime) regSym(name string, fn TrapFunc) {
@@ -3351,7 +3358,16 @@ func (r *Runtime) initBionic() {
 			} else {
 				cpu.X[3] = 0
 			}
-			err := r.traps[r.symTramp["accept4"]](cpu)
+			r.trapMu.RLock()
+			acceptFn := r.traps[r.symTramp["accept4"]]
+			r.trapMu.RUnlock()
+			var err error
+			if acceptFn != nil {
+				err = acceptFn(cpu)
+			} else {
+				r.setErrno(cpu, errENOSYS)
+				cpu.X[0] = ^uint64(0)
+			}
 			cpu.X[1], cpu.X[2], cpu.X[3] = s1, s2, s3
 			return err
 		case 291: // SYS_statx -> ENOSYS so Rust falls back to fstatat
@@ -3672,7 +3688,15 @@ func (r *Runtime) initBionicFS() {
 		return nil
 	})
 	r.regSym("__read_chk", func(cpu *arm64.CPU) error {
-		return r.traps[r.symTramp["read"]](cpu)
+		r.trapMu.RLock()
+		readFn := r.traps[r.symTramp["read"]]
+		r.trapMu.RUnlock()
+		if readFn == nil {
+			r.setErrno(cpu, errENOSYS)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		return readFn(cpu)
 	})
 	r.regSym("openat", func(cpu *arm64.CPU) error {
 		dirfd := int32(cpu.X[0])
@@ -3697,12 +3721,16 @@ func (r *Runtime) initBionicFS() {
 		if f != nil {
 			f.mu.Lock()
 			f.Closed = true
+			f.readGen++
+			f.writeGen++
 			peer := f.Peer
 			sock := f.Sock
 			f.mu.Unlock()
 			if peer != nil {
 				peer.mu.Lock()
 				peer.Closed = true
+				peer.readGen++
+				peer.writeGen++
 				peer.mu.Unlock()
 			}
 			if sock != nil {
@@ -3729,7 +3757,16 @@ func (r *Runtime) initBionicFS() {
 			// Delegate socket read to recv(fd, buf, n, 0)
 			saved := cpu.X[3]
 			cpu.X[3] = 0
-			err := r.traps[r.symTramp["recv"]](cpu)
+			r.trapMu.RLock()
+			recvFn := r.traps[r.symTramp["recv"]]
+			r.trapMu.RUnlock()
+			var err error
+			if recvFn != nil {
+				err = recvFn(cpu)
+			} else {
+				r.setErrno(cpu, errENOSYS)
+				cpu.X[0] = ^uint64(0)
+			}
 			cpu.X[3] = saved
 			return err
 		}
@@ -3788,6 +3825,7 @@ func (r *Runtime) initBionicFS() {
 					if n >= 8 {
 						r.Mem.Write64(buf, f.EvVal)
 						f.EvVal = 0
+						f.writeGen++
 						f.mu.Unlock()
 						cpu.X[0] = 8
 						return nil
@@ -3911,19 +3949,25 @@ func (r *Runtime) initBionicFS() {
 			return -1
 		}
 		if f.Sock != nil {
-			f.Sock.mu.Lock()
-			tc := f.Sock.tcpConn
-			f.Sock.mu.Unlock()
-			if tc == nil {
-				r.setErrno(cpu, errENOTCONN)
-				return -1
+			scratch := uint64(0)
+			if len(data) > 0 {
+				scratch = r.Mem.Malloc(uint64(len(data)))
+				if scratch == 0 {
+					r.setErrno(cpu, errENOMEM)
+					return -1
+				}
+				defer r.Mem.Free(scratch)
+				_ = r.Mem.WriteBytes(scratch, data)
 			}
-			w, err := tc.Write(data)
-			if err != nil {
-				r.setErrno(cpu, errEIO)
-				return -1
-			}
-			return int64(w)
+			r.trapMu.RLock()
+			sendFn := r.traps[r.symTramp["send"]]
+			r.trapMu.RUnlock()
+			s0, s1, s2, s3 := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
+			cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3] = uint64(uint32(fd)), scratch, uint64(len(data)), 0
+			_ = sendFn(cpu)
+			ret := int64(cpu.X[0])
+			cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3] = s0, s1, s2, s3
+			return ret
 		}
 		switch f.Kind {
 		case "stdout", "stderr":
@@ -3938,6 +3982,7 @@ func (r *Runtime) initBionicFS() {
 			if f.Peer != nil {
 				f.Peer.mu.Lock()
 				f.Peer.Buf = append(f.Peer.Buf, data...)
+				f.Peer.readGen++
 				f.Peer.mu.Unlock()
 				r.signalIO()
 			}
@@ -3946,6 +3991,9 @@ func (r *Runtime) initBionicFS() {
 			if len(data) >= 8 {
 				f.mu.Lock()
 				f.EvVal += binary.LittleEndian.Uint64(data[:8])
+				if f.EvVal > 0 {
+					f.readGen++
+				}
 				f.mu.Unlock()
 				r.signalIO()
 			}
@@ -4009,6 +4057,95 @@ func (r *Runtime) initBionicFS() {
 			}
 		}
 		cpu.X[0] = uint64(total)
+		return nil
+	})
+	r.regSym("readv", func(cpu *arm64.CPU) error {
+		fd := int32(cpu.X[0])
+		iov, iovcnt := cpu.X[1], int(int32(cpu.X[2]))
+		if iovcnt < 0 || iovcnt > maxLinuxIOVCount {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		if iovcnt == 0 {
+			cpu.X[0] = 0
+			return nil
+		}
+		if iov == 0 {
+			r.setErrno(cpu, errEFAULT)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		type seg struct {
+			base uint64
+			ln   uint64
+		}
+		segs := make([]seg, 0, iovcnt)
+		var totalCap uint64
+		for i := 0; i < iovcnt; i++ {
+			base := r.Mem.Read64(iov + uint64(i)*16)
+			length := r.Mem.Read64(iov + uint64(i)*16 + 8)
+			if length == 0 {
+				continue
+			}
+			if base == 0 {
+				r.setErrno(cpu, errEFAULT)
+				cpu.X[0] = ^uint64(0)
+				return nil
+			}
+			remCap := uint64(maxLinuxIOVBytes) - totalCap
+			if length > remCap {
+				length = remCap
+			}
+			if length > 0 {
+				segs = append(segs, seg{base: base, ln: length})
+				totalCap += length
+			}
+			if totalCap >= maxLinuxIOVBytes {
+				break
+			}
+		}
+		if totalCap == 0 {
+			cpu.X[0] = 0
+			return nil
+		}
+		scratch := r.Mem.Malloc(totalCap)
+		if scratch == 0 {
+			r.setErrno(cpu, errENOMEM)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		defer r.Mem.Free(scratch)
+		r.trapMu.RLock()
+		readFn := r.traps[r.symTramp["read"]]
+		r.trapMu.RUnlock()
+		s0, s1, s2 := cpu.X[0], cpu.X[1], cpu.X[2]
+		cpu.X[0], cpu.X[1], cpu.X[2] = uint64(uint32(fd)), scratch, totalCap
+		_ = readFn(cpu)
+		got := int64(cpu.X[0])
+		cpu.X[0], cpu.X[1], cpu.X[2] = s0, s1, s2
+		if got < 0 {
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		if got == 0 {
+			cpu.X[0] = 0
+			return nil
+		}
+		buf := r.Mem.ReadBytes(scratch, uint64(got))
+		rem := buf
+		for _, sg := range segs {
+			if len(rem) == 0 {
+				break
+			}
+			k := int(sg.ln)
+			if k > len(rem) {
+				k = len(rem)
+			}
+			_ = r.Mem.WriteBytes(sg.base, rem[:k])
+			rem = rem[k:]
+		}
+		cpu.X[0] = uint64(len(buf))
 		return nil
 	})
 	lseekFn := func(cpu *arm64.CPU) error {
@@ -4450,7 +4587,7 @@ func (r *Runtime) initBionicFS() {
 	// Pipes, eventfd, real epoll, real poll, fcntl, ioctl, dup2, socketpair
 	makePipe := func(fdsPtr uint64, flags int) uint64 {
 		rf := &VFSFile{Path: "pipe:r", Kind: "pipe_r", Flags: flags}
-		wf := &VFSFile{Path: "pipe:w", Kind: "pipe_w", Flags: flags, Peer: rf}
+		wf := &VFSFile{Path: "pipe:w", Kind: "pipe_w", Flags: flags, Peer: rf, writeGen: 1}
 		rfd := r.allocFD(rf)
 		wfd := r.allocFD(wf)
 		r.Mem.Write32(fdsPtr, uint32(rfd))
@@ -4460,13 +4597,19 @@ func (r *Runtime) initBionicFS() {
 	r.regSym("pipe", func(cpu *arm64.CPU) error { cpu.X[0] = makePipe(cpu.X[0], 0); return nil })
 	r.regSym("pipe2", func(cpu *arm64.CPU) error { cpu.X[0] = makePipe(cpu.X[0], int(cpu.X[1])); return nil })
 	r.regSym("socketpair", func(cpu *arm64.CPU) error { cpu.X[0] = makePipe(cpu.X[3], int(cpu.X[1])); return nil })
-	r.regSym("eventfd", func(cpu *arm64.CPU) error {
-		fd := r.allocFD(&VFSFile{Path: "eventfd", Kind: "eventfd", EvVal: cpu.X[0], Flags: int(cpu.X[1])})
+	eventfdFn := func(cpu *arm64.CPU) error {
+		rgen := uint64(0)
+		if cpu.X[0] > 0 {
+			rgen = 1
+		}
+		fd := r.allocFD(&VFSFile{Path: "eventfd", Kind: "eventfd", EvVal: cpu.X[0], Flags: int(cpu.X[1]), readGen: rgen, writeGen: 1})
 		cpu.X[0] = uint64(int64(fd))
 		return nil
-	})
+	}
+	r.regSym("eventfd", eventfdFn)
+	r.regSym("eventfd2", eventfdFn)
 	r.regSym("timerfd_create", func(cpu *arm64.CPU) error {
-		fd := r.allocFD(&VFSFile{Path: "timerfd", Kind: "eventfd", EvVal: 0, Flags: int(cpu.X[1])})
+		fd := r.allocFD(&VFSFile{Path: "timerfd", Kind: "eventfd", EvVal: 0, Flags: int(cpu.X[1]), writeGen: 1})
 		cpu.X[0] = uint64(int64(fd))
 		return nil
 	})
@@ -4505,6 +4648,7 @@ func (r *Runtime) initBionicFS() {
 				if dur == 0 {
 					f.mu.Lock()
 					f.EvVal++
+					f.readGen++
 					f.mu.Unlock()
 					r.signalIO()
 				} else {
@@ -4516,6 +4660,7 @@ func (r *Runtime) initBionicFS() {
 						}
 						f.mu.Lock()
 						f.EvVal++
+						f.readGen++
 						f.mu.Unlock()
 						r.signalIO()
 					})
@@ -4586,7 +4731,8 @@ func (r *Runtime) initBionicFS() {
 			if evPtr != 0 {
 				events := r.Mem.Read32(evPtr)
 				data := r.Mem.Read64(evPtr + 8) // AArch64 struct epoll_event: events(0), pad(4), data(8)
-				ep.EpollMap[fd] = epollEntry{events: events, data: data}
+				ep.epollModSeq++
+				ep.EpollMap[fd] = epollEntry{events: events, data: data, modGen: ep.epollModSeq}
 			}
 		case 2: // EPOLL_CTL_DEL
 			delete(ep.EpollMap, fd)
@@ -4596,34 +4742,64 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = 0
 		return nil
 	})
-	checkFDReady := func(fd int32, want uint32) uint32 {
+	const (
+		epIn      = 0x001
+		epOut     = 0x004
+		epErr     = 0x008
+		epHup     = 0x010
+		epRdHup   = 0x2000
+		epOneShot = 0x40000000
+		epET      = 0x80000000
+	)
+	inspectFDState := func(fd int32, want uint32) (rev uint32, rgen, wgen uint64) {
 		f := r.getFD(fd)
 		if f == nil {
-			return 0
+			return 0, 0, 0
 		}
-		const (
-			epIn  = 0x001
-			epOut = 0x004
-			epErr = 0x008
-			epHup = 0x010
-		)
-		var rev uint32
 		if f.Sock != nil {
-			if (want&epIn) != 0 && f.Sock.readable() {
+			s := f.Sock
+			s.mu.Lock()
+			readable := false
+			writable := false
+			if s.sockType == sockStream {
+				if s.listening {
+					readable = s.sharedLn.pendingCount() > 0 || s.closed
+				} else {
+					readable = len(s.rxBuf) > 0 || s.eof || s.closed || s.connectErr != 0
+				}
+				writable = s.connected || s.connectErr != 0 || s.closed
+			} else {
+				readable = len(s.rxDgrams) > 0 || s.closed
+				writable = !s.closed
+			}
+			if (want&epIn) != 0 && readable {
 				rev |= epIn
 			}
-			if (want&epOut) != 0 && f.Sock.writable() {
+			if (want&epOut) != 0 && writable {
 				rev |= epOut
 			}
-			f.Sock.mu.Lock()
-			if f.Sock.connectErr != 0 {
-				rev |= epErr | epOut
+			if s.connectErr != 0 {
+				rev |= epErr
+				if (want & epOut) != 0 {
+					rev |= epOut
+				}
 			}
-			if f.Sock.closed || f.Sock.eof {
+			if s.closed || s.eof {
 				rev |= epHup
+				if (want & epRdHup) != 0 {
+					rev |= epRdHup
+				}
 			}
-			f.Sock.mu.Unlock()
-			return rev
+			rgen = s.readGen
+			if readable && rgen == 0 {
+				rgen = 1
+			}
+			wgen = s.writeGen
+			if writable && wgen == 0 {
+				wgen = 1
+			}
+			s.mu.Unlock()
+			return rev, rgen, wgen
 		}
 		f.mu.Lock()
 		switch f.Kind {
@@ -4646,79 +4822,201 @@ func (r *Runtime) initBionicFS() {
 				rev |= epOut
 			}
 		}
+		rgen = f.readGen
+		if (rev&(epIn|epHup)) != 0 && rgen == 0 {
+			rgen = 1
+		}
+		wgen = f.writeGen
+		if (rev&epOut) != 0 && wgen == 0 {
+			wgen = 1
+		}
 		f.mu.Unlock()
+		return rev, rgen, wgen
+	}
+	checkFDReady := func(fd int32, want uint32) uint32 {
+		rev, _, _ := inspectFDState(fd, want)
 		return rev
 	}
-	r.regSym("epoll_wait", func(cpu *arm64.CPU) error {
-		epfd := int32(cpu.X[0])
-		evOut := cpu.X[1]
-		maxEv := int(int32(cpu.X[2]))
-		timeoutMs := int32(cpu.X[3])
+	runEpollWait := func(cpu *arm64.CPU, epfd int32, evOut uint64, maxEv int, timeoutDur time.Duration, hasTimeout bool) error {
 		ep := r.getFD(epfd)
 		if ep == nil || ep.Kind != "epoll" {
 			r.setErrno(cpu, errEBADF)
 			cpu.X[0] = ^uint64(0)
 			return nil
 		}
+		if maxEv <= 0 {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		deadline := time.Time{}
-		if timeoutMs > 0 {
-			deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+		if hasTimeout && timeoutDur > 0 {
+			deadline = time.Now().Add(timeoutDur)
 		}
 		for {
 			ch := r.ioNotifyCh() // subscribe before checking readiness
 			ep.mu.Lock()
+			fds := make([]int32, 0, len(ep.EpollMap))
 			snapshot := make(map[int32]epollEntry, len(ep.EpollMap))
 			for k, v := range ep.EpollMap {
+				fds = append(fds, k)
 				snapshot[k] = v
 			}
 			ep.mu.Unlock()
+			sort.Slice(fds, func(i, j int) bool { return fds[i] < fds[j] })
 
+			type firedUpdate struct {
+				fd      int32
+				rgen    uint64
+				wgen    uint64
+				modGen  uint64
+				hasRead bool
+				hasWrit bool
+				oneShot bool
+			}
+			var updates []firedUpdate
 			count := 0
-			for fd, ent := range snapshot {
+			for _, fd := range fds {
 				if count >= maxEv {
 					break
 				}
-				if rev := checkFDReady(fd, ent.events); rev != 0 {
-					off := evOut + uint64(count)*16
-					r.Mem.Write32(off, rev)
-					r.Mem.Write32(off+4, 0)
-					r.Mem.Write64(off+8, ent.data)
-					count++
+				ent := snapshot[fd]
+				if ent.disabled {
+					continue
 				}
+				rawRev, rgen, wgen := inspectFDState(fd, ent.events)
+				if rawRev == 0 {
+					continue
+				}
+				rev := rawRev
+				if (ent.events & epET) != 0 {
+					readPart := rawRev & (epIn | epHup | epRdHup | epErr)
+					writePart := rawRev & epOut
+					rev = 0
+					if readPart != 0 && rgen != ent.lastReadGen {
+						rev |= readPart
+					}
+					if writePart != 0 && wgen != ent.lastWriteGen {
+						rev |= writePart
+					}
+					if rev == 0 {
+						continue
+					}
+				}
+				off := evOut + uint64(count)*16
+				r.Mem.Write32(off, rev)
+				r.Mem.Write32(off+4, 0)
+				r.Mem.Write64(off+8, ent.data)
+				count++
+				updates = append(updates, firedUpdate{
+					fd:      fd,
+					rgen:    rgen,
+					wgen:    wgen,
+					modGen:  ent.modGen,
+					hasRead: (rev & (epIn | epHup | epRdHup | epErr)) != 0,
+					hasWrit: (rev & epOut) != 0,
+					oneShot: (ent.events & epOneShot) != 0,
+				})
 			}
-			if count > 0 || timeoutMs == 0 {
+			if len(updates) > 0 {
+				ep.mu.Lock()
+				for _, u := range updates {
+					// Only commit generation/EPOLLONESHOT disable if no concurrent EPOLL_CTL_MOD re-armed the entry!
+					if cur, ok := ep.EpollMap[u.fd]; ok && cur.modGen == u.modGen {
+						if u.hasRead {
+							cur.lastReadGen = u.rgen
+						}
+						if u.hasWrit {
+							cur.lastWriteGen = u.wgen
+						}
+						if u.oneShot {
+							cur.disabled = true
+						}
+						ep.EpollMap[u.fd] = cur
+					}
+				}
+				ep.mu.Unlock()
+			}
+			if count > 0 || (hasTimeout && timeoutDur == 0) {
+				r.cooperativeYield()
 				cpu.X[0] = uint64(count)
 				return nil
 			}
+			var tm *time.Timer
 			var timerCh <-chan time.Time
-			if timeoutMs > 0 {
+			if hasTimeout {
 				rem := time.Until(deadline)
 				if rem <= 0 {
+					r.cooperativeYield()
 					cpu.X[0] = 0
 					return nil
 				}
-				timerCh = time.After(rem)
+				tm = time.NewTimer(rem)
+				timerCh = tm.C
 			}
 
 			select {
 			case <-ch:
+				if tm != nil {
+					tm.Stop()
+				}
 			case <-timerCh:
+				r.cooperativeYield()
 				cpu.X[0] = 0
 				return nil
 			case <-r.closedCh:
+				if tm != nil {
+					tm.Stop()
+				}
 				r.setErrno(cpu, errEINTR)
 				cpu.X[0] = ^uint64(0)
 				return nil
 			}
 		}
+	}
+	parseLinuxTimespec := func(tsPtr uint64) (time.Duration, bool) {
+		sec := int64(r.Mem.Read64(tsPtr))
+		nsec := int64(r.Mem.Read64(tsPtr + 8))
+		if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+			return 0, false
+		}
+		const maxDurSec = int64(math.MaxInt64/int64(time.Second)) - 2
+		if sec >= maxDurSec {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(sec)*time.Second + time.Duration(nsec)*time.Nanosecond, true
+	}
+	epollWaitMs := func(cpu *arm64.CPU) error {
+		timeoutMs := int32(cpu.X[3])
+		if timeoutMs < 0 {
+			return runEpollWait(cpu, int32(cpu.X[0]), cpu.X[1], int(int32(cpu.X[2])), 0, false)
+		}
+		return runEpollWait(cpu, int32(cpu.X[0]), cpu.X[1], int(int32(cpu.X[2])), time.Duration(timeoutMs)*time.Millisecond, true)
+	}
+	r.regSym("epoll_wait", epollWaitMs)
+	r.regSym("epoll_pwait", epollWaitMs)
+	r.regSym("epoll_pwait2", func(cpu *arm64.CPU) error {
+		tsPtr := cpu.X[3]
+		if tsPtr == 0 {
+			return runEpollWait(cpu, int32(cpu.X[0]), cpu.X[1], int(int32(cpu.X[2])), 0, false)
+		}
+		dur, ok := parseLinuxTimespec(tsPtr)
+		if !ok {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		return runEpollWait(cpu, int32(cpu.X[0]), cpu.X[1], int(int32(cpu.X[2])), dur, true)
 	})
-	r.regSym("poll", func(cpu *arm64.CPU) error {
-		fdsPtr := cpu.X[0]
-		nfds := int(cpu.X[1])
-		timeoutMs := int32(cpu.X[2])
+	runPoll := func(cpu *arm64.CPU, fdsPtr uint64, nfds int, timeoutDur time.Duration, hasTimeout bool) error {
+		if nfds < 0 || nfds > 65536 {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		deadline := time.Time{}
-		if timeoutMs > 0 {
-			deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+		if hasTimeout && timeoutDur > 0 {
+			deadline = time.Now().Add(timeoutDur)
 		}
 		for {
 			ch := r.ioNotifyCh() // subscribe before checking readiness
@@ -4733,31 +5031,62 @@ func (r *Runtime) initBionicFS() {
 					ready++
 				}
 			}
-			if ready > 0 || timeoutMs == 0 {
+			if ready > 0 || (hasTimeout && timeoutDur == 0) {
+				r.cooperativeYield()
 				cpu.X[0] = uint64(ready)
 				return nil
 			}
+			var tm *time.Timer
 			var timerCh <-chan time.Time
-			if timeoutMs > 0 {
+			if hasTimeout {
 				rem := time.Until(deadline)
 				if rem <= 0 {
+					r.cooperativeYield()
 					cpu.X[0] = 0
 					return nil
 				}
-				timerCh = time.After(rem)
+				tm = time.NewTimer(rem)
+				timerCh = tm.C
 			}
 
 			select {
 			case <-ch:
+				if tm != nil {
+					tm.Stop()
+				}
 			case <-timerCh:
+				r.cooperativeYield()
 				cpu.X[0] = 0
 				return nil
 			case <-r.closedCh:
+				if tm != nil {
+					tm.Stop()
+				}
 				r.setErrno(cpu, errEINTR)
 				cpu.X[0] = ^uint64(0)
 				return nil
 			}
 		}
+	}
+	r.regSym("poll", func(cpu *arm64.CPU) error {
+		timeoutMs := int32(cpu.X[2])
+		if timeoutMs < 0 {
+			return runPoll(cpu, cpu.X[0], int(int32(cpu.X[1])), 0, false)
+		}
+		return runPoll(cpu, cpu.X[0], int(int32(cpu.X[1])), time.Duration(timeoutMs)*time.Millisecond, true)
+	})
+	r.regSym("ppoll", func(cpu *arm64.CPU) error {
+		tsPtr := cpu.X[2]
+		if tsPtr == 0 {
+			return runPoll(cpu, cpu.X[0], int(int32(cpu.X[1])), 0, false)
+		}
+		dur, ok := parseLinuxTimespec(tsPtr)
+		if !ok {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		return runPoll(cpu, cpu.X[0], int(int32(cpu.X[1])), dur, true)
 	})
 	r.regSym("fcntl", func(cpu *arm64.CPU) error {
 		fd := int32(cpu.X[0])
@@ -4904,20 +5233,46 @@ func (r *Runtime) initBionicFS() {
 				}
 				f.mu.Unlock()
 			}
+		} else if req == 0x541b && argPtr != 0 { // FIONREAD
+			avail := uint32(0)
+			if f := r.getFD(fd); f != nil {
+				if f.Sock != nil {
+					f.Sock.mu.Lock()
+					if f.Sock.sockType == sockDgram && len(f.Sock.rxDgrams) > 0 {
+						avail = uint32(len(f.Sock.rxDgrams[0].Data))
+					} else {
+						avail = uint32(len(f.Sock.rxBuf))
+					}
+					f.Sock.mu.Unlock()
+				} else {
+					f.mu.Lock()
+					avail = uint32(len(f.Buf))
+					f.mu.Unlock()
+				}
+			}
+			r.Mem.Write32(argPtr, avail)
 		}
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("dup2", func(cpu *arm64.CPU) error {
+	dupFn := func(cpu *arm64.CPU) error {
 		oldfd, newfd := int32(cpu.X[0]), int32(cpu.X[1])
 		r.fdMu.Lock()
-		if f, ok := r.fds[oldfd]; ok {
+		f, ok := r.fds[oldfd]
+		if ok {
 			r.fds[newfd] = f
 		}
 		r.fdMu.Unlock()
+		if !ok {
+			r.setErrno(cpu, errEBADF)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		cpu.X[0] = uint64(int64(newfd))
 		return nil
-	})
+	}
+	r.regSym("dup2", dupFn)
+	r.regSym("dup3", dupFn)
 	r.regSym("dup", func(cpu *arm64.CPU) error {
 		oldfd := int32(cpu.X[0])
 		f := r.getFD(oldfd)

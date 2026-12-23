@@ -51,7 +51,7 @@ typedef struct WasmAnyCPUState {
     uint64_t excl_addr;      // offset 0x330 (8 bytes): LL/SC monitor address
     uint64_t excl_val;       // offset 0x338 (8 bytes): LL/SC monitor value 1
     uint64_t excl_val2;      // offset 0x340 (8 bytes): LL/SC monitor value 2 (LDXP/STXP)
-    uint64_t pad1;           // offset 0x348 (8 bytes): pad to 848 (16-byte aligned)
+    uint64_t last_cntvct;    // offset 0x348 (8 bytes): monotonic virtual counter state (CNTVCT_EL0)
 } WasmAnyCPUState;
 
 // Flat memory region descriptor (24 bytes).
@@ -92,6 +92,7 @@ static_assert(offsetof(WasmAnyCPUState, nzcv) == 0x110, "nzcv offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, steps) == 0x120, "steps offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, v_lo) == 0x130, "v_lo offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, v_hi) == 0x230, "v_hi offset mismatch");
+static_assert(offsetof(WasmAnyCPUState, last_cntvct) == 0x348, "last_cntvct offset mismatch");
 static_assert(sizeof(WasmAnyCPUState) == 848, "WasmAnyCPUState size mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap) == 24, "heap offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, stack) == 48, "stack offset mismatch");

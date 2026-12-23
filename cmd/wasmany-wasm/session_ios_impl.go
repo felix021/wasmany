@@ -62,6 +62,7 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 		mkdir: s.mkdirVfsIOS, write: s.writeVfsFileIOS, remove: s.deleteVfsPathIOS,
 	}
 	s.closeSQLite = func() {
+		env.Stopped.Store(true)
 		env.CloseNetworking()
 		env.CloseSQLite()
 	}
@@ -88,6 +89,17 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	}
 	env.OnUIUpdate = s.emitUI
 	env.OnAwaitAlert = s.awaitDialog
+	env.OnAwaitIPC = func() {
+		s.mu.Unlock()
+		tm := time.NewTimer(3 * time.Millisecond)
+		select {
+		case <-tm.C:
+		case <-s.stopCh:
+			tm.Stop()
+			env.Stopped.Store(true)
+		}
+		s.mu.Lock()
+	}
 	env.OnOpenURL = s.emitOpenURL
 	env.OnEvalJS = s.emitEvalJS
 	env.OnNeedVSync = s.emitNeedVSync

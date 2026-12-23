@@ -53,6 +53,7 @@ type NetPolicy struct {
 	ec2MetaNet   *net.IPNet
 	defaultHosts []string
 	rawConfig    NetPolicyConfig
+	lookupIP     func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // Config returns a copy of the NetPolicyConfig used to compile this policy.
@@ -333,7 +334,11 @@ func (p *NetPolicy) ResolveAndValidate(ctx context.Context, proto, host string, 
 		}
 		return ip, nil
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	lookup := net.DefaultResolver.LookupIPAddr
+	if p.lookupIP != nil {
+		lookup = p.lookupIP
+	}
+	ips, err := lookup(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return nil, fmt.Errorf("dns lookup failed for %s: %w", host, err)
 	}

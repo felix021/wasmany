@@ -1465,7 +1465,412 @@
           },
         });
       }
-      let ls = null, ss = null, cookieJar = null, histHooked = false, histState = null;
+      function makeIndexedDB() {
+        const dbs = new Map();
+        const deferMicro = (fn) => Promise.resolve().then(fn);
+        const mkErr = (msg, name) => {
+          try { return new DOMException(msg, name); } catch (_) {
+            const e = new Error(msg);
+            e.name = name;
+            return e;
+          }
+        };
+        function makeReq(tx) {
+          const lsMap = Object.create(null);
+          const req = {
+            result: undefined,
+            error: null,
+            transaction: tx || null,
+            readyState: 'pending',
+            onsuccess: null,
+            onerror: null,
+            onupgradeneeded: null,
+            onblocked: null,
+            addEventListener(t, fn) {
+              if (typeof fn !== 'function') return;
+              (lsMap[t] = lsMap[t] || []).push(fn);
+            },
+            removeEventListener(t, fn) {
+              const a = lsMap[t];
+              if (!a) return;
+              const i = a.indexOf(fn);
+              if (i >= 0) a.splice(i, 1);
+            },
+            _fire(type, extra) {
+              let prevented = false;
+              const ev = Object.assign({
+                type,
+                target: req,
+                currentTarget: req,
+                preventDefault() { prevented = true; },
+                get defaultPrevented() { return prevented; },
+              }, extra || {});
+              const h = req['on' + type];
+              if (typeof h === 'function') { try { h.call(req, ev); } catch (_) {} }
+              for (const fn of (lsMap[type] || []).slice()) { try { fn.call(req, ev); } catch (_) {} }
+              return ev;
+            },
+          };
+          return req;
+        }
+        function buildDBHandle(rec) {
+          let activeUpgTx = null;
+          const makeStoreHandle = (tx, srec) => {
+            const ensureActive = () => {
+              if (tx._aborted || tx._finished) throw mkErr('The transaction is not active.', 'TransactionInactiveError');
+            };
+            const ensureWritable = () => {
+              ensureActive();
+              if (tx.mode === 'readonly') throw mkErr('Cannot write in a readonly transaction.', 'ReadOnlyError');
+            };
+            const writeOp = (val, key, isAdd) => {
+              ensureWritable();
+              const req = makeReq(tx);
+              tx._pending++;
+              deferMicro(() => {
+                if (tx._aborted) {
+                  req.error = mkErr('The transaction was aborted.', 'AbortError');
+                  req.readyState = 'done';
+                  req._fire('error');
+                  tx._doneOne();
+                  return;
+                }
+                let k = key;
+                if (k === undefined && srec.keyPath && val && typeof val === 'object') k = val[srec.keyPath];
+                if (k === undefined && srec.autoIncrement) {
+                  k = ++srec.seq;
+                  if (srec.keyPath && val && typeof val === 'object') val[srec.keyPath] = k;
+                }
+                if (isAdd && srec.data.has(k)) {
+                  const cerr = mkErr('Key already exists in the object store.', 'ConstraintError');
+                  req.error = cerr;
+                  req.readyState = 'done';
+                  const ev = req._fire('error');
+                  tx.error = cerr;
+                  tx._fireTx('error', { error: cerr });
+                  if (!ev.defaultPrevented) tx.abort(cerr);
+                  tx._doneOne();
+                  return;
+                }
+                srec.data.set(k, val);
+                req.result = k;
+                req.readyState = 'done';
+                req._fire('success');
+                tx._doneOne();
+              });
+              return req;
+            };
+            return {
+              name: srec.name,
+              keyPath: srec.keyPath,
+              autoIncrement: srec.autoIncrement,
+              transaction: tx,
+              indexNames: { length: 0, contains() { return false; } },
+              createIndex(name) { return { name }; },
+              index(name) { return { name, get(k) { return makeStoreHandle(tx, srec).get(k); } }; },
+              put(val, key) { return writeOp(val, key, false); },
+              add(val, key) { return writeOp(val, key, true); },
+              get(key) {
+                ensureActive();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) { req.error = mkErr('Aborted', 'AbortError'); req.readyState = 'done'; req._fire('error'); tx._doneOne(); return; }
+                  req.result = srec.data.get(key);
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+              getAll() {
+                ensureActive();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) { req.error = mkErr('Aborted', 'AbortError'); req.readyState = 'done'; req._fire('error'); tx._doneOne(); return; }
+                  req.result = Array.from(srec.data.values());
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+              getAllKeys() {
+                ensureActive();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) { req.error = mkErr('Aborted', 'AbortError'); req.readyState = 'done'; req._fire('error'); tx._doneOne(); return; }
+                  req.result = Array.from(srec.data.keys());
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+              count() {
+                ensureActive();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) { req.error = mkErr('Aborted', 'AbortError'); req.readyState = 'done'; req._fire('error'); tx._doneOne(); return; }
+                  req.result = srec.data.size;
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+              delete(key) {
+                ensureWritable();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) {
+                    req.error = mkErr('The transaction was aborted.', 'AbortError');
+                    req.readyState = 'done';
+                    req._fire('error');
+                    tx._doneOne();
+                    return;
+                  }
+                  srec.data.delete(key);
+                  req.result = undefined;
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+              clear() {
+                ensureWritable();
+                const req = makeReq(tx);
+                tx._pending++;
+                deferMicro(() => {
+                  if (tx._aborted) {
+                    req.error = mkErr('The transaction was aborted.', 'AbortError');
+                    req.readyState = 'done';
+                    req._fire('error');
+                    tx._doneOne();
+                    return;
+                  }
+                  srec.data.clear();
+                  req.result = undefined;
+                  req.readyState = 'done';
+                  req._fire('success');
+                  tx._doneOne();
+                });
+                return req;
+              },
+            };
+          };
+          const makeTx = (mode, snapshotBefore) => {
+            const txLs = Object.create(null);
+            const tx = {
+              db: null,
+              mode: mode || 'readonly',
+              error: null,
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              _pending: 0,
+              _finished: false,
+              _aborted: false,
+              addEventListener(t, fn) { if (typeof fn !== 'function') return; (txLs[t] = txLs[t] || []).push(fn); },
+              removeEventListener(t, fn) { const a = txLs[t]; if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },
+              _fireTx(type, extra) {
+                const ev = Object.assign({ type, target: tx, currentTarget: tx }, extra || {});
+                const h = tx['on' + type];
+                if (typeof h === 'function') { try { h.call(tx, ev); } catch (_) {} }
+                for (const fn of (txLs[type] || []).slice()) { try { fn.call(tx, ev); } catch (_) {} }
+              },
+              objectStore(sName) {
+                const srec = rec.stores.get(String(sName));
+                if (!srec) throw mkErr('Object store not found: ' + sName, 'NotFoundError');
+                return makeStoreHandle(tx, srec);
+              },
+              commit() { tx._maybeComplete(); },
+              abort(reason) {
+                if (tx._finished) return;
+                tx._finished = true;
+                tx._aborted = true;
+                if (reason && !tx.error) tx.error = reason;
+                if (snapshotBefore) snapshotBefore();
+                const fireAbort = () => {
+                  if (tx._abortFired) return;
+                  tx._abortFired = true;
+                  tx._fireTx('abort');
+                };
+                if (tx._pending === 0) {
+                  deferMicro(fireAbort);
+                } else {
+                  tx._onAbortSettled = fireAbort;
+                }
+              },
+              _doneOne() {
+                if (tx._pending > 0) tx._pending--;
+                if (tx._aborted) {
+                  if (tx._pending === 0 && tx._onAbortSettled) {
+                    const fn = tx._onAbortSettled;
+                    tx._onAbortSettled = null;
+                    deferMicro(fn);
+                  }
+                  return;
+                }
+                tx._maybeComplete();
+              },
+              _maybeComplete() {
+                if (tx._finished || tx._aborted || tx._pending > 0) return;
+                deferMicro(() => {
+                  if (tx._finished || tx._aborted || tx._pending > 0) return;
+                  tx._finished = true;
+                  tx._fireTx('complete');
+                });
+              },
+            };
+            deferMicro(() => tx._maybeComplete());
+            return tx;
+          };
+          const db = {
+            name: rec.name,
+            get version() { return rec.version; },
+            get objectStoreNames() {
+              const arr = Array.from(rec.stores.keys());
+              arr.contains = (n) => rec.stores.has(String(n));
+              return arr;
+            },
+            createObjectStore(sName, opts) {
+              if (!activeUpgTx || activeUpgTx._aborted || activeUpgTx._finished) {
+                throw mkErr('createObjectStore called outside versionchange transaction.', 'InvalidStateError');
+              }
+              const nm = String(sName);
+              if (rec.stores.has(nm)) {
+                throw mkErr('Object store already exists: ' + nm, 'ConstraintError');
+              }
+              const srec = {
+                name: nm,
+                keyPath: (opts && opts.keyPath) || null,
+                autoIncrement: !!(opts && opts.autoIncrement),
+                seq: 0,
+                data: new Map(),
+              };
+              rec.stores.set(nm, srec);
+              return makeStoreHandle(activeUpgTx, srec);
+            },
+            deleteObjectStore(sName) {
+              if (!activeUpgTx || activeUpgTx._aborted || activeUpgTx._finished) {
+                throw mkErr('deleteObjectStore called outside versionchange transaction.', 'InvalidStateError');
+              }
+              rec.stores.delete(String(sName));
+            },
+            transaction(_names, mode, rollbackFn) {
+              const effMode = mode || 'readonly';
+              let rb = rollbackFn;
+              if (!rb && effMode === 'readwrite') {
+                const snap = new Map(Array.from(rec.stores.entries(), ([k, v]) => [k, { seq: v.seq, data: new Map(v.data) }]));
+                rb = () => {
+                  for (const [k, st] of snap.entries()) {
+                    const cur = rec.stores.get(k);
+                    if (cur) {
+                      cur.seq = st.seq;
+                      cur.data = new Map(st.data);
+                    }
+                  }
+                };
+              }
+              const tx = makeTx(effMode, rb);
+              tx.db = db;
+              return tx;
+            },
+            _beginUpgrade(rollbackFn) {
+              const tx = db.transaction([], 'versionchange', rollbackFn);
+              activeUpgTx = tx;
+              return tx;
+            },
+            _endUpgrade() { activeUpgTx = null; },
+            close() {},
+            addEventListener() {},
+            removeEventListener() {},
+          };
+          return db;
+        }
+        return {
+          open(name, version) {
+            if (arguments.length === 0) throw new TypeError("Failed to execute 'open' on 'IDBFactory': 1 argument required.");
+            const nm = String(name);
+            let reqVer;
+            if (version !== undefined) {
+              const num = Number(version);
+              if (!Number.isFinite(num) || Math.trunc(num) <= 0 || num > Number.MAX_SAFE_INTEGER) {
+                throw new TypeError("Failed to execute 'open' on 'IDBFactory': Invalid version.");
+              }
+              reqVer = Math.trunc(num);
+            }
+            const req = makeReq(null);
+            deferMicro(() => {
+              const existed = dbs.has(nm);
+              let rec = dbs.get(nm);
+              const oldVersion = rec ? rec.version : 0;
+              if (rec && reqVer !== undefined && reqVer < rec.version) {
+                req.error = mkErr('The requested version (' + reqVer + ') is less than the existing version (' + rec.version + ').', 'VersionError');
+                req.readyState = 'done';
+                req._fire('error');
+                return;
+              }
+              const targetVer = reqVer !== undefined ? reqVer : (rec ? rec.version : 1);
+              const needUpgrade = !rec || targetVer > rec.version;
+              const prevStores = rec ? new Map(Array.from(rec.stores.entries(), ([k, v]) => [k, { ...v, data: new Map(v.data) }])) : null;
+              if (!rec) {
+                rec = { name: nm, version: targetVer, stores: new Map() };
+                dbs.set(nm, rec);
+              } else if (needUpgrade) {
+                rec.version = targetVer;
+              }
+              const db = buildDBHandle(rec);
+              req.result = db;
+              if (needUpgrade) {
+                const rollback = () => {
+                  if (!existed) dbs.delete(nm);
+                  else if (prevStores) { rec.version = oldVersion; rec.stores = prevStores; }
+                };
+                const upgTx = db._beginUpgrade(rollback);
+                req.transaction = upgTx;
+                upgTx.addEventListener('complete', () => {
+                  db._endUpgrade();
+                  req.transaction = null;
+                  req.readyState = 'done';
+                  req._fire('success');
+                });
+                upgTx.addEventListener('abort', () => {
+                  db._endUpgrade();
+                  req.transaction = null;
+                  req.result = undefined;
+                  req.error = mkErr('The upgrade transaction was aborted.', 'AbortError');
+                  req.readyState = 'done';
+                  req._fire('error');
+                });
+                req._fire('upgradeneeded', { oldVersion, newVersion: targetVer });
+                return;
+              }
+              req.readyState = 'done';
+              req._fire('success');
+            });
+            return req;
+          },
+          deleteDatabase(name) {
+            const req = makeReq(null);
+            deferMicro(() => {
+              dbs.delete(String(name));
+              req.result = undefined;
+              req.readyState = 'done';
+              req._fire('success');
+            });
+            return req;
+          },
+          cmp(a, b) { return a < b ? -1 : (a > b ? 1 : 0); },
+        };
+      }
+      let ls = null, ss = null, idb = null, cookieJar = null, histHooked = false, histState = null;
       try { void w.localStorage.length; } catch (_) {
         ls = makeStorage();
         try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (__) {}
@@ -1474,9 +1879,22 @@
         ss = makeStorage();
         try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (__) {}
       }
+      let needIDBShim = w.origin === 'null';
+      if (!needIDBShim) {
+        try {
+          if (!w.indexedDB) needIDBShim = true;
+        } catch (_) {
+          needIDBShim = true;
+        }
+      }
+      if (needIDBShim) {
+        idb = makeIndexedDB();
+        try { Object.defineProperty(w, 'indexedDB', { value: idb, configurable: true }); } catch (_) {}
+      }
       return function reapplyDocStorage() {
         if (ls) { try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (_) {} }
         if (ss) { try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (_) {} }
+        if (idb) { try { Object.defineProperty(w, 'indexedDB', { value: idb, configurable: true }); } catch (_) {} }
         try { void w.document.cookie; } catch (_) {
           cookieJar = cookieJar || Object.create(null);
           try {

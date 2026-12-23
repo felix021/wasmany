@@ -42,7 +42,7 @@ type CPUState struct {
 	ExclAddr   uint64
 	ExclVal    uint64
 	ExclVal2   uint64
-	Pad1       uint64
+	LastCntvct uint64
 }
 
 // MemRegion mirrors WasmAnyMemRegion in arm64_abi.h.

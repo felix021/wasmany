@@ -29,6 +29,7 @@ const (
 
 	darwinENOENT       = 2
 	darwinEINTR        = 4
+	darwinENXIO        = 6
 	darwinEBADF        = 9
 	darwinEACCES       = 13
 	darwinEEXIST       = 17
@@ -38,6 +39,7 @@ const (
 	darwinEINPROGRESS  = 36
 	darwinEALREADY     = 37
 	darwinENOTSOCK     = 38
+	darwinEMSGSIZE     = 40
 	darwinEAFNOSUPPORT = 47
 	darwinEADDRINUSE   = 48
 	darwinENETUNREACH  = 51
@@ -47,9 +49,15 @@ const (
 	darwinETIMEDOUT    = 60
 	darwinECONNREFUSED = 61
 
-	darwinSOLSocket = 0xffff
-	darwinSOError   = 0x1007
-	darwinSOType    = 0x1008
+	darwinSOLSocket   = 0xffff
+	darwinSOReuseAddr = 0x0004
+	darwinSOReusePort = 0x0200
+	darwinSOError     = 0x1007
+	darwinSOType      = 0x1008
+	darwinIPProtoIPv6 = 41
+	darwinIPv6V6Only  = 27
+
+	darwinVirtualIPv4 uint32 = 0xC0A8016C // 192.168.1.108 (en0, matches hwsim.DefaultConfig().Device.WifiIP)
 	darwinFIONBIO   = 0x8004667e
 	darwinFIONREAD  = 0x4004667f
 
@@ -79,9 +87,10 @@ const (
 )
 
 type darwinPipe struct {
-	mu     sync.Mutex
-	buf    []byte
-	closed bool
+	mu      sync.Mutex
+	buf     []byte
+	closed  bool
+	readGen uint64
 }
 
 type darwinFD struct {
@@ -136,21 +145,100 @@ type darwinAccepted struct {
 	port int
 }
 
+const darwinAmbiguousUDPSynth uint32 = ^uint32(0)
+
+type darwinSharedListener struct {
+	mu          sync.Mutex
+	ln          netbus.TCPListener
+	port        int
+	members     []*darwinSocket
+	acceptQueue []darwinAccepted
+	closed      bool
+}
+
+func (sl *darwinSharedListener) attach(s *darwinSocket) bool {
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if sl.closed {
+		return false
+	}
+	for _, m := range sl.members {
+		if m == s {
+			return true
+		}
+	}
+	sl.members = append(sl.members, s)
+	return true
+}
+
+func (sl *darwinSharedListener) detach(s *darwinSocket) (netbus.TCPListener, []darwinAccepted) {
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	next := sl.members[:0]
+	for _, m := range sl.members {
+		if m != s {
+			next = append(next, m)
+		}
+	}
+	sl.members = next
+	if len(sl.members) > 0 || sl.closed {
+		return nil, nil
+	}
+	sl.closed = true
+	ln := sl.ln
+	sl.ln = nil
+	q := sl.acceptQueue
+	sl.acceptQueue = nil
+	return ln, q
+}
+
+func (sl *darwinSharedListener) pendingCount() int {
+	if sl == nil {
+		return 0
+	}
+	sl.mu.Lock()
+	n := len(sl.acceptQueue)
+	sl.mu.Unlock()
+	return n
+}
+
+func (sl *darwinSharedListener) popAccept() (darwinAccepted, bool) {
+	if sl == nil {
+		return darwinAccepted{}, false
+	}
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if len(sl.acceptQueue) == 0 {
+		return darwinAccepted{}, false
+	}
+	ac := sl.acceptQueue[0]
+	sl.acceptQueue = sl.acceptQueue[1:]
+	return ac, true
+}
+
 type darwinSocket struct {
-	mu         sync.Mutex
-	domain     int
-	sockType   int
-	nonBlock   bool
-	connecting bool
-	connected  bool
-	listening  bool
-	connectErr int32
-	peerHost   string
-	peerPort   int
-	peerIP     uint32
-	localPort  int
-	closed     bool
-	eof        bool
+	mu             sync.Mutex
+	domain         int
+	sockType       int
+	nonBlock       bool
+	connecting     bool
+	connected      bool
+	listening      bool
+	sharedLn       *darwinSharedListener
+	reuseAddr      bool
+	reusePort      bool
+	v6Only         bool
+	connectErr     int32
+	boundIP4       uint32
+	boundIP6       [16]byte
+	peerHost       string
+	peerPort       int
+	peerIP         uint32
+	peerIP6        [16]byte
+	localPort      int
+	closed         bool
+	eof            bool
+	udpPeerSynthIP map[int]uint32
 
 	readGen  uint64
 	writeGen uint64
@@ -158,10 +246,53 @@ type darwinSocket struct {
 	tcpConn     netbus.NetConn
 	rxBuf       []byte
 	tcpListener netbus.TCPListener
-	acceptQueue []darwinAccepted
 
 	udpConn  netbus.UDPConn
 	rxDgrams []netbus.UDPPacket
+}
+
+func isDarwinSyntheticIPv4(ip uint32) bool {
+	return (ip & 0xfffe0000) == 0xc6120000
+}
+
+func (s *darwinSocket) recordUDPSynthTargetLocked(port int, ip4 uint32) {
+	if port <= 0 || ip4 == 0 {
+		return
+	}
+	if s.udpPeerSynthIP == nil {
+		s.udpPeerSynthIP = make(map[int]uint32, 4)
+	}
+	if !isDarwinSyntheticIPv4(ip4) {
+		s.udpPeerSynthIP[port] = darwinAmbiguousUDPSynth
+		return
+	}
+	if prev, exists := s.udpPeerSynthIP[port]; exists && prev != ip4 {
+		s.udpPeerSynthIP[port] = darwinAmbiguousUDPSynth
+		return
+	}
+	s.udpPeerSynthIP[port] = ip4
+}
+
+func (e *Env) resolveUDPFromIPv4(s *darwinSocket, host string, port int) uint32 {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return 0x7f000001
+	}
+	if parsed := net.ParseIP(strings.Trim(h, "[]")); parsed != nil {
+		if v4 := parsed.To4(); v4 != nil {
+			ip4 := binary.BigEndian.Uint32(v4)
+			if s != nil && !parsed.IsLoopback() && !isDarwinSyntheticIPv4(ip4) {
+				s.mu.Lock()
+				synth := s.udpPeerSynthIP[port]
+				s.mu.Unlock()
+				if synth != 0 && synth != darwinAmbiguousUDPSynth {
+					return synth
+				}
+			}
+			return ip4
+		}
+	}
+	return e.hostToIPv4(h)
 }
 
 func (s *darwinSocket) Close() {
@@ -174,13 +305,19 @@ func (s *darwinSocket) Close() {
 	s.readGen++
 	s.writeGen++
 	tc := s.tcpConn
+	sl := s.sharedLn
+	s.sharedLn = nil
 	tl := s.tcpListener
+	s.tcpListener = nil
 	uc := s.udpConn
-	queued := s.acceptQueue
-	s.acceptQueue = nil
+	s.udpConn = nil
 	s.rxBuf = nil
 	s.rxDgrams = nil
 	s.mu.Unlock()
+	var queued []darwinAccepted
+	if sl != nil {
+		tl, queued = sl.detach(s)
+	}
 	if tc != nil {
 		_ = tc.Close()
 	}
@@ -256,6 +393,9 @@ func (e *Env) initPosixState() {
 		e.dnsHostIP = make(map[string]uint32)
 		e.dnsIPHost = make(map[uint32]string)
 		e.nextSynthIP = 0xC6120001 // 198.18.0.1/15 benchmark/synthetic range
+	}
+	if e.nextEphPort < 49152 {
+		e.nextEphPort = 49152
 	}
 	if e.NetDialer == nil {
 		e.NetDialer = netbus.NewDefaultDialer("")
@@ -346,50 +486,100 @@ func (e *Env) ipv4ToHost(ip uint32) string {
 	return net.IP(b[:]).String()
 }
 
-func (e *Env) parseDarwinSockaddr(addrPtr uint64, addrLen uint32) (host string, port int, ip4 uint32, ok bool) {
+func (e *Env) allocEphemeralPort() int {
+	e.posixMu.Lock()
+	socks := make([]*darwinSocket, 0, len(e.posixFDs))
+	for _, ent := range e.posixFDs {
+		if ent != nil && ent.sock != nil {
+			socks = append(socks, ent.sock)
+		}
+	}
+	e.posixMu.Unlock()
+
+	used := make(map[int]struct{}, len(socks))
+	for _, sock := range socks {
+		sock.mu.Lock()
+		if !sock.closed && sock.localPort > 0 {
+			used[sock.localPort] = struct{}{}
+		}
+		sock.mu.Unlock()
+	}
+
+	e.posixMu.Lock()
+	defer e.posixMu.Unlock()
+	for tries := 0; tries < 16384; tries++ {
+		if e.nextEphPort < 49152 || e.nextEphPort >= 65530 {
+			e.nextEphPort = 49152
+		}
+		cand := e.nextEphPort
+		e.nextEphPort++
+		if _, busy := used[cand]; !busy {
+			return cand
+		}
+	}
+	return 52000
+}
+
+func syncUDPLocalPort(s *darwinSocket, uc netbus.UDPConn) {
+	if s == nil || uc == nil {
+		return
+	}
+	if porter, ok := uc.(netbus.UDPLocalPorter); ok {
+		if lp := porter.LocalPort(); lp > 0 {
+			s.localPort = lp
+		}
+	}
+}
+
+func (e *Env) parseDarwinSockaddrFull(addrPtr uint64, addrLen uint32) (fam int, host string, port int, ip4 uint32, ip6 [16]byte, ok bool) {
 	if addrPtr == 0 || addrLen < 4 {
-		return "", 0, 0, false
+		return 0, "", 0, 0, ip6, false
 	}
 	m := e.RT.Mem
-	// Darwin sockaddr: uint8 sa_len @ 0, uint8 sa_family @ 1 (or uint16 sa_family if caller omitted sa_len)
-	fam := int(m.Read8(addrPtr + 1))
+	fam = int(m.Read8(addrPtr + 1))
 	if fam == 0 {
 		fam = int(m.Read8(addrPtr))
 	}
 	switch fam {
 	case darwinAFInet:
 		if addrLen < 8 {
-			return "", 0, 0, false
+			return 0, "", 0, 0, ip6, false
 		}
 		b := m.ReadBytes(addrPtr+2, 6)
 		if len(b) < 6 {
-			return "", 0, 0, false
+			return 0, "", 0, 0, ip6, false
 		}
 		port = int(binary.BigEndian.Uint16(b[0:2]))
 		ip4 = binary.BigEndian.Uint32(b[2:6])
 		host = e.ipv4ToHost(ip4)
-		return host, port, ip4, true
+		return darwinAFInet, host, port, ip4, ip6, true
 	case darwinAFInet6:
 		if addrLen < 24 {
-			return "", 0, 0, false
+			return 0, "", 0, 0, ip6, false
 		}
 		pb := m.ReadBytes(addrPtr+2, 2)
 		ip6Raw := m.ReadBytes(addrPtr+8, 16)
 		if len(pb) < 2 || len(ip6Raw) < 16 {
-			return "", 0, 0, false
+			return 0, "", 0, 0, ip6, false
 		}
 		port = int(binary.BigEndian.Uint16(pb))
-		ip6 := net.IP(ip6Raw)
-		if ip6.IsLoopback() || ip6.IsUnspecified() {
-			return "127.0.0.1", port, 0x7f000001, true
+		copy(ip6[:], ip6Raw)
+		parsed6 := net.IP(ip6Raw)
+		if parsed6.IsLoopback() || parsed6.IsUnspecified() {
+			return darwinAFInet6, "127.0.0.1", port, 0x7f000001, ip6, true
 		}
-		if v4 := ip6.To4(); v4 != nil {
+		if v4 := parsed6.To4(); v4 != nil {
 			ip4 = binary.BigEndian.Uint32(v4)
-			return e.ipv4ToHost(ip4), port, ip4, true
+			return darwinAFInet6, e.ipv4ToHost(ip4), port, ip4, ip6, true
 		}
-		return ip6.String(), port, 0, true
+		return darwinAFInet6, parsed6.String(), port, 0, ip6, true
 	}
-	return "", 0, 0, false
+	return 0, "", 0, 0, ip6, false
+}
+
+func (e *Env) parseDarwinSockaddr(addrPtr uint64, addrLen uint32) (host string, port int, ip4 uint32, ok bool) {
+	_, host, port, ip4, _, ok = e.parseDarwinSockaddrFull(addrPtr, addrLen)
+	return host, port, ip4, ok
 }
 
 func (e *Env) writeDarwinSockaddrIn(addrPtr, lenPtr uint64, ip4 uint32, port int) {
@@ -413,6 +603,55 @@ func (e *Env) writeDarwinSockaddrIn(addrPtr, lenPtr uint64, ip4 uint32, port int
 	if n > 0 {
 		_ = e.RT.Mem.WriteBytes(addrPtr, raw[:n])
 	}
+}
+
+func (e *Env) writeDarwinSockaddrIn6(addrPtr, lenPtr uint64, ip6 [16]byte, port int) {
+	if addrPtr == 0 {
+		return
+	}
+	maxLen := uint32(28)
+	if lenPtr != 0 {
+		maxLen = e.RT.Mem.Read32(lenPtr)
+		e.RT.Mem.Write32(lenPtr, 28)
+	}
+	var raw [28]byte
+	raw[0] = 28 // sin6_len
+	raw[1] = darwinAFInet6
+	binary.BigEndian.PutUint16(raw[2:4], uint16(port))
+	copy(raw[8:24], ip6[:])
+	n := int(maxLen)
+	if n > 28 {
+		n = 28
+	}
+	if n > 0 {
+		_ = e.RT.Mem.WriteBytes(addrPtr, raw[:n])
+	}
+}
+
+func (e *Env) writeDarwinFromAddr(s *darwinSocket, addrPtr, lenPtr uint64, host string, port int) {
+	if addrPtr == 0 || host == "" {
+		return
+	}
+	if s != nil && s.domain == darwinAFInet6 {
+		var ip6 [16]byte
+		if parsed := net.ParseIP(strings.Trim(host, "[]")); parsed != nil && parsed.To4() == nil && len(parsed.To16()) == 16 {
+			copy(ip6[:], parsed.To16())
+			e.writeDarwinSockaddrIn6(addrPtr, lenPtr, ip6, port)
+			return
+		}
+		ip4 := e.resolveUDPFromIPv4(s, host, port)
+		if ip4 == 0x7f000001 {
+			ip6[15] = 1
+		} else {
+			ip6[10] = 0xff
+			ip6[11] = 0xff
+			binary.BigEndian.PutUint32(ip6[12:16], ip4)
+		}
+		e.writeDarwinSockaddrIn6(addrPtr, lenPtr, ip6, port)
+		return
+	}
+	ip4 := e.resolveUDPFromIPv4(s, host, port)
+	e.writeDarwinSockaddrIn(addrPtr, lenPtr, ip4, port)
 }
 
 const (
@@ -604,14 +843,22 @@ func (e *Env) socketWrite(s *darwinSocket, payload []byte, dstHost string, dstPo
 				return 0, darwinENETUNREACH
 			}
 			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				_ = uc.Close()
+				return 0, darwinEPIPE
+			}
 			if s.udpConn == nil {
 				s.udpConn = uc
+				syncUDPLocalPort(s, uc)
+				s.mu.Unlock()
 				e.startUDPRxPump(s, uc)
 			} else {
+				 existing := s.udpConn
+				s.mu.Unlock()
 				_ = uc.Close()
-				uc = s.udpConn
+				uc = existing
 			}
-			s.mu.Unlock()
 		}
 		n, err := uc.SendTo(payload, dstHost, dstPort)
 		if err != nil {
@@ -974,25 +1221,6 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 	rt.RegisterSymbol("_dlclose", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_dlerror", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 
-	onceDone := map[uint64]bool{}
-	var onceMu sync.Mutex
-	rt.RegisterSymbol("_pthread_once", func(rt *objc.Runtime) {
-		oncePtr, fn := rt.CPU.X[0], rt.CPU.X[1]
-		if oncePtr == 0 || fn == 0 {
-			rt.CPU.X[0] = 0
-			return
-		}
-		onceMu.Lock()
-		already := onceDone[oncePtr]
-		if !already {
-			onceDone[oncePtr] = true
-		}
-		onceMu.Unlock()
-		if !already {
-			_, _ = rt.CPU.Call(fn)
-		}
-		rt.CPU.X[0] = 0
-	})
 	nextTLSKey := uint64(0x100)
 	var tlsKeyMu sync.Mutex
 	rt.RegisterSymbol("_pthread_key_create", func(rt *objc.Runtime) {
@@ -1153,6 +1381,16 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
+		if cleanDev := path.Clean(p); cleanDev == "/dev/urandom" || cleanDev == "/dev/random" {
+			if sl, ok := rt.Mem.Slice(bufPtr, 144); ok {
+				clear(sl)
+			}
+			rt.Mem.Write16(bufPtr+4, 0020666) // S_IFCHR | 0666
+			rt.Mem.Write16(bufPtr+6, 1)
+			rt.Mem.Write32(bufPtr+24, (14<<24)|1)
+			rt.CPU.X[0] = 0
+			return
+		}
 		ex, isDir := e.VFS.Exists(p)
 		if !ex {
 			e.setDarwinErrno(darwinENOENT)
@@ -1271,7 +1509,8 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		case "utun0", "utun1", "utun2":
 			rt.CPU.X[0] = 3
 		default:
-			rt.CPU.X[0] = 2
+			e.setDarwinErrno(darwinENXIO)
+			rt.CPU.X[0] = 0
 		}
 	})
 
@@ -1380,7 +1619,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			return
 		}
 		s := ent.sock
-		host, port, ip4, ok := e.parseDarwinSockaddr(addrPtr, addrLen)
+		_, host, port, ip4, ip6, ok := e.parseDarwinSockaddrFull(addrPtr, addrLen)
 		if !ok {
 			e.setDarwinErrno(darwinEINVAL)
 			rt.CPU.X[0] = ^uint64(0)
@@ -1390,7 +1629,9 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		s.peerHost = host
 		s.peerPort = port
 		s.peerIP = ip4
+		s.peerIP6 = ip6
 		if s.sockType == darwinSockDgram {
+			s.recordUDPSynthTargetLocked(port, ip4)
 			s.connected = true
 			s.writeGen++
 			uc := s.udpConn
@@ -1399,13 +1640,15 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			if uc == nil {
 				if nuc, err := e.NetDialer.OpenUDP(lp); err == nil {
 					s.mu.Lock()
-					if s.udpConn == nil {
+					if !s.closed && s.udpConn == nil {
 						s.udpConn = nuc
+						syncUDPLocalPort(s, nuc)
+						s.mu.Unlock()
 						e.startUDPRxPump(s, nuc)
 					} else {
+						s.mu.Unlock()
 						_ = nuc.Close()
 					}
-					s.mu.Unlock()
 				}
 			}
 			rt.CPU.X[0] = 0
@@ -1486,7 +1729,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
-		_, port, _, ok := e.parseDarwinSockaddr(rt.CPU.X[1], uint32(rt.CPU.X[2]))
+		fam, _, port, ip4, ip6, ok := e.parseDarwinSockaddrFull(rt.CPU.X[1], uint32(rt.CPU.X[2]))
 		if !ok {
 			e.setDarwinErrno(darwinEINVAL)
 			rt.CPU.X[0] = ^uint64(0)
@@ -1494,24 +1737,89 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		s := ent.sock
 		s.mu.Lock()
-		s.localPort = port
+		if fam == darwinAFInet6 {
+			s.boundIP6 = ip6
+		} else {
+			s.boundIP4 = ip4
+		}
 		isUDP := s.sockType == darwinSockDgram
 		hasUDP := s.udpConn != nil
 		s.mu.Unlock()
-		if isUDP && !hasUDP {
-			uc, err := e.NetDialer.OpenUDP(port)
-			if err != nil {
-				e.setDarwinErrno(darwinEADDRINUSE)
-				rt.CPU.X[0] = ^uint64(0)
-				return
+		if isUDP {
+			if !hasUDP {
+				uc, err := e.NetDialer.OpenUDP(port)
+				if err != nil {
+					e.setDarwinErrno(darwinEADDRINUSE)
+					rt.CPU.X[0] = ^uint64(0)
+					return
+				}
+				s.mu.Lock()
+				if s.closed || s.udpConn != nil {
+					s.mu.Unlock()
+					_ = uc.Close()
+					rt.CPU.X[0] = 0
+					return
+				}
+				s.udpConn = uc
+				s.localPort = port
+				syncUDPLocalPort(s, uc)
+				needEph := s.localPort == 0
+				s.mu.Unlock()
+				if needEph {
+					eph := e.allocEphemeralPort()
+					s.mu.Lock()
+					if s.localPort == 0 {
+						s.localPort = eph
+					}
+					s.mu.Unlock()
+				}
+				e.startUDPRxPump(s, uc)
+			} else if port > 0 {
+				s.mu.Lock()
+				s.localPort = port
+				s.mu.Unlock()
+			}
+		} else {
+			if port == 0 {
+				port = e.allocEphemeralPort()
 			}
 			s.mu.Lock()
-			s.udpConn = uc
+			s.localPort = port
 			s.mu.Unlock()
-			e.startUDPRxPump(s, uc)
 		}
 		rt.CPU.X[0] = 0
 	})
+
+	findReusableDarwinListener := func(s *darwinSocket, lp int) *darwinSharedListener {
+		if lp <= 0 {
+			return nil
+		}
+		s.mu.Lock()
+		sReusePort := s.reusePort
+		sDomain := s.domain
+		s.mu.Unlock()
+
+		e.posixMu.Lock()
+		cands := make([]*darwinSocket, 0, len(e.posixFDs))
+		for _, ent := range e.posixFDs {
+			if ent != nil && ent.sock != nil && ent.sock != s {
+				cands = append(cands, ent.sock)
+			}
+		}
+		e.posixMu.Unlock()
+
+		for _, other := range cands {
+			other.mu.Lock()
+			sl := other.sharedLn
+			ok := !other.closed && other.listening && other.localPort == lp && sl != nil &&
+				((sReusePort && other.reusePort) || sDomain != other.domain)
+			other.mu.Unlock()
+			if ok && sl.attach(s) {
+				return sl
+			}
+		}
+		return nil
+	}
 
 	rt.RegisterSymbol("_listen", func(rt *objc.Runtime) {
 		fd := int32(rt.CPU.X[0])
@@ -1530,37 +1838,82 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = 0
 			return
 		}
+		if sl := findReusableDarwinListener(s, lp); sl != nil {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				tl, queued := sl.detach(s)
+				if tl != nil {
+					_ = tl.Close()
+				}
+				for _, ac := range queued {
+					if ac.conn != nil {
+						_ = ac.conn.Close()
+					}
+				}
+				e.setDarwinErrno(darwinEBADF)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			s.sharedLn = sl
+			s.localPort = sl.port
+			s.listening = true
+			s.mu.Unlock()
+			rt.CPU.X[0] = 0
+			return
+		}
 		ln, err := e.NetDialer.ListenTCP(lp)
 		if err != nil {
 			e.setDarwinErrno(darwinEADDRINUSE)
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
+		sl := &darwinSharedListener{
+			ln:      ln,
+			port:    ln.Port(),
+			members: []*darwinSocket{s},
+		}
 		s.mu.Lock()
-		s.tcpListener = ln
+		if s.closed {
+			s.mu.Unlock()
+			_ = ln.Close()
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		s.sharedLn = sl
 		s.localPort = ln.Port()
 		s.listening = true
 		s.mu.Unlock()
+		atomic.AddInt32(&e.activeNetOps, 1)
 		go func() {
+			defer atomic.AddInt32(&e.activeNetOps, -1)
 			for {
 				conn, host, port, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				s.mu.Lock()
-				if s.closed {
-					s.mu.Unlock()
+				sl.mu.Lock()
+				if sl.closed || len(sl.members) == 0 {
+					sl.mu.Unlock()
 					_ = conn.Close()
 					return
 				}
-				if len(s.acceptQueue) >= darwinMaxAcceptQueue {
-					s.mu.Unlock()
+				if len(sl.acceptQueue) >= darwinMaxAcceptQueue {
+					sl.mu.Unlock()
 					_ = conn.Close()
 					continue
 				}
-				s.acceptQueue = append(s.acceptQueue, darwinAccepted{conn: conn, host: host, port: port})
-				s.readGen++
-				s.mu.Unlock()
+				sl.acceptQueue = append(sl.acceptQueue, darwinAccepted{conn: conn, host: host, port: port})
+				members := append([]*darwinSocket(nil), sl.members...)
+				sl.mu.Unlock()
+				for _, m := range members {
+					m.mu.Lock()
+					if !m.closed {
+						m.readGen++
+					}
+					m.mu.Unlock()
+				}
 				if e.WakeWorkers != nil {
 					e.WakeWorkers(1, true)
 				}
@@ -1580,20 +1933,20 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		s := ent.sock
 		s.mu.Lock()
-		if len(s.acceptQueue) == 0 {
-			s.mu.Unlock()
+		sl := s.sharedLn
+		nb := s.nonBlock
+		dom := s.domain
+		s.mu.Unlock()
+		ac, ok := sl.popAccept()
+		if !ok {
 			e.setDarwinErrno(darwinEAGAIN)
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
-		ac := s.acceptQueue[0]
-		s.acceptQueue = s.acceptQueue[1:]
-		nb := s.nonBlock
-		s.mu.Unlock()
 
 		peerIP := e.hostToIPv4(ac.host)
 		cs := &darwinSocket{
-			domain:    darwinAFInet,
+			domain:    dom,
 			sockType:  darwinSockStream,
 			nonBlock:  nb,
 			connected: true,
@@ -1605,7 +1958,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		e.startTCPRxPump(cs, ac.conn)
 		if addrPtr != 0 {
-			e.writeDarwinSockaddrIn(addrPtr, lenPtr, peerIP, ac.port)
+			e.writeDarwinFromAddr(cs, addrPtr, lenPtr, ac.host, ac.port)
 		}
 		nfd := e.allocPosixFD(&darwinFD{kind: "socket", sock: cs})
 		rt.CPU.X[0] = uint64(int64(nfd))
@@ -1646,12 +1999,97 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		dstHost, dstPort := "", 0
 		if addrPtr != 0 {
-			if h, p, _, ok := e.parseDarwinSockaddr(addrPtr, addrLen); ok {
+			if h, p, ip4, ok := e.parseDarwinSockaddr(addrPtr, addrLen); ok {
 				dstHost, dstPort = h, p
+				if ent.sock.sockType == darwinSockDgram {
+					ent.sock.mu.Lock()
+					ent.sock.recordUDPSynthTargetLocked(p, ip4)
+					ent.sock.mu.Unlock()
+				}
 			}
 		}
 		payload := rt.Mem.ReadBytes(bufPtr, length)
 		n, errno := e.socketWrite(ent.sock, payload, dstHost, dstPort)
+		if errno != 0 {
+			e.setDarwinErrno(errno)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		rt.CPU.X[0] = uint64(n)
+	})
+
+	rt.RegisterSymbol("_sendmsg", func(rt *objc.Runtime) {
+		// Darwin struct msghdr (48 bytes on ARM64):
+		// 0: msg_name(u64), 8: msg_namelen(u32), 16: msg_iov(u64), 24: msg_iovlen(i32),
+		// 32: msg_control(u64), 40: msg_controllen(u32), 44: msg_flags(i32)
+		fd := int32(rt.CPU.X[0])
+		msgPtr := rt.CPU.X[1]
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if msgPtr == 0 {
+			e.setDarwinErrno(darwinEFAULT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		namePtr := rt.Mem.Read64(msgPtr + 0)
+		nameLen := rt.Mem.Read32(msgPtr + 8)
+		iovPtr := rt.Mem.Read64(msgPtr + 16)
+		iovLen := int(int32(rt.Mem.Read32(msgPtr + 24)))
+		if iovLen < 0 || iovLen > darwinMaxIOVCount {
+			e.setDarwinErrno(darwinEMSGSIZE)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if iovLen > 0 && iovPtr == 0 {
+			e.setDarwinErrno(darwinEFAULT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		dstHost, dstPort := "", 0
+		if namePtr != 0 {
+			h, p, ip4, ok := e.parseDarwinSockaddr(namePtr, nameLen)
+			if !ok {
+				e.setDarwinErrno(darwinEINVAL)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			dstHost, dstPort = h, p
+			if ent.sock.sockType == darwinSockDgram {
+				ent.sock.mu.Lock()
+				ent.sock.recordUDPSynthTargetLocked(p, ip4)
+				ent.sock.mu.Unlock()
+			}
+		}
+		var combined []byte
+		for i := 0; i < iovLen; i++ {
+			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
+			ln := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
+			if ln == 0 {
+				continue
+			}
+			if base == 0 {
+				e.setDarwinErrno(darwinEFAULT)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			if ln > darwinMaxIOVBytes || uint64(len(combined))+ln > darwinMaxIOVBytes {
+				e.setDarwinErrno(darwinEMSGSIZE)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			chunk := rt.Mem.ReadBytes(base, ln)
+			if uint64(len(chunk)) != ln {
+				e.setDarwinErrno(darwinEFAULT)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
+			combined = append(combined, chunk...)
+		}
+		n, errno := e.socketWrite(ent.sock, combined, dstHost, dstPort)
 		if errno != 0 {
 			e.setDarwinErrno(errno)
 			rt.CPU.X[0] = ^uint64(0)
@@ -1709,7 +2147,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		_ = rt.Mem.WriteBytes(bufPtr, data)
 		if addrPtr != 0 && host != "" {
-			e.writeDarwinSockaddrIn(addrPtr, lenPtr, e.hostToIPv4(host), port)
+			e.writeDarwinFromAddr(ent.sock, addrPtr, lenPtr, host, port)
 		}
 		rt.CPU.X[0] = uint64(len(data))
 	})
@@ -1721,8 +2159,13 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		fd := int32(rt.CPU.X[0])
 		msgPtr := rt.CPU.X[1]
 		ent := e.getPosixFD(fd)
-		if ent == nil || ent.sock == nil || msgPtr == 0 {
+		if ent == nil || ent.sock == nil {
 			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if msgPtr == 0 {
+			e.setDarwinErrno(darwinEFAULT)
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
@@ -1734,9 +2177,23 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
+		if iovLen > 0 && iovPtr == 0 {
+			e.setDarwinErrno(darwinEFAULT)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
 		totalCap := 0
 		for i := 0; i < iovLen; i++ {
+			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
 			seg := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
+			if seg == 0 {
+				continue
+			}
+			if base == 0 {
+				e.setDarwinErrno(darwinEFAULT)
+				rt.CPU.X[0] = ^uint64(0)
+				return
+			}
 			if seg > uint64(darwinMaxIOVBytes-totalCap) {
 				totalCap = darwinMaxIOVBytes
 				break
@@ -1760,17 +2217,19 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		rem := data
 		for i := 0; i < iovLen && len(rem) > 0; i++ {
 			base := rt.Mem.Read64(iovPtr + uint64(i)*16)
-			ln := int(rt.Mem.Read64(iovPtr + uint64(i)*16 + 8))
-			if ln > len(rem) {
-				ln = len(rem)
+			seg := rt.Mem.Read64(iovPtr + uint64(i)*16 + 8)
+			if seg == 0 || base == 0 {
+				continue
 			}
-			if base != 0 && ln > 0 {
-				_ = rt.Mem.WriteBytes(base, rem[:ln])
-				rem = rem[ln:]
+			ln := len(rem)
+			if seg < uint64(ln) {
+				ln = int(seg)
 			}
+			_ = rt.Mem.WriteBytes(base, rem[:ln])
+			rem = rem[ln:]
 		}
 		if namePtr != 0 && host != "" {
-			e.writeDarwinSockaddrIn(namePtr, msgPtr+8, e.hostToIPv4(host), port)
+			e.writeDarwinFromAddr(ent.sock, namePtr, msgPtr+8, host, port)
 		}
 		rt.Mem.Write32(msgPtr+40, 0) // msg_controllen = 0
 		rt.Mem.Write32(msgPtr+44, 0) // msg_flags = 0
@@ -1812,6 +2271,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		if ent != nil && ent.pipe != nil {
 			ent.pipe.mu.Lock()
 			ent.pipe.buf = append(ent.pipe.buf, combined...)
+			ent.pipe.readGen++
 			ent.pipe.mu.Unlock()
 			if e.WakeWorkers != nil {
 				e.WakeWorkers(1, true)
@@ -1849,6 +2309,34 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 	})
 
 	rt.RegisterSymbol("_setsockopt", func(rt *objc.Runtime) {
+		fd := int32(rt.CPU.X[0])
+		level := int(uint32(rt.CPU.X[1]))
+		optname := int(int32(rt.CPU.X[2]))
+		valPtr, optLen := rt.CPU.X[3], uint32(rt.CPU.X[4])
+		ent := e.getPosixFD(fd)
+		if ent == nil || ent.sock == nil {
+			e.setDarwinErrno(darwinEBADF)
+			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		flag := false
+		if valPtr != 0 && optLen > 0 {
+			if optLen >= 4 {
+				flag = rt.Mem.Read32(valPtr) != 0
+			} else {
+				flag = rt.Mem.Read8(valPtr) != 0
+			}
+		}
+		ent.sock.mu.Lock()
+		switch {
+		case level == darwinSOLSocket && optname == darwinSOReuseAddr:
+			ent.sock.reuseAddr = flag
+		case level == darwinSOLSocket && optname == darwinSOReusePort:
+			ent.sock.reusePort = flag
+		case level == darwinIPProtoIPv6 && optname == darwinIPv6V6Only:
+			ent.sock.v6Only = flag
+		}
+		ent.sock.mu.Unlock()
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_getsockopt", func(rt *objc.Runtime) {
@@ -1864,14 +2352,18 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		val := int32(0)
 		ent.sock.mu.Lock()
-		if level == darwinSOLSocket {
-			switch optname {
-			case darwinSOError:
-				val = ent.sock.connectErr
-				ent.sock.connectErr = 0
-			case darwinSOType:
-				val = int32(ent.sock.sockType)
-			}
+		switch {
+		case level == darwinSOLSocket && optname == darwinSOError:
+			val = ent.sock.connectErr
+			ent.sock.connectErr = 0
+		case level == darwinSOLSocket && optname == darwinSOType:
+			val = int32(ent.sock.sockType)
+		case level == darwinSOLSocket && optname == darwinSOReuseAddr && ent.sock.reuseAddr:
+			val = 1
+		case level == darwinSOLSocket && optname == darwinSOReusePort && ent.sock.reusePort:
+			val = 1
+		case level == darwinIPProtoIPv6 && optname == darwinIPv6V6Only && ent.sock.v6Only:
+			val = 1
 		}
 		ent.sock.mu.Unlock()
 		if valPtr != 0 {
@@ -1891,13 +2383,62 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
-		ent.sock.mu.Lock()
-		lp := ent.sock.localPort
+		s := ent.sock
+		s.mu.Lock()
+		syncUDPLocalPort(s, s.udpConn)
+		lp := s.localPort
+		dom := s.domain
+		conn := s.connected
+		b4 := s.boundIP4
+		b6 := s.boundIP6
+		pHost := s.peerHost
+		pIP4 := s.peerIP
+		pIP6 := s.peerIP6
+		s.mu.Unlock()
 		if lp == 0 {
-			lp = 51000 + int(fd)
+			lp = e.allocEphemeralPort()
+			s.mu.Lock()
+			if s.localPort == 0 {
+				s.localPort = lp
+			} else {
+				lp = s.localPort
+			}
+			s.mu.Unlock()
 		}
-		ent.sock.mu.Unlock()
-		e.writeDarwinSockaddrIn(rt.CPU.X[1], rt.CPU.X[2], 0x7f000001, lp)
+		if dom == darwinAFInet6 {
+			ip6 := b6
+			if ip6 == ([16]byte{}) && conn {
+				isV4Mapped := pIP6 == ([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, pIP6[12], pIP6[13], pIP6[14], pIP6[15]}) && (pIP6[10] == 0xff && pIP6[11] == 0xff)
+				isLoop := pIP4 == 0x7f000001 || (pIP4>>24) == 127 || netbus.IsLoopbackHost(pHost) || net.IP(pIP6[:]).IsLoopback()
+				if isV4Mapped {
+					ip6[10], ip6[11] = 0xff, 0xff
+					if isLoop {
+						binary.BigEndian.PutUint32(ip6[12:16], 0x7f000001)
+					} else {
+						binary.BigEndian.PutUint32(ip6[12:16], darwinVirtualIPv4)
+					}
+				} else if isLoop {
+					ip6[15] = 1 // ::1
+				} else {
+					// Deterministic virtual ULA address fd00::1:6c matching _getifaddrs en0
+					ip6[0] = 0xfd
+					ip6[13] = 0x01
+					ip6[15] = 0x6c
+				}
+			}
+			e.writeDarwinSockaddrIn6(rt.CPU.X[1], rt.CPU.X[2], ip6, lp)
+			rt.CPU.X[0] = 0
+			return
+		}
+		ip4 := b4
+		if ip4 == 0 && conn {
+			if pIP4 == 0x7f000001 || (pIP4>>24) == 127 || netbus.IsLoopbackHost(pHost) {
+				ip4 = 0x7f000001
+			} else {
+				ip4 = darwinVirtualIPv4 // 10.0.2.15 (en0)
+			}
+		}
+		e.writeDarwinSockaddrIn(rt.CPU.X[1], rt.CPU.X[2], ip4, lp)
 		rt.CPU.X[0] = 0
 	})
 
@@ -1909,14 +2450,27 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 			rt.CPU.X[0] = ^uint64(0)
 			return
 		}
-		ent.sock.mu.Lock()
-		ok := ent.sock.connected
-		ip := ent.sock.peerIP
-		port := ent.sock.peerPort
-		ent.sock.mu.Unlock()
+		s := ent.sock
+		s.mu.Lock()
+		ok := s.connected
+		dom := s.domain
+		ip := s.peerIP
+		ip6 := s.peerIP6
+		port := s.peerPort
+		s.mu.Unlock()
 		if !ok {
 			e.setDarwinErrno(darwinENOTCONN)
 			rt.CPU.X[0] = ^uint64(0)
+			return
+		}
+		if dom == darwinAFInet6 {
+			if ip6 == ([16]byte{}) && ip != 0 {
+				ip6[10] = 0xff
+				ip6[11] = 0xff
+				binary.BigEndian.PutUint32(ip6[12:16], ip)
+			}
+			e.writeDarwinSockaddrIn6(rt.CPU.X[1], rt.CPU.X[2], ip6, port)
+			rt.CPU.X[0] = 0
 			return
 		}
 		e.writeDarwinSockaddrIn(rt.CPU.X[1], rt.CPU.X[2], ip, port)
@@ -2012,7 +2566,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 								rev |= pollIn
 							}
 						} else if s.listening {
-							if len(s.acceptQueue) > 0 {
+							if s.sharedLn.pendingCount() > 0 {
 								rev |= pollIn
 							}
 						} else if len(s.rxBuf) > 0 || s.eof || s.closed || s.connectErr != 0 {
@@ -2155,6 +2709,9 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 				}
 				if filter == darwinEvfiltUser && (fflags&darwinNoteTrigger) != 0 {
 					reg.triggered = true
+					if e.WakeWorkers != nil {
+						e.WakeWorkers(1, true)
+					}
 				}
 			} else {
 				reg := kq.regs[key]
@@ -2250,8 +2807,8 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 								ready = true
 							}
 						} else if s.listening {
-							if len(s.acceptQueue) > 0 {
-								avail = int64(len(s.acceptQueue))
+							if pend := s.sharedLn.pendingCount(); pend > 0 {
+								avail = int64(pend)
 								ready = true
 							}
 						} else {
@@ -2279,8 +2836,10 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 						fent.pipe.mu.Lock()
 						avail := int64(len(fent.pipe.buf))
 						closed := fent.pipe.closed
+						rgen := fent.pipe.readGen
 						fent.pipe.mu.Unlock()
-						if avail > 0 || closed {
+						if (avail > 0 || closed) && (!reg.clear || avail > 0 || rgen != reg.lastGen) {
+							reg.lastGen = rgen
 							evFlags := reg.flags
 							if closed {
 								evFlags |= darwinEvEOF

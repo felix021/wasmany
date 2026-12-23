@@ -23,6 +23,12 @@ type UDPConn interface {
 	Close() error
 }
 
+// UDPLocalPorter is implemented by UDPConn backends that allocate a concrete
+// local ephemeral port when OpenUDP(0) is called.
+type UDPLocalPorter interface {
+	LocalPort() int
+}
+
 type TCPListener interface {
 	Accept() (NetConn, string, int, error)
 	Port() int
@@ -37,7 +43,7 @@ type Dialer interface {
 }
 
 func IsLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	h := strings.Trim(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")), "[]")
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "::1" || h == "0.0.0.0" {
 		return true
 	}

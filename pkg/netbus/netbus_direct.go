@@ -61,6 +61,16 @@ type directUDPConn struct {
 	pc *net.UDPConn
 }
 
+func (u *directUDPConn) LocalPort() int {
+	if u.pc == nil {
+		return 0
+	}
+	if ua, ok := u.pc.LocalAddr().(*net.UDPAddr); ok {
+		return ua.Port
+	}
+	return 0
+}
+
 func (u *directUDPConn) SendTo(data []byte, host string, port int) (int, error) {
 	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
@@ -78,7 +88,11 @@ func (u *directUDPConn) RecvFrom() (UDPPacket, error) {
 	host := ""
 	port := 0
 	if addr != nil {
-		host = addr.IP.String()
+		if v4 := addr.IP.To4(); v4 != nil {
+			host = v4.String()
+		} else {
+			host = addr.IP.String()
+		}
 		port = addr.Port
 	}
 	return UDPPacket{Data: append([]byte(nil), buf[:n]...), Host: host, Port: port}, nil

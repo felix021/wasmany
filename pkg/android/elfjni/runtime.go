@@ -19,8 +19,12 @@ import (
 type TrapFunc func(cpu *arm64.CPU) error
 
 type epollEntry struct {
-	events uint32
-	data   uint64
+	events       uint32
+	data         uint64
+	lastReadGen  uint64
+	lastWriteGen uint64
+	modGen       uint64
+	disabled     bool
 }
 
 type VFSFile struct {
@@ -35,11 +39,14 @@ type VFSFile struct {
 	Kind   string // "", "pipe_r", "pipe_w", "eventfd", "epoll", "devnull", "urandom", "stdout", "stderr", "sock_tcp", "sock_udp"
 	Buf    []byte
 	Peer   *VFSFile
-	EvVal  uint64
-	Closed bool
+	EvVal    uint64
+	Closed   bool
+	readGen  uint64
+	writeGen uint64
 
 	// Epoll interest list (when Kind == "epoll")
-	EpollMap map[int32]epollEntry
+	EpollMap    map[int32]epollEntry
+	epollModSeq uint64
 
 	// Socket state (implemented in net.go)
 	Sock *NetSocket
@@ -168,8 +175,9 @@ type Runtime struct {
 	// Synthetic DNS map (10.250.x.y <-> hostname) so browser Wasm doesn't need raw DNS
 	dnsMu     sync.Mutex
 	dnsHostIP map[string]uint32
-	dnsIPHost map[uint32]string
-	nextDynIP uint32
+	dnsIPHost   map[uint32]string
+	nextDynIP   uint32
+	nextEphPort int
 
 	// Synthetic AOSP art::DexFile objects allocated for InMemoryDexClassLoader mCookie
 	artDexMu        sync.Mutex

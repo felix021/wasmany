@@ -135,7 +135,8 @@ func (r *Runtime) ensureNative() error {
 	r.looperWake = make(map[uint64]chan struct{})
 	r.dnsHostIP = make(map[string]uint32)
 	r.dnsIPHost = make(map[uint32]string)
-	r.nextDynIP = 0x0afa0001 // 10.250.0.1
+	r.nextDynIP = 0xc6120001 // 198.18.0.1/15 synthetic DNS range
+	r.nextEphPort = 49152
 	r.nextHandle = 0x1000
 	r.handles = make(map[uint64]*vm.Object)
 	r.objToGlobal = make(map[*vm.Object]uint64)
