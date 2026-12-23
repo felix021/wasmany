@@ -1059,10 +1059,24 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 	td := &schemeTaskData{req: req, status: 200, headers: map[string]string{}}
 	task := e.RT.AllocHostObj("WKURLSchemeTask", td)
 	e.RT.CallObjC(handler, "webView:startURLSchemeTask:", e.ActiveWebView, task)
-	for i := 0; i < 120 && !td.done; i++ {
+	// Tauri's iOS IPC handler answers asynchronously. ACL/argument rejections
+	// come back inside the fast pump window, while async command results only
+	// land once the guest runtime polls the command future (often past 120
+	// iterations). Keep pumping until didFinish/didFailWithError (or a short
+	// grace window once response bytes have arrived) up to a bounded deadline.
+	deadline := time.Now().Add(20 * time.Second)
+	var bodyGrace time.Time
+	for i := 0; !td.done && (i < 120 || time.Now().Before(deadline)); i++ {
 		e.RT.DrainQueues(200)
 		if td.done {
 			break
+		}
+		if len(td.body) > 0 {
+			if bodyGrace.IsZero() {
+				bodyGrace = time.Now().Add(100 * time.Millisecond)
+			} else if time.Now().After(bodyGrace) {
+				break
+			}
 		}
 		if e.ActiveAlert != 0 {
 			if e.OnUIUpdate != nil {

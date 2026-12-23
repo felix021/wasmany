@@ -2725,14 +2725,17 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 		return nil
 	}
-	// Advanced SIMD shift by immediate (SHL/SSHR/USHR/SRI/SLI/SSHLL/USHLL/SHRN): immh != 0
-	if (ins&0x9f800400) == 0x0f000400 && ((ins>>19)&0xf) != 0 {
+	// Advanced SIMD shift by immediate (vector: bit28=0, scalar: bit30=1, bit28=1).
+	// Per ARMv8-A, scalar SHL/SSHR/USHR/SRSHR/URSHR/SSRA/USRA/SRSRA/URSRA/SLI/SRI
+	// operate on 64-bit Dd/Dn (immh=1xxx) and zero-extend the result to 128 bits (V[rd][1]=0).
+	if (((ins & 0x9f800400) == 0x0f000400) || ((ins & 0xdf800400) == 0x5f000400)) && ((ins>>19)&0xf) != 0 {
 		q := (ins >> 30) & 1
 		u := (ins >> 29) & 1
 		immh := (ins >> 19) & 0xf
 		immb := (ins >> 16) & 7
 		opcode := (ins >> 11) & 0x1f
 		imm7 := (immh << 3) | immb
+		scalar := (ins>>28)&1 == 1
 
 		var esize uint
 		switch {
@@ -2757,7 +2760,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			return int64(v<<sh) >> sh
 		}
 
-		if opcode == 0x14 && esize < 64 { // SSHLL(2) (u=0) / USHLL(2) (u=1)
+		if !scalar && opcode == 0x14 && esize < 64 { // SSHLL(2) (u=0) / USHLL(2) (u=1)
 			srcWord := c.V[rn][0]
 			if q == 1 {
 				srcWord = c.V[rn][1]
@@ -2789,7 +2792,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			c.V[rd][1] = out[1]
 			return nil
 		}
-		if opcode == 0x10 && u == 0 && esize < 64 { // SHRN(2)
+		if !scalar && opcode == 0x10 && u == 0 && esize < 64 { // SHRN(2)
 			srcEsize := esize * 2
 			var srcMask uint64 = ^uint64(0)
 			if srcEsize < 64 {
@@ -2816,9 +2819,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			}
 			return nil
 		}
-		if opcode == 0x00 || opcode == 0x02 || opcode == 0x04 || opcode == 0x06 || opcode == 0x0a || (opcode == 0x08 && u == 1) {
+		if (!scalar || esize == 64) && (opcode == 0x00 || opcode == 0x02 || opcode == 0x04 || opcode == 0x06 || opcode == 0x0a || (opcode == 0x08 && u == 1)) {
 			words := 1
-			if q == 1 {
+			if q == 1 && !scalar {
 				words = 2
 			}
 			lanes := uint(64) / esize

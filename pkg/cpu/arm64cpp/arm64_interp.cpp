@@ -1780,20 +1780,21 @@ struct Interp {
             return 0;
         }
 
-        // Advanced SIMD shift by immediate
-        if ((ins & 0x9f800400u) == 0x0f000400u && ((ins >> 19) & 0xfu) != 0u) {
+        // Advanced SIMD shift by immediate (vector: bit28=0, scalar: bit30=1, bit28=1)
+        if ((((ins & 0x9f800400u) == 0x0f000400u) || ((ins & 0xdf800400u) == 0x5f000400u)) && ((ins >> 19) & 0xfu) != 0u) {
             uint32_t q = (ins >> 30) & 1u;
             uint32_t u = (ins >> 29) & 1u;
             uint32_t immh = (ins >> 19) & 0xfu;
             uint32_t immb = (ins >> 16) & 7u;
             uint32_t opcode = (ins >> 11) & 0x1fu;
             uint32_t imm7 = (immh << 3) | immb;
+            bool scalar = ((ins >> 28) & 1u) != 0u;
             uint32_t esize = (immh & 8u) ? 64u : ((immh & 4u) ? 32u : ((immh & 2u) ? 16u : 8u));
             uint32_t lsh = imm7 - esize;
             uint32_t rsh = 2u * esize - imm7;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
 
-            if (opcode == 0x14u && esize < 64u) { // SSHLL / USHLL
+            if (!scalar && opcode == 0x14u && esize < 64u) { // SSHLL / USHLL
                 uint64_t srcWord = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
                 uint32_t dstEsize = esize * 2u;
                 uint64_t dstMask = (dstEsize == 64u) ? ~0ULL : ((1ULL << dstEsize) - 1ULL);
@@ -1811,7 +1812,7 @@ struct Interp {
                 cpu->v_hi[rd] = out1;
                 return 0;
             }
-            if (opcode == 0x10u && u == 0u && esize < 64u) { // SHRN(2)
+            if (!scalar && opcode == 0x10u && u == 0u && esize < 64u) { // SHRN(2)
                 uint32_t srcEsize = esize * 2u;
                 uint64_t srcMask = (srcEsize == 64u) ? ~0ULL : ((1ULL << srcEsize) - 1ULL);
                 uint32_t lanes = 64u / esize;
@@ -1830,8 +1831,8 @@ struct Interp {
                 }
                 return 0;
             }
-            if (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u || opcode == 0x06u || opcode == 0x0au || (opcode == 0x08u && u == 1u)) {
-                int words = q ? 2 : 1;
+            if ((!scalar || esize == 64u) && (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u || opcode == 0x06u || opcode == 0x0au || (opcode == 0x08u && u == 1u))) {
+                int words = (q && !scalar) ? 2 : 1;
                 uint32_t lanes = 64u / esize;
                 uint64_t out[2] = {0, 0};
                 auto shrElem = [&](uint64_t a, bool round) -> uint64_t {

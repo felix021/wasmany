@@ -4,6 +4,12 @@ See the [mobile compatibility review](mobile-compatibility-review.md) for curren
 
 ## Completed Milestones
 
+### v0.6.5
+
+- **ARM64 Scalar NEON Shift-by-Immediate**: implemented ARMv8-A 64-bit scalar SIMD shift-by-immediate (`SHL`/`SSHR`/`USHR`/`SRSHR`/`URSHR`/`SSRA`/`USRA`/`SRSRA`/`URSRA`/`SLI`/`SRI`, `Q=1`, `bit28=1`, `immh=1xxx`) with 128-bit zero-extension in both the Go interpreter (`pkg/ios/arm64/cpu.go`) and the C++ ARM64 core (`pkg/cpu/arm64cpp/arm64_interp.cpp`, rebuilt `web/runtime/arm64_core.wasm.gz`), fixing guest crypto thread crashes on `0x5f785508` (`shl d8, d8, #56`).
+- **iOS Async `WKURLSchemeTask` IPC Completion**: replaced the fixed 120-iteration pump budget in `WebInterceptRequest` (`pkg/ios/frameworks/media_web.go`) with a bounded wall-clock wait loop so asynchronous Tauri/custom-scheme IPC commands complete reliably instead of returning empty `200` bodies.
+- Verified end-to-end device onboarding and live interactive terminal sessions in real Chromium for both iOS IPA and Android APK mobile clients.
+
 ### v0.6.4
 
 - **Opaque-Origin WebView Virtual Path Preservation**: fixed the v0.6.3 `about:srcdoc` regression (`location.pathname === "srcdoc"`) that broke Tauri/SPA entry detection (e.g. Oh My Term Android & iOS `omta_load_entry` and `/app/index.html` routing) while strictly preserving `sandbox="allow-scripts allow-forms allow-pointer-lock"` opaque-origin isolation (`window.origin === "null"`, zero `allow-same-origin`).
