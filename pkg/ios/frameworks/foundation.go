@@ -411,12 +411,27 @@ func (e *Env) registerFoundationCFunctions() {
 	var cfObservers []*cfRunLoopObserver
 	cfObserverByPtr := map[uint64]*cfRunLoopObserver{}
 	type cfRunLoopSource struct {
-		info    uint64
-		perform uint64
-		valid   bool
+		info     uint64
+		perform  uint64
+		valid    bool
+		signaled bool
 	}
+	var cfSourceList []*cfRunLoopSource
 	cfSources := map[uint64]*cfRunLoopSource{}
+	type cfRunLoopTimer struct {
+		ptr   uint64
+		cb    uint64
+		info  uint64
+		valid bool
+		armed bool
+		due   time.Time
+	}
+	var cfTimerList []*cfRunLoopTimer
+	cfTimers := map[uint64]*cfRunLoopTimer{}
+	var cfBlocks []uint64
 	cfRunLoopStarted := false
+	cfWaiting := false
+	cfCycleDepth := 0
 	cfWakePending := false
 	fireCFObservers := func(act uint64) {
 		// Sort observers by ascending order (matching Apple CFRunLoopObserver dispatch order)
@@ -440,13 +455,140 @@ func (e *Env) registerFoundationCFunctions() {
 			}
 		}
 	}
+	drainDueCFTimers := func(now time.Time) bool {
+		ran := false
+		for _, tm := range cfTimerList {
+			if tm.valid && tm.armed && tm.cb != 0 && !now.Before(tm.due) {
+				tm.armed = false
+				_, _ = rt.CPU.Call(tm.cb, tm.ptr, tm.info)
+				ran = true
+			}
+		}
+		return ran
+	}
+	drainSignaledCFSources := func() bool {
+		ran := false
+		for _, src := range cfSourceList {
+			if src.valid && src.signaled && src.perform != 0 {
+				src.signaled = false
+				_, _ = rt.CPU.Call(src.perform, src.info)
+				ran = true
+			}
+		}
+		for len(cfBlocks) > 0 {
+			blk := cfBlocks[0]
+			cfBlocks = cfBlocks[1:]
+			if blk != 0 {
+				rt.InvokeBlock(blk)
+				ran = true
+			}
+		}
+		return ran
+	}
+	hasPendingCFWork := func(now time.Time) bool {
+		for _, tm := range cfTimerList {
+			if tm.valid && tm.armed && tm.cb != 0 && !now.Before(tm.due) {
+				return true
+			}
+		}
+		for _, src := range cfSourceList {
+			if src.valid && src.signaled && src.perform != 0 {
+				return true
+			}
+		}
+		return len(cfBlocks) > 0
+	}
+	// WithRunLoopCycle brackets any main-thread guest callback in a true Apple
+	// CFRunLoop wake pass (AfterWaiting -> BeforeTimers -> BeforeSources -> work ->
+	// BeforeWaiting), preventing frameworks like Rust tao/wry from observing
+	// callbacks while their AppState is still in Waiting.
+	e.WithRunLoopCycle = func(fn func()) {
+		if !cfRunLoopStarted {
+			if fn != nil {
+				fn()
+			}
+			return
+		}
+		if cfCycleDepth > 0 {
+			cfCycleDepth++
+			defer func() { cfCycleDepth-- }()
+			if fn != nil {
+				fn()
+			}
+			return
+		}
+		cfCycleDepth = 1
+		defer func() {
+			if cfRunLoopStarted && !cfWaiting {
+				cfWaiting = true
+				fireCFObservers(0x20)
+			}
+			cfCycleDepth = 0
+		}()
+		if cfWaiting {
+			cfWaiting = false
+			fireCFObservers(0x40)
+		}
+		fireCFObservers(0x02)
+		drainDueCFTimers(time.Now())
+		fireCFObservers(0x04)
+		if fn != nil {
+			fn()
+		}
+		drainSignaledCFSources()
+		for pass := 0; pass < 16 && hasPendingCFWork(time.Now()); pass++ {
+			fireCFObservers(0x02)
+			drainDueCFTimers(time.Now())
+			fireCFObservers(0x04)
+			drainSignaledCFSources()
+		}
+	}
+	rt.OnMainQueueDispatch = e.WithRunLoopCycle
+	scheduleCFWake := func() {
+		if !cfRunLoopStarted {
+			if cfWakePending {
+				return
+			}
+			cfWakePending = true
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+				Fn: func() {
+					cfWakePending = false
+					drainDueCFTimers(time.Now())
+					drainSignaledCFSources()
+				},
+			})
+			return
+		}
+		if cfWakePending {
+			return
+		}
+		cfWakePending = true
+		rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+			Fn: func() {
+				cfWakePending = false
+				e.WithRunLoopCycle(nil)
+			},
+		})
+	}
+	e.PollCFTimers = func(now time.Time) bool {
+		for _, tm := range cfTimerList {
+			if tm.valid && tm.armed && tm.cb != 0 && !now.Before(tm.due) {
+				e.WithRunLoopCycle(nil)
+				return true
+			}
+		}
+		return false
+	}
 	e.RunLoopReady = func() {
 		if cfRunLoopStarted {
 			return
 		}
 		cfRunLoopStarted = true
 		// Transition from initial active launch pass into Waiting (kCFRunLoopBeforeWaiting = 0x20)
+		cfCycleDepth = 1
+		cfWaiting = true
 		fireCFObservers(0x20)
+		cfCycleDepth = 0
 	}
 	rt.RegisterSymbol("_CFRunLoopObserverCreate", func(rt *objc.Runtime) {
 		e.navigationMemory.opaque = true // callback context lives in a Go closure
@@ -483,20 +625,10 @@ func (e *Env) registerFoundationCFunctions() {
 		}
 	})
 	rt.RegisterSymbol("_CFRunLoopWakeUp", func(rt *objc.Runtime) {
-		if !cfRunLoopStarted || cfWakePending || len(cfObservers) == 0 {
+		if !cfRunLoopStarted || (len(cfObservers) == 0 && !hasPendingCFWork(time.Now())) {
 			return
 		}
-		cfWakePending = true
-		rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
-			Fn: func() {
-				cfWakePending = false
-				// Standard Apple CFRunLoop wake cycle: AfterWaiting -> BeforeTimers -> BeforeSources -> BeforeWaiting
-				fireCFObservers(0x40)
-				fireCFObservers(0x02)
-				fireCFObservers(0x04)
-				fireCFObservers(0x20)
-			},
-		})
+		scheduleCFWake()
 	})
 	rt.RegisterSymbol("_CFRunLoopSourceCreate", func(rt *objc.Runtime) {
 		e.navigationMemory.opaque = true // callback context lives in a Go closure
@@ -506,38 +638,32 @@ func (e *Env) registerFoundationCFunctions() {
 		if ctxPtr != 0 {
 			info := rt.Mem.Read64(ctxPtr + 0x08)
 			perform := rt.Mem.Read64(ctxPtr + 0x48)
-			cfSources[srcPtr] = &cfRunLoopSource{info: info, perform: perform, valid: true}
+			src := &cfRunLoopSource{info: info, perform: perform, valid: true}
+			cfSources[srcPtr] = src
+			cfSourceList = append(cfSourceList, src)
 		}
 		rt.CPU.X[0] = srcPtr
 	})
 	rt.RegisterSymbol("_CFRunLoopSourceSignal", func(rt *objc.Runtime) {
 		srcPtr := rt.CPU.X[0]
 		if src, ok := cfSources[srcPtr]; ok && src.valid && src.perform != 0 {
-			fn, info := src.perform, src.info
-			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
-				Fn: func() {
-					_, _ = rt.CPU.Call(fn, info)
-				},
-			})
+			src.signaled = true
+			scheduleCFWake()
 		}
 	})
 	rt.RegisterSymbol("_CFRunLoopSourceInvalidate", func(rt *objc.Runtime) {
 		if src, ok := cfSources[rt.CPU.X[0]]; ok {
 			src.valid = false
+			src.signaled = false
 		}
 	})
 	rt.RegisterSymbol("_CFRunLoopPerformBlock", func(rt *objc.Runtime) {
 		block := rt.CopyBlock(rt.CPU.X[2])
 		if block != 0 {
-			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{Block: block})
+			cfBlocks = append(cfBlocks, block)
+			scheduleCFWake()
 		}
 	})
-	type cfRunLoopTimer struct {
-		cb    uint64
-		info  uint64
-		valid bool
-	}
-	cfTimers := map[uint64]*cfRunLoopTimer{}
 	rt.RegisterSymbol("_CFRunLoopTimerCreate", func(rt *objc.Runtime) {
 		e.navigationMemory.opaque = true // callback context lives in a Go closure
 		ptr := rt.Mem.Calloc(1, 32)
@@ -545,27 +671,35 @@ func (e *Env) registerFoundationCFunctions() {
 		if ctx := rt.CPU.X[4]; ctx != 0 {
 			info = rt.Mem.Read64(ctx + 0x08)
 		}
-		cfTimers[ptr] = &cfRunLoopTimer{cb: rt.CPU.X[3], info: info, valid: true}
+		tm := &cfRunLoopTimer{ptr: ptr, cb: rt.CPU.X[3], info: info, valid: true}
+		cfTimers[ptr] = tm
+		cfTimerList = append(cfTimerList, tm)
 		rt.CPU.X[0] = ptr
 	})
 	rt.RegisterSymbol("_CFRunLoopTimerSetNextFireDate", func(rt *objc.Runtime) {
 		ptr := rt.CPU.X[0]
 		fireDate := math.Float64frombits(rt.CPU.V[0][0])
-		nowCFAbs := float64(time.Now().UnixNano())/1e9 - 978307200.0
-		if tm, ok := cfTimers[ptr]; ok && tm.valid && tm.cb != 0 && fireDate <= nowCFAbs+0.25 {
-			cb, info := tm.cb, tm.info
-			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
-				Fn: func() {
-					if tm.valid {
-						_, _ = rt.CPU.Call(cb, ptr, info)
-					}
-				},
-			})
+		now := time.Now()
+		nowCFAbs := float64(now.UnixNano())/1e9 - 978307200.0
+		if tm, ok := cfTimers[ptr]; ok && tm.valid && tm.cb != 0 {
+			deltaSec := fireDate - nowCFAbs
+			if deltaSec <= 0.25 {
+				tm.armed = true
+				tm.due = now
+				scheduleCFWake()
+			} else if deltaSec < 86400*365 {
+				tm.armed = true
+				tm.due = now.Add(time.Duration(deltaSec * float64(time.Second)))
+			} else {
+				// Distant future (e.g. CFAbsoluteTimeGetCurrent() + 1e10) disarms the timer.
+				tm.armed = false
+			}
 		}
 	})
 	rt.RegisterSymbol("_CFRunLoopTimerInvalidate", func(rt *objc.Runtime) {
 		if tm, ok := cfTimers[rt.CPU.X[0]]; ok {
 			tm.valid = false
+			tm.armed = false
 		}
 	})
 	for _, sym := range []string{

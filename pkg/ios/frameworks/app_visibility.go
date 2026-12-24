@@ -37,15 +37,17 @@ func (e *Env) SetBackgrounded(hidden bool) {
 	if hidden == (e.appState == appBackground) {
 		return
 	}
-	if hidden {
-		e.appState = appInactive
-		e.visibilityEvent("WillDeactivate", "WillResignActive")
-		e.appState = appBackground
-		e.visibilityEvent("DidEnterBackground", "DidEnterBackground")
-	} else {
-		e.appState = appInactive
-		e.visibilityEvent("WillEnterForeground", "WillEnterForeground")
-		e.becomeActive()
-		e.TickTimers()
-	}
+	e.runInRunLoopCycle(func() {
+		if hidden {
+			e.appState = appInactive
+			e.visibilityEvent("WillDeactivate", "WillResignActive")
+			e.appState = appBackground
+			e.visibilityEvent("DidEnterBackground", "DidEnterBackground")
+		} else {
+			e.appState = appInactive
+			e.visibilityEvent("WillEnterForeground", "WillEnterForeground")
+			e.becomeActive()
+			e.TickTimers()
+		}
+	})
 }

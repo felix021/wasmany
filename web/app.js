@@ -134,6 +134,7 @@
       infoRename: '重命名',
       setResolution: '窗口分辨率',
       setRoundedFrame: '圆角真机边框（含状态栏）',
+      setTouchEmulation: '移动端触控仿真（鼠标转触控）',
       setSandboxBtn: '打开应用沙箱目录',
       lpSearchPh: '搜索已安装应用或系统设置…',
       lpAppsTitle: '已安装应用 (/Applications)',
@@ -289,6 +290,7 @@
       infoRename: 'Rename',
       setResolution: 'Resolution',
       setRoundedFrame: 'Rounded Device Frame (w/ Statusbar)',
+      setTouchEmulation: 'Mobile Touch Emulation (Mouse → Touch)',
       setSandboxBtn: 'Open App Sandbox Folder',
       lpSearchPh: 'Search installed apps or settings…',
       lpAppsTitle: 'Applications (/Applications)',
@@ -563,6 +565,10 @@
   const ROUNDED_FRAME_KEY = 'wasmany_rounded_frame_v1';
   function defaultRoundedFrame() {
     try { return localStorage.getItem(ROUNDED_FRAME_KEY) === '1'; } catch (_) { return false; }
+  }
+  const TOUCH_EMULATION_KEY = 'wasmany_touch_emulation_v1';
+  function defaultTouchEmulation() {
+    try { return localStorage.getItem(TOUCH_EMULATION_KEY) !== '0'; } catch (_) { return true; }
   }
 
   const RESOLUTION_PRESETS = [
@@ -2204,6 +2210,12 @@
     const origMM = window.matchMedia ? window.matchMedia.bind(window) : null;
     const mqlList = [];
     let curTheme = 'dark';
+    const mobileEnv = {
+      enabled: false,
+      platform: '',
+      userAgent: '',
+      touchEmulation: false,
+    };
     window.__wasmanySetTheme = function (m) {
       curTheme = m === 'light' ? 'light' : 'dark';
       try {
@@ -2218,32 +2230,402 @@
         for (const fn of item._ls) { try { fn(ev); } catch (_) {} }
       }
     };
+    const makeStaticMQL = (qs, matched) => ({
+      media: qs,
+      matches: !!matched,
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() { return true; },
+    });
     if (origMM) {
       window.matchMedia = function (q) {
         const qs = String(q || '');
         const d = /prefers-color-scheme\s*:\s*dark/i.test(qs);
         const l = /prefers-color-scheme\s*:\s*light/i.test(qs);
-        if (!d && !l) return origMM(q);
-        const ls = [];
-        const obj = {
-          media: qs,
-          _ls: ls,
-          onchange: null,
-          get matches() { return d ? curTheme === 'dark' : curTheme === 'light'; },
-          addEventListener(_, fn) { if (typeof fn === 'function' && ls.indexOf(fn) < 0) ls.push(fn); },
-          removeEventListener(_, fn) { const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
-          addListener(fn) { this.addEventListener('change', fn); },
-          removeListener(fn) { this.removeEventListener('change', fn); },
-          dispatchEvent() { return true; },
-        };
-        mqlList.push(obj);
-        return obj;
+        if (d || l) {
+          const ls = [];
+          const obj = {
+            media: qs,
+            _ls: ls,
+            onchange: null,
+            get matches() { return d ? curTheme === 'dark' : curTheme === 'light'; },
+            addEventListener(_, fn) { if (typeof fn === 'function' && ls.indexOf(fn) < 0) ls.push(fn); },
+            removeEventListener(_, fn) { const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
+            addListener(fn) { this.addEventListener('change', fn); },
+            removeListener(fn) { this.removeEventListener('change', fn); },
+            dispatchEvent() { return true; },
+          };
+          mqlList.push(obj);
+          return obj;
+        }
+        if (mobileEnv.enabled) {
+          const trimmed = qs.trim();
+          if (/^\(\s*(?:any-)?pointer\s*:\s*coarse\s*\)$/i.test(trimmed)) return makeStaticMQL(qs, true);
+          if (/^\(\s*(?:any-)?pointer\s*:\s*fine\s*\)$/i.test(trimmed)) return makeStaticMQL(qs, false);
+          if (/^\(\s*(?:any-)?hover\s*:\s*none\s*\)$/i.test(trimmed)) return makeStaticMQL(qs, true);
+          if (/^\(\s*(?:any-)?hover\s*:\s*hover\s*\)$/i.test(trimmed)) return makeStaticMQL(qs, false);
+          if (/\(\s*(?:any-)?(?:pointer|hover)\s*:/i.test(trimmed)) {
+            const rewritten = trimmed
+              .replace(/\(\s*(?:any-)?pointer\s*:\s*coarse\s*\)/gi, 'all')
+              .replace(/\(\s*(?:any-)?pointer\s*:\s*fine\s*\)/gi, 'not all')
+              .replace(/\(\s*(?:any-)?hover\s*:\s*none\s*\)/gi, 'all')
+              .replace(/\(\s*(?:any-)?hover\s*:\s*hover\s*\)/gi, 'not all');
+            return origMM(rewritten);
+          }
+        }
+        return origMM(q);
       };
     }
     const onWindowThemeMessage = (e) => {
       if (e && e.data && e.data.__wasmanyTheme) window.__wasmanySetTheme(e.data.__wasmanyTheme);
     };
     window.addEventListener('message', onWindowThemeMessage);
+
+    const DEFAULT_MOBILE_UA = {
+      android: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      ios: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    };
+    const defineNavigatorProp = (prop, getter) => {
+      try {
+        if (window.navigator) {
+          Object.defineProperty(window.navigator, prop, { get: getter, configurable: true });
+          return;
+        }
+      } catch (_) {}
+      try {
+        if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+          Object.defineProperty(Navigator.prototype, prop, { get: getter, configurable: true });
+        }
+      } catch (_) {}
+    };
+    const applyMobileNavigatorSpoof = () => {
+      if (!mobileEnv.enabled) return;
+      const ua = mobileEnv.userAgent || DEFAULT_MOBILE_UA[mobileEnv.platform] || DEFAULT_MOBILE_UA.android;
+      const isIOS = mobileEnv.platform === 'ios';
+      const appVersion = ua.replace(/^Mozilla\//, '');
+      const navPlatform = isIOS ? 'iPhone' : 'Linux armv81';
+      const navVendor = isIOS ? 'Apple Computer, Inc.' : 'Google Inc.';
+      defineNavigatorProp('userAgent', () => ua);
+      defineNavigatorProp('appVersion', () => appVersion);
+      defineNavigatorProp('platform', () => navPlatform);
+      defineNavigatorProp('vendor', () => navVendor);
+      defineNavigatorProp('maxTouchPoints', () => 5);
+      if (isIOS) {
+        defineNavigatorProp('userAgentData', () => undefined);
+      } else {
+        const uaData = {
+          mobile: true,
+          platform: 'Android',
+          brands: [
+            { brand: 'Chromium', version: '126' },
+            { brand: 'Google Chrome', version: '126' },
+            { brand: 'Not-A.Brand', version: '99' },
+          ],
+          getHighEntropyValues: async (hints) => {
+            const out = {
+              mobile: true,
+              platform: 'Android',
+              platformVersion: '14.0.0',
+              model: 'Pixel 8',
+              architecture: 'arm',
+              bitness: '64',
+              uaFullVersion: '126.0.6478.122',
+              fullVersionList: [
+                { brand: 'Chromium', version: '126.0.6478.122' },
+                { brand: 'Google Chrome', version: '126.0.6478.122' },
+              ],
+            };
+            if (!Array.isArray(hints)) return out;
+            const filtered = { brands: uaData.brands, mobile: true, platform: 'Android' };
+            for (const h of hints) if (Object.prototype.hasOwnProperty.call(out, h)) filtered[h] = out[h];
+            return filtered;
+          },
+          toJSON: () => ({ brands: uaData.brands, mobile: true, platform: 'Android' }),
+        };
+        defineNavigatorProp('userAgentData', () => uaData);
+      }
+      for (const prop of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
+        if (!(prop in window)) {
+          try { Object.defineProperty(window, prop, { value: null, writable: true, configurable: true }); } catch (_) {}
+        }
+        if (typeof HTMLElement !== 'undefined' && HTMLElement.prototype && !(prop in HTMLElement.prototype)) {
+          try { Object.defineProperty(HTMLElement.prototype, prop, { value: null, writable: true, configurable: true }); } catch (_) {}
+        }
+      }
+    };
+
+    // Suppress host desktop browser contextmenu when unhandled inside mobile WebViews.
+    const onMobileContextMenuBubble = (e) => {
+      if (!mobileEnv.enabled) return;
+      if (!e.defaultPrevented) e.preventDefault();
+    };
+
+    // Desktop Mouse -> Mobile Touch emulation (W3C Pointer + Touch Events) for mobile WebViews.
+    // Real touch input (pointerType === 'touch') passes through untouched.
+    let touchState = null;
+    let nextTouchId = 1;
+    let swallowMouseUpUntil = 0;
+    let swallowTrustedClickUntil = 0;
+
+    const isTextEditableTarget = (rawTarget) => {
+      let el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement || null;
+      while (el) {
+        const tag = String(el.tagName || '').toUpperCase();
+        if (tag === 'SELECT' || tag === 'OPTION') return true;
+        if (tag === 'TEXTAREA') {
+          if (typeof el.getBoundingClientRect === 'function') {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 2 || r.height <= 2) return false;
+          }
+          return true;
+        }
+        if (tag === 'INPUT') {
+          const it = String(el.type || 'text').toLowerCase();
+          return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image'].includes(it);
+        }
+        if (el.isContentEditable) return true;
+        el = el.parentElement || null;
+      }
+      return false;
+    };
+
+    const findScrollableAncestor = (startEl) => {
+      let el = startEl && startEl.nodeType === 1 ? startEl : startEl?.parentElement || null;
+      while (el && el !== document.body && el !== document.documentElement) {
+        try {
+          const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+          if (cs) {
+            const ovY = cs.overflowY;
+            const ovX = cs.overflowX;
+            const canY = (ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay') && el.scrollHeight > el.clientHeight + 1;
+            const canX = (ovX === 'auto' || ovX === 'scroll' || ovX === 'overlay') && el.scrollWidth > el.clientWidth + 1;
+            if (canY || canX) return el;
+          }
+        } catch (_) {}
+        el = el.parentElement || null;
+      }
+      return document.scrollingElement || document.documentElement || document.body || null;
+    };
+
+    const makeSynthTouch = (id, target, e, isEnd) => {
+      const cx = Number(e.clientX) || 0;
+      const cy = Number(e.clientY) || 0;
+      const sx = Number(e.screenX) || cx;
+      const sy = Number(e.screenY) || cy;
+      const px = cx + (Number(window.scrollX) || 0);
+      const py = cy + (Number(window.scrollY) || 0);
+      const init = {
+        identifier: id,
+        target,
+        clientX: cx,
+        clientY: cy,
+        screenX: sx,
+        screenY: sy,
+        pageX: px,
+        pageY: py,
+        radiusX: 12,
+        radiusY: 12,
+        rotationAngle: 0,
+        force: isEnd ? 0 : 0.5,
+      };
+      if (typeof window.Touch === 'function') {
+        try { return new window.Touch(init); } catch (_) {}
+      }
+      return init;
+    };
+
+    const dispatchSynthTouch = (type, st, e) => {
+      const isEnd = type === 'touchend' || type === 'touchcancel';
+      const touch = makeSynthTouch(st.id, st.target, e, isEnd);
+      const activeList = isEnd ? [] : [touch];
+      const changedList = [touch];
+      let tev = null;
+      if (typeof window.TouchEvent === 'function') {
+        try {
+          tev = new window.TouchEvent(type, {
+            bubbles: true,
+            cancelable: type !== 'touchcancel',
+            composed: true,
+            view: window,
+            touches: activeList,
+            targetTouches: activeList,
+            changedTouches: changedList,
+          });
+        } catch (_) {}
+      }
+      if (!tev) {
+        tev = typeof window.Event === 'function'
+          ? new window.Event(type, { bubbles: true, cancelable: type !== 'touchcancel', composed: true })
+          : { type, bubbles: true, cancelable: type !== 'touchcancel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        try {
+          Object.defineProperties(tev, {
+            touches: { value: activeList, configurable: true },
+            targetTouches: { value: activeList, configurable: true },
+            changedTouches: { value: changedList, configurable: true },
+          });
+        } catch (_) {}
+      }
+      if (st.target && typeof st.target.dispatchEvent === 'function') {
+        try { return st.target.dispatchEvent(tev); } catch (_) { return true; }
+      }
+      return true;
+    };
+
+    const dispatchSynthPointer = (type, st, e) => {
+      if (typeof window.PointerEvent !== 'function' || !st.target || typeof st.target.dispatchEvent !== 'function') return true;
+      const isEnd = type === 'pointerup' || type === 'pointercancel';
+      try {
+        const pev = new window.PointerEvent(type, {
+          bubbles: true,
+          cancelable: type !== 'pointercancel',
+          composed: true,
+          view: window,
+          pointerId: st.id,
+          pointerType: 'touch',
+          isPrimary: true,
+          width: 24,
+          height: 24,
+          pressure: isEnd ? 0 : 0.5,
+          button: isEnd ? 0 : 0,
+          buttons: isEnd ? 0 : 1,
+          clientX: Number(e.clientX) || 0,
+          clientY: Number(e.clientY) || 0,
+          screenX: Number(e.screenX) || 0,
+          screenY: Number(e.screenY) || 0,
+        });
+        return st.target.dispatchEvent(pev);
+      } catch (_) {
+        return true;
+      }
+    };
+
+    const startMouseTouch = (e, startedByPointer) => {
+      const target = e.target;
+      if (!target) return null;
+      const st = {
+        id: nextTouchId++,
+        target,
+        startedByPointer,
+        startX: Number(e.clientX) || 0,
+        startY: Number(e.clientY) || 0,
+        lastX: Number(e.clientX) || 0,
+        lastY: Number(e.clientY) || 0,
+        startTime: Date.now(),
+        moved: false,
+        startPrevented: false,
+        movePrevented: false,
+        scrollEl: findScrollableAncestor(target),
+      };
+      touchState = st;
+      if (startedByPointer) dispatchSynthPointer('pointerdown', st, e);
+      st.startPrevented = !dispatchSynthTouch('touchstart', st, e);
+      return st;
+    };
+
+    const moveMouseTouch = (st, e, viaPointer) => {
+      const cx = Number(e.clientX) || 0;
+      const cy = Number(e.clientY) || 0;
+      const dx = cx - st.lastX;
+      const dy = cy - st.lastY;
+      st.lastX = cx;
+      st.lastY = cy;
+      if (!st.moved && Math.hypot(cx - st.startX, cy - st.startY) >= 8) {
+        st.moved = true;
+      }
+      if (viaPointer) dispatchSynthPointer('pointermove', st, e);
+      const moveAllowed = dispatchSynthTouch('touchmove', st, e);
+      if (!moveAllowed) st.movePrevented = true;
+      if (st.moved && !st.startPrevented && !st.movePrevented && st.scrollEl) {
+        try {
+          if (dy && st.scrollEl.scrollHeight > st.scrollEl.clientHeight + 1) st.scrollEl.scrollTop -= dy;
+          if (dx && st.scrollEl.scrollWidth > st.scrollEl.clientWidth + 1) st.scrollEl.scrollLeft -= dx;
+        } catch (_) {}
+      }
+    };
+
+    const endMouseTouch = (st, e, isCancel, viaPointer) => {
+      touchState = null;
+      if (viaPointer) dispatchSynthPointer(isCancel ? 'pointercancel' : 'pointerup', st, e);
+      const endAllowed = dispatchSynthTouch(isCancel ? 'touchcancel' : 'touchend', st, e);
+      const elapsed = Date.now() - st.startTime;
+      const suppressClick = isCancel || st.moved || st.startPrevented || !endAllowed || elapsed >= 450;
+      if (suppressClick) {
+        swallowTrustedClickUntil = Date.now() + 250;
+      }
+    };
+
+    const onTouchEmulPointerDown = (e) => {
+      if (!mobileEnv.enabled || !mobileEnv.touchEmulation) return;
+      if (!e.isTrusted || e.pointerType !== 'mouse' || e.button !== 0) return;
+      if (isTextEditableTarget(e.target)) return;
+      if (touchState) endMouseTouch(touchState, e, true, touchState.startedByPointer);
+      e.stopImmediatePropagation();
+      startMouseTouch(e, true);
+    };
+    const onTouchEmulPointerMove = (e) => {
+      if (!touchState || !touchState.startedByPointer) return;
+      if (!e.isTrusted || e.pointerType !== 'mouse') return;
+      e.stopImmediatePropagation();
+      moveMouseTouch(touchState, e, true);
+    };
+    const onTouchEmulPointerUp = (e) => {
+      if (!touchState || !touchState.startedByPointer) return;
+      if (!e.isTrusted || e.pointerType !== 'mouse') return;
+      e.stopImmediatePropagation();
+      swallowMouseUpUntil = Date.now() + 120;
+      endMouseTouch(touchState, e, e.type === 'pointercancel', true);
+    };
+    const onTouchEmulMouseDown = (e) => {
+      if (!mobileEnv.enabled || !mobileEnv.touchEmulation) return;
+      if (!e.isTrusted || e.button !== 0) return;
+      if (touchState && touchState.startedByPointer) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (isTextEditableTarget(e.target)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      startMouseTouch(e, false);
+    };
+    const onTouchEmulMouseMove = (e) => {
+      if (!touchState || !e.isTrusted) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!touchState.startedByPointer) {
+        moveMouseTouch(touchState, e, false);
+      }
+    };
+    const onTouchEmulMouseUp = (e) => {
+      if (!e.isTrusted) return;
+      if (touchState && !touchState.startedByPointer) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        endMouseTouch(touchState, e, false, false);
+        return;
+      }
+      if (swallowMouseUpUntil > Date.now()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    const onTouchEmulClickCapture = (e) => {
+      if (!e.isTrusted) return;
+      if (swallowTrustedClickUntil > Date.now()) {
+        swallowTrustedClickUntil = 0;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    const onTouchEmulBlur = () => {
+      if (touchState) {
+        const st = touchState;
+        endMouseTouch(st, { clientX: st.lastX, clientY: st.lastY, screenX: st.lastX, screenY: st.lastY }, true, st.startedByPointer);
+      }
+    };
 
     const NativeFetch = window.fetch.bind(window);
     const NativeRequest = window.Request;
@@ -2257,6 +2639,14 @@
 
     function mountDocument(cfg) {
       curTheme = cfg.themeMode === 'light' ? 'light' : 'dark';
+      const plat = String(cfg.platform || '').toLowerCase();
+      mobileEnv.platform = plat;
+      mobileEnv.enabled = plat === 'android' || plat === 'ios';
+      mobileEnv.userAgent = typeof cfg.userAgent === 'string' && cfg.userAgent.trim()
+        ? cfg.userAgent.trim()
+        : (DEFAULT_MOBILE_UA[plat] || '');
+      mobileEnv.touchEmulation = mobileEnv.enabled && cfg.mobileTouchEmulation !== false;
+      applyMobileNavigatorSpoof();
       const blobMap = new Map();
       const replacePlaceholders = (text) => {
         if (!text || !blobMap.size) return text;
@@ -2302,7 +2692,20 @@
       }
       const installBridges = () => {
         reapplyStorage();
+        applyMobileNavigatorSpoof();
         window.addEventListener('message', onWindowThemeMessage);
+        if (mobileEnv.enabled) {
+          window.addEventListener('contextmenu', onMobileContextMenuBubble, false);
+          window.addEventListener('pointerdown', onTouchEmulPointerDown, true);
+          window.addEventListener('pointermove', onTouchEmulPointerMove, true);
+          window.addEventListener('pointerup', onTouchEmulPointerUp, true);
+          window.addEventListener('pointercancel', onTouchEmulPointerUp, true);
+          window.addEventListener('mousedown', onTouchEmulMouseDown, true);
+          window.addEventListener('mousemove', onTouchEmulMouseMove, true);
+          window.addEventListener('mouseup', onTouchEmulMouseUp, true);
+          window.addEventListener('click', onTouchEmulClickCapture, true);
+          window.addEventListener('blur', onTouchEmulBlur, false);
+        }
         window.__wasmanyInstanceId = Number(cfg.instanceId) || 0;
         window.__wasmanySetTheme(curTheme);
 
@@ -2705,6 +3108,10 @@
         case 'theme':
           window.__wasmanySetTheme(msg.mode);
           break;
+        case 'touchEmulation':
+          mobileEnv.touchEmulation = mobileEnv.enabled && msg.enabled !== false;
+          if (!mobileEnv.touchEmulation && touchState) onTouchEmulBlur();
+          break;
         case 'teardown':
           alive = false;
           for (const u of staticBlobs) NativeRevokeObjectURL(u);
@@ -2868,6 +3275,7 @@
       this.surfaceWidth = 780;
       this.surfaceHeight = 1532;
       this.roundedFrame = defaultRoundedFrame();
+      this.touchEmulation = defaultTouchEmulation();
       this.displayName = this.spec.displayName || (window.__wasmanyFS ? window.__wasmanyFS.deriveDisplayName(this.spec.name) : (this.spec.name || 'App'));
       this.openPopover = null; // 'info' | 'settings' | null
 
@@ -2931,6 +3339,10 @@
               <input type="checkbox" data-action="roundedToggle" />
               <span data-role="lblRounded"></span>
             </label>
+            <label class="os-pop-check" data-role="touchEmulRow">
+              <input type="checkbox" data-action="touchEmulToggle" />
+              <span data-role="lblTouchEmul"></span>
+            </label>
             <div class="os-pop-actions">
               <button class="btn btn-sm" data-action="openFS"></button>
               <button class="btn btn-sm" data-action="restart"></button>
@@ -2986,6 +3398,9 @@
       this.elLblRes = card.querySelector('[data-role="lblRes"]');
       this.elLblRounded = card.querySelector('[data-role="lblRounded"]');
       this.elRoundedToggle = card.querySelector('[data-action="roundedToggle"]');
+      this.elTouchEmulRow = card.querySelector('[data-role="touchEmulRow"]');
+      this.elLblTouchEmul = card.querySelector('[data-role="lblTouchEmul"]');
+      this.elTouchEmulToggle = card.querySelector('[data-action="touchEmulToggle"]');
       this.elResSelect = card.querySelector('[data-action="resSelect"]');
       this.elResCustom = card.querySelector('[data-role="resCustom"]');
       this.elResW = card.querySelector('[data-role="resW"]');
@@ -3163,6 +3578,12 @@
           this.setRoundedFrame(this.elRoundedToggle.checked);
         };
       }
+      if (this.elTouchEmulToggle) {
+        this.elTouchEmulToggle.checked = this.touchEmulation;
+        this.elTouchEmulToggle.onchange = () => {
+          this.setTouchEmulation(this.elTouchEmulToggle.checked);
+        };
+      }
 
       this.btnCopyDiag.onclick = () => copyTextWithFeedback(this.exportDiagnostics(), this.btnCopyDiag);
       this.btnReportIssue.onclick = () => this.copyDiagAndOpenIssue(this.btnReportIssue);
@@ -3230,6 +3651,22 @@
       // Preserve current recorded logicalWidth × logicalHeight without resetting resolution
       this.fitBezelToWindow();
       this.syncResolutionUI();
+    }
+
+    setTouchEmulation(enabled) {
+      this.touchEmulation = !!enabled;
+      try { localStorage.setItem(TOUCH_EMULATION_KEY, this.touchEmulation ? '1' : '0'); } catch (_) {}
+      if (this.elTouchEmulToggle) this.elTouchEmulToggle.checked = this.touchEmulation;
+      const frames = [];
+      if (this.fullWebFrame) frames.push(this.fullWebFrame);
+      if (this.elScreen) {
+        this.elScreen.querySelectorAll('iframe.webview-frame').forEach((f) => frames.push(f));
+      }
+      for (const f of frames) {
+        if (f && f.__wasmanyPort) {
+          try { f.__wasmanyPort.postMessage({ type: 'touchEmulation', enabled: this.touchEmulation }); } catch (_) {}
+        }
+      }
     }
 
     applyThemeToApp(theme) {
@@ -3409,6 +3846,11 @@
       if (this.btnOpenFS) this.btnOpenFS.textContent = '📁 ' + t('setSandboxBtn');
       if (this.elLblRes) this.elLblRes.textContent = t('setResolution');
       if (this.elLblRounded) this.elLblRounded.textContent = t('setRoundedFrame');
+      if (this.elLblTouchEmul) this.elLblTouchEmul.textContent = t('setTouchEmulation');
+      if (this.elTouchEmulRow) {
+        const isMobilePlat = !this.platform || this.platform === 'android' || this.platform === 'ios';
+        this.elTouchEmulRow.style.display = isMobilePlat ? '' : 'none';
+      }
       if (this.btnMinimize) this.btnMinimize.title = t('winMin');
       if (this.btnMaximize) this.btnMaximize.title = t('winMax');
       if (this.btnClose) this.btnClose.title = t('winClose');
@@ -5959,6 +6401,9 @@
           storageOrigin,
           local: ctl ? ctl.local : false,
           instanceId: this.id,
+          platform: this.platform || '',
+          userAgent: bridge?.userAgent || page?.webUserAgent || '',
+          mobileTouchEmulation: this.touchEmulation !== false && (this.platform === 'android' || this.platform === 'ios'),
           isSimBrowser: !!isSimBrowser,
           themeMode: currentThemeMode(),
           viewId: page?.id,
@@ -6074,6 +6519,9 @@
             storageOrigin,
             local: ctl ? ctl.local : false,
             instanceId: this.id,
+            platform: this.platform || '',
+            userAgent: wv.userAgent || '',
+            mobileTouchEmulation: this.touchEmulation !== false && (this.platform === 'android' || this.platform === 'ios'),
             isSimBrowser: false,
             themeMode: currentThemeMode(),
             viewId: wv.viewId,

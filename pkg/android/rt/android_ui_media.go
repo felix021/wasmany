@@ -76,6 +76,7 @@ type ViewNode struct {
 	webHistory           *webHistory
 	webInterfaces        map[string]*vm.Object
 	webBindings          map[string]*vm.Object
+	webUserAgent         string
 	webSnapshot          *UIWebViewSnap
 	VideoURL             string
 }
@@ -183,6 +184,7 @@ type UIWebViewSnap struct {
 type UIWebBridge struct {
 	JSInterfaces []string                  `json:"jsInterfaces,omitempty"`
 	JSSyncValues map[string]map[string]any `json:"jsSyncValues,omitempty"`
+	UserAgent    string                    `json:"userAgent,omitempty"`
 }
 
 type UISnapshot struct {
@@ -2595,11 +2597,16 @@ func (e *Env) RegisterAndroidUIMedia() {
 	v.RegisterNative("Landroid/webkit/WebResourceResponse;", "getData", "()Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("data"), nil
 	})
+	const defaultAndroidWebViewUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 	v.RegisterNative("Landroid/webkit/WebView;", "getSettings", "()Landroid/webkit/WebSettings;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if s := self.GetField("_settings").Ref; s != nil {
+			if s.GetField("_webView").Ref == nil {
+				s.SetField("_webView", vm.RefVal(self))
+			}
 			return vm.RefVal(s), nil
 		}
 		s := v.NewObject("Landroid/webkit/WebSettings;")
+		s.SetField("_webView", vm.RefVal(self))
 		self.SetField("_settings", vm.RefVal(s))
 		return vm.RefVal(s), nil
 	})
@@ -2620,10 +2627,37 @@ func (e *Env) RegisterAndroidUIMedia() {
 		return vm.RefVal(pi), nil
 	})
 	v.RegisterNative("Landroid/webkit/WebSettings;", "getDefaultUserAgent", "(Landroid/content/Context;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")), nil
+		return vm.RefVal(v.NewString(defaultAndroidWebViewUA)), nil
 	})
 	v.RegisterNative("Landroid/webkit/WebSettings;", "getUserAgentString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")), nil
+		if self != nil {
+			if uaObj := self.GetField("_ua").Ref; uaObj != nil {
+				if ua := v.GoString(uaObj); ua != "" {
+					return vm.RefVal(uaObj), nil
+				}
+			}
+		}
+		return vm.RefVal(v.NewString(defaultAndroidWebViewUA)), nil
+	})
+	v.RegisterNative("Landroid/webkit/WebSettings;", "setUserAgentString", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self == nil {
+			return vm.NullVal(), nil
+		}
+		ua := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			ua = strings.TrimSpace(v.GoString(args[0].Ref))
+		}
+		if ua == "" {
+			self.SetField("_ua", vm.NullVal())
+		} else {
+			self.SetField("_ua", vm.RefVal(v.NewString(ua)))
+		}
+		if wvObj := self.GetField("_webView").Ref; wvObj != nil {
+			n := e.getViewNode(wvObj)
+			n.webUserAgent = ua
+			n.webSnapshot = nil
+		}
+		return vm.NullVal(), nil
 	})
 	for _, m := range []string{"onPageStarted", "onPageFinished"} {
 		v.RegisterNative("Landroid/webkit/WebViewClient;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2633,7 +2667,7 @@ func (e *Env) RegisterAndroidUIMedia() {
 	for _, ws := range []string{
 		"setJavaScriptEnabled", "setDomStorageEnabled", "setCacheMode", "setAllowFileAccess",
 		"setAllowContentAccess", "setAllowUniversalAccessFromFileURLs", "setAllowFileAccessFromFileURLs",
-		"setMediaPlaybackRequiresUserGesture", "setMixedContentMode", "setUserAgentString",
+		"setMediaPlaybackRequiresUserGesture", "setMixedContentMode",
 		"setUseWideViewPort", "setLoadWithOverviewMode", "setSupportZoom", "setBuiltInZoomControls",
 		"setDisplayZoomControls", "setDatabaseEnabled", "setAppCacheEnabled", "setJavaScriptCanOpenWindowsAutomatically",
 		"setSupportMultipleWindows", "setSavePassword", "setGeolocationEnabled", "setLayoutAlgorithm",
@@ -4544,7 +4578,11 @@ func (e *Env) ExportUI() *UISnapshot {
 			}
 		}
 		if snap.WebView == nil {
-			snap.WebView = &UIWebViewSnap{URL: e.ActiveWebURL, HTML: e.ActiveWebHTML}
+			snap.WebView = &UIWebViewSnap{
+				URL:         e.ActiveWebURL,
+				HTML:        e.ActiveWebHTML,
+				UIWebBridge: UIWebBridge{UserAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"},
+			}
 			e.snapshotInterfaces(snap.WebView, e.WebJSInterfaces)
 		}
 	}
@@ -4556,7 +4594,18 @@ func (e *Env) webViewSnapshot(n *ViewNode) *UIWebViewSnap {
 	if n.webSnapshot != nil {
 		return n.webSnapshot
 	}
-	wv := &UIWebViewSnap{URL: n.WebURL, HTML: n.WebHTML, ViewID: n.ID, WebRevision: n.webRevision, WebHandled: n.webIntercepted}
+	ua := n.webUserAgent
+	if ua == "" {
+		ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+	}
+	wv := &UIWebViewSnap{
+		URL:         n.WebURL,
+		HTML:        n.WebHTML,
+		ViewID:      n.ID,
+		WebRevision: n.webRevision,
+		WebHandled:  n.webIntercepted,
+		UIWebBridge: UIWebBridge{UserAgent: ua},
+	}
 	n.webSnapshot = wv
 	e.snapshotInterfaces(wv, n.webBindings)
 	return wv

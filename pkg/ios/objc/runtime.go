@@ -97,9 +97,10 @@ type Runtime struct {
 	nextHostImpID   uint32
 
 	// Async/Main queue & event loop
-	MainQueue       []DispatchTask
-	AsyncQueue      []DispatchTask
-	dispatchContext dispatchContext
+	MainQueue           []DispatchTask
+	AsyncQueue          []DispatchTask
+	OnMainQueueDispatch func(fn func())
+	dispatchContext     dispatchContext
 
 	// Diagnostics
 	LogFunc           func(msg string)
@@ -1019,6 +1020,10 @@ func (rt *Runtime) RunDispatchCallback(main bool, fn func()) {
 		rt.dispatchContext = dispatchOnMainQueue
 	}
 	defer func() { rt.dispatchContext = previous }()
+	if main && rt.OnMainQueueDispatch != nil {
+		rt.OnMainQueueDispatch(fn)
+		return
+	}
 	fn()
 }
 

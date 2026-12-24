@@ -42,6 +42,8 @@ type wkSecurityOriginData struct {
 	Port     int64
 }
 
+const defaultIOSWKWebViewUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+
 type schemeTaskData struct {
 	req     uint64
 	status  int
@@ -49,6 +51,7 @@ type schemeTaskData struct {
 	headers map[string]string
 	body    []byte
 	done    bool
+	failErr string
 }
 
 type UIWebUserScript struct {
@@ -61,9 +64,26 @@ type UIWebViewSnap struct {
 	WebRevision     uint64            `json:"webRevision,omitempty"`
 	URL             string            `json:"url"`
 	HTML            string            `json:"html,omitempty"`
+	UserAgent       string            `json:"userAgent,omitempty"`
 	UserScripts     []UIWebUserScript `json:"userScripts,omitempty"`
 	MessageHandlers []string          `json:"messageHandlers,omitempty"`
 	CustomSchemes   []string          `json:"customSchemes,omitempty"`
+}
+
+func (e *Env) effectiveWebViewUserAgent(webView uint64) string {
+	if webView != 0 && e.wkCustomUserAgent != nil && e.wkCustomUserAgent[webView] != "" {
+		return e.wkCustomUserAgent[webView]
+	}
+	if webView != 0 && e.RT != nil && e.wkAppNameForUA != nil {
+		if ho := e.RT.GetHostObj(webView); ho != nil {
+			if cfg := ho.Props["configuration"]; cfg != 0 {
+				if appName := strings.TrimSpace(e.wkAppNameForUA[cfg]); appName != "" {
+					return defaultIOSWKWebViewUA + " " + appName
+				}
+			}
+		}
+	}
+	return defaultIOSWKWebViewUA
 }
 
 type avPlayerData struct {
@@ -484,6 +504,15 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKURLSchemeTask", "didFailWithError:", func(rt *objc.Runtime, self uint64, sel string) {
 		if ho := rt.HostObjs[self]; ho != nil {
 			if td, ok := ho.Data.(*schemeTaskData); ok {
+				errMsg := "URL scheme task failed"
+				if errPtr := rt.CPU.X[2]; errPtr != 0 {
+					if descPtr := rt.CallObjC(errPtr, "localizedDescription"); descPtr != 0 {
+						if s := strings.TrimSpace(rt.GoString(descPtr)); s != "" {
+							errMsg = s
+						}
+					}
+				}
+				td.failErr = errMsg
 				td.done = true
 			}
 		}
@@ -625,10 +654,23 @@ func (e *Env) RegisterMediaAndMisc() {
 			rt.Log("[web] WKWebViewConfiguration setURLSchemeHandler(%s://)", scheme)
 		}
 	})
+	rt.AddMethod("WKWebViewConfiguration", "setApplicationNameForUserAgent:", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.wkAppNameForUA == nil {
+			e.wkAppNameForUA = make(map[uint64]string)
+		}
+		e.wkAppNameForUA[self] = rt.GoString(rt.CPU.X[2])
+	})
+	rt.AddMethod("WKWebViewConfiguration", "applicationNameForUserAgent", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.wkAppNameForUA != nil && e.wkAppNameForUA[self] != "" {
+			rt.CPU.X[0] = rt.MakeNSString(e.wkAppNameForUA[self])
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
 	for _, s := range []string{
 		"setAllowsInlineMediaPlayback:", "setMediaTypesRequiringUserActionForPlayback:",
 		"setPreferences:", "setAllowsPictureInPictureMediaPlayback:",
-		"setDefaultWebpagePreferences:", "setApplicationNameForUserAgent:",
+		"setDefaultWebpagePreferences:",
 		"setSuppressesIncrementalRendering:", "setLimitsNavigationsToAppBoundDomains:",
 		"setDataDetectorTypes:",
 	} {
@@ -812,10 +854,7 @@ func (e *Env) RegisterMediaAndMisc() {
 		cb := rt.CopyBlock(rt.CPU.X[3])
 		trimmedExpr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(jsStr), ";"))
 		if trimmedExpr == "navigator.userAgent" || trimmedExpr == "window.navigator.userAgent" {
-			ua := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
-			if e.wkCustomUserAgent != nil && e.wkCustomUserAgent[self] != "" {
-				ua = e.wkCustomUserAgent[self]
-			}
+			ua := e.effectiveWebViewUserAgent(self)
 			if cb != 0 {
 				rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
 					Fn: func() {
@@ -1037,6 +1076,7 @@ func (e *Env) ExportActiveWebView() *UIWebViewSnap {
 		WebRevision: vn.WebRevision,
 		URL:         rawURL,
 		HTML:        html,
+		UserAgent:   e.effectiveWebViewUserAgent(e.ActiveWebView),
 	}
 	if ucc != nil {
 		for _, sc := range ucc.Scripts {
@@ -1198,7 +1238,9 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 	})
 	td := &schemeTaskData{req: req, status: 200, headers: map[string]string{}}
 	task := e.RT.AllocHostObj("WKURLSchemeTask", td)
-	e.RT.CallObjC(handler, "webView:startURLSchemeTask:", e.ActiveWebView, task)
+	e.runInRunLoopCycle(func() {
+		e.RT.CallObjC(handler, "webView:startURLSchemeTask:", e.ActiveWebView, task)
+	})
 	// Tauri's iOS IPC handler answers asynchronously. ACL/argument rejections
 	// come back inside the fast pump window, while async command results only
 	// land once the guest runtime polls the command future (often past 120
@@ -1234,7 +1276,8 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 			if e.OnUIUpdate != nil {
 				e.OnUIUpdate()
 			}
-			for waitAlert := 0; waitAlert < 800 && !td.done && !e.Stopped.Load() && e.ActiveAlert != 0; waitAlert++ {
+			alertDeadline := time.Now().Add(5 * time.Minute)
+			for !td.done && !e.Stopped.Load() && e.ActiveAlert != 0 && time.Now().Before(alertDeadline) {
 				if e.OnAwaitAlert != nil {
 					e.OnAwaitAlert()
 				} else {
@@ -1250,6 +1293,8 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 				}
 				e.RT.DrainQueues(200)
 			}
+			// Interactive user confirmation dwell time must not consume the post-approval IPC deadline.
+			deadline = time.Now().Add(30 * time.Second)
 			if td.done || e.Stopped.Load() {
 				break
 			}
@@ -1264,6 +1309,24 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 				break
 			}
 		}
+	}
+	if td.failErr != "" && len(td.body) == 0 && td.mime == "" {
+		td.status = 500
+		td.mime = "application/json"
+		if td.headers == nil {
+			td.headers = map[string]string{}
+		}
+		td.headers["Content-Type"] = "application/json"
+		td.body, _ = json.Marshal(td.failErr)
+	} else if !td.done && len(td.body) == 0 && td.mime == "" {
+		td.status = 504
+		td.mime = "application/json"
+		if td.headers == nil {
+			td.headers = map[string]string{}
+		}
+		td.headers["Content-Type"] = "application/json"
+		td.body, _ = json.Marshal("iOS WebView request timed out")
+		e.RT.Log("[web] WKURLSchemeHandler TIMEOUT (%s %s)", method, rawURL)
 	}
 	if td.status == 0 {
 		td.status = 200

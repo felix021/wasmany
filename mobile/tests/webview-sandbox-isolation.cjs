@@ -1050,6 +1050,194 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     assert.equal(parsedSaved.origins['http://tauri.localhost'][''], undefined);
   }
 
+  // Mobile WebView fidelity: UA/navigator spoofing, pointer/hover matchMedia,
+  // unhandled contextmenu suppression, and desktop mouse -> mobile touch emulation
+  // across document.open()/document.write() reloads.
+  {
+    const chMob = new MessageChannel();
+    const mobWinListeners = new Map();
+    const mobDocListeners = new Map();
+    const addL = (m, t, fn, opts) => {
+      if (typeof fn !== 'function') return;
+      const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+      if (!m.has(t)) m.set(t, []);
+      const arr = m.get(t);
+      if (!arr.some((x) => x.fn === fn && x.cap === cap)) arr.push({ fn, cap });
+    };
+    const fireL = (m, t, ev, capOnly) => {
+      for (const entry of [...(m.get(t) || [])]) {
+        if (capOnly !== undefined && entry.cap !== capOnly) continue;
+        if (ev._stoppedImmediate) break;
+        entry.fn(ev);
+      }
+    };
+    function MobDoc() {}
+    MobDoc.prototype.open = function () {
+      this.readyState = 'loading';
+      mobWinListeners.clear();
+      mobDocListeners.clear();
+    };
+    MobDoc.prototype.write = function () {};
+    MobDoc.prototype.writeln = function () {};
+    MobDoc.prototype.close = function () { this.readyState = 'complete'; };
+    const mobDoc = new MobDoc();
+    mobDoc.baseURI = 'about:srcdoc';
+    mobDoc.documentElement = { style: {}, dataset: {}, scrollTop: 0, scrollLeft: 0, scrollHeight: 500, clientHeight: 200, scrollWidth: 300, clientWidth: 300 };
+    mobDoc.body = { childElementCount: 1, textContent: 'Mob', dataset: {} };
+    mobDoc.scrollingElement = mobDoc.documentElement;
+    mobDoc.scripts = [];
+    mobDoc.addEventListener = (t, fn, opts) => addL(mobDocListeners, t, fn, opts);
+    Object.defineProperty(mobDoc, 'cookie', { configurable: true, get() { throw new Error('opaque'); }, set() { throw new Error('opaque'); } });
+
+    const mobGlobal = {
+      MessageChannel,
+      Blob,
+      URL: CustomURL,
+      TextEncoder,
+      TextDecoder,
+      AbortController,
+      DOMException,
+      Headers,
+      Request,
+      Response,
+      Event: class FakeEvent {
+        constructor(type, init = {}) {
+          this.type = type;
+          this.bubbles = !!init.bubbles;
+          this.cancelable = !!init.cancelable;
+          this.defaultPrevented = false;
+        }
+        preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+      },
+      fetch: spyFetch,
+      XMLHttpRequest: function XMLHttpRequest() {},
+      Document: MobDoc,
+      HTMLElement: function HTMLElement() {},
+      HTMLScriptElement: Proto,
+      HTMLLinkElement: Proto,
+      HTMLImageElement: Proto,
+      document: mobDoc,
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/159.0.0.0 Safari/537.36',
+        appVersion: '5.0 (Macintosh)',
+        platform: 'MacIntel',
+        vendor: 'Google Inc.',
+        maxTouchPoints: 0,
+      },
+      history: { pushState() {}, replaceState() {}, get state() { return null; } },
+      parent: parentWindowProxy,
+      origin: 'null',
+      setTimeout,
+      clearTimeout,
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      addEventListener: (t, fn, opts) => addL(mobWinListeners, t, fn, opts),
+      matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }),
+      scrollX: 0,
+      scrollY: 0,
+    };
+    mobGlobal.window = mobGlobal;
+    mobGlobal.globalThis = mobGlobal;
+    const mobCtx2 = vm.createContext({ ...mobGlobal, __port: chMob.port2 });
+    mobCtx2.window = mobCtx2;
+    mobCtx2.globalThis = mobCtx2;
+    vm.runInContext(
+      `(${guestMainSrc})(__port, ${JSON.stringify(localWebURLSrc)}, ${JSON.stringify(installWebXHRSrc)}, ${JSON.stringify(installWebElementsSrc)});`,
+      mobCtx2
+    );
+
+    chMob.port1.postMessage({
+      type: 'mount',
+      cfg: {
+        html: '<!doctype html><html><body><div>ok</div></body></html>',
+        platform: 'android',
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+        mobileTouchEmulation: true,
+        base: 'http://tauri.localhost/',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.ok(mobCtx2.navigator.userAgent.includes('Android 14'), 'Android mobile WebView must spoof Android UA');
+    assert.equal(mobCtx2.navigator.platform, 'Linux armv81');
+    assert.equal(mobCtx2.navigator.maxTouchPoints, 5);
+    assert.equal(mobCtx2.navigator.userAgentData.mobile, true);
+    assert.equal('ontouchstart' in mobCtx2, true);
+    assert.equal(mobCtx2.matchMedia('(pointer: coarse)').matches, true);
+    assert.equal(mobCtx2.matchMedia('(pointer: fine)').matches, false);
+    assert.equal(mobCtx2.matchMedia('(hover: none)').matches, true);
+    assert.equal(mobCtx2.matchMedia('(hover: hover)').matches, false);
+
+    // Survives document.open()/document.write() reload (e.g. Tauri OMTA shell reload)
+    vm.runInContext('document.open(); document.write("<html><body>reloaded</body></html>"); document.close();', mobCtx2);
+    assert.ok(mobCtx2.navigator.userAgent.includes('Android 14'), 'Android UA must survive document.open()');
+
+    // Unhandled desktop contextmenu is suppressed in bubble phase
+    const cmEv = { type: 'contextmenu', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    fireL(mobWinListeners, 'contextmenu', cmEv, false);
+    assert.equal(cmEv.defaultPrevented, true, 'unhandled contextmenu in mobile WebView must be prevented');
+
+    // Desktop primary mouse drag synthesizes touchstart -> touchmove -> touchend and swallows trailing click
+    const dispatched = [];
+    const fakeTermEl = {
+      nodeType: 1,
+      tagName: 'DIV',
+      dispatchEvent(ev) {
+        dispatched.push({ type: ev.type, touches: ev.touches?.length ?? -1, changed: ev.changedTouches?.length ?? -1 });
+        return true;
+      },
+    };
+    const mkMouse = (type, x, y) => ({
+      type,
+      isTrusted: true,
+      button: 0,
+      clientX: x,
+      clientY: y,
+      screenX: x,
+      screenY: y,
+      target: fakeTermEl,
+      defaultPrevented: false,
+      _stoppedImmediate: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() { this._stoppedImmediate = true; },
+    });
+    const md = mkMouse('mousedown', 100, 100);
+    fireL(mobWinListeners, 'mousedown', md, true);
+    assert.equal(md.defaultPrevented, true, 'mousedown on non-input target must be prevented while touch-emulating');
+    const mm = mkMouse('mousemove', 100, 130);
+    fireL(mobWinListeners, 'mousemove', mm, true);
+    const mu = mkMouse('mouseup', 100, 130);
+    fireL(mobWinListeners, 'mouseup', mu, true);
+    assert.deepEqual(
+      dispatched.map((d) => d.type),
+      ['touchstart', 'touchmove', 'touchend'],
+      'mouse press/drag/release must synthesize W3C touchstart/touchmove/touchend'
+    );
+    assert.equal(dispatched[0].touches, 1);
+    assert.equal(dispatched[2].touches, 0);
+    assert.equal(dispatched[2].changed, 1);
+    // Trailing trusted click after drag must be swallowed
+    const clickAfterDrag = mkMouse('click', 100, 130);
+    fireL(mobWinListeners, 'click', clickAfterDrag, true);
+    assert.equal(clickAfterDrag.defaultPrevented, true, 'trailing trusted click after drag must be swallowed');
+
+    // Editable <input type="text"> is NOT intercepted by mouse-to-touch emulation
+    const fakeInput = { nodeType: 1, tagName: 'INPUT', type: 'text', dispatchEvent() { dispatched.push({ type: 'input-touch' }); return true; } };
+    const mdInput = { ...mkMouse('mousedown', 50, 50), target: fakeInput };
+    fireL(mobWinListeners, 'mousedown', mdInput, true);
+    assert.equal(mdInput.defaultPrevented, false, 'text <input> mousedown must remain native for caret/focus');
+
+    // Live toggle off via MessagePort disables mouse-to-touch interception
+    chMob.port1.postMessage({ type: 'touchEmulation', enabled: false });
+    await new Promise((r) => setTimeout(r, 15));
+    const mdOff = mkMouse('mousedown', 120, 120);
+    fireL(mobWinListeners, 'mousedown', mdOff, true);
+    assert.equal(mdOff.defaultPrevented, false, 'disabling touchEmulation must let desktop mousedown pass through');
+
+    chMob.port1.close();
+    chMob.port2.close();
+  }
+
   transferredPort.close();
   globalThis.__wasmanySandboxTestsCompleted = true;
   console.log('All WebView opaque-origin SSRF, NativeURL, os-browser ev.source, theme-after-open, document.open hook, needsBoot handshake, src-path mount, SPA Proxy storage, and teardown checks passed');

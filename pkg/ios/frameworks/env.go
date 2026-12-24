@@ -95,6 +95,7 @@ type Env struct {
 	nextWebEvalID     uint64
 	pendingWebEvals   map[uint64]pendingWebEval
 	wkCustomUserAgent map[uint64]string
+	wkAppNameForUA    map[uint64]string
 
 	// Hardware Graphics & Audio Backends
 	GLES          *gpu.GLESContext
@@ -148,6 +149,19 @@ type Env struct {
 	ParkCurrentWorker func(cond uint64)
 	WakeWorkers       func(cond uint64, all bool)
 	RunLoopReady      func()
+	WithRunLoopCycle  func(fn func())
+	PollCFTimers      func(now time.Time) bool
+}
+
+func (e *Env) runInRunLoopCycle(fn func()) {
+	if fn == nil {
+		return
+	}
+	if e != nil && e.WithRunLoopCycle != nil {
+		e.WithRunLoopCycle(fn)
+		return
+	}
+	fn()
 }
 
 type NSTimerData struct {
@@ -333,28 +347,59 @@ func (td *NSTimerData) period() time.Duration {
 func (e *Env) TickTimers() { e.tickTimers(time.Now()) }
 
 func (e *Env) fireDueTimers(now time.Time) bool {
-	worked := false
-	// Callbacks may invalidate a later timer or append a new one. Only visit
-	// the original set, then compact the live list including new additions.
+	hasDue := false
+	hasInvalid := false
 	for _, td := range e.Timers {
-		if !td.Valid || now.Before(td.due) {
-			continue
+		if !td.Valid {
+			hasInvalid = true
+		} else if !now.Before(td.due) {
+			hasDue = true
 		}
-		if td.Repeats {
-			period := td.period()
-			td.due = now.Add(period - now.Sub(td.due)%period)
+	}
+	worked := false
+	if hasDue {
+		worked = e.fireDueTimersActive(now)
+	} else if hasInvalid {
+		live := e.Timers[:0]
+		for _, td := range e.Timers {
+			if td.Valid {
+				live = append(live, td)
+			}
 		}
-		e.fireTimer(td)
+		clear(e.Timers[len(live):])
+		e.Timers = live
+	}
+	if e.PollCFTimers != nil && e.PollCFTimers(now) {
 		worked = true
 	}
-	live := e.Timers[:0]
-	for _, td := range e.Timers {
-		if td.Valid {
-			live = append(live, td)
+	return worked
+}
+
+func (e *Env) fireDueTimersActive(now time.Time) bool {
+	worked := false
+	e.runInRunLoopCycle(func() {
+		// Callbacks may invalidate a later timer or append a new one. Only visit
+		// the original set, then compact the live list including new additions.
+		for _, td := range e.Timers {
+			if !td.Valid || now.Before(td.due) {
+				continue
+			}
+			if td.Repeats {
+				period := td.period()
+				td.due = now.Add(period - now.Sub(td.due)%period)
+			}
+			e.fireTimer(td)
+			worked = true
 		}
-	}
-	clear(e.Timers[len(live):])
-	e.Timers = live
+		live := e.Timers[:0]
+		for _, td := range e.Timers {
+			if td.Valid {
+				live = append(live, td)
+			}
+		}
+		clear(e.Timers[len(live):])
+		e.Timers = live
+	})
 	return worked
 }
 

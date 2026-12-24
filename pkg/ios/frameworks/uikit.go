@@ -165,8 +165,9 @@ type UISnapshotNode struct {
 	VideoURL        string            `json:"videoUrl,omitempty"`
 	WebURL          string            `json:"webUrl,omitempty"`
 	WebHTML         string            `json:"webHtml,omitempty"`
-	WebRevision     uint64             `json:"webRevision,omitempty"`
+	WebRevision     uint64            `json:"webRevision,omitempty"`
 	WebBaseURL      string            `json:"webBaseUrl,omitempty"`
+	WebUserAgent    string            `json:"webUserAgent,omitempty"`
 	Children        []*UISnapshotNode `json:"children,omitempty"`
 }
 
@@ -1894,34 +1895,36 @@ func (e *Env) SetLogicalViewport(w, h, scale float64, relayout bool) {
 	if !relayout || !changed || e.RT == nil {
 		return
 	}
-	frame := [4]float64{0, 0, w, h}
-	if e.KeyWindow != 0 {
-		wn := e.getView(e.KeyWindow)
-		wn.Frame = frame
-		wn.Bounds[2], wn.Bounds[3] = w, h
-		frame[0], frame[1] = wn.Bounds[0], wn.Bounds[1]
-	}
-	for root := e.RootVC; root != 0 && !e.isAlertController(root); root = e.presentedOnChain(root) {
-		e.resizeControllerView(root, frame)
-		chain := e.controllerChain(root)
-		for _, ptr := range chain {
-			if e.getVC(ptr).ViewLoaded {
-				e.RT.CallObjC(ptr, "viewWillLayoutSubviews")
+	e.runInRunLoopCycle(func() {
+		frame := [4]float64{0, 0, w, h}
+		if e.KeyWindow != 0 {
+			wn := e.getView(e.KeyWindow)
+			wn.Frame = frame
+			wn.Bounds[2], wn.Bounds[3] = w, h
+			frame[0], frame[1] = wn.Bounds[0], wn.Bounds[1]
+		}
+		for root := e.RootVC; root != 0 && !e.isAlertController(root); root = e.presentedOnChain(root) {
+			e.resizeControllerView(root, frame)
+			chain := e.controllerChain(root)
+			for _, ptr := range chain {
+				if e.getVC(ptr).ViewLoaded {
+					e.RT.CallObjC(ptr, "viewWillLayoutSubviews")
+				}
+			}
+			if view := e.getView(e.getVCView(root)); view != nil {
+				e.layoutTree(view)
+				e.notifySafeAreaChanges(view)
+			}
+			for i := len(chain) - 1; i >= 0; i-- {
+				if ptr := chain[i]; e.getVC(ptr).ViewLoaded {
+					e.RT.CallObjC(ptr, "viewDidLayoutSubviews")
+				}
 			}
 		}
-		if view := e.getView(e.getVCView(root)); view != nil {
-			e.layoutTree(view)
-			e.notifySafeAreaChanges(view)
+		if e.OnUIUpdate != nil {
+			e.OnUIUpdate()
 		}
-		for i := len(chain) - 1; i >= 0; i-- {
-			if ptr := chain[i]; e.getVC(ptr).ViewLoaded {
-				e.RT.CallObjC(ptr, "viewDidLayoutSubviews")
-			}
-		}
-	}
-	if e.OnUIUpdate != nil {
-		e.OnUIUpdate()
-	}
+	})
 }
 
 // ExportUI builds a JSON-serializable snapshot of the active UIWindow tree + any presented UIAlertController.
@@ -1987,6 +1990,9 @@ func (e *Env) ExportUI() UISnapshot {
 			WebHTML:         vn.WebHTML,
 			WebBaseURL:      vn.WebBaseURL,
 			WebRevision:     vn.WebRevision,
+		}
+		if vn.WebHTML != "" || vn.WebURL != "" {
+			node.WebUserAgent = e.effectiveWebViewUserAgent(ptr)
 		}
 		if vn.textField != nil {
 			node.SecureTextEntry = vn.textField.secure
@@ -2303,16 +2309,18 @@ func (e *Env) SubmitAlert(id uint64, index int, values []string) bool {
 		// Some runtime dialogs have no UIKit presenter.
 		e.ActiveAlert = 0
 	}
-	if ho := e.RT.GetHostObj(actPtr); ho != nil {
-		if ad, ok := ho.Data.(*UIAlertActionData); ok {
-			if ad.HostFn != nil {
-				ad.HostFn()
-			} else if ad.Handler != 0 {
-				e.RT.InvokeBlock(ad.Handler, actPtr)
+	e.runInRunLoopCycle(func() {
+		if ho := e.RT.GetHostObj(actPtr); ho != nil {
+			if ad, ok := ho.Data.(*UIAlertActionData); ok {
+				if ad.HostFn != nil {
+					ad.HostFn()
+				} else if ad.Handler != 0 {
+					e.RT.InvokeBlock(ad.Handler, actPtr)
+				}
 			}
 		}
-	}
-	e.RT.DrainQueues(2000)
+		e.RT.DrainQueues(2000)
+	})
 	if e.OnUIUpdate != nil {
 		e.OnUIUpdate()
 	}
