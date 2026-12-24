@@ -2810,16 +2810,20 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_swift_deallocBox", func(rt *objc.Runtime) {})
 	swiftClassVWT := rt.Mem.Read64(makeSwiftOpaqueMeta(rt, 8) - 8)
 	rt.RegisterSymbol("_swift_allocateGenericClassMetadata", func(rt *objc.Runtime) {
-		// Allocate FullMetadata<ClassMetadata>: [-16]=Destructor, [-8]=VWT, [+0]=Metaclass... [+80]=Description
+		// Allocate FullMetadata<TargetClassMetadata> on 64-bit Darwin ARM64:
+		// [-16]=Destructor, [-8]=VWT, [+0]=isa, [+8]=Superclass, [+16..+24]=CacheData,
+		// [+32]=Data (Swift bit=2), [+40]=Flags, [+48]=InstanceSize, [+52]=InstanceAlignMask,
+		// [+64]=Description (0x40), [+72]=IVarDestroyer, [+80..]=GenericArgs/VTable.
 		raw := rt.Mem.Calloc(1, 288)
 		meta := raw + 16
 		rt.Mem.Write64(meta-16, swiftNoopFn)
 		rt.Mem.Write64(meta-8, swiftClassVWT)
+		rt.Mem.Write64(meta+32, 2)   // Data: Swift class bit
 		rt.Mem.Write32(meta+40, 2)   // Flags: UsesSwiftRefcounting
 		rt.Mem.Write32(meta+48, 128) // InstanceSize
 		rt.Mem.Write16(meta+52, 7)   // InstanceAlignMask
 		if desc := rt.CPU.X[0]; desc != 0 {
-			rt.Mem.Write64(meta+80, desc)
+			rt.Mem.Write64(meta+64, desc)
 		}
 		rt.CPU.X[0] = meta
 	})
@@ -2831,20 +2835,21 @@ func (e *Env) RegisterLibSystem() {
 		var key [5]uint64
 		key[0] = desc
 		if argsPtr > 0x1000 {
-			// Read generic param count from TypeContextDescriptor generic header when valid, else sample first argument slot safely.
+			// Read generic param count from Swift 5+ TypeContextDescriptor generic header:
+			// Struct/Enum (28B) + InstantiationCache/Pattern (8B) -> NumParams at +36;
+			// Class (44B) + InstantiationCache/Pattern (8B) -> NumParams at +52.
 			nParams := 1
 			if desc > 0x1000 {
 				flags := rt.Mem.Read32(desc)
 				if (flags & 0x80) != 0 { // IsGeneric bit in ContextDescriptorFlags
-					// Standard NominalTypeDescriptor base size is 16 bytes (or 24/36 for Class); clamp to [1..4]
 					kind := flags & 0x1f
-					hdrOff := uint64(16)
+					hdrOff := uint64(36)
 					if kind == 16 { // Class
-						hdrOff = 36
+						hdrOff = 52
 					}
 					if sl, ok := rt.Mem.Slice(desc+hdrOff, 2); ok {
 						p := int(uint16(sl[0]) | (uint16(sl[1]) << 8))
-						if p >= 0 && p <= 4 {
+						if p >= 1 && p <= 4 {
 							nParams = p
 						}
 					}

@@ -597,7 +597,7 @@ func TestV068H16SwiftABIBoxSizeGenericMetadataAndErrorWitness(t *testing.T) {
 		t.Fatalf("_swift_projectBox = 0x%x, want 0x%x", rt.CPU.X[0], proj)
 	}
 
-	// 2. _swift_allocateGenericClassMetadata must include -8 VWT prefix and write Description at +80.
+	// 2. _swift_allocateGenericClassMetadata must include -8 VWT prefix and write Description at +64 (0x40), not +80.
 	desc := m.Calloc(1, 64)
 	rt.CPU.X[0] = desc
 	rt.CPU.X[1] = 0
@@ -607,26 +607,52 @@ func TestV068H16SwiftABIBoxSizeGenericMetadataAndErrorWitness(t *testing.T) {
 	if m.Read64(clsMeta-8) == 0 {
 		t.Fatal("H16 failed: _swift_allocateGenericClassMetadata missing VWT at *(meta - 8)")
 	}
-	if m.Read64(clsMeta+80) != desc {
-		t.Fatalf("H16 failed: ClassMetadata.Description at +80 = 0x%x, want 0x%x", m.Read64(clsMeta+80), desc)
+	if m.Read64(clsMeta+64) != desc {
+		t.Fatalf("H16 failed: ClassMetadata.Description at +64 = 0x%x, want 0x%x", m.Read64(clsMeta+64), desc)
+	}
+	if m.Read64(clsMeta+80) != 0 {
+		t.Fatalf("H16 failed: vtable/generic slot at +80 was clobbered: 0x%x", m.Read64(clsMeta+80))
 	}
 
-	// 3. _swift_getGenericMetadata memoizes by (descriptor, args...).
-	m.Write32(desc+0, 0x80) // generic descriptor
-	arg0 := uint64(0x100004000)
+	// 3. _swift_getGenericMetadata memoizes by (descriptor, args...) without colliding distinct generic args.
+	m.Write32(desc+0, 0x80|16) // generic Class descriptor
+	m.Write16(desc+52, 1)      // NumParams = 1 at +52
+	argsA := m.Calloc(1, 16)
+	argsB := m.Calloc(1, 16)
+	m.Write64(argsA, 0x100004000)
+	m.Write64(argsB, 0x100008000)
 	rt.CPU.X[0] = 0
-	rt.CPU.X[1] = desc
-	rt.CPU.X[2] = arg0
+	rt.CPU.X[1] = argsA
+	rt.CPU.X[2] = desc
 	rt.SymbolHandlers["_swift_getGenericMetadata"](rt)
 	g1 := rt.CPU.X[0]
 
 	rt.CPU.X[0] = 0
-	rt.CPU.X[1] = desc
-	rt.CPU.X[2] = arg0
+	rt.CPU.X[1] = argsA
+	rt.CPU.X[2] = desc
 	rt.SymbolHandlers["_swift_getGenericMetadata"](rt)
 	g2 := rt.CPU.X[0]
 	if g1 == 0 || g1 != g2 {
 		t.Fatalf("H16 failed: _swift_getGenericMetadata not memoized (0x%x vs 0x%x)", g1, g2)
+	}
+
+	rt.CPU.X[0] = 0
+	rt.CPU.X[1] = argsB
+	rt.CPU.X[2] = desc
+	rt.SymbolHandlers["_swift_getGenericMetadata"](rt)
+	g3 := rt.CPU.X[0]
+	if g3 == 0 || g3 == g1 {
+		t.Fatalf("H16 failed: _swift_getGenericMetadata collided distinct type args (0x%x vs 0x%x)", g3, g1)
+	}
+
+	// Verify Keychain DataSymbols exports exist for all Security.framework attributes.
+	for _, sym := range []string{
+		"_kSecAttrAccessGroup", "_kSecAttrLabel", "_kSecAttrServer", "_kSecAttrGeneric",
+		"_kSecClassInternetPassword", "_kSecReturnAttributes", "_kSecMatchLimit", "_kSecMatchLimitAll", "_kSecMatchLimitOne",
+	} {
+		if rt.DataSymbols[sym] == 0 {
+			t.Fatalf("H14 failed: missing Security.framework DataSymbol %s", sym)
+		}
 	}
 
 	// 4. _swift_getErrorValue writes valid non-zero witness table of function pointers at outTriple+16.

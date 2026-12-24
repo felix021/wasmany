@@ -727,7 +727,6 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKWebView", "setOpaque:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "setAllowsLinkPreview:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "setAllowsBackForwardNavigationGestures:", func(rt *objc.Runtime, self uint64, sel string) {})
-	rt.AddMethod("WKWebView", "setCustomUserAgent:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "setInspectable:", func(rt *objc.Runtime, self uint64, sel string) {})
 	bumpWebRevision := func(viewPtr uint64, vn *UIViewNode) {
 		vn.WebRevision++

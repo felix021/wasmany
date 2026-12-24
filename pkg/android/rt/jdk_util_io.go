@@ -492,8 +492,9 @@ func (e *Env) RegisterJDKUtilIO() {
 		return exc == nil && r.Bool()
 	}
 	// List / Set / Queue classes backed by *javaList
-	// Never overwrite self.Data for DEX subclasses (e.g. kotlin.collections.ArrayDeque),
-	// because they keep their own DEX instance fields in self.Data ([]*Object / []int64).
+	// Attach *javaList in self.Data whenever absent (DEX instance fields live in
+	// Object.prims/refs, not self.Data, so DEX subclasses of concrete collections
+	// like ArrayList/HashSet must store their backing *javaList in self.Data).
 	getList := func(self *vm.Object) *javaList {
 		if self == nil {
 			return &javaList{}
@@ -505,7 +506,7 @@ func (e *Env) RegisterJDKUtilIO() {
 			return l
 		}
 		l := &javaList{ownerObj: self}
-		if self.Class == nil || self.Class.IsHost {
+		if self.Data == nil {
 			self.Data = l
 		}
 		return l
@@ -558,6 +559,20 @@ func (e *Env) RegisterJDKUtilIO() {
 					}
 				}
 			}
+		}
+		if obj.Class != nil && obj.Class.Descriptor == "Ljava/util/concurrent/ConcurrentHashMap$KeySetView;" {
+			if mObj := obj.GetField("_map").Ref; mObj != nil {
+				if jm, ok := mObj.Data.(*javaMap); ok && jm != nil {
+					jm.mu.RLock()
+					out := make([]*vm.Object, 0, len(jm.entries))
+					for _, e := range jm.entries {
+						out = append(out, e.key)
+					}
+					jm.mu.RUnlock()
+					return out
+				}
+			}
+			return nil
 		}
 		if l, ok := obj.Data.(*javaList); ok {
 			l.mu.RLock()
@@ -745,7 +760,8 @@ func (e *Env) RegisterJDKUtilIO() {
 			} else if len(args) >= 2 && args[1].Ref != nil && isPrio {
 				l.cmp = args[1].Ref
 			}
-			if self.Class == nil || self.Class.IsHost {
+			if self != nil {
+				l.ownerObj = self
 				self.Data = l
 			}
 			return vm.NullVal(), nil
@@ -3912,11 +3928,8 @@ func (e *Env) RegisterJDKUtilIO() {
 	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;")
 	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;")
 
-	for _, lockCls := range []string{
-		"Ljava/util/concurrent/locks/ReentrantLock;",
-		"Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
-		"Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;",
-	} {
+	{
+		const lockCls = "Ljava/util/concurrent/locks/ReentrantLock;"
 		v.RegisterNative(lockCls, "<init>", "", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 			ensureReentrantLock(self)
 			return vm.NullVal(), nil
@@ -3953,18 +3966,125 @@ func (e *Env) RegisterJDKUtilIO() {
 		})
 	}
 
-	ensureRWLockPair := func(v *vm.VM, self *vm.Object) (*vm.Object, *vm.Object) {
+	ensureRWLock := func(self *vm.Object) *javaRWLock {
 		if self == nil {
-			rl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
-			wl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
+			return newJavaRWLock()
+		}
+		if rw, ok := self.Data.(*javaRWLock); ok && rw != nil {
+			return rw
+		}
+		lockInitMu.Lock()
+		defer lockInitMu.Unlock()
+		if rw, ok := self.Data.(*javaRWLock); ok && rw != nil {
+			return rw
+		}
+		rw := newJavaRWLock()
+		self.Data = rw
+		return rw
+	}
+	ensureRWReadLockObj := func(self *vm.Object) *javaRWLock {
+		if self != nil {
+			if rw, ok := self.Data.(*javaRWLock); ok && rw != nil {
+				return rw
+			}
+		}
+		return ensureRWLock(self)
+	}
+	ensureRWWriteLockObj := func(self *vm.Object) *javaRWLock {
+		if self != nil {
+			if rw, ok := self.Data.(*javaRWLock); ok && rw != nil {
+				return rw
+			}
+		}
+		return ensureRWLock(self)
+	}
+
+	{
+		const rCls = "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"
+		v.RegisterNative(rCls, "<init>", "", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if len(args) > 0 && args[0].Ref != nil {
+				self.Data = ensureRWLock(args[0].Ref)
+			} else {
+				ensureRWLock(self)
+			}
+			return vm.NullVal(), nil
+		})
+		for _, lm := range []string{"lock", "lockInterruptibly"} {
+			v.RegisterNative(rCls, lm, "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				ensureRWReadLockObj(self).lockRead(v, vm.CurrentGoroutineID())
+				return vm.NullVal(), nil
+			})
+		}
+		v.RegisterNative(rCls, "unlock", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			ensureRWReadLockObj(self).unlockRead(vm.CurrentGoroutineID())
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(rCls, "tryLock", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureRWReadLockObj(self).tryLockRead(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(rCls, "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+			return vm.BoolVal(ensureRWReadLockObj(self).tryLockReadTimeout(v, vm.CurrentGoroutineID(), dur)), nil
+		})
+		v.RegisterNative(rCls, "newCondition", "()Ljava/util/concurrent/locks/Condition;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "ReadLock does not support conditions")
+		})
+	}
+	{
+		const wCls = "Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"
+		v.RegisterNative(wCls, "<init>", "", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if len(args) > 0 && args[0].Ref != nil {
+				self.Data = ensureRWLock(args[0].Ref)
+			} else {
+				ensureRWLock(self)
+			}
+			return vm.NullVal(), nil
+		})
+		for _, lm := range []string{"lock", "lockInterruptibly"} {
+			v.RegisterNative(wCls, lm, "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				ensureRWWriteLockObj(self).lockWrite(v, vm.CurrentGoroutineID())
+				return vm.NullVal(), nil
+			})
+		}
+		v.RegisterNative(wCls, "unlock", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			ensureRWWriteLockObj(self).unlockWrite(vm.CurrentGoroutineID())
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(wCls, "tryLock", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureRWWriteLockObj(self).tryLockWrite(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(wCls, "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+			return vm.BoolVal(ensureRWWriteLockObj(self).tryLockWriteTimeout(v, vm.CurrentGoroutineID(), dur)), nil
+		})
+		v.RegisterNative(wCls, "isHeldByCurrentThread", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureRWWriteLockObj(self).isWriteHeldBy(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(wCls, "isLocked", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureRWWriteLockObj(self).isWriteLocked()), nil
+		})
+		v.RegisterNative(wCls, "getHoldCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.IntVal(ensureRWWriteLockObj(self).writeHoldCount(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(wCls, "newCondition", "()Ljava/util/concurrent/locks/Condition;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			cond := v.NewObjectWithData("Ljava/util/concurrent/locks/Condition;", &javaCondition{lock: &javaRWWriteReleaser{rw: ensureRWWriteLockObj(self)}})
+			return vm.RefVal(cond), nil
+		})
+	}
+
+	ensureRWLockPair := func(v *vm.VM, self *vm.Object) (*vm.Object, *vm.Object) {
+		rw := ensureRWLock(self)
+		if self == nil {
+			rl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", rw)
+			wl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", rw)
 			return rl, wl
 		}
 		lockInitMu.Lock()
 		rl := self.GetField("_readLock").Ref
 		wl := self.GetField("_writeLock").Ref
 		if rl == nil || wl == nil {
-			rl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
-			wl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
+			rl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", rw)
+			wl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", rw)
 			self.SetField("_readLock", vm.RefVal(rl))
 			self.SetField("_writeLock", vm.RefVal(wl))
 		}
@@ -3978,8 +4098,6 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.NullVal(), nil
 	})
-	rwReadLockObj := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
-	rwWriteLockObj := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
 	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "readLock", "", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		rl, _ := ensureRWLockPair(v, self)
 		return vm.RefVal(rl), nil
@@ -3991,57 +4109,123 @@ func (e *Env) RegisterJDKUtilIO() {
 	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isFair", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(self != nil && self.GetField("_fair").Bool()), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLocked", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		_, wl := ensureRWLockPair(v, self)
-		return vm.BoolVal(ensureReentrantLock(wl).isLocked()), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLocked", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(ensureRWLock(self).isWriteLocked()), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLockedByCurrentThread", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		_, wl := ensureRWLockPair(v, self)
-		return vm.BoolVal(ensureReentrantLock(wl).isHeldBy(vm.CurrentGoroutineID())), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLockedByCurrentThread", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(ensureRWLock(self).isWriteHeldBy(vm.CurrentGoroutineID())), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "hasQueuedThreads", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(false), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadLockCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		rl, _ := ensureRWLockPair(v, self)
-		if ensureReentrantLock(rl).isLocked() {
-			return vm.IntVal(1), nil
-		}
-		return vm.IntVal(0), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadLockCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(ensureRWLock(self).totalReadCount()), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadHoldCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		rl, _ := ensureRWLockPair(v, self)
-		return vm.IntVal(ensureReentrantLock(rl).holdCount(vm.CurrentGoroutineID())), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadHoldCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(ensureRWLock(self).readHoldCount(vm.CurrentGoroutineID())), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getWriteHoldCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		_, wl := ensureRWLockPair(v, self)
-		return vm.IntVal(ensureReentrantLock(wl).holdCount(vm.CurrentGoroutineID())), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getWriteHoldCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(ensureRWLock(self).writeHoldCount(vm.CurrentGoroutineID())), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getQueueLength", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(0), nil
 	})
+
+	ensureStampedLock := func(self *vm.Object) *javaStampedLock {
+		if self == nil {
+			return newJavaStampedLock()
+		}
+		if sl, ok := self.Data.(*javaStampedLock); ok && sl != nil {
+			return sl
+		}
+		lockInitMu.Lock()
+		defer lockInitMu.Unlock()
+		if sl, ok := self.Data.(*javaStampedLock); ok && sl != nil {
+			return sl
+		}
+		sl := newJavaStampedLock()
+		self.Data = sl
+		return sl
+	}
 	v.RegisterHostClass("Ljava/util/concurrent/locks/StampedLock;", "Ljava/lang/Object;", "Ljava/io/Serializable;")
-	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "<init>", "()V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "<init>", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ensureStampedLock(self)
 		return vm.NullVal(), nil
 	})
-	for _, slm := range []string{"writeLock", "readLock", "tryOptimisticRead", "tryWriteLock", "tryReadLock"} {
-		v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", slm, "", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-			return vm.LongVal(256), nil
-		})
-	}
-	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "validate", "(J)Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(true), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "writeLock", "()J", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).writeLock(v, vm.CurrentGoroutineID())), nil
 	})
-	for _, slu := range []string{"unlockWrite", "unlockRead", "unlock"} {
-		v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", slu, "(J)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-			return vm.NullVal(), nil
-		})
-	}
-	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asReadLock", "()Ljava/util/concurrent/locks/Lock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(rwReadLockObj), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "writeLockInterruptibly", "()J", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).writeLock(v, vm.CurrentGoroutineID())), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asWriteLock", "()Ljava/util/concurrent/locks/Lock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(rwWriteLockObj), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "tryWriteLock", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).tryWriteLock(vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "tryWriteLock", "(JLjava/util/concurrent/TimeUnit;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+		return vm.LongVal(ensureStampedLock(self).tryWriteLockTimeout(v, vm.CurrentGoroutineID(), dur)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "readLock", "()J", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).readLock(v, vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "readLockInterruptibly", "()J", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).readLock(v, vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "tryReadLock", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).tryReadLock(vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "tryReadLock", "(JLjava/util/concurrent/TimeUnit;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+		return vm.LongVal(ensureStampedLock(self).tryReadLockTimeout(v, vm.CurrentGoroutineID(), dur)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "tryOptimisticRead", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(ensureStampedLock(self).tryOptimisticRead()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "validate", "(J)Z", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(ensureStampedLock(self).validate(args[0].Long())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "unlockWrite", "(J)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureStampedLock(self).unlockWrite(vm.CurrentGoroutineID(), args[0].Long())
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "unlockRead", "(J)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureStampedLock(self).unlockRead(vm.CurrentGoroutineID(), args[0].Long())
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "unlock", "(J)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureStampedLock(self).unlock(vm.CurrentGoroutineID(), args[0].Long())
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "isWriteLocked", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(ensureStampedLock(self).rw.isWriteLocked()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "isReadLocked", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(ensureStampedLock(self).rw.totalReadCount() > 0), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "getReadLockCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(ensureStampedLock(self).rw.totalReadCount()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asReadLock", "()Ljava/util/concurrent/locks/Lock;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		sl := ensureStampedLock(self)
+		lockInitMu.Lock()
+		rl := self.GetField("_slReadLock").Ref
+		if rl == nil {
+			rl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", sl.rw)
+			self.SetField("_slReadLock", vm.RefVal(rl))
+		}
+		lockInitMu.Unlock()
+		return vm.RefVal(rl), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asWriteLock", "()Ljava/util/concurrent/locks/Lock;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		sl := ensureStampedLock(self)
+		lockInitMu.Lock()
+		wl := self.GetField("_slWriteLock").Ref
+		if wl == nil {
+			wl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", sl.rw)
+			self.SetField("_slWriteLock", vm.RefVal(wl))
+		}
+		lockInitMu.Unlock()
+		return vm.RefVal(wl), nil
 	})
 	v.RegisterHostClass("Ljava/util/concurrent/CountDownLatch;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/util/concurrent/CountDownLatch;", "<init>", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -7610,7 +7794,9 @@ func (l *javaReentrantLock) reacquire(v *vm.VM, gid int64, holds int32) {
 	l.lock(v, gid)
 	if holds > 1 {
 		l.mu.Lock()
-		l.holds += holds - 1
+		if l.ownerGID == gid && l.holds > 0 {
+			l.holds += holds - 1
+		}
 		l.mu.Unlock()
 	}
 }
@@ -7639,9 +7825,449 @@ func (l *javaReentrantLock) holdCount(gid int64) int32 {
 	return c
 }
 
+type javaLockReleaser interface {
+	releaseAll(gid int64) int32
+	reacquire(v *vm.VM, gid int64, holds int32)
+}
+
+type javaRWLock struct {
+	mu           sync.Mutex
+	writerGID    int64
+	writeHolds   int32
+	readers      map[int64]int32
+	totalReaders int32
+	waitCh       chan struct{}
+}
+
+func newJavaRWLock() *javaRWLock {
+	return &javaRWLock{
+		readers: make(map[int64]int32),
+		waitCh:  make(chan struct{}),
+	}
+}
+
+func (rw *javaRWLock) notifyLocked() {
+	close(rw.waitCh)
+	rw.waitCh = make(chan struct{})
+}
+
+func (rw *javaRWLock) tryLockRead(gid int64) bool {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if rw.writeHolds > 0 && rw.writerGID != gid {
+		return false
+	}
+	rw.readers[gid]++
+	rw.totalReaders++
+	return true
+}
+
+func (rw *javaRWLock) lockRead(v *vm.VM, gid int64) {
+	for {
+		rw.mu.Lock()
+		if rw.writeHolds == 0 || rw.writerGID == gid {
+			rw.readers[gid]++
+			rw.totalReaders++
+			rw.mu.Unlock()
+			return
+		}
+		wch := rw.waitCh
+		rw.mu.Unlock()
+		waitFn := func() {
+			select {
+			case <-wch:
+			case <-v.Done:
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if v != nil {
+			select {
+			case <-v.Done:
+				return
+			default:
+			}
+		}
+	}
+}
+
+func (rw *javaRWLock) tryLockReadTimeout(v *vm.VM, gid int64, dur time.Duration) bool {
+	if rw.tryLockRead(gid) {
+		return true
+	}
+	if dur <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(dur)
+	for {
+		rw.mu.Lock()
+		if rw.writeHolds == 0 || rw.writerGID == gid {
+			rw.readers[gid]++
+			rw.totalReaders++
+			rw.mu.Unlock()
+			return true
+		}
+		wch := rw.waitCh
+		rw.mu.Unlock()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timedOut := false
+		waitFn := func() {
+			tm := time.NewTimer(rem)
+			defer tm.Stop()
+			select {
+			case <-wch:
+			case <-tm.C:
+				timedOut = true
+			case <-v.Done:
+				timedOut = true
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if timedOut {
+			return rw.tryLockRead(gid)
+		}
+	}
+}
+
+func (rw *javaRWLock) unlockRead(gid int64) {
+	rw.mu.Lock()
+	if c := rw.readers[gid]; c > 0 {
+		if c == 1 {
+			delete(rw.readers, gid)
+		} else {
+			rw.readers[gid] = c - 1
+		}
+		rw.totalReaders--
+		if rw.totalReaders == 0 {
+			rw.notifyLocked()
+		}
+	}
+	rw.mu.Unlock()
+}
+
+func (rw *javaRWLock) canWriteLocked(gid int64) bool {
+	if rw.writeHolds > 0 {
+		return rw.writerGID == gid
+	}
+	return rw.totalReaders == 0
+}
+
+func (rw *javaRWLock) tryLockWrite(gid int64) bool {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if !rw.canWriteLocked(gid) {
+		return false
+	}
+	rw.writerGID = gid
+	rw.writeHolds++
+	return true
+}
+
+func (rw *javaRWLock) lockWrite(v *vm.VM, gid int64) {
+	for {
+		rw.mu.Lock()
+		if rw.canWriteLocked(gid) {
+			rw.writerGID = gid
+			rw.writeHolds++
+			rw.mu.Unlock()
+			return
+		}
+		wch := rw.waitCh
+		rw.mu.Unlock()
+		waitFn := func() {
+			select {
+			case <-wch:
+			case <-v.Done:
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if v != nil {
+			select {
+			case <-v.Done:
+				return
+			default:
+			}
+		}
+	}
+}
+
+func (rw *javaRWLock) tryLockWriteTimeout(v *vm.VM, gid int64, dur time.Duration) bool {
+	if rw.tryLockWrite(gid) {
+		return true
+	}
+	if dur <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(dur)
+	for {
+		rw.mu.Lock()
+		if rw.canWriteLocked(gid) {
+			rw.writerGID = gid
+			rw.writeHolds++
+			rw.mu.Unlock()
+			return true
+		}
+		wch := rw.waitCh
+		rw.mu.Unlock()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timedOut := false
+		waitFn := func() {
+			tm := time.NewTimer(rem)
+			defer tm.Stop()
+			select {
+			case <-wch:
+			case <-tm.C:
+				timedOut = true
+			case <-v.Done:
+				timedOut = true
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if timedOut {
+			return rw.tryLockWrite(gid)
+		}
+	}
+}
+
+func (rw *javaRWLock) unlockWrite(gid int64) {
+	rw.mu.Lock()
+	if rw.writeHolds > 0 && rw.writerGID == gid {
+		rw.writeHolds--
+		if rw.writeHolds == 0 {
+			rw.writerGID = 0
+			rw.notifyLocked()
+		}
+	}
+	rw.mu.Unlock()
+}
+
+func (rw *javaRWLock) isWriteLocked() bool {
+	rw.mu.Lock()
+	ok := rw.writeHolds > 0
+	rw.mu.Unlock()
+	return ok
+}
+
+func (rw *javaRWLock) isWriteHeldBy(gid int64) bool {
+	rw.mu.Lock()
+	ok := rw.writeHolds > 0 && rw.writerGID == gid
+	rw.mu.Unlock()
+	return ok
+}
+
+func (rw *javaRWLock) writeHoldCount(gid int64) int32 {
+	rw.mu.Lock()
+	var c int32
+	if rw.writeHolds > 0 && rw.writerGID == gid {
+		c = rw.writeHolds
+	}
+	rw.mu.Unlock()
+	return c
+}
+
+func (rw *javaRWLock) totalReadCount() int32 {
+	rw.mu.Lock()
+	c := rw.totalReaders
+	rw.mu.Unlock()
+	return c
+}
+
+func (rw *javaRWLock) readHoldCount(gid int64) int32 {
+	rw.mu.Lock()
+	c := rw.readers[gid]
+	rw.mu.Unlock()
+	return c
+}
+
+type javaRWWriteReleaser struct {
+	rw *javaRWLock
+}
+
+func (r *javaRWWriteReleaser) releaseAll(gid int64) int32 {
+	r.rw.mu.Lock()
+	defer r.rw.mu.Unlock()
+	if r.rw.writeHolds > 0 && r.rw.writerGID == gid {
+		saved := r.rw.writeHolds
+		r.rw.writeHolds = 0
+		r.rw.writerGID = 0
+		r.rw.notifyLocked()
+		return saved
+	}
+	return 0
+}
+
+func (r *javaRWWriteReleaser) reacquire(v *vm.VM, gid int64, holds int32) {
+	if holds <= 0 {
+		return
+	}
+	r.rw.lockWrite(v, gid)
+	if holds > 1 {
+		r.rw.mu.Lock()
+		if r.rw.writerGID == gid && r.rw.writeHolds > 0 {
+			r.rw.writeHolds += holds - 1
+		}
+		r.rw.mu.Unlock()
+	}
+}
+
+type javaStampedLock struct {
+	rw       *javaRWLock
+	mu       sync.Mutex
+	version  int64 // bumped by 0x100 on each write acquisition/release
+	writeSt  int64 // active write stamp (non-zero while write-locked)
+	readStMu map[int64]int64
+}
+
+func newJavaStampedLock() *javaStampedLock {
+	return &javaStampedLock{
+		rw:       newJavaRWLock(),
+		version:  256,
+		readStMu: make(map[int64]int64),
+	}
+}
+
+func (sl *javaStampedLock) writeLock(v *vm.VM, gid int64) int64 {
+	sl.rw.lockWrite(v, gid)
+	sl.mu.Lock()
+	sl.version += 256
+	st := sl.version | 128 // write bit
+	sl.writeSt = st
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) tryWriteLock(gid int64) int64 {
+	if !sl.rw.tryLockWrite(gid) {
+		return 0
+	}
+	sl.mu.Lock()
+	sl.version += 256
+	st := sl.version | 128
+	sl.writeSt = st
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) tryWriteLockTimeout(v *vm.VM, gid int64, dur time.Duration) int64 {
+	if !sl.rw.tryLockWriteTimeout(v, gid, dur) {
+		return 0
+	}
+	sl.mu.Lock()
+	sl.version += 256
+	st := sl.version | 128
+	sl.writeSt = st
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) readLock(v *vm.VM, gid int64) int64 {
+	sl.rw.lockRead(v, gid)
+	sl.mu.Lock()
+	st := sl.version | 1
+	sl.readStMu[st] = gid
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) tryReadLock(gid int64) int64 {
+	if !sl.rw.tryLockRead(gid) {
+		return 0
+	}
+	sl.mu.Lock()
+	st := sl.version | 1
+	sl.readStMu[st] = gid
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) tryReadLockTimeout(v *vm.VM, gid int64, dur time.Duration) int64 {
+	if !sl.rw.tryLockReadTimeout(v, gid, dur) {
+		return 0
+	}
+	sl.mu.Lock()
+	st := sl.version | 1
+	sl.readStMu[st] = gid
+	sl.mu.Unlock()
+	return st
+}
+
+func (sl *javaStampedLock) tryOptimisticRead() int64 {
+	if sl.rw.isWriteLocked() {
+		return 0
+	}
+	sl.mu.Lock()
+	ver := sl.version
+	if sl.writeSt != 0 {
+		sl.mu.Unlock()
+		return 0
+	}
+	sl.mu.Unlock()
+	return ver
+}
+
+func (sl *javaStampedLock) validate(stamp int64) bool {
+	if stamp == 0 {
+		return false
+	}
+	sl.mu.Lock()
+	ok := sl.writeSt == 0 && (stamp&^int64(255)) == sl.version
+	sl.mu.Unlock()
+	return ok && !sl.rw.isWriteLocked()
+}
+
+func (sl *javaStampedLock) unlockWrite(gid int64, stamp int64) {
+	sl.mu.Lock()
+	if sl.writeSt != 0 && (stamp == 0 || stamp == sl.writeSt) {
+		sl.writeSt = 0
+		sl.version += 256
+	}
+	sl.mu.Unlock()
+	sl.rw.unlockWrite(gid)
+}
+
+func (sl *javaStampedLock) unlockRead(gid int64, stamp int64) {
+	sl.mu.Lock()
+	delete(sl.readStMu, stamp)
+	sl.mu.Unlock()
+	sl.rw.unlockRead(gid)
+}
+
+func (sl *javaStampedLock) unlock(gid int64, stamp int64) {
+	if (stamp & 128) != 0 {
+		sl.unlockWrite(gid, stamp)
+	} else {
+		sl.unlockRead(gid, stamp)
+	}
+}
+
 type javaCondition struct {
 	mu      sync.Mutex
-	lock    *javaReentrantLock
+	lock    javaLockReleaser
 	waiters []chan struct{}
 }
 

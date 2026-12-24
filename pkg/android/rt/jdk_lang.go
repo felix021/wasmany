@@ -3542,6 +3542,7 @@ func (e *Env) registerReflection() {
 	})
 	v.RegisterHostClass("Ljava/sql/Date;", "Ljava/util/Date;")
 	v.RegisterNative("Ljava/sql/Date;", "<init>", "(J)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.Data = args[0].Long()
 		self.SetField("_time", args[0])
 		return vm.NullVal(), nil
 	})

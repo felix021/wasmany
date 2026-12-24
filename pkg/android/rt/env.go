@@ -527,6 +527,22 @@ func (v *VFS) ListEntries(p string) []VFSEntry {
 			}
 		}
 	}
+	for k := range v.lazyFiles {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest == "" {
+				continue
+			}
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				name := rest[:idx]
+				if _, ok := entries[name]; !ok {
+					entries[name] = VFSEntry{Name: name, Path: prefix + name, IsDir: true}
+				}
+			} else if _, exists := entries[rest]; !exists {
+				entries[rest] = VFSEntry{Name: rest, Path: k, IsDir: false, Size: 0}
+			}
+		}
+	}
 	for k := range v.Dirs {
 		if strings.HasPrefix(k, prefix) {
 			rest := strings.TrimPrefix(k, prefix)
@@ -563,6 +579,15 @@ func (v *VFS) ListDir(p string) []string {
 	seen := make(map[string]bool)
 	v.mu.RLock()
 	for k := range v.Files {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest != "" {
+				name := strings.SplitN(rest, "/", 2)[0]
+				seen[name] = true
+			}
+		}
+	}
+	for k := range v.lazyFiles {
 		if strings.HasPrefix(k, prefix) {
 			rest := strings.TrimPrefix(k, prefix)
 			if rest != "" {
@@ -1482,7 +1507,13 @@ func (e *Env) boot(snapshot []byte) error {
 			return fmt.Errorf("restore activity task: %s", e.VM.FormatException(ex))
 		}
 	} else {
-		act := e.VM.NewObject(vm.ClassNameToDescriptor(e.MainActivityClass))
+		actDesc := vm.ClassNameToDescriptor(e.MainActivityClass)
+		if actBase := e.VM.ResolveClass("Landroid/app/Activity;"); actBase != nil {
+			if actCls := e.VM.ResolveClass(actDesc); actCls != nil && !e.VM.IsAssignableFrom(actCls, actBase) {
+				e.VM.EnsureStubClassExtends(actCls, actBase)
+			}
+		}
+		act := e.VM.NewObject(actDesc)
 		e.MainAct, e.TopAct = act, act
 		e.foregroundTask = e.newActivityTask(act.Class.Descriptor, true)
 		act.SetField("_taskID", vm.IntVal(e.foregroundTask.ID))

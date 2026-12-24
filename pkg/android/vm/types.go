@@ -177,7 +177,7 @@ type ptrCacheItem struct {
 	ptr      *byte
 	keyLen   int
 	pin      string
-	fastPrim uint16 // uint16(primSlot) when kind == slotPrim; 0xffff othertransfer_app!
+	fastPrim uint16 // uint16(primSlot) when kind == slotPrim; 0xffff otherwise!
 	kind     uint8
 	primSlot int16
 	refSlot  int16

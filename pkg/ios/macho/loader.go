@@ -659,6 +659,9 @@ func applyDyldInfo(data []byte, segs []segInfo, slide uint64, rebaseOff, rebaseS
 			return 0, 0, fmt.Errorf("dyld opcode segment index %d out of range", segIdx)
 		}
 		sg := segs[segIdx]
+		if sg.name == "__PAGEZERO" || sg.vmsize == 0 || sg.vmsize > (512<<20) {
+			return 0, 0, fmt.Errorf("dyld opcode targets unmapped segment %s", sg.name)
+		}
 		if !sliceBoundsOK(segOff, 8, sg.vmsize) {
 			return 0, 0, fmt.Errorf("dyld opcode offset 0x%x out of bounds for segment %s (size 0x%x)", segOff, sg.name, sg.vmsize)
 		}

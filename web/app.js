@@ -1372,7 +1372,7 @@
     if (evals && evals.size) {
       delete frame.__wasmanyPendingEvals;
       for (const reply of evals.values()) {
-        if (reply && inst) inst.sendWebValue(reply, 'null');
+        if (reply && inst) inst.sendWebValue(reply, 'null', 'WebView closed');
       }
     }
     if (frame.__wasmanyPort) {
@@ -4428,6 +4428,7 @@
             ? await window.__wasmanyFS.readWebStorage(installationId)
             : null
         );
+        this.recomputeWebStorageStats();
         if (this.worker !== worker) return;
         const snapJSON = await this.callWorker(
           'boot',
@@ -5271,7 +5272,7 @@
         // Never deliver it to another window or a later navigation.
         if (this.pendingDocumentScripts.length >= 128) {
           const dropped = this.pendingDocumentScripts.shift();
-          if (dropped.reply) this.sendWebValue(dropped.reply, 'null');
+          if (dropped.reply) this.sendWebValue(dropped.reply, 'null', 'WebView eval queue overflow');
         }
         this.pendingDocumentScripts.push({ key, script, reply });
         return;
@@ -5280,7 +5281,7 @@
       if (!this.fullWebReady || !this.fullWebFrame || !this.fullWebFrame.contentWindow) {
         if (this.pendingEvalScripts.length >= 128) {
           const dropped = this.pendingEvalScripts.shift();
-          if (dropped && dropped.reply) this.sendWebValue(dropped.reply, 'null');
+          if (dropped && dropped.reply) this.sendWebValue(dropped.reply, 'null', 'WebView eval queue overflow');
         }
         this.pendingEvalScripts.push({ script, reply });
         return;
@@ -5297,12 +5298,60 @@
       }).catch(err => this.appendLog('[webview-reply] ' + err));
     }
 
-    drainPendingEvalScripts(error = '') {
+    drainPendingEvalScripts(error = 'WebView closed') {
       if (!Array.isArray(this.pendingEvalScripts) || !this.pendingEvalScripts.length) return;
       const queued = this.pendingEvalScripts.splice(0);
       for (const item of queued) {
         if (item && item.reply) this.sendWebValue(item.reply, 'null', error);
       }
+    }
+
+    drainPendingDocumentScripts(documentKey = '', error = 'WebView closed') {
+      if (!Array.isArray(this.pendingDocumentScripts) || !this.pendingDocumentScripts.length) return;
+      if (!documentKey) {
+        const queued = this.pendingDocumentScripts.splice(0);
+        for (const item of queued) {
+          if (item && item.reply) this.sendWebValue(item.reply, 'null', error);
+        }
+        return;
+      }
+      const keep = [];
+      for (const item of this.pendingDocumentScripts) {
+        if (item && item.key === documentKey) {
+          if (item.reply) this.sendWebValue(item.reply, 'null', error);
+        } else {
+          keep.push(item);
+        }
+      }
+      this.pendingDocumentScripts = keep;
+    }
+
+    recomputeWebStorageStats() {
+      const originStats = new Map();
+      let totalKeys = 0;
+      let totalBytes = 0;
+      const src = this.webStorageByOrigin || Object.create(null);
+      for (const orig of Object.keys(src)) {
+        const b = src[orig];
+        if (!b || typeof b !== 'object') continue;
+        let oKeys = 0;
+        let oBytes = 0;
+        const keyBytes = new Map();
+        for (const ek of Object.keys(b)) {
+          const sz = webStorageEncoder.encode(ek).byteLength + webStorageEncoder.encode(b[ek]).byteLength;
+          keyBytes.set(ek, sz);
+          oKeys++;
+          oBytes += sz;
+        }
+        if (oKeys > 0) {
+          originStats.set(orig, { keys: oKeys, bytes: oBytes, keyBytes });
+          totalKeys += oKeys;
+          totalBytes += oBytes;
+        }
+      }
+      this._webStorageOriginStats = originStats;
+      this._webStorageTotalKeys = totalKeys;
+      this._webStorageTotalBytes = totalBytes;
     }
 
     getWebStorageForOrigin(storageOrigin, isSimBrowser = false) {
@@ -5341,7 +5390,10 @@
       }
       const payload = Object.assign(Object.create(null), { __v: 2, origins: originsSnap });
       return window.__wasmanyFS.saveWebStorage(this.spec.installationId, payload)
-        .catch(err => this.appendLog('[webstorage] ' + (err && err.message ? err.message : err)));
+        .catch(err => {
+          this._webStorageDirty = true;
+          this.appendLog('[webstorage] ' + (err && err.message ? err.message : err));
+        });
     }
 
     applyWebStorageSync(cfg, msg) {
@@ -5352,9 +5404,16 @@
       const k = typeof msg.key === 'string' ? msg.key : '';
       const v = typeof msg.value === 'string' ? msg.value : String(msg.value ?? '');
       this.webStorageByOrigin ??= Object.create(null);
+      if (!this._webStorageOriginStats) this.recomputeWebStorageStats();
       if (op === 'clear') {
         const bucket = this.webStorageByOrigin[storageOrigin];
         if (!bucket || Object.keys(bucket).length === 0) return;
+        const st = this._webStorageOriginStats.get(storageOrigin);
+        if (st) {
+          this._webStorageTotalKeys = Math.max(0, this._webStorageTotalKeys - st.keys);
+          this._webStorageTotalBytes = Math.max(0, this._webStorageTotalBytes - st.bytes);
+          this._webStorageOriginStats.delete(storageOrigin);
+        }
         delete this.webStorageByOrigin[storageOrigin];
         this.scheduleWebStorageSave();
         return;
@@ -5363,6 +5422,16 @@
       if (op === 'remove') {
         const bucket = this.webStorageByOrigin[storageOrigin];
         if (!bucket || !Object.prototype.hasOwnProperty.call(bucket, k)) return;
+        const st = this._webStorageOriginStats.get(storageOrigin);
+        if (st && st.keyBytes.has(k)) {
+          const oldSz = st.keyBytes.get(k);
+          st.keyBytes.delete(k);
+          st.keys = Math.max(0, st.keys - 1);
+          st.bytes = Math.max(0, st.bytes - oldSz);
+          this._webStorageTotalKeys = Math.max(0, this._webStorageTotalKeys - 1);
+          this._webStorageTotalBytes = Math.max(0, this._webStorageTotalBytes - oldSz);
+          if (st.keys === 0) this._webStorageOriginStats.delete(storageOrigin);
+        }
         delete bucket[k];
         if (Object.keys(bucket).length === 0) delete this.webStorageByOrigin[storageOrigin];
         this.scheduleWebStorageSave();
@@ -5371,25 +5440,18 @@
       if (op === 'set') {
         let bucket = this.webStorageByOrigin[storageOrigin];
         if (bucket && Object.prototype.hasOwnProperty.call(bucket, k) && bucket[k] === v) return;
-        let totalKeys = 0;
-        let totalBytes = 0;
-        let originCount = 0;
-        for (const orig of Object.keys(this.webStorageByOrigin)) {
-          originCount++;
-          const b = this.webStorageByOrigin[orig];
-          for (const ek of Object.keys(b)) {
-            totalKeys++;
-            totalBytes += webStorageEncoder.encode(ek).byteLength + webStorageEncoder.encode(b[ek]).byteLength;
-          }
-        }
-        if (!bucket && originCount >= MAX_APP_WEBSTORAGE_ORIGINS) {
+        let st = this._webStorageOriginStats.get(storageOrigin);
+        if (!bucket && this._webStorageOriginStats.size >= MAX_APP_WEBSTORAGE_ORIGINS) {
           this.appendLog('[webstorage] Origin quota exceeded');
           return;
         }
         const exists = !!(bucket && Object.prototype.hasOwnProperty.call(bucket, k));
-        const oldBytes = exists ? (webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(bucket[k]).byteLength) : 0;
-        const nextBytes = totalBytes - oldBytes + webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(v).byteLength;
-        const nextKeys = exists ? totalKeys : totalKeys + 1;
+        const newSz = webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(v).byteLength;
+        const oldSz = exists
+          ? (st && st.keyBytes.has(k) ? st.keyBytes.get(k) : (webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(bucket[k]).byteLength))
+          : 0;
+        const nextBytes = this._webStorageTotalBytes - oldSz + newSz;
+        const nextKeys = exists ? this._webStorageTotalKeys : this._webStorageTotalKeys + 1;
         if (nextKeys > MAX_APP_WEBSTORAGE_KEYS || nextBytes > MAX_APP_WEBSTORAGE_BYTES) {
           this.appendLog('[webstorage] Storage quota exceeded');
           return;
@@ -5398,14 +5460,23 @@
           bucket = Object.create(null);
           this.webStorageByOrigin[storageOrigin] = bucket;
         }
+        if (!st) {
+          st = { keys: 0, bytes: 0, keyBytes: new Map() };
+          this._webStorageOriginStats.set(storageOrigin, st);
+        }
         bucket[k] = v;
+        st.keyBytes.set(k, newSz);
+        if (!exists) st.keys++;
+        st.bytes = st.bytes - oldSz + newSz;
+        this._webStorageTotalKeys = nextKeys;
+        this._webStorageTotalBytes = nextBytes;
         this.scheduleWebStorageSave();
       }
     }
 
     evalInWebView(frame, script, reply) {
       if (!frame || !frame.__wasmanyPort) {
-        if (reply) this.sendWebValue(reply, 'null');
+        if (reply) this.sendWebValue(reply, 'null', 'WebView port unavailable');
         return;
       }
       if (script.includes('runCallback(') && this.inFlightWebIpc > 0) {
@@ -5421,7 +5492,7 @@
       } catch (err) {
         if (reply) {
           frame.__wasmanyPendingEvals?.delete(evalId);
-          this.sendWebValue(reply, 'null');
+          this.sendWebValue(reply, 'null', String((err && err.message) || err));
         }
         this.appendLog('[webview-eval-err] ' + String((err && err.message) || err));
       }
@@ -5904,17 +5975,25 @@
       if (localWebURL(url) || this.platform === 'android' && (page?.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(url))) {
         this.prepareWebAssets(frame, html, url, page).then(prepared => {
           if (prepared != null && frame.isConnected) setDocument(prepared.html, prepared.documentURL);
-        }).catch(err => this.appendLog('[webview] ' + err.message));
+          else if (frame.documentKey) this.drainPendingDocumentScripts(frame.documentKey, 'WebView document unavailable');
+        }).catch(err => {
+          if (frame.documentKey) this.drainPendingDocumentScripts(frame.documentKey, String((err && err.message) || err));
+          this.appendLog('[webview] ' + err.message);
+        });
       } else {
         setDocument(html, url);
       }
     }
 
     clearFullWebView() {
-      this.drainPendingEvalScripts();
-      if (!this.fullWebFrame) return;
+      this.drainPendingEvalScripts('WebView closed');
+      if (!this.fullWebFrame) {
+        this.drainPendingDocumentScripts('', 'WebView closed');
+        return;
+      }
       const oldFrame = this.fullWebFrame;
       this.fullWebFrame = null;
+      if (oldFrame.documentKey) this.drainPendingDocumentScripts(oldFrame.documentKey, 'WebView closed');
       oldFrame.remove();
       this.releaseWebAssets(false);
       closeWebViewFramePort(oldFrame, this);
@@ -5937,6 +6016,7 @@
       this.fullWebMountState = 'loading';
       this.elScreen.innerHTML = '';
       if (prevFrame) {
+        if (prevFrame.documentKey) this.drainPendingDocumentScripts(prevFrame.documentKey, 'WebView navigated');
         this.releaseWebAssets(false);
         closeWebViewFramePort(prevFrame, this);
       }
@@ -6025,8 +6105,10 @@
           if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
           this.fullWebReady = false;
           this.fullWebMountState = 'failed';
-          this.drainPendingEvalScripts(String((err && err.message) || err));
-          this.appendLog('[webview-mount-err] ' + String((err && err.message) || err));
+          const errMsg = String((err && err.message) || err);
+          if (ifr.documentKey) this.drainPendingDocumentScripts(ifr.documentKey, errMsg);
+          this.drainPendingEvalScripts(errMsg);
+          this.appendLog('[webview-mount-err] ' + errMsg);
         }
       })();
     }

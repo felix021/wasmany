@@ -302,3 +302,44 @@ func TestV068ChainedFixupsUnsignedAddendHigh8AndStartMulti(t *testing.T) {
 		t.Fatalf("START_MULTI + high8 rebase failed: got 0x%x, want 0x%x", got, wantRebase)
 	}
 }
+
+func TestV068DyldInfoRejectsPagezeroRepeatDoS(t *testing.T) {
+	// Crafted Mach-O with huge __PAGEZERO (segIdx=0) + LC_DYLD_INFO_ONLY REBASE_OPCODE_DO_REBASE_ULEB_TIMES
+	// targeting segIdx=0 must fail fast instead of looping 2^61 times.
+	buf := make([]byte, 0x2000)
+	binary.LittleEndian.PutUint32(buf[0:4], 0xfeedfacf)   // MH_MAGIC_64
+	binary.LittleEndian.PutUint32(buf[4:8], 0x0100000c)   // CPU_TYPE_ARM64
+	binary.LittleEndian.PutUint32(buf[12:16], 6)          // MH_DYLIB
+	binary.LittleEndian.PutUint32(buf[16:20], 2)          // 2 load commands: __PAGEZERO + LC_DYLD_INFO_ONLY
+	binary.LittleEndian.PutUint32(buf[20:24], 72+48)
+
+	// LC_SEGMENT_64 __PAGEZERO with huge vmsize
+	lc0 := 32
+	binary.LittleEndian.PutUint32(buf[lc0:lc0+4], 0x19) // LC_SEGMENT_64
+	binary.LittleEndian.PutUint32(buf[lc0+4:lc0+8], 72)
+	copy(buf[lc0+8:lc0+24], "__PAGEZERO")
+	binary.LittleEndian.PutUint64(buf[lc0+24:lc0+32], 0)
+	binary.LittleEndian.PutUint64(buf[lc0+32:lc0+40], 0xfffffffffffffff8)
+
+	// LC_DYLD_INFO_ONLY with bind stream at offset 0x1000
+	lc1 := lc0 + 72
+	binary.LittleEndian.PutUint32(buf[lc1:lc1+4], 0x80000022) // LC_DYLD_INFO_ONLY
+	binary.LittleEndian.PutUint32(buf[lc1+4:lc1+8], 48)
+	binary.LittleEndian.PutUint32(buf[lc1+16:lc1+20], 0x1000) // bind_off
+	binary.LittleEndian.PutUint32(buf[lc1+20:lc1+24], 24)     // bind_size
+
+	// Bind stream: SET_SYMBOL("_x\0"), SET_SEGMENT_AND_OFFSET_ULEB(seg=0, off=0),
+	// DO_BIND_ULEB_TIMES_SKIPPING_ULEB(0x1fffffffffffffff, 0), DONE
+	bind := []byte{
+		0x40, '_', 'x', 0x00,
+		0x70, 0x00,
+		0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00,
+		0x00,
+	}
+	copy(buf[0x1000:], bind)
+
+	m := mem.New()
+	if _, err := Load(buf, m, nil); err == nil {
+		t.Fatal("expected error when LC_DYLD_INFO_ONLY targets unmapped __PAGEZERO")
+	}
+}

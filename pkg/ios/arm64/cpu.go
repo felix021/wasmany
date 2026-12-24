@@ -3355,7 +3355,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 
-	// ADDP Dd, Vn.2D (scalar pairtransfer_app add): 0101 1110 1111 0001 1011 10 Rn Rd
+	// ADDP Dd, Vn.2D (scalar pairwise add): 0101 1110 1111 0001 1011 10 Rn Rd
 	if (ins & 0xfffffc00) == 0x5ef1b800 {
 		c.V[rd][0] = c.V[rn][0] + c.V[rn][1]
 		c.V[rd][1] = 0
@@ -3618,7 +3618,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			}
 			return nil
 		}
-		// Bittransfer_app NOT / RBIT (size=00, op=0x05)
+		// Bitwise NOT / RBIT (size=00, op=0x05)
 		if (op == 0x00 && size <= 2) || (op == 0x01 && u == 0 && size == 0) { // REV64 (u=0,op=0) / REV32 (u=1,op=0) / REV16 (u=0,op=1)
 			containerBits := uint(64)
 			if op == 0x00 && u == 1 {
@@ -3843,7 +3843,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		u := (ins >> 29) & 1
 		size := (ins >> 22) & 3
 		opcode := (ins >> 11) & 0x1f
-		// Bittransfer_app logical ops (opcode == 0x03)
+		// Bitwise logical ops (opcode == 0x03)
 		if opcode == 0x03 {
 			applyBit := func(a, b, d uint64) uint64 {
 				if u == 0 {
@@ -3965,7 +3965,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				return nil
 			}
 		}
-		// Advanced SIMD float 3-same pairtransfer_app (FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP on 2S/4S/2D)
+		// Advanced SIMD float 3-same pairwise (FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP on 2S/4S/2D)
 		if u == 1 && (opcode == 0x18 || opcode == 0x1e || (opcode == 0x1a && (size&2) == 0)) {
 			isF64 := (size & 1) != 0
 			hi := (size & 2) != 0
@@ -4107,7 +4107,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				return nil
 			}
 		}
-		// Pairtransfer_app three-same ops: SMAXP/UMAXP (0x14), SMINP/UMINP (0x15), ADDP (0x17, u=0)
+		// Pairwise three-same ops: SMAXP/UMAXP (0x14), SMINP/UMINP (0x15), ADDP (0x17, u=0)
 		if opcode == 0x14 || opcode == 0x15 || (opcode == 0x17 && u == 0) {
 			esize := uint(8 << size)
 			lanesPerWord := uint(64) / esize
@@ -4182,7 +4182,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			c.V[rd][1] = out[1]
 			return nil
 		}
-		// Lane-transfer_app integer operations
+		// Lane-wise integer operations
 		esize := uint(8 << size)
 		lanes := uint(64) / esize
 		var mask uint64 = ^uint64(0)
@@ -4656,7 +4656,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		return nil
 	}
 
-	// Advanced SIMD scalar pairtransfer_app: ADDP (0x5eb1b800), FADDP (0x7e30d800), FMAXNMP/FMINNMP (0x7e30c800/0x7eb0c800), FMAXP/FMINP (0x7e30f800/0x7eb0f800)
+	// Advanced SIMD scalar pairwise: ADDP (0x5eb1b800), FADDP (0x7e30d800), FMAXNMP/FMINNMP (0x7e30c800/0x7eb0c800), FMAXP/FMINP (0x7e30f800/0x7eb0f800)
 	if (ins & 0xfffffc00) == 0x5eb1b800 { // ADDP Dd, Vn.2D
 		c.V[rd][0] = c.V[rn][0] + c.V[rn][1]
 		c.V[rd][1] = 0

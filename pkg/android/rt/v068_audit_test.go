@@ -402,3 +402,104 @@ func TestV068H11KeyFactoryGetKeySpecAndMediumFixes(t *testing.T) {
 			dialHits.Load(), fetchHits.Load(), string(respBuf.Bytes()[:max(0, int(nVal.Int()))]))
 	}
 }
+
+func TestV068FinalFixupCollectionsLocksAndSQLDate(t *testing.T) {
+	v := vm.New()
+	defer v.Close()
+	e := NewEnv(v, NewVFS(""))
+
+	// 1. Blocker regression: DEX (non-host) subclass of concrete ArrayList must retain elements.
+	subListCls := v.ResolveClass("Lcom/example/MyArrayList;")
+	subListCls.IsStub = false
+	subListCls.IsHost = false
+	subListCls.Super = v.ResolveClass("Ljava/util/ArrayList;")
+	subObj := v.NewObject("Lcom/example/MyArrayList;")
+	if _, exc := v.CallVirtual(subObj, "<init>", "()V"); exc != nil {
+		t.Fatalf("MyArrayList.<init> exc=%s", v.FormatException(exc))
+	}
+	_, _ = v.CallVirtual(subObj, "add", "(Ljava/lang/Object;)Z", vm.RefVal(v.NewString("alpha")))
+	_, _ = v.CallVirtual(subObj, "add", "(Ljava/lang/Object;)Z", vm.RefVal(v.NewString("beta")))
+	if sz, _ := v.CallVirtual(subObj, "size", "()I"); sz.Int() != 2 {
+		t.Fatalf("DEX subclass of ArrayList lost elements: size=%d, want 2", sz.Int())
+	}
+
+	// 2. High #7 regression: new ArrayList<>(chm.keySet()) must copy all keys from KeySetView.
+	chm := v.NewObject("Ljava/util/concurrent/ConcurrentHashMap;")
+	_, _ = v.CallVirtual(chm, "<init>", "()V")
+	_, _ = v.CallVirtual(chm, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(v.NewString("k1")), vm.RefVal(v.NewString("v1")))
+	_, _ = v.CallVirtual(chm, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(v.NewString("k2")), vm.RefVal(v.NewString("v2")))
+	ksVal, _ := v.CallVirtual(chm, "keySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;")
+	copied := v.NewObject("Ljava/util/ArrayList;")
+	_, _ = v.CallVirtual(copied, "<init>", "(Ljava/util/Collection;)V", ksVal)
+	if sz, _ := v.CallVirtual(copied, "size", "()I"); sz.Int() != 2 {
+		t.Fatalf("new ArrayList<>(chm.keySet()) size=%d, want 2", sz.Int())
+	}
+
+	// 3. High #9 regression: ReentrantReadWriteLock allows concurrent readers and blocks writer until readers unlock;
+	// StampedLock instances are isolated and optimistic read invalidates on write.
+	rwObj := v.NewObject("Ljava/util/concurrent/locks/ReentrantReadWriteLock;")
+	_, _ = v.CallVirtual(rwObj, "<init>", "()V")
+	rlObj, _ := v.CallVirtual(rwObj, "readLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;")
+	wlObj, _ := v.CallVirtual(rwObj, "writeLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;")
+	_, _ = v.CallVirtual(rlObj.Ref, "lock", "()V")
+	_, _ = v.CallVirtual(rlObj.Ref, "lock", "()V")
+	if rc, _ := v.CallVirtual(rwObj, "getReadLockCount", "()I"); rc.Int() != 2 {
+		t.Fatalf("getReadLockCount=%d, want 2", rc.Int())
+	}
+	otherReaderOK := make(chan bool, 1)
+	otherWriterBlocked := make(chan bool, 1)
+	go func() {
+		ok1, _ := v.CallVirtual(rlObj.Ref, "tryLock", "()Z")
+		if ok1.Bool() {
+			_, _ = v.CallVirtual(rlObj.Ref, "unlock", "()V")
+		}
+		otherReaderOK <- ok1.Bool()
+		okW, _ := v.CallVirtual(wlObj.Ref, "tryLock", "()Z")
+		otherWriterBlocked <- !okW.Bool()
+	}()
+	if !<-otherReaderOK {
+		t.Fatal("ReentrantReadWriteLock must allow concurrent reader from another goroutine")
+	}
+	if !<-otherWriterBlocked {
+		t.Fatal("ReentrantReadWriteLock writeLock must fail while reader holds readLock")
+	}
+	_, _ = v.CallVirtual(rlObj.Ref, "unlock", "()V")
+	_, _ = v.CallVirtual(rlObj.Ref, "unlock", "()V")
+	if okW, _ := v.CallVirtual(wlObj.Ref, "tryLock", "()Z"); !okW.Bool() {
+		t.Fatal("ReentrantReadWriteLock writeLock should succeed once all readers unlock")
+	}
+	_, _ = v.CallVirtual(wlObj.Ref, "unlock", "()V")
+
+	sl1 := v.NewObject("Ljava/util/concurrent/locks/StampedLock;")
+	sl2 := v.NewObject("Ljava/util/concurrent/locks/StampedLock;")
+	_, _ = v.CallVirtual(sl1, "<init>", "()V")
+	_, _ = v.CallVirtual(sl2, "<init>", "()V")
+	opt, _ := v.CallVirtual(sl1, "tryOptimisticRead", "()J")
+	if valid, _ := v.CallVirtual(sl1, "validate", "(J)Z", opt); !valid.Bool() {
+		t.Fatal("StampedLock optimistic read should validate before write")
+	}
+	ws, _ := v.CallVirtual(sl1, "writeLock", "()J")
+	if valid, _ := v.CallVirtual(sl1, "validate", "(J)Z", opt); valid.Bool() {
+		t.Fatal("StampedLock optimistic read must fail validation after write")
+	}
+	if sl2Opt, _ := v.CallVirtual(sl2, "tryOptimisticRead", "()J"); sl2Opt.Long() == 0 {
+		t.Fatal("independent StampedLock instances must not share lock state")
+	}
+	_, _ = v.CallVirtual(sl1, "unlockWrite", "(J)V", ws)
+
+	// 4. Medium: java.sql.Date.<init>(J) sets self.Data so inherited Date.getTime() returns timestamp.
+	sd := v.NewObject("Ljava/sql/Date;")
+	_, _ = v.CallVirtual(sd, "<init>", "(J)V", vm.LongVal(1700000000000))
+	if gt, _ := v.CallVirtual(sd, "getTime", "()J"); gt.Long() != 1700000000000 {
+		t.Fatalf("java.sql.Date.getTime()=%d, want 1700000000000", gt.Long())
+	}
+
+	// 5. Medium: Android VFS ListEntries/ListDir include MountLazyReadOnly entries.
+	e.VFS.MountLazyReadOnly("/data/app/test/lib/arm64/libbig.so", func() ([]byte, bool) {
+		return []byte("elf"), true
+	})
+	names := e.VFS.ListDir("/data/app/test/lib/arm64")
+	if len(names) != 1 || names[0] != "libbig.so" {
+		t.Fatalf("ListDir missing lazy file: got %v", names)
+	}
+}

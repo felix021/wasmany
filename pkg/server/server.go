@@ -484,7 +484,7 @@ func New(opts Options) (*Instance, error) {
 	var mockBase string
 	if rawMock := strings.TrimSpace(opts.MockServerURL); rawMock != "" {
 		parsedMock, err := url.Parse(rawMock)
-		if err != nil || (parsedMock.Scheme != "http" && parsedMock.Scheme != "https") || parsedMock.Host == "" {
+		if err != nil || (parsedMock.Scheme != "http" && parsedMock.Scheme != "https") || parsedMock.Host == "" || parsedMock.RawQuery != "" || parsedMock.Fragment != "" {
 			return nil, fmt.Errorf("invalid MockServerURL %q", opts.MockServerURL)
 		}
 		mockURL = parsedMock

@@ -48,7 +48,11 @@ func (e *Env) launchActivityFrom(intent *vm.Object, descriptor string, source, r
 	}
 	v := e.VM
 	class := v.ResolveClass(descriptor)
-	if !v.IsAssignableFrom(class, v.ResolveClass("Landroid/app/Activity;")) {
+	actBase := v.ResolveClass("Landroid/app/Activity;")
+	if class != nil && actBase != nil && !v.IsAssignableFrom(class, actBase) {
+		v.EnsureStubClassExtends(class, actBase)
+	}
+	if !v.IsAssignableFrom(class, actBase) {
 		return
 	}
 

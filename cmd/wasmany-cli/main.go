@@ -661,7 +661,7 @@ func parseCLIMockServerURL(raw string) (*url.URL, error) {
 		return nil, nil
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("expected http(s)://host[:port], got %q", raw)
 	}
 	u.Scheme = strings.ToLower(u.Scheme)

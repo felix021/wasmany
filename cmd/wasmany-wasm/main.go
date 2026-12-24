@@ -1220,8 +1220,10 @@ func main() {
 
 	api.Set("webEvaluationResult", js.FuncOf(func(this js.Value, args []js.Value) any {
 		s := sess
-		if s == nil {
+		waitBoot := false
+		if s == nil && bootingSession != nil {
 			s = bootingSession
+			waitBoot = true
 		}
 		if s == nil || len(args) < 4 || args[0].Type() != js.TypeNumber || args[1].Type() != js.TypeNumber || args[2].Type() != js.TypeNumber || args[3].Type() != js.TypeString {
 			return false
@@ -1231,13 +1233,25 @@ func main() {
 		if len(args) >= 5 && args[4].Type() == js.TypeString {
 			errMsg = args[4].String()
 		}
-		if s.platform == "ios" {
-			return makePromise(func() (any, error) { return s.webEvaluationResultIOS(viewID, revision, request, value, errMsg), nil })
-		}
-		if s.platform != "android" {
+		if s.platform != "ios" && s.platform != "android" {
 			return false
 		}
-		return makePromise(func() (any, error) { return s.webEvaluationResult(viewID, revision, request, value), nil })
+		return makePromise(func() (any, error) {
+			if waitBoot && s.bootDone != nil {
+				select {
+				case <-s.bootDone:
+				case <-s.stopCh:
+					return false, nil
+				}
+			}
+			if s != sess {
+				return false, nil
+			}
+			if s.platform == "ios" {
+				return s.webEvaluationResultIOS(viewID, revision, request, value, errMsg), nil
+			}
+			return s.webEvaluationResult(viewID, revision, request, value), nil
+		})
 	}))
 
 	api.Set("webCallJSInterface", js.FuncOf(func(this js.Value, args []js.Value) any {
