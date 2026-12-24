@@ -416,6 +416,12 @@ func (s *appSession) emitEvalJS(script string) {
 	}
 }
 
+func (s *appSession) emitEvalJSRequest(script string, viewID, revision, request uint64) {
+	if script != "" && s.onEvalJS.Type() == js.TypeFunction {
+		s.onEvalJS.Invoke(script, float64(viewID), float64(revision), float64(request))
+	}
+}
+
 func (s *appSession) emitJavaFrame(delayMs int64) {
 	if s.onNeedVSync.Type() == js.TypeFunction {
 		s.onNeedVSync.Invoke(float64(delayMs))
@@ -450,9 +456,11 @@ func (s *appSession) logLine(msg string) {
 func (s *appSession) shutdown() {
 	close(s.stopCh)
 	s.closeAndroid()
+	s.mu.Lock()
 	if s.closeSQLite != nil {
 		s.closeSQLite()
 	}
+	s.mu.Unlock()
 }
 
 func main() {
@@ -1131,8 +1139,14 @@ func main() {
 	api.Set("saveActivityState", js.FuncOf(func(this js.Value, args []js.Value) any {
 		return makePromise(func() (any, error) {
 			s := sess
-			if s == nil || s.platform != "android" {
-				return nil, fmt.Errorf("Android session required")
+			if s == nil {
+				return js.Global().Get("Uint8Array").New(0), nil
+			}
+			if s.platform != "android" {
+				if s.platform == "ios" {
+					s.flushOpenFilesIOS()
+				}
+				return js.Global().Get("Uint8Array").New(0), nil
 			}
 			state, err := s.saveActivityState()
 			if err != nil {
@@ -1206,10 +1220,23 @@ func main() {
 
 	api.Set("webEvaluationResult", js.FuncOf(func(this js.Value, args []js.Value) any {
 		s := sess
-		if s == nil || s.platform != "android" || len(args) != 4 || args[0].Type() != js.TypeNumber || args[1].Type() != js.TypeNumber || args[2].Type() != js.TypeNumber || args[3].Type() != js.TypeString {
+		if s == nil {
+			s = bootingSession
+		}
+		if s == nil || len(args) < 4 || args[0].Type() != js.TypeNumber || args[1].Type() != js.TypeNumber || args[2].Type() != js.TypeNumber || args[3].Type() != js.TypeString {
 			return false
 		}
 		viewID, revision, request, value := uint64(args[0].Float()), uint64(args[1].Float()), uint64(args[2].Float()), args[3].String()
+		errMsg := ""
+		if len(args) >= 5 && args[4].Type() == js.TypeString {
+			errMsg = args[4].String()
+		}
+		if s.platform == "ios" {
+			return makePromise(func() (any, error) { return s.webEvaluationResultIOS(viewID, revision, request, value, errMsg), nil })
+		}
+		if s.platform != "android" {
+			return false
+		}
 		return makePromise(func() (any, error) { return s.webEvaluationResult(viewID, revision, request, value), nil })
 	}))
 

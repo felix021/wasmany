@@ -7,6 +7,7 @@ import (
 	"net"
 	"path"
 	"strconv"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -967,19 +968,120 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 	rt.AllocDataSymbol("_OBJC_EHTYPE_id", 32)
 
 	// Persistent VFS Keychain overriding in-memory-only SecItem*
+	// Supports post-restore ReloadKeychain() so IndexedDB-restored VFS snapshots
+	// hydrate kcItems before guest main() executes.
+	type kcEntry struct {
+		Class   string `json:"class,omitempty"`
+		Service string `json:"svce,omitempty"`
+		Account string `json:"acct,omitempty"`
+		Server  string `json:"srvr,omitempty"`
+		Label   string `json:"labl,omitempty"`
+		Group   string `json:"agrp,omitempty"`
+		Generic []byte `json:"gena,omitempty"`
+		Data    []byte `json:"data,omitempty"`
+	}
 	keychainPath := homeDir + "/Library/.wasmany_keychain.json"
 	kcMu := sync.Mutex{}
-	kcMap := map[string][]byte{}
-	if e.VFS != nil {
-		if raw, ok := e.VFS.ReadFile(keychainPath); ok && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &kcMap)
+	kcItems := map[string]*kcEntry{}
+	kcDirty := false
+	makeCanonicalKCKey := func(cls, agrp, svc, acct, srvr string) string {
+		if cls == "" {
+			cls = "genp"
 		}
+		if cls == "genp" && agrp == "" && srvr == "" {
+			return svc + "::" + acct
+		}
+		return cls + "|" + agrp + "|" + svc + "|" + acct + "|" + srvr
 	}
-	saveKC := func() {
+	loadKCLocked := func() {
 		if e.VFS == nil {
 			return
 		}
-		if raw, err := json.Marshal(kcMap); err == nil {
+		raw, ok := e.VFS.ReadFile(keychainPath)
+		if !ok || len(raw) == 0 {
+			return
+		}
+		var structured map[string]*kcEntry
+		if err := json.Unmarshal(raw, &structured); err == nil && len(structured) > 0 {
+			validStructured := true
+			for _, v := range structured {
+				if v == nil {
+					validStructured = false
+					break
+				}
+			}
+			if validStructured {
+				norm := make(map[string]*kcEntry, len(structured))
+				for _, v := range structured {
+					if v.Class == "" {
+						v.Class = "genp"
+					}
+					norm[makeCanonicalKCKey(v.Class, v.Group, v.Service, v.Account, v.Server)] = v
+				}
+				kcItems = norm
+				return
+			}
+		}
+		// Backward-compatible unmarshal of legacy map[string][]byte ("svce::acct" -> base64 bytes)
+		var legacy map[string][]byte
+		if err := json.Unmarshal(raw, &legacy); err == nil {
+			next := make(map[string]*kcEntry, len(legacy))
+			for k, b := range legacy {
+				svc, acct := k, ""
+				if idx := strings.Index(k, "::"); idx >= 0 {
+					svc, acct = k[:idx], k[idx+2:]
+				}
+				next[k] = &kcEntry{
+					Class:   "genp",
+					Service: svc,
+					Account: acct,
+					Data:    append([]byte(nil), b...),
+				}
+			}
+			kcItems = next
+		}
+	}
+	kcMu.Lock()
+	loadKCLocked()
+	kcMu.Unlock()
+	e.ReloadKeychain = func() {
+		kcMu.Lock()
+		kcItems = map[string]*kcEntry{}
+		kcDirty = false
+		loadKCLocked()
+		kcMu.Unlock()
+	}
+	ensureKCSyncedLocked := func() {
+		if !kcDirty && len(kcItems) == 0 {
+			loadKCLocked()
+		}
+	}
+	saveKCLocked := func() {
+		kcDirty = true
+		if e.VFS == nil {
+			return
+		}
+		// Persist in legacy-compatible map[string][]byte when all entries are plain genp svce::acct,
+		// or structured JSON when extended attributes are present.
+		allSimple := true
+		for k, it := range kcItems {
+			if it == nil || (it.Class != "" && it.Class != "genp") || it.Group != "" || it.Server != "" || it.Label != "" || len(it.Generic) > 0 || k != (it.Service+"::"+it.Account) {
+				allSimple = false
+				break
+			}
+		}
+		var raw []byte
+		var err error
+		if allSimple {
+			legacy := make(map[string][]byte, len(kcItems))
+			for k, it := range kcItems {
+				legacy[k] = it.Data
+			}
+			raw, err = json.Marshal(legacy)
+		} else {
+			raw, err = json.Marshal(kcItems)
+		}
+		if err == nil {
 			e.VFS.MkdirAll(homeDir + "/Library")
 			e.VFS.WriteFile(keychainPath, raw)
 		}
@@ -997,51 +1099,260 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		return 0
 	}
-	kcKey := func(qPtr uint64) string {
-		svc := rt.GoString(dictLookup(qPtr, "svce"))
-		acct := rt.GoString(dictLookup(qPtr, "acct"))
-		if svc == "" && acct == "" {
-			svc = "default"
+	cfBoolTrue := func(ptr uint64) bool {
+		if ptr == 0 {
+			return false
 		}
-		return svc + "::" + acct
+		if ho := rt.GetHostObj(ptr); ho != nil {
+			switch x := ho.Data.(type) {
+			case bool:
+				return x
+			case int64:
+				return x != 0
+			case uint64:
+				return x != 0
+			case float64:
+				return x != 0
+			case string:
+				return x == "1" || strings.EqualFold(x, "true") || strings.EqualFold(x, "yes")
+			}
+		}
+		return true
+	}
+	extractKCQuery := func(qPtr uint64) (cls, svc, acct, srvr, labl, agrp string, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp bool) {
+		if p := dictLookup(qPtr, "class"); p != 0 {
+			cls = rt.GoString(p)
+			hasCls = cls != ""
+		}
+		if p := dictLookup(qPtr, "svce"); p != 0 {
+			svc = rt.GoString(p)
+			hasSvc = true
+		}
+		if p := dictLookup(qPtr, "acct"); p != 0 {
+			acct = rt.GoString(p)
+			hasAcct = true
+		}
+		if p := dictLookup(qPtr, "srvr"); p != 0 {
+			srvr = rt.GoString(p)
+			hasSrvr = true
+		}
+		if p := dictLookup(qPtr, "labl"); p != 0 {
+			labl = rt.GoString(p)
+			hasLabl = true
+		}
+		if p := dictLookup(qPtr, "agrp"); p != 0 {
+			agrp = rt.GoString(p)
+			hasAgrp = true
+		}
+		return
+	}
+	matchKCEntry := func(it *kcEntry, cls, svc, acct, srvr, labl, agrp string, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp bool) bool {
+		if it == nil {
+			return false
+		}
+		itCls := it.Class
+		if itCls == "" {
+			itCls = "genp"
+		}
+		if hasCls && cls != itCls {
+			return false
+		}
+		if hasSvc && svc != it.Service {
+			return false
+		}
+		if hasAcct && acct != it.Account {
+			return false
+		}
+		if hasSrvr && srvr != it.Server {
+			return false
+		}
+		if hasLabl && labl != it.Label {
+			return false
+		}
+		if hasAgrp && agrp != it.Group {
+			return false
+		}
+		return true
+	}
+	buildKCResultObj := func(it *kcEntry, wantData, wantAttrs bool) uint64 {
+		if wantAttrs {
+			m := map[string]uint64{
+				"class": rt.MakeNSString(func() string {
+					if it.Class != "" {
+						return it.Class
+					}
+					return "genp"
+				}()),
+			}
+			if it.Service != "" {
+				m["svce"] = rt.MakeNSString(it.Service)
+			}
+			if it.Account != "" {
+				m["acct"] = rt.MakeNSString(it.Account)
+			}
+			if it.Server != "" {
+				m["srvr"] = rt.MakeNSString(it.Server)
+			}
+			if it.Label != "" {
+				m["labl"] = rt.MakeNSString(it.Label)
+			}
+			if it.Group != "" {
+				m["agrp"] = rt.MakeNSString(it.Group)
+			}
+			if len(it.Generic) > 0 {
+				m["gena"] = e.MakeNSData(it.Generic)
+			}
+			if wantData {
+				m["v_Data"] = e.MakeNSData(it.Data)
+			}
+			return e.MakeNSDictionary(m)
+		}
+		return e.MakeNSData(it.Data)
 	}
 	rt.RegisterSymbol("_SecItemAdd", func(rt *objc.Runtime) {
 		q := rt.CPU.X[0]
 		outPtr := rt.CPU.X[1]
-		k := kcKey(q)
+		cls, svc, acct, srvr, labl, agrp, _, hasSvc, hasAcct, hasSrvr, _, hasAgrp := extractKCQuery(q)
+		if cls == "" {
+			cls = "genp"
+		}
+		if !hasSvc && !hasAcct && !hasSrvr && !hasAgrp {
+			svc = "default"
+		}
+		// Canonical primary key excludes mutable attributes such as labl / gena / v_Data.
+		k := makeCanonicalKCKey(cls, agrp, svc, acct, srvr)
 		vPtr := dictLookup(q, "v_Data")
-		kcMu.Lock()
+		genPtr := dictLookup(q, "gena")
+		var data, genData []byte
 		if vPtr != 0 {
-			data := append([]byte(nil), e.ReadNSData(vPtr)...)
-			kcMap[k] = data
-			saveKC()
-			if outPtr != 0 && dictLookup(q, "r_Data") != 0 {
-				rt.Mem.Write64(outPtr, e.MakeNSData(data))
+			data = append([]byte(nil), e.ReadNSData(vPtr)...)
+		}
+		if genPtr != 0 {
+			genData = append([]byte(nil), e.ReadNSData(genPtr)...)
+		}
+		entry := &kcEntry{
+			Class:   cls,
+			Service: svc,
+			Account: acct,
+			Server:  srvr,
+			Label:   labl,
+			Group:   agrp,
+			Generic: genData,
+			Data:    data,
+		}
+		kcMu.Lock()
+		ensureKCSyncedLocked()
+		kcItems[k] = entry
+		saveKCLocked()
+		kcMu.Unlock()
+		if outPtr != 0 {
+			wantData := cfBoolTrue(dictLookup(q, "r_Data"))
+			wantAttrs := cfBoolTrue(dictLookup(q, "r_Attributes"))
+			if wantData || wantAttrs {
+				rt.Mem.Write64(outPtr, buildKCResultObj(entry, wantData, wantAttrs))
 			}
 		}
-		kcMu.Unlock()
 		rt.CPU.X[0] = 0
 	})
 	rt.RegisterSymbol("_SecItemUpdate", func(rt *objc.Runtime) {
-		k := kcKey(rt.CPU.X[0])
-		vPtr := dictLookup(rt.CPU.X[1], "v_Data")
+		q := rt.CPU.X[0]
+		upd := rt.CPU.X[1]
+		cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp := extractKCQuery(q)
 		kcMu.Lock()
-		if vPtr != 0 {
-			kcMap[k] = append([]byte(nil), e.ReadNSData(vPtr)...)
-			saveKC()
+		ensureKCSyncedLocked()
+		updated := 0
+		type rekeyPair struct {
+			oldKey string
+			newKey string
+			entry  *kcEntry
+		}
+		var rekeys []rekeyPair
+		for oldKey, it := range kcItems {
+			if matchKCEntry(it, cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp) {
+				if vPtr := dictLookup(upd, "v_Data"); vPtr != 0 {
+					it.Data = append([]byte(nil), e.ReadNSData(vPtr)...)
+				}
+				if lPtr := dictLookup(upd, "labl"); lPtr != 0 {
+					it.Label = rt.GoString(lPtr)
+				}
+				if gPtr := dictLookup(upd, "gena"); gPtr != 0 {
+					it.Generic = append([]byte(nil), e.ReadNSData(gPtr)...)
+				}
+				if sPtr := dictLookup(upd, "svce"); sPtr != 0 {
+					it.Service = rt.GoString(sPtr)
+				}
+				if aPtr := dictLookup(upd, "acct"); aPtr != 0 {
+					it.Account = rt.GoString(aPtr)
+				}
+				if srPtr := dictLookup(upd, "srvr"); srPtr != 0 {
+					it.Server = rt.GoString(srPtr)
+				}
+				if agPtr := dictLookup(upd, "agrp"); agPtr != 0 {
+					it.Group = rt.GoString(agPtr)
+				}
+				newKey := makeCanonicalKCKey(it.Class, it.Group, it.Service, it.Account, it.Server)
+				if newKey != oldKey {
+					rekeys = append(rekeys, rekeyPair{oldKey: oldKey, newKey: newKey, entry: it})
+				}
+				updated++
+			}
+		}
+		for _, rk := range rekeys {
+			delete(kcItems, rk.oldKey)
+			kcItems[rk.newKey] = rk.entry
+		}
+		if updated > 0 {
+			saveKCLocked()
+			kcMu.Unlock()
+			rt.CPU.X[0] = 0
+			return
 		}
 		kcMu.Unlock()
-		rt.CPU.X[0] = 0
+		rt.CPU.X[0] = ^uint64(25299) // errSecItemNotFound (-25300)
 	})
 	rt.RegisterSymbol("_SecItemCopyMatching", func(rt *objc.Runtime) {
-		k := kcKey(rt.CPU.X[0])
+		q := rt.CPU.X[0]
 		outPtr := rt.CPU.X[1]
+		cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp := extractKCQuery(q)
+		wantData := cfBoolTrue(dictLookup(q, "r_Data"))
+		wantAttrs := cfBoolTrue(dictLookup(q, "r_Attributes"))
+		if !wantData && !wantAttrs {
+			wantData = true
+		}
+		limitStr := rt.GoString(dictLookup(q, "m_Limit"))
+		matchAll := limitStr == "m_LimitAll"
+
 		kcMu.Lock()
-		data, ok := kcMap[k]
+		ensureKCSyncedLocked()
+		var matches []*kcEntry
+		keys := make([]string, 0, len(kcItems))
+		for k := range kcItems {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			it := kcItems[k]
+			if matchKCEntry(it, cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp) {
+				cp := *it
+				matches = append(matches, &cp)
+				if !matchAll {
+					break
+				}
+			}
+		}
 		kcMu.Unlock()
-		if ok {
+
+		if len(matches) > 0 {
 			if outPtr != 0 {
-				rt.Mem.Write64(outPtr, e.MakeNSData(data))
+				if matchAll {
+					elems := make([]uint64, len(matches))
+					for i, m := range matches {
+						elems[i] = buildKCResultObj(m, wantData, wantAttrs)
+					}
+					rt.Mem.Write64(outPtr, e.MakeNSArray(elems))
+				} else {
+					rt.Mem.Write64(outPtr, buildKCResultObj(matches[0], wantData, wantAttrs))
+				}
 			}
 			rt.CPU.X[0] = 0
 			return
@@ -1049,10 +1360,20 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		rt.CPU.X[0] = ^uint64(25299) // errSecItemNotFound (-25300)
 	})
 	rt.RegisterSymbol("_SecItemDelete", func(rt *objc.Runtime) {
-		k := kcKey(rt.CPU.X[0])
+		q := rt.CPU.X[0]
+		cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp := extractKCQuery(q)
 		kcMu.Lock()
-		delete(kcMap, k)
-		saveKC()
+		ensureKCSyncedLocked()
+		deleted := 0
+		for k, it := range kcItems {
+			if matchKCEntry(it, cls, svc, acct, srvr, labl, agrp, hasCls, hasSvc, hasAcct, hasSrvr, hasLabl, hasAgrp) {
+				delete(kcItems, k)
+				deleted++
+			}
+		}
+		if deleted > 0 {
+			saveKCLocked()
+		}
 		kcMu.Unlock()
 		rt.CPU.X[0] = 0
 	})
@@ -1399,9 +1720,7 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		size := int64(0)
 		if !isDir {
-			if b, ok := e.VFS.ReadFile(p); ok {
-				size = int64(len(b))
-			}
+			size, _ = e.VFS.StatSize(p)
 		}
 		if sl, ok := rt.Mem.Slice(bufPtr, 144); ok {
 			clear(sl)

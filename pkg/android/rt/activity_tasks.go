@@ -219,4 +219,57 @@ func (e *Env) registerActivityTasks() {
 	v.RegisterNative(activity, "moveTaskToBack", "(Z)Z", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(e.moveActivityTaskToBack(self, args[0].Bool())), nil
 	})
+	v.RegisterNative(activity, "finishAffinity", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if self == nil {
+			return vm.NullVal(), nil
+		}
+		wantAff := e.componentLaunchInfo(self.Class.Descriptor).affinity
+		taskID := self.GetField("_taskID").Int()
+		if taskID != 0 && taskID == e.foregroundTask.ID {
+			idx := len(e.activityStack)
+			for i, sc := range e.activityStack {
+				if sc.activity == self {
+					idx = i
+					break
+				}
+			}
+			e.finishActivity(self)
+			for i := min(idx-1, len(e.activityStack)-1); i >= 0; i-- {
+				act := e.activityStack[i].activity
+				if act == nil || act == self {
+					continue
+				}
+				if e.componentLaunchInfo(act.Class.Descriptor).affinity != wantAff {
+					break
+				}
+				e.finishActivity(act)
+			}
+			return vm.NullVal(), nil
+		}
+		for _, task := range e.backgroundTasks {
+			if taskID != 0 && task.info.ID != taskID {
+				continue
+			}
+			idx := -1
+			for i, sc := range task.screens {
+				if sc.activity == self {
+					idx = i
+					break
+				}
+			}
+			if idx >= 0 {
+				e.finishActivity(self)
+				for i := idx - 1; i >= 0; i-- {
+					act := task.screens[i].activity
+					if act == nil || e.componentLaunchInfo(act.Class.Descriptor).affinity != wantAff {
+						break
+					}
+					e.finishActivity(act)
+				}
+				return vm.NullVal(), nil
+			}
+		}
+		e.finishActivity(self)
+		return vm.NullVal(), nil
+	})
 }

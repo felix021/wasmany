@@ -119,12 +119,17 @@ func (r *Runtime) initJNI() {
 	r.javaVMPtr = r.Mem.Calloc(1, 8)
 	r.Mem.Write64(r.javaVMPtr, r.jvmTableAddr)
 
-	// Pre-fill all 234 JNI slots with descriptive unimplemented stubs
+	// Pre-fill all 234 JNI slots with safe descriptive stubs so no slot ever traps to PC=0x0
 	for i := 0; i < 234; i++ {
 		slot := i
 		addr := r.nextTrapAddr
 		r.nextTrapAddr += 4
 		r.jniFuncNames[addr] = fmt.Sprintf("JNI:slot_%d", slot)
+		r.jniFuncs[addr] = func(cpu *arm64.CPU) error {
+			r.log("[jni-unimpl] slot %d (LR=0x%x)", slot, cpu.X[30])
+			cpu.X[0] = 0
+			return nil
+		}
 		r.Mem.Write64(r.jniTableAddr+uint64(slot)*8, addr)
 	}
 
@@ -145,16 +150,82 @@ func (r *Runtime) initJNI() {
 
 	// ---- JNINativeInterface ----
 	r.regJNIFn(4, "GetVersion", func(cpu *arm64.CPU) error { cpu.X[0] = jniVersion16; return nil })
+	r.regJNIFn(5, "DefineClass", func(cpu *arm64.CPU) error {
+		name := r.Mem.ReadCString(cpu.X[1])
+		r.setJNIExc(cpu, r.VM.NewThrowable("Ljava/lang/ClassFormatError;", "DefineClass unsupported: "+name))
+		cpu.X[0] = 0
+		return nil
+	})
 	r.regJNIFn(6, "FindClass", func(cpu *arm64.CPU) error {
 		name := r.Mem.ReadCString(cpu.X[1])
 		desc := r.classNameToDesc(name)
 		cls := r.VM.ResolveClass(desc)
 		if cls == nil {
-			r.setJNIExc(cpu, r.VM.NewThrowable("Ljava/lang/ClassNotFoundException;", name))
+			r.setJNIExc(cpu, r.VM.NewThrowable("Ljava/lang/NoClassDefFoundError;", name))
 			cpu.X[0] = 0
 			return nil
 		}
 		cpu.X[0] = r.allocHandle(r.VM.ClassObject(cls))
+		return nil
+	})
+	r.regJNIFn(7, "FromReflectedMethod", func(cpu *arm64.CPU) error {
+		obj := r.getObj(cpu.X[1])
+		if obj != nil {
+			if m, ok := obj.Data.(*vm.Method); ok && m != nil && m.Class != nil {
+				isStatic := (m.AccessFlags & 0x0008) != 0
+				cpu.X[0] = r.lookupMethodID(m.Class, m.Name, m.Descriptor, isStatic)
+				return nil
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regJNIFn(8, "FromReflectedField", func(cpu *arm64.CPU) error {
+		obj := r.getObj(cpu.X[1])
+		if obj != nil {
+			if f, ok := obj.Data.(*vm.Field); ok && f != nil && f.Class != nil {
+				isStatic := (f.AccessFlags & 0x0008) != 0
+				cpu.X[0] = r.lookupFieldID(f.Class, f.Name, f.Type, isStatic)
+				return nil
+			}
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regJNIFn(9, "ToReflectedMethod", func(cpu *arm64.CPU) error {
+		r.jniMu.Lock()
+		m := r.methodIDs[cpu.X[2]]
+		r.jniMu.Unlock()
+		if m == nil {
+			cpu.X[0] = 0
+			return nil
+		}
+		targetDesc := "Ljava/lang/reflect/Method;"
+		if m.Name == "<init>" {
+			targetDesc = "Ljava/lang/reflect/Constructor;"
+		}
+		cpu.X[0] = r.allocHandle(r.VM.NewObjectWithData(targetDesc, m))
+		return nil
+	})
+	r.regJNIFn(12, "ToReflectedField", func(cpu *arm64.CPU) error {
+		r.jniMu.Lock()
+		fr := r.fieldIDs[cpu.X[2]]
+		r.jniMu.Unlock()
+		if fr == nil || fr.Class == nil {
+			cpu.X[0] = 0
+			return nil
+		}
+		var fld *vm.Field
+		for cur := fr.Class; cur != nil; cur = cur.Super {
+			if f, ok := cur.FieldDefs[fr.Name]; ok {
+				fld = f
+				break
+			}
+		}
+		if fld == nil {
+			fld = &vm.Field{Class: fr.Class, Name: fr.Name, Type: fr.Sig}
+		}
+		cpu.X[0] = r.allocHandle(r.VM.NewObjectWithData("Ljava/lang/reflect/Field;", fld))
 		return nil
 	})
 	r.regJNIFn(10, "GetSuperclass", func(cpu *arm64.CPU) error {
@@ -1138,8 +1209,30 @@ func (r *Runtime) InvokeJNI(m *vm.Method, self *vm.Object, args []vm.Val) (vm.Va
 		symName = shortJNISymbol(m)
 	}
 	if va == 0 {
+		if !m.IsStatic() && self != nil && m.Class != nil && m.Class.Super != nil {
+			if supM := r.VM.LookupVirtual(m.Class.Super, m.Name, m.Descriptor); supM != nil && supM != m && (supM.Code != nil || supM.Native != nil) {
+				guardKey := fmt.Sprintf("%d:%s.%s%s:%p", curGoID(), m.Class.Descriptor, m.Name, m.Descriptor, self)
+				r.superJniMu.Lock()
+				if r.superJniActive == nil {
+					r.superJniActive = make(map[string]bool)
+				}
+				already := r.superJniActive[guardKey]
+				if !already {
+					r.superJniActive[guardKey] = true
+				}
+				r.superJniMu.Unlock()
+				if !already {
+					defer func() {
+						r.superJniMu.Lock()
+						delete(r.superJniActive, guardKey)
+						r.superJniMu.Unlock()
+					}()
+					return r.VM.ExecMethod(supM, self, args)
+				}
+			}
+		}
 		r.log("[jni-missing] %s.%s%s (sym=%s)", m.Class.Descriptor, m.Name, m.Descriptor, symName)
-		return vm.NullVal(), nil
+		return r.VM.DefaultMissingMethodRet(m), nil
 	}
 	r.log("[jni-invoke] %s (0x%x)", symName, va)
 
@@ -1208,7 +1301,17 @@ func (r *Runtime) InvokeJNI(m *vm.Method, self *vm.Object, args []vm.Val) (vm.Va
 		retInt, retFP, err = r.callARM64On(cpu, va, intArgs, fpArgs)
 	}
 	if err != nil {
-		r.log("[jni-err] %s (0x%x): %v (PC=0x%x LR=0x%x)", symName, va, err, cpu.PC, cpu.X[30])
+		r.trapMu.RLock()
+		tpName := r.trapNames[cpu.PC]
+		if tpName == "" {
+			tpName = r.jniFuncNames[cpu.PC]
+		}
+		r.trapMu.RUnlock()
+		if tpName != "" {
+			r.log("[jni-err] %s (0x%x): %v (PC=0x%x[%s] LR=0x%x)", symName, va, err, cpu.PC, tpName, cpu.X[30])
+		} else {
+			r.log("[jni-err] %s (0x%x): %v (PC=0x%x LR=0x%x)", symName, va, err, cpu.PC, cpu.X[30])
+		}
 		return vm.NullVal(), r.VM.NewThrowable("Ljava/lang/RuntimeException;", fmt.Sprintf("native %s: %v", symName, err))
 	}
 	if exc := r.getJNIExc(cpu); exc != nil {

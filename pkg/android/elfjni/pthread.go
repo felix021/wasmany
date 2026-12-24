@@ -351,6 +351,215 @@ func (r *Runtime) pthreadCreate(cpu *arm64.CPU) error {
 
 type threadDestructor struct{ fn, arg uint64 }
 
+// linuxClone implements Linux AArch64 clone(flags, newsp, parent_tidptr, tls, child_tidptr) (nr=220).
+func (r *Runtime) linuxClone(cpu *arm64.CPU, flags, newsp, ptidPtr, tlsVal, ctidPtr uint64) uint64 {
+	const (
+		cloneVM           = 0x00000100
+		cloneVfork        = 0x00004000
+		cloneSetTLS       = 0x00080000
+		cloneParentSetTID = 0x00100000
+		cloneChildClear   = 0x00200000
+		cloneChildSetTID  = 0x01000000
+	)
+	if (flags & cloneVM) == 0 {
+		// Separate-address-space fork(): allocate a synthetic non-zero child PID to parent.
+		r.thMu.Lock()
+		childPid := r.nextTid + 4000
+		r.nextTid++
+		r.thMu.Unlock()
+		if (flags&cloneParentSetTID) != 0 && ptidPtr != 0 {
+			r.Mem.Write32(ptidPtr, uint32(childPid))
+		}
+		r.log("[elf] clone(fork flags=0x%x) -> childPid=%d", flags, childPid)
+		return childPid
+	}
+	if newsp == 0 {
+		// CLONE_VM without a dedicated child stack would corrupt the parent's active stack.
+		return ^uint64(errEINVAL - 1)
+	}
+
+	tlsBase := r.Mem.Calloc(1, 4096)
+	thCPU := arm64.New(r.Mem, r.onTrap)
+	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.X = cpu.X
+	thCPU.V = cpu.V
+	thCPU.N, thCPU.Z, thCPU.C, thCPU.O = cpu.N, cpu.Z, cpu.C, cpu.O
+	thCPU.X[0] = 0 // child sees clone() == 0
+	thCPU.SP = newsp &^ 15
+	if (flags&cloneSetTLS) != 0 && tlsVal != 0 {
+		thCPU.TLSAddr = tlsVal
+	} else if cpu.TLSAddr != 0 {
+		thCPU.TLSAddr = cpu.TLSAddr
+	} else {
+		thCPU.TLSAddr = tlsBase + 0x100
+	}
+	startPC := cpu.PC + 4
+	thCPU.PC = startPC
+	thCPU.MaxSteps = 0
+
+	ts := &threadState{
+		cpu: thCPU, tlsBase: tlsBase, errnoAddr: r.Mem.Calloc(1, 16),
+		stackBase: thCPU.SP, stackSize: 0, userStack: true,
+		detached: true, doneCh: make(chan struct{}), pthread: true,
+		pthKeys: make(map[uint32]uint64),
+	}
+	r.thMu.Lock()
+	tid := r.nextTid
+	r.nextTid++
+	ts.tid = tid
+	thCPU.ThreadID = tid
+	r.threads[tid] = ts
+	r.thMu.Unlock()
+
+	if (flags&cloneParentSetTID) != 0 && ptidPtr != 0 {
+		r.Mem.Write32(ptidPtr, uint32(tid))
+	}
+	if (flags&cloneChildSetTID) != 0 && ctidPtr != 0 {
+		r.Mem.Write32(ctidPtr, uint32(tid))
+	}
+	clearTidPtr := uint64(0)
+	if (flags & cloneChildClear) != 0 {
+		clearTidPtr = ctidPtr
+	}
+	r.log("[elf] clone(thread flags=0x%x sp=0x%x start=0x%x) -> tid=%d", flags, thCPU.SP, startPC, tid)
+
+	go func() {
+		defer func() {
+			r.takePthreadExit(ts)
+			atomic.AddUint64(&r.totalSteps, thCPU.Steps)
+			if clearTidPtr != 0 {
+				r.Mem.Write32(clearTidPtr, 0)
+				_, _ = r.doFutex(clearTidPtr, 1, 1, 0) // FUTEX_WAKE
+			}
+			r.thMu.Lock()
+			r.reapPthread(ts)
+			close(ts.doneCh)
+			r.thMu.Unlock()
+		}()
+		var err error
+		const stopSentinel = uint64(0x7fff00000)
+		const stepQuantum = uint64(250_000)
+		for !r.isClosed() && thCPU.PC != stopSentinel {
+			thCPU.MaxSteps = thCPU.Steps + stepQuantum
+			err = thCPU.RunUntil(stopSentinel)
+			if err != nil && thCPU.PC != stopSentinel && thCPU.Steps >= thCPU.MaxSteps && !r.isClosed() {
+				err = nil
+				continue
+			}
+			break
+		}
+		if r.isClosed() && err == nil {
+			err = errRuntimeClosed
+		}
+		if exit := r.takePthreadExit(ts); exit != nil || err == errPthreadExit {
+			err = nil
+		}
+		if err != nil {
+			select {
+			case <-r.closedCh:
+			default:
+				r.log("[elf-clone %d] exit err: %v", tid, err)
+			}
+		}
+	}()
+	if (flags & cloneVfork) != 0 {
+		select {
+		case <-ts.doneCh:
+		case <-r.closedCh:
+		}
+	} else {
+		runtime.Gosched()
+	}
+	return tid
+}
+
+// bionicCloneFunc implements Bionic's C-level clone(fn, child_stack, flags, arg, ptid, tls, ctid).
+func (r *Runtime) bionicCloneFunc(cpu *arm64.CPU, fnPtr, childStack, flags, arg, ptidPtr, tlsVal, ctidPtr uint64) uint64 {
+	const (
+		cloneVM           = 0x00000100
+		cloneVfork        = 0x00004000
+		cloneSetTLS       = 0x00080000
+		cloneParentSetTID = 0x00100000
+		cloneChildClear   = 0x00200000
+		cloneChildSetTID  = 0x01000000
+	)
+	if fnPtr == 0 || childStack == 0 {
+		return ^uint64(errEINVAL - 1)
+	}
+	if (flags & cloneVM) == 0 {
+		return r.linuxClone(cpu, flags, childStack, ptidPtr, tlsVal, ctidPtr)
+	}
+	const stopSentinel = uint64(0x7fff00000)
+	tlsBase := r.Mem.Calloc(1, 4096)
+	thCPU := arm64.New(r.Mem, r.onTrap)
+	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.SP = childStack &^ 15
+	thCPU.X[0] = arg
+	thCPU.X[30] = stopSentinel
+	thCPU.PC = fnPtr
+	if (flags&cloneSetTLS) != 0 && tlsVal != 0 {
+		thCPU.TLSAddr = tlsVal
+	} else if cpu.TLSAddr != 0 {
+		thCPU.TLSAddr = cpu.TLSAddr
+	} else {
+		thCPU.TLSAddr = tlsBase + 0x100
+	}
+	ts := &threadState{
+		cpu: thCPU, tlsBase: tlsBase, errnoAddr: r.Mem.Calloc(1, 16),
+		stackBase: thCPU.SP, userStack: true, detached: true,
+		doneCh: make(chan struct{}), pthread: true, pthKeys: make(map[uint32]uint64),
+	}
+	r.thMu.Lock()
+	tid := r.nextTid
+	r.nextTid++
+	ts.tid = tid
+	thCPU.ThreadID = tid
+	r.threads[tid] = ts
+	r.thMu.Unlock()
+	if (flags&cloneParentSetTID) != 0 && ptidPtr != 0 {
+		r.Mem.Write32(ptidPtr, uint32(tid))
+	}
+	if (flags&cloneChildSetTID) != 0 && ctidPtr != 0 {
+		r.Mem.Write32(ctidPtr, uint32(tid))
+	}
+	clearTidPtr := uint64(0)
+	if (flags & cloneChildClear) != 0 {
+		clearTidPtr = ctidPtr
+	}
+	go func() {
+		defer func() {
+			r.takePthreadExit(ts)
+			atomic.AddUint64(&r.totalSteps, thCPU.Steps)
+			if clearTidPtr != 0 {
+				r.Mem.Write32(clearTidPtr, 0)
+				_, _ = r.doFutex(clearTidPtr, 1, 1, 0)
+			}
+			r.thMu.Lock()
+			r.reapPthread(ts)
+			close(ts.doneCh)
+			r.thMu.Unlock()
+		}()
+		const stepQuantum = uint64(250_000)
+		for !r.isClosed() && thCPU.PC != stopSentinel {
+			thCPU.MaxSteps = thCPU.Steps + stepQuantum
+			err := thCPU.RunUntil(stopSentinel)
+			if err != nil && thCPU.PC != stopSentinel && thCPU.Steps >= thCPU.MaxSteps && !r.isClosed() {
+				continue
+			}
+			break
+		}
+	}()
+	if (flags & cloneVfork) != 0 {
+		select {
+		case <-ts.doneCh:
+		case <-r.closedCh:
+		}
+	} else {
+		runtime.Gosched()
+	}
+	return tid
+}
+
 var errPthreadExit = errors.New("native pthread exited")
 
 type pthreadExit struct {

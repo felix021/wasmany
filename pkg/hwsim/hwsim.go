@@ -753,8 +753,8 @@ func (s *State) AndroidSystemProperty(key string) (string, bool) {
 		return "1", true
 	case "ro.adb.secure":
 		return "1", true
-	case "ro.kernel.qemu", "ro.boot.qemu", "init.svc.qemu-props", "ro.hardware.virtual_device":
-		return "0", true
+	// Note: ro.kernel.qemu, ro.boot.qemu, init.svc.qemu-props, and ro.hardware.virtual_device
+	// are intentionally omitted on physical Android hardware (__system_property_find == NULL, len == 0).
 	case "ro.boot.verifiedbootstate":
 		return "green", true
 	case "ro.boot.flash.locked":
@@ -796,7 +796,8 @@ func IsSensitiveRootOrEmulatorPath(p string) bool {
 // SyntheticProcFile returns realistic clean Linux /proc and /system/build.prop files for native/Java probes.
 func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 	d := s.GetConfig().Device
-	// Normalize /proc/<pid>/<leaf> -> /proc/self/<leaf>
+	// Normalize /proc/<pid>/<leaf> -> /proc/self/<leaf> and /proc/self/task/<tid>/<leaf>
+	taskTid := "4821"
 	if strings.HasPrefix(p, "/proc/") {
 		rest := p[len("/proc/"):]
 		if slash := strings.IndexByte(rest, '/'); slash > 0 {
@@ -813,7 +814,61 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 			}
 		}
 	}
+	if strings.HasPrefix(p, "/proc/self/task/") {
+		rest := p[len("/proc/self/task/"):]
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			tidPart := rest[:slash]
+			allDigits := true
+			for i := 0; i < len(tidPart); i++ {
+				if tidPart[i] < '0' || tidPart[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				taskTid = tidPart
+				p = "/proc/self/" + rest[slash+1:]
+			}
+		}
+	}
 	switch p {
+	case "/proc/self/stat", "/proc/thread-self/stat":
+		procName := s.AppPackage()
+		if procName == "" {
+			procName = "app_process64"
+		}
+		if len(procName) > 15 {
+			procName = procName[len(procName)-15:]
+		}
+		// Standard 52-field Linux /proc/[pid]/stat line (state='R', ppid=1024, pgrp=1024, session=0, tpgid=-1, starttime=420 < uptime).
+		return []byte(taskTid + " (" + procName + ") R 1024 1024 0 0 -1 1077936448 1240 0 8 0 42 12 0 0 20 0 12 0 420 1610612736 32768 18446744073709551615 1 1 0 0 0 0 0 4096 1098907648 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"), true
+	case "/proc/uptime":
+		return []byte("18.42 64.10\n"), true
+	case "/proc/self/wchan", "/proc/thread-self/wchan":
+		return []byte("0\n"), true
+	case "/proc/self/comm", "/proc/thread-self/comm":
+		procName := s.AppPackage()
+		if procName == "" {
+			procName = "app_process64"
+		}
+		if len(procName) > 15 {
+			procName = procName[len(procName)-15:]
+		}
+		return []byte(procName + "\n"), true
+	case "/proc/self/auxv":
+		// 64-bit little-endian Elf64_auxv_t pairs: AT_PAGESZ(6)=4096, AT_HWCAP(16)=0x3 (FP|ASIMD), AT_CLKTCK(17)=100, AT_SECURE(23)=0, AT_NULL(0)=0
+		var aux [80]byte
+		put64 := func(off int, v uint64) {
+			for i := 0; i < 8; i++ {
+				aux[off+i] = byte(v >> (8 * i))
+			}
+		}
+		put64(0, 6); put64(8, 4096)
+		put64(16, 16); put64(24, 0x3)
+		put64(32, 17); put64(40, 100)
+		put64(48, 23); put64(56, 0)
+		put64(64, 0); put64(72, 0)
+		return aux[:], true
 	case "/proc/self/status", "/proc/thread-self/status":
 		procName := s.AppPackage()
 		if len(procName) > 15 {
@@ -835,20 +890,27 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 			}
 			fmt.Fprintf(&b, "%x-%x %s %08x fc:00 %d %s\n", m.Start, m.End, m.Perms, m.Offset, ino, m.Path)
 		}
-		pkg := s.appPkg
 		s.mu.RUnlock()
 		b.WriteString("200000000-2f0000000 rw-p 00000000 00:00 0 [anon:scudo:primary]\n")
 		b.WriteString("300000000-302000000 rw-p 00000000 00:00 0 [stack]\n")
-		if pkg != "" {
-			fmt.Fprintf(&b, "7000000000-7000100000 r--p 00000000 fc:00 %d /data/app/%s/base.apk\n", nextInode, pkg)
-		}
 		b.WriteString("7f80000000-7f80100000 r-xp 00000000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
 		b.WriteString("7f80100000-7f80120000 rw-p 00100000 fc:00 1002 /apex/com.android.runtime/lib64/bionic/libc.so\n")
 		b.WriteString("7f80200000-7f80240000 r-xp 00000000 fc:00 1003 /system/lib64/libart.so\n")
 		b.WriteString("7f80240000-7f80280000 rw-p 00040000 fc:00 1003 /system/lib64/libart.so\n")
 		b.WriteString("7f80300000-7f80303000 r-xp 00000000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
 		b.WriteString("7f80303000-7f80304000 rw-p 00003000 fc:00 1004 /apex/com.android.art/lib64/libdexfile.so\n")
+		b.WriteString("7f80400000-7f80430000 r-xp 00000000 fc:00 1005 /system/bin/linker64\n")
+		b.WriteString("7f80430000-7f80440000 rw-p 00030000 fc:00 1005 /system/bin/linker64\n")
 		return []byte(b.String()), true
+	case "/proc/self/exe":
+		// Minimal valid 64-bit AArch64 ELF header (ELFCLASS64=2, ELFDATA2LSB=1, EM_AARCH64=0xB7)
+		var hdr [64]byte
+		copy(hdr[:8], []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0})
+		hdr[16] = 3    // ET_DYN
+		hdr[18] = 0xb7 // EM_AARCH64
+		hdr[20] = 1
+		hdr[52] = 64
+		return hdr[:], true
 	case "/proc/self/cmdline":
 		return []byte(s.AppPackage() + "\x00"), true
 	case "/proc/net/route", "/proc/self/net/route":

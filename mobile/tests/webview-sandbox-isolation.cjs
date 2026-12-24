@@ -599,7 +599,7 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
   const fakeDoc2 = new FakeDoc2();
   fakeDoc2.baseURI = 'http://127.0.0.1:8080/terminal.html';
   fakeDoc2.documentElement = { style: {}, dataset: {} };
-  fakeDoc2.body = { childElementCount: 1, textContent: 'omtn', dataset: {} };
+  fakeDoc2.body = { childElementCount: 1, textContent: 'term_client', dataset: {} };
   fakeDoc2.scripts = [];
   fakeDoc2.addEventListener = () => {};
   Object.defineProperty(fakeDoc2, 'cookie', {
@@ -666,7 +666,7 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     ch2.port2.postMessage({
       type: 'mount',
       cfg: {
-        html: '<!doctype html><html><head></head><body>omtn</body></html>',
+        html: '<!doctype html><html><head></head><body>term_client</body></html>',
         assets: [],
         hasAssetBridge: false,
         base: 'http://127.0.0.1:49217/terminal.html',
@@ -872,6 +872,183 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
       };
     };
   });
+
+  // 11. H3, H4 & Web Mediums: Verify quota enforcement (5 MiB / 1024 keys), empty-key "" rejection,
+  // no-op suppression, remount hydrate clearing, origin partitioning, isSimBrowser isolation,
+  // and os-fs.js saveWebStorage write coalescing.
+  {
+    const osFsJs = fs.readFileSync(path.join(repoRoot, 'web/runtime/os-fs.js'), 'utf8');
+    const resolveStorageOriginSrc = extractFunction(appJs, 'function resolveWebViewStorageOrigin(');
+    const normalizeOriginsSrc = extractFunction(appJs, 'function normalizeWebStorageOrigins(');
+    const storageHelperCtx = vm.createContext({
+      URL,
+      TextEncoder,
+      MAX_APP_WEBSTORAGE_BYTES: 5 * 1024 * 1024,
+      MAX_APP_WEBSTORAGE_KEYS: 1024,
+      MAX_APP_WEBSTORAGE_ORIGINS: 32,
+      DEFAULT_APP_WEBSTORAGE_ORIGIN: 'http://tauri.localhost',
+      webStorageEncoder: new TextEncoder(),
+    });
+    vm.runInContext(`${resolveStorageOriginSrc}\n${normalizeOriginsSrc}`, storageHelperCtx);
+
+    // H4: Origin resolution & isSimBrowser isolation
+    assert.equal(storageHelperCtx.resolveWebViewStorageOrigin({ base: 'http://tauri.localhost/index.html', isSimBrowser: false }), 'http://tauri.localhost');
+    assert.equal(storageHelperCtx.resolveWebViewStorageOrigin({ base: 'https://oauth.thirdparty.example/auth', isSimBrowser: false }), 'https://oauth.thirdparty.example');
+    assert.equal(storageHelperCtx.resolveWebViewStorageOrigin({ base: 'file:///android_asset/index.html', isSimBrowser: false }), 'file://local');
+    assert.equal(storageHelperCtx.resolveWebViewStorageOrigin({ base: 'http://tauri.localhost/index.html', isSimBrowser: true }), null, 'isSimBrowser must disable WebStorage');
+
+    // Legacy v1 flat map migrates strictly to http://tauri.localhost and strips empty key ""
+    const migrated = storageHelperCtx.normalizeWebStorageOrigins({ '': 'bad', devices: '[1]', token: 'secret' });
+    assert.equal(Object.getPrototypeOf(migrated), null, 'webStorageByOrigin must use Object.create(null)');
+    assert.equal(Object.getPrototypeOf(migrated['http://tauri.localhost']), null);
+    assert.equal(migrated['http://tauri.localhost'][''], undefined, 'empty key "" must be rejected');
+    assert.equal(migrated['http://tauri.localhost'].devices, '[1]');
+    assert.equal(migrated['https://oauth.thirdparty.example'], undefined, 'third-party origin must not see app origin secrets');
+
+    // Guest iframe quota, empty-key rejection, no-op suppression, remount clearing, and isSimBrowser sync suppression
+    const ch3 = new MessageChannel();
+    const syncMsgs = [];
+    ch3.port2.onmessage = (ev) => {
+      if (ev.data && ev.data.type === 'webStorageSync') syncMsgs.push(ev.data);
+    };
+    function FakeDoc3() {}
+    FakeDoc3.prototype.open = function () { this.readyState = 'loading'; };
+    FakeDoc3.prototype.write = function () {};
+    FakeDoc3.prototype.writeln = function () {};
+    FakeDoc3.prototype.close = function () { this.readyState = 'complete'; };
+    const fakeDoc3 = new FakeDoc3();
+    fakeDoc3.baseURI = 'http://tauri.localhost/';
+    fakeDoc3.documentElement = { style: {}, dataset: {} };
+    fakeDoc3.body = { childElementCount: 1, textContent: 'app', dataset: {} };
+    fakeDoc3.scripts = [];
+    fakeDoc3.addEventListener = () => {};
+    const g3 = {
+      MessageChannel, Blob, URL: CustomURL, TextEncoder, TextDecoder, AbortController,
+      DOMException, Headers, Request, Response, fetch: spyFetch,
+      XMLHttpRequest: function XMLHttpRequest() {}, Document: FakeDoc3,
+      HTMLScriptElement: Proto, HTMLLinkElement: Proto, HTMLImageElement: Proto,
+      document: fakeDoc3,
+      history: { pushState() {}, replaceState() {}, get state() { return null; } },
+      parent: parentWindowProxy2, origin: 'null', setTimeout, clearTimeout,
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      addEventListener: () => {},
+      matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }),
+      bootPort: ch3.port1,
+    };
+    g3.window = g3;
+    g3.globalThis = g3;
+    const ctx3 = vm.createContext(g3);
+    vm.runInContext(
+      `(${guestMainSrc})(bootPort, ${JSON.stringify(localWebURLSrc)}, ${JSON.stringify(installWebXHRSrc)}, ${JSON.stringify(installWebElementsSrc)});`,
+      ctx3
+    );
+
+    // Mount #1: app origin with initialLocalStorage
+    ch3.port2.postMessage({
+      type: 'mount',
+      cfg: {
+        html: '<html><body>1</body></html>',
+        base: 'http://tauri.localhost/',
+        isSimBrowser: false,
+        initialLocalStorage: { persisted: 'yes', '': 'ignored' },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(vm.runInContext('localStorage.getItem("persisted")', ctx3), 'yes');
+    assert.equal(vm.runInContext('localStorage.getItem("")', ctx3), null, 'hydrate must reject empty key ""');
+
+    // Empty key "" setItem & identical no-op setItem emit zero webStorageSync messages
+    syncMsgs.length = 0;
+    vm.runInContext('localStorage.setItem("", "bad"); localStorage.setItem("persisted", "yes");', ctx3);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(syncMsgs.length, 0, 'empty key and no-op setItem must not emit webStorageSync');
+
+    // H3: >5 MiB write throws QuotaExceededError without mutating storage or emitting webStorageSync
+    const quotaErrName = vm.runInContext(`
+      (() => {
+        try {
+          localStorage.setItem('huge', 'x'.repeat(5 * 1024 * 1024 + 16));
+          return 'NO_ERROR';
+        } catch (e) {
+          return e.name;
+        }
+      })()
+    `, ctx3);
+    assert.equal(quotaErrName, 'QuotaExceededError', 'exceeding 5 MiB must throw QuotaExceededError');
+    assert.equal(vm.runInContext('localStorage.getItem("huge")', ctx3), null);
+    assert.equal(syncMsgs.length, 0);
+
+    // H4 + Medium: Remounting as simulated browser clears previous map and suppresses webStorageSync!
+    ch3.port2.postMessage({
+      type: 'mount',
+      cfg: {
+        html: '<html><body>sim</body></html>',
+        base: 'https://thirdparty.example/',
+        isSimBrowser: true,
+        initialLocalStorage: { leaked: 'never' },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(vm.runInContext('localStorage.getItem("persisted")', ctx3), null, 'remount hydrate must clear prior localStorage entries');
+    assert.equal(vm.runInContext('localStorage.getItem("leaked")', ctx3), null, 'isSimBrowser must never hydrate initialLocalStorage');
+    vm.runInContext('localStorage.setItem("simOnly", "1");', ctx3);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(syncMsgs.length, 0, 'isSimBrowser must never post webStorageSync to host');
+    ch3.port1.close();
+    ch3.port2.close();
+
+    // H3: Verify os-fs.js coalesces rapid saveWebStorage bursts into O(1) dbPut writes!
+    const sanitizeSrc = extractFunction(osFsJs, 'function sanitizeWebStorageOriginsMap(');
+    const applyEditsSrc = extractFunction(osFsJs, 'function applyWebStorageEditsToOrigins(');
+    const saveWsSrc = extractFunction(osFsJs, 'function saveWebStorage(');
+    let dbPutCount = 0;
+    let lastSavedJSON = '';
+    let queueChain = Promise.resolve();
+    const osFsTestCtx = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      Map,
+      Promise,
+      MAX_WEBSTORAGE_BYTES: 5 * 1024 * 1024,
+      MAX_WEBSTORAGE_KEYS: 1024,
+      MAX_WEBSTORAGE_ORIGINS: 32,
+      DEFAULT_WEBSTORAGE_ORIGIN: 'http://tauri.localhost',
+      pendingWebStoragePayloads: new Map(),
+      installationDirs: new Map([['app-1', '/apps/app-1']]),
+      withAppData(fn) {
+        const res = queueChain.then(fn);
+        queueChain = res.catch(() => {});
+        return res;
+      },
+      async osReadFile(p) {
+        if (p.endsWith('/app.json')) return new TextEncoder().encode(JSON.stringify({ id: 'app-1' }));
+        return lastSavedJSON ? new TextEncoder().encode(lastSavedJSON) : null;
+      },
+      async dbPut(rec) {
+        dbPutCount++;
+        lastSavedJSON = new TextDecoder().decode(rec.bytes);
+      },
+    });
+    vm.runInContext(`${sanitizeSrc}\n${applyEditsSrc}\n${saveWsSrc}`, osFsTestCtx);
+    // Block queueChain briefly so 50 concurrent saveWebStorage calls arrive while queue is busy
+    let releaseGate;
+    queueChain = new Promise((r) => { releaseGate = r; });
+    const saves = [];
+    for (let i = 0; i < 50; i++) {
+      saves.push(osFsTestCtx.saveWebStorage('app-1', {
+        __v: 2,
+        origins: { 'http://tauri.localhost': { step: String(i), '': 'drop' } },
+      }));
+    }
+    releaseGate();
+    await Promise.all(saves);
+    assert.equal(dbPutCount, 1, '50 burst saveWebStorage calls must coalesce into 1 IndexedDB dbPut');
+    const parsedSaved = JSON.parse(lastSavedJSON);
+    assert.equal(parsedSaved.__v, 2);
+    assert.equal(parsedSaved.origins['http://tauri.localhost'].step, '49');
+    assert.equal(parsedSaved.origins['http://tauri.localhost'][''], undefined);
+  }
 
   transferredPort.close();
   globalThis.__wasmanySandboxTestsCompleted = true;

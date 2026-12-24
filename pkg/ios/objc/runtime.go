@@ -381,36 +381,42 @@ func (rt *Runtime) AttachImage(img *macho.Image) error {
 	rt.Img = img
 	rt.CPU = arm64.New(rt.Mem, rt.handleTrap)
 
-	// 1. Intern all compiled __objc_selrefs
-	if sec, ok := img.Sections["__DATA,__objc_selrefs"]; ok {
-		for off := uint64(0); off+8 <= sec.Size; off += 8 {
-			selPtr := rt.Mem.Read64(sec.Addr + off)
-			if selPtr != 0 {
-				name := rt.Mem.ReadCString(selPtr)
-				if name != "" {
-					if existing, exists := rt.SelByName[name]; exists {
-						rt.Mem.Write64(sec.Addr+off, existing)
-						rt.SelByAddr[selPtr] = name
-					} else {
-						rt.SelByName[name] = selPtr
-						rt.SelByAddr[selPtr] = name
+	// 1. Intern all compiled __objc_selrefs (__DATA and __DATA_CONST)
+	for _, secName := range []string{"__DATA,__objc_selrefs", "__DATA_CONST,__objc_selrefs"} {
+		if sec, ok := img.Sections[secName]; ok {
+			for off := uint64(0); off+8 <= sec.Size; off += 8 {
+				selPtr := rt.Mem.Read64(sec.Addr + off)
+				if selPtr != 0 {
+					name := rt.Mem.ReadCString(selPtr)
+					if name != "" {
+						if existing, exists := rt.SelByName[name]; exists {
+							rt.Mem.Write64(sec.Addr+off, existing)
+							rt.SelByAddr[selPtr] = name
+						} else {
+							rt.SelByName[name] = selPtr
+							rt.SelByAddr[selPtr] = name
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// 2. Parse __DATA_CONST,__objc_classlist (all guest ObjC classes)
+	// 2. Parse __objc_classlist across __DATA_CONST and __DATA
 	var guestClasses []*Class
-	if sec, ok := img.Sections["__DATA_CONST,__objc_classlist"]; ok {
-		for off := uint64(0); off+8 <= sec.Size; off += 8 {
-			clsAddr := rt.Mem.Read64(sec.Addr + off)
-			if clsAddr == 0 {
-				continue
-			}
-			cls := rt.parseGuestClass(clsAddr)
-			if cls != nil {
-				guestClasses = append(guestClasses, cls)
+	seenClassAddr := make(map[uint64]bool)
+	for _, secName := range []string{"__DATA_CONST,__objc_classlist", "__DATA,__objc_classlist"} {
+		if sec, ok := img.Sections[secName]; ok {
+			for off := uint64(0); off+8 <= sec.Size; off += 8 {
+				clsAddr := rt.Mem.Read64(sec.Addr + off)
+				if clsAddr == 0 || seenClassAddr[clsAddr] {
+					continue
+				}
+				seenClassAddr[clsAddr] = true
+				cls := rt.parseGuestClass(clsAddr)
+				if cls != nil {
+					guestClasses = append(guestClasses, cls)
+				}
 			}
 		}
 	}
@@ -470,22 +476,26 @@ func (rt *Runtime) AttachImage(img *macho.Image) error {
 		reconcile(cls)
 	}
 
-	// 4. Parse __DATA_CONST,__objc_catlist (attach categories onto host & guest classes!)
-	if sec, ok := img.Sections["__DATA_CONST,__objc_catlist"]; ok {
-		for off := uint64(0); off+8 <= sec.Size; off += 8 {
-			catAddr := rt.Mem.Read64(sec.Addr + off)
-			if catAddr == 0 {
-				continue
+	// 4. Parse __objc_catlist across __DATA_CONST and __DATA
+	for _, secName := range []string{"__DATA_CONST,__objc_catlist", "__DATA,__objc_catlist"} {
+		if sec, ok := img.Sections[secName]; ok {
+			for off := uint64(0); off+8 <= sec.Size; off += 8 {
+				catAddr := rt.Mem.Read64(sec.Addr + off)
+				if catAddr == 0 {
+					continue
+				}
+				rt.parseGuestCategory(catAddr)
 			}
-			rt.parseGuestCategory(catAddr)
 		}
 	}
 
-	// 5. Index constant CFStrings (__DATA_CONST,__cfstring)
-	if sec, ok := img.Sections["__DATA_CONST,__cfstring"]; ok {
-		for off := uint64(0); off+32 <= sec.Size; off += 32 {
-			va := sec.Addr + off
-			rt.CFStrings[va] = rt.decodeCFString(va)
+	// 5. Index constant CFStrings across __DATA_CONST and __DATA
+	for _, secName := range []string{"__DATA_CONST,__cfstring", "__DATA,__cfstring"} {
+		if sec, ok := img.Sections[secName]; ok {
+			for off := uint64(0); off+32 <= sec.Size; off += 32 {
+				va := sec.Addr + off
+				rt.CFStrings[va] = rt.decodeCFString(va)
+			}
 		}
 	}
 

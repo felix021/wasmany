@@ -71,6 +71,7 @@ func (e *Env) loadDynamicDexScoped(label string, raw []byte, liveBacking []byte,
 			first = df.Classes[0].Descriptor
 		}
 		loaded := e.VM.LoadDexInScope(scope, []*dex.File{df}, keepExisting)
+		e.applySingleProcessFrameworkHooks()
 		e.VM.Log("[dex-dynamic] Loaded %s (%dB, %d classes, first=%s)", label, len(copied), count, first)
 		return loaded
 	}
@@ -172,9 +173,19 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 	sysCtx.SetField("mPackageInfo", vm.RefVal(loadedApk))
 	allApps := v.NewObjectWithData("Ljava/util/ArrayList;", &[]vm.Val{})
 	provMap := v.NewObjectWithData("Ljava/util/HashMap;", map[string]vm.Val{})
+	v.RegisterHostClass("Landroid/app/Instrumentation;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/Instrumentation;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	instrObj := v.NewObject("Landroid/app/Instrumentation;")
+	actThread.SetField("mInstrumentation", vm.RefVal(instrObj))
 	actThread.SetField("mAllApplications", vm.RefVal(allApps))
 	actThread.SetField("mProviderMap", vm.RefVal(provMap))
 	actThread.SetField("mBoundApplication", vm.RefVal(appBind))
+	v.RegisterNative("Landroid/app/ActivityThread;", "getInstrumentation", "()Landroid/app/Instrumentation;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cur := actThread.GetField("mInstrumentation").Ref; cur != nil {
+			return vm.RefVal(cur), nil
+		}
+		return vm.RefVal(instrObj), nil
+	})
 	e.BaseCtx = sysCtx
 	e.ActThread = actThread
 	e.LoadedApk = loadedApk
@@ -521,7 +532,7 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 		}
 		return vm.NullVal(), missing
 	})
-	v.RegisterNative("Ldalvik/system/InMemoryDexClassLoader;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	inMemInitFn := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		setLibraryPath(self, args, 1)
 		if len(args) > 1 {
 			self.SetField(javaClassParent, args[len(args)-1])
@@ -542,7 +553,16 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 		}
 		self.SetField("pathList", vm.RefVal(makePathList(elems)))
 		return vm.NullVal(), nil
-	})
+	}
+	for _, sig := range []string{
+		"([Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+		"([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+		"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+		"(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+		"",
+	} {
+		v.RegisterNative("Ldalvik/system/InMemoryDexClassLoader;", "<init>", sig, inMemInitFn)
+	}
 	v.RegisterNative("Ldalvik/system/DexPathList;", "makeInMemoryDexElements", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		var elems []*vm.Object
 		if len(args) > 0 && args[0].Ref != nil {
@@ -698,4 +718,24 @@ func (e *Env) registerActivityThreadAndDexLoaders(appInfoObj *vm.Object) {
 		}
 		return vm.BoolVal(e.deleteSQLiteDatabase(dbPath)), nil
 	})
+}
+
+// applySingleProcessFrameworkHooks configures cross-platform runtimes (such as Apache Weex)
+// that default to vfork+execve helper processes on Android to use their built-in in-process
+// JS engine mode inside the single-process WebAssembly sandbox.
+func (e *Env) applySingleProcessFrameworkHooks() {
+	if e == nil || e.VM == nil {
+		return
+	}
+	v := e.VM
+	for _, wxCls := range []string{
+		"Lcom/taobao/weex/bridge/WXParams;",
+		"Lorg/apache/weex/bridge/WXParams;",
+	} {
+		if cls := v.FindDefinedClass(wxCls); cls != nil && !cls.IsStub {
+			v.RegisterNative(wxCls, "getUseSingleProcess", "()Ljava/lang/String;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				return vm.RefVal(v.NewString("true")), nil
+			})
+		}
+	}
 }

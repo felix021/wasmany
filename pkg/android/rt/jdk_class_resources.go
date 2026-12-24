@@ -23,7 +23,7 @@ func (e *Env) classResourceName(c *vm.Class, name string) string {
 	if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
 		return ""
 	}
-	if _, ok := e.APKFiles[name]; ok || e.lazyWebAssets[name] != nil {
+	if e.HasAPKEntry(name) {
 		return name
 	}
 	return ""
@@ -37,7 +37,10 @@ func (e *Env) classResourceData(name string) ([]byte, bool) {
 	if data, ok := e.APKFiles[name]; ok {
 		return data, true
 	}
-	return e.readWebAsset(name)
+	if data, ok := e.readWebAsset(name); ok {
+		return data, true
+	}
+	return e.ReadAPKEntry(name)
 }
 
 func (e *Env) registerClassResources() {

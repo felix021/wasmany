@@ -863,7 +863,27 @@ func (e *Env) registerNetAndOkHttp() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lokhttp3/WasmAnyCall;", "cancel", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_canceled", vm.BoolVal(true))
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyCall;", "isCanceled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(self != nil && self.GetField("_canceled").Bool()), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyCall;", "isExecuted", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(self != nil && self.GetField("_executed").Bool()), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyCall;", "request", "()Lokhttp3/Request;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			return self.GetField("req"), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lokhttp3/WasmAnyCall;", "clone", "()Lokhttp3/Call;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		c := v.NewObject("Lokhttp3/WasmAnyCall;")
+		if self != nil {
+			c.SetField("req", self.GetField("req"))
+		}
+		return vm.RefVal(c), nil
 	})
 }
 

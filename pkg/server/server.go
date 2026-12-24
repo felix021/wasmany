@@ -45,8 +45,9 @@ type Options struct {
 	Policy      *NetPolicy        // Required compiled NetPolicy (defaults applied if nil)
 	PolicyPath  string            // Optional JSON file path backing -net-policy (for admin save-to-file)
 	Auth        *AuthManager      // Optional AuthManager (disabled if nil)
-	PlayVault   string            // Optional encrypted file path for multi-account Google Play vault
-	Admin       AdminOptions      // Optional dedicated admin HTTP(S) control panel
+	PlayVault     string            // Optional encrypted file path for multi-account Google Play vault
+	MockServerURL string            // Optional local mock HTTP server URL for /api/fetch relay (sends X-WasmAny-Target-URL)
+	Admin         AdminOptions      // Optional dedicated admin HTTP(S) control panel
 }
 
 type pasteEntry struct {
@@ -479,6 +480,16 @@ func New(opts Options) (*Instance, error) {
 	if opts.MaxProxyMB <= 0 {
 		opts.MaxProxyMB = 512
 	}
+	var mockURL *url.URL
+	var mockBase string
+	if rawMock := strings.TrimSpace(opts.MockServerURL); rawMock != "" {
+		parsedMock, err := url.Parse(rawMock)
+		if err != nil || (parsedMock.Scheme != "http" && parsedMock.Scheme != "https") || parsedMock.Host == "" {
+			return nil, fmt.Errorf("invalid MockServerURL %q", opts.MockServerURL)
+		}
+		mockURL = parsedMock
+		mockBase = strings.TrimRight(parsedMock.String(), "/")
+	}
 	netPolicy := opts.Policy
 	if netPolicy == nil {
 		var err error
@@ -521,6 +532,12 @@ func New(opts Options) (*Instance, error) {
 	inst.maxProxyMB.Store(opts.MaxProxyMB)
 
 	client := newHTTPClient(inst.CurrentPolicy, tsMgr)
+	mockClient := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	playMgr := playstore.NewManager(func() *http.Client { return client }, opts.PlayVault, os.Getenv("WASMANY_PLAY_SECRET"))
 	inst.PlayStore = playMgr
 	pastes := newPasteStore()
@@ -631,7 +648,7 @@ func New(opts Options) (*Instance, error) {
 				dstPort = pv
 			}
 		}
-		if !tsMgr.ShouldRoute(u.Hostname()) {
+		if mockURL == nil && !tsMgr.ShouldRoute(u.Hostname()) {
 			if err := pol.checkHostAndPort("http", u.Hostname(), dstPort); err != nil {
 				inst.Audit.Record("http", target, false, err.Error())
 				http.Error(w, err.Error(), http.StatusForbidden)
@@ -649,7 +666,11 @@ func New(opts Options) (*Instance, error) {
 		if method != http.MethodGet && method != http.MethodHead && r.Body != nil {
 			bodyReader = io.LimitReader(r.Body, 16<<20)
 		}
-		req, err := http.NewRequestWithContext(r.Context(), method, target, bodyReader)
+		upstreamURL := target
+		if mockURL != nil {
+			upstreamURL = mockBase + u.RequestURI()
+		}
+		req, err := http.NewRequestWithContext(r.Context(), method, upstreamURL, bodyReader)
 		if err != nil {
 			http.Error(w, "bad upstream request", http.StatusBadRequest)
 			return
@@ -667,7 +688,7 @@ func New(opts Options) (*Instance, error) {
 			if json.Unmarshal([]byte(rawHdrs), &extra) == nil {
 				for k, val := range extra {
 					kl := strings.ToLower(strings.TrimSpace(k))
-					if kl == "" || kl == "host" || kl == "connection" || kl == "transfer-encoding" || kl == "content-length" || kl == "accept-encoding" {
+					if kl == "" || kl == "host" || kl == "connection" || kl == "transfer-encoding" || kl == "content-length" || kl == "accept-encoding" || kl == "x-wasmany-target-url" {
 						continue
 					}
 					if kl == "x-accept-response-streaming" && strings.EqualFold(strings.TrimSpace(val), "true") {
@@ -677,13 +698,20 @@ func New(opts Options) (*Instance, error) {
 				}
 			}
 		}
+		if mockURL != nil {
+			req.Header.Set("X-WasmAny-Target-URL", target)
+		}
 		if streamingReq {
 			sctx, scancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer scancel()
 			req = req.WithContext(sctx)
 		}
 
-		resp, err := client.Do(req)
+		activeClient := client
+		if mockURL != nil {
+			activeClient = mockClient
+		}
+		resp, err := activeClient.Do(req)
 		if err != nil {
 			status := http.StatusBadGateway
 			if strings.Contains(err.Error(), "denied by") || strings.Contains(err.Error(), "not in allow_") || strings.Contains(err.Error(), "redirect blocked") {
@@ -712,7 +740,9 @@ func New(opts Options) (*Instance, error) {
 				w.Header().Set("X-WasmAny-Resp-Headers", string(jb))
 			}
 		}
-		if resp.Request != nil && resp.Request.URL != nil {
+		if mockURL != nil {
+			w.Header().Set("X-Final-URL", target)
+		} else if resp.Request != nil && resp.Request.URL != nil {
 			w.Header().Set("X-Final-URL", resp.Request.URL.String())
 		}
 		if method == http.MethodGet || method == http.MethodHead {

@@ -804,7 +804,13 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'webEvaluationResult': {
-        const data = await WasmAny.webEvaluationResult(msg.viewId, msg.revision, msg.request, msg.value);
+        const data = await WasmAny.webEvaluationResult(
+          msg.viewId,
+          msg.revision,
+          msg.request,
+          String(msg.value ?? 'null'),
+          String(msg.error || '')
+        );
         self.postMessage({ type: 'resp', reqId, ok: true, data });
         break;
       }

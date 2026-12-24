@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
@@ -548,8 +549,9 @@ func (s *javaSocket) connect(host string, port int) error {
 	// When an HTTP(S) proxy is configured in the host environment and the target is a standard
 	// HTTP/HTTPS port, route via the HTTP/1.1 <-> HTTPFetch bridge so host proxy settings apply
 	// immediately without waiting for direct TCP dial timeouts.
-	useProxyHTTPBridge := (port == 80 || port == 443) &&
-		(os.Getenv("http_proxy") != "" || os.Getenv("https_proxy") != "" ||
+	useProxyHTTPBridge := (port == 80 || port == 443 || s.isTLS) &&
+		((s.env != nil && s.env.PreferHTTPBridge) ||
+			os.Getenv("http_proxy") != "" || os.Getenv("https_proxy") != "" ||
 			os.Getenv("HTTP_PROXY") != "" || os.Getenv("HTTPS_PROXY") != "")
 	if s.env.DialTCP != nil && !useProxyHTTPBridge {
 		var (
@@ -647,7 +649,17 @@ func (s *javaSocket) ensureTLS() error {
 
 type x509CertData struct {
 	host string
+	raw  []byte
 	cert *x509.Certificate
+}
+
+func (e *Env) newAPKCertObject(der []byte) *vm.Object {
+	c, _ := x509.ParseCertificate(der)
+	return e.VM.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{
+		host: e.PkgName,
+		raw:  der,
+		cert: c,
+	})
 }
 
 func (e *Env) registerJavaSocketsAndTLS() {
@@ -1030,23 +1042,35 @@ func (e *Env) registerJavaSocketsAndTLS() {
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljavax/security/auth/x500/X500Principal;", cn)), nil
 	})
-	v.RegisterNative("Ljava/security/cert/X509Certificate;", "getEncoded", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	certGetEncoded := func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		cd, _ := self.Data.(*x509CertData)
-		if cd != nil && cd.cert != nil && len(cd.cert.Raw) > 0 {
-			return vm.RefVal(v.NewByteArray(cd.cert.Raw)), nil
+		if cd != nil {
+			if len(cd.raw) > 0 {
+				return vm.RefVal(v.NewByteArray(cd.raw)), nil
+			}
+			if cd.cert != nil && len(cd.cert.Raw) > 0 {
+				return vm.RefVal(v.NewByteArray(cd.cert.Raw)), nil
+			}
+			return vm.RefVal(v.NewByteArray([]byte("wasmany-cert:" + cd.host))), nil
 		}
-		return vm.RefVal(v.NewByteArray([]byte("wasmany-cert:" + cd.host))), nil
-	})
-	v.RegisterNative("Ljava/security/cert/X509Certificate;", "getPublicKey", "()Ljava/security/PublicKey;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewByteArray(nil)), nil
+	}
+	certGetPubKey := func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		pk := v.NewObject("Ljava/security/PublicKey;")
 		cd, _ := self.Data.(*x509CertData)
 		if cd != nil && cd.cert != nil && len(cd.cert.RawSubjectPublicKeyInfo) > 0 {
 			pk.Data = cd.cert.RawSubjectPublicKeyInfo
+		} else if cd != nil && len(cd.raw) > 0 {
+			pk.Data = cd.raw
 		} else {
 			pk.Data = []byte("wasmany-spki")
 		}
 		return vm.RefVal(pk), nil
-	})
+	}
+	v.RegisterNative("Ljava/security/cert/Certificate;", "getEncoded", "()[B", certGetEncoded)
+	v.RegisterNative("Ljava/security/cert/X509Certificate;", "getEncoded", "()[B", certGetEncoded)
+	v.RegisterNative("Ljava/security/cert/Certificate;", "getPublicKey", "()Ljava/security/PublicKey;", certGetPubKey)
+	v.RegisterNative("Ljava/security/cert/X509Certificate;", "getPublicKey", "()Ljava/security/PublicKey;", certGetPubKey)
 	v.RegisterNative("Ljava/security/PublicKey;", "getEncoded", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		b, _ := self.Data.([]byte)
 		return vm.RefVal(v.NewByteArray(b)), nil
@@ -1058,8 +1082,47 @@ func (e *Env) registerJavaSocketsAndTLS() {
 	v.RegisterNative("Ljava/security/cert/CertificateFactory;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljava/security/cert/CertificateFactory;")), nil
 	})
+	readCertStream := func(inObj *vm.Object) []byte {
+		if inObj == nil {
+			return nil
+		}
+		if ins, ok := inObj.Data.(*ioInStream); ok && ins != nil && ins.r != nil {
+			b, _ := io.ReadAll(ins.r)
+			return b
+		}
+		if rdr, ok := inObj.Data.(io.Reader); ok && rdr != nil {
+			b, _ := io.ReadAll(rdr)
+			return b
+		}
+		buf := v.NewByteArray(make([]byte, 8192))
+		var out []byte
+		for i := 0; i < 64; i++ {
+			nVal, exc := v.CallVirtual(inObj, "read", "([B)I", vm.RefVal(buf))
+			if exc != nil || nVal.Int() <= 0 {
+				break
+			}
+			out = append(out, buf.Bytes()[:nVal.Int()]...)
+		}
+		return out
+	}
 	v.RegisterNative("Ljava/security/cert/CertificateFactory;", "generateCertificate", "(Ljava/io/InputStream;)Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(makeX509Obj("", nil)), nil
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", "Missing input stream")
+		}
+		raw := readCertStream(args[0].Ref)
+		if len(raw) == 0 {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", "Empty certificate stream")
+		}
+		if blk, _ := pem.Decode(raw); blk != nil {
+			if len(blk.Bytes) == 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", "Empty PEM block")
+			}
+			raw = blk.Bytes
+		}
+		if _, err := x509.ParseCertificate(raw); err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", err.Error())
+		}
+		return vm.RefVal(e.newAPKCertObject(raw)), nil
 	})
 
 	// SSLSession

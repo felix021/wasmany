@@ -2942,11 +2942,7 @@ func (e *Env) registerURLDateMisc() {
 	})
 	e.registerFileManagerOperations()
 	rt.AddMethod("NSFileManager", "attributesOfItemAtPath:error:", func(rt *objc.Runtime, self uint64, sel string) {
-		b, ok := e.VFS.ReadFile(rt.GoString(rt.CPU.X[2]))
-		sz := int64(0)
-		if ok {
-			sz = int64(len(b))
-		}
+		sz, _ := e.VFS.StatSize(rt.GoString(rt.CPU.X[2]))
 		rt.CPU.X[0] = e.MakeNSDictionary(map[string]uint64{
 			"NSFileSize":             e.MakeNSNumberInt(sz),
 			"NSFileModificationDate": makeDate(time.Now()),

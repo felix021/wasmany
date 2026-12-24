@@ -625,6 +625,7 @@ func (e *Env) RegisterJDKUtilIO() {
 		"Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;",
 		"Ljava/util/EnumSet;",
 		"Ljava/util/concurrent/CopyOnWriteArraySet;",
+		"Landroid/util/ArraySet;",
 		"Ljava/util/PriorityQueue;",
 		"Ljava/util/concurrent/LinkedBlockingQueue;", "Ljava/util/concurrent/ArrayBlockingQueue;",
 		"Ljava/util/concurrent/PriorityBlockingQueue;", "Ljava/util/concurrent/SynchronousQueue;",
@@ -744,7 +745,9 @@ func (e *Env) RegisterJDKUtilIO() {
 			} else if len(args) >= 2 && args[1].Ref != nil && isPrio {
 				l.cmp = args[1].Ref
 			}
-			self.Data = l
+			if self.Class == nil || self.Class.IsHost {
+				self.Data = l
+			}
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(cls, "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1769,6 +1772,229 @@ func (e *Env) RegisterJDKUtilIO() {
 		})
 	}
 
+	// android.util.ArraySet indexed extensions & LongSparseArray / SparseLongArray
+	v.RegisterNative("Landroid/util/ArraySet;", "valueAt", "(I)Ljava/lang/Object;", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		items := getList(self).snapshotItems()
+		idx := int(args[0].Int())
+		if idx >= 0 && idx < len(items) {
+			return vm.RefVal(items[idx]), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "valueAtUnchecked", "(I)Ljava/lang/Object;", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		items := getList(self).snapshotItems()
+		idx := int(args[0].Int())
+		if idx >= 0 && idx < len(items) {
+			return vm.RefVal(items[idx]), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "indexOf", "(Ljava/lang/Object;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		items := getList(self).snapshotItems()
+		for i, it := range items {
+			if objEq(v, it, args[0].Ref) {
+				return vm.IntVal(int32(i)), nil
+			}
+		}
+		return vm.IntVal(-1), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "removeAt", "(I)Ljava/lang/Object;", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		l := getList(self)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		idx := int(args[0].Int())
+		if idx < 0 || idx >= len(l.items) {
+			return vm.NullVal(), nil
+		}
+		old := l.items[idx]
+		l.items = append(l.items[:idx], l.items[idx+1:]...)
+		return vm.RefVal(old), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "append", "(Ljava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		_, _ = v.CallVirtual(self, "add", "(Ljava/lang/Object;)Z", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "ensureCapacity", "(I)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "addAll", "(Landroid/util/ArraySet;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			_, _ = v.CallVirtual(self, "addAll", "(Ljava/util/Collection;)Z", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/util/ArraySet;", "removeAll", "(Landroid/util/ArraySet;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			return v.CallVirtual(self, "removeAll", "(Ljava/util/Collection;)Z", args[0])
+		}
+		return vm.BoolVal(false), nil
+	})
+
+	type longSparseEntry struct {
+		k int64
+		v vm.Val
+	}
+	type longSparseState struct {
+		mu      sync.RWMutex
+		entries []longSparseEntry
+	}
+	ensureLongSparse := func(self *vm.Object) *longSparseState {
+		if st, ok := self.Data.(*longSparseState); ok && st != nil {
+			return st
+		}
+		st := &longSparseState{}
+		self.Data = st
+		return st
+	}
+	findLongSparse := func(entries []longSparseEntry, k int64) (int, bool) {
+		lo, hi := 0, len(entries)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if entries[mid].k < k {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo, lo < len(entries) && entries[lo].k == k
+	}
+	for _, lsa := range []struct {
+		cls   string
+		vType string
+	}{
+		{"Landroid/util/LongSparseArray;", "Ljava/lang/Object;"},
+		{"Landroid/util/SparseLongArray;", "J"},
+	} {
+		lCls, vType := lsa.cls, lsa.vType
+		v.RegisterHostClass(lCls, "Ljava/lang/Object;", "Ljava/lang/Cloneable;")
+		v.RegisterNative(lCls, "<init>", "", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			ensureLongSparse(self)
+			return vm.NullVal(), nil
+		})
+		for _, pm := range []string{"put", "append"} {
+			v.RegisterNative(lCls, pm, "(J"+vType+")V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				st := ensureLongSparse(self)
+				k := args[0].Long()
+				st.mu.Lock()
+				defer st.mu.Unlock()
+				if idx, ok := findLongSparse(st.entries, k); ok {
+					st.entries[idx].v = args[1]
+				} else {
+					st.entries = append(st.entries, longSparseEntry{})
+					copy(st.entries[idx+1:], st.entries[idx:])
+					st.entries[idx] = longSparseEntry{k: k, v: args[1]}
+				}
+				return vm.NullVal(), nil
+			})
+		}
+		v.RegisterNative(lCls, "get", "(J)"+vType, func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			if idx, ok := findLongSparse(st.entries, args[0].Long()); ok {
+				return st.entries[idx].v, nil
+			}
+			if vType == "J" {
+				return vm.LongVal(0), nil
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lCls, "get", "(J"+vType+")"+vType, func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			if idx, ok := findLongSparse(st.entries, args[0].Long()); ok {
+				return st.entries[idx].v, nil
+			}
+			return args[1], nil
+		})
+		for _, dm := range []string{"delete", "remove"} {
+			v.RegisterNative(lCls, dm, "(J)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				st := ensureLongSparse(self)
+				st.mu.Lock()
+				defer st.mu.Unlock()
+				if idx, ok := findLongSparse(st.entries, args[0].Long()); ok {
+					st.entries = append(st.entries[:idx], st.entries[idx+1:]...)
+				}
+				return vm.NullVal(), nil
+			})
+		}
+		v.RegisterNative(lCls, "removeAt", "(I)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			idx := int(args[0].Int())
+			if idx >= 0 && idx < len(st.entries) {
+				st.entries = append(st.entries[:idx], st.entries[idx+1:]...)
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lCls, "clear", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.Lock()
+			st.entries = nil
+			st.mu.Unlock()
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lCls, "size", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			n := len(st.entries)
+			st.mu.RUnlock()
+			return vm.IntVal(int32(n)), nil
+		})
+		v.RegisterNative(lCls, "keyAt", "(I)J", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			idx := int(args[0].Int())
+			if idx >= 0 && idx < len(st.entries) {
+				return vm.LongVal(st.entries[idx].k), nil
+			}
+			return vm.LongVal(0), nil
+		})
+		v.RegisterNative(lCls, "valueAt", "(I)"+vType, func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			idx := int(args[0].Int())
+			if idx >= 0 && idx < len(st.entries) {
+				return st.entries[idx].v, nil
+			}
+			if vType == "J" {
+				return vm.LongVal(0), nil
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lCls, "setValueAt", "(I"+vType+")V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			idx := int(args[0].Int())
+			if idx >= 0 && idx < len(st.entries) {
+				st.entries[idx].v = args[1]
+			}
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lCls, "indexOfKey", "(J)I", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			idx, ok := findLongSparse(st.entries, args[0].Long())
+			if ok {
+				return vm.IntVal(int32(idx)), nil
+			}
+			return vm.IntVal(int32(^idx)), nil
+		})
+		v.RegisterNative(lCls, "containsKey", "(J)Z", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			st := ensureLongSparse(self)
+			st.mu.RLock()
+			defer st.mu.RUnlock()
+			_, ok := findLongSparse(st.entries, args[0].Long())
+			return vm.BoolVal(ok), nil
+		})
+	}
+
 	// android.util.LruCache & androidx.collection.LruCache
 	for _, lruCls := range []string{"Landroid/util/LruCache;", "Landroidx/collection/LruCache;"} {
 		v.RegisterHostClass(lruCls, "Ljava/lang/Object;")
@@ -2333,13 +2559,13 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	v.RegisterNative("Ljava/util/Arrays;", "fill", "([ZZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := args[0].Ref
-		val := int64(0)
+		val := byte(0)
 		if args[1].Bool() {
 			val = 1
 		}
-		if arr != nil && arr.Ints() != nil {
-			for i := range arr.Ints() {
-				arr.Ints()[i] = val
+		if arr != nil {
+			for i := range arr.Bytes() {
+				arr.Bytes()[i] = val
 			}
 		}
 		return vm.NullVal(), nil
@@ -2347,14 +2573,14 @@ func (e *Env) RegisterJDKUtilIO() {
 	v.RegisterNative("Ljava/util/Arrays;", "fill", "([ZIIZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		arr := args[0].Ref
 		from, to := int(args[1].Int()), int(args[2].Int())
-		val := int64(0)
+		val := byte(0)
 		if args[3].Bool() {
 			val = 1
 		}
-		if arr != nil && arr.Ints() != nil {
-			for i := from; i < to && i < len(arr.Ints()); i++ {
+		if arr != nil {
+			for i := from; i < to && i < len(arr.Bytes()); i++ {
 				if i >= 0 {
-					arr.Ints()[i] = val
+					arr.Bytes()[i] = val
 				}
 			}
 		}
@@ -2401,11 +2627,57 @@ func (e *Env) RegisterJDKUtilIO() {
 		m.put(v, args[0].Ref, args[1].Ref)
 		return vm.RefVal(v.NewObjectWithData("Ljava/util/HashMap;", m)), nil
 	})
-	v.RegisterNative("Ljava/util/Collections;", "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
+	nonNullListArg := func(v *vm.VM, arg vm.Val) vm.Val {
+		if arg.Ref != nil {
+			return arg
+		}
+		return vm.RefVal(e.NewJavaList(nil))
+	}
+	nonNullSetArg := func(v *vm.VM, arg vm.Val) vm.Val {
+		if arg.Ref != nil {
+			return arg
+		}
+		hs := v.NewObject("Ljava/util/HashSet;")
+		_, _ = v.CallVirtual(hs, "<init>", "()V")
+		return vm.RefVal(hs)
+	}
+	nonNullMapArg := func(v *vm.VM, arg vm.Val) vm.Val {
+		if arg.Ref != nil {
+			return arg
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/HashMap;", &javaMap{}))
+	}
+	v.RegisterNative("Ljava/util/Collections;", "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullListArg(v, args[0]), nil
 	})
-	v.RegisterNative("Ljava/util/Collections;", "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
+	v.RegisterNative("Ljava/util/Collections;", "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullSetArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "unmodifiableSortedSet", "(Ljava/util/SortedSet;)Ljava/util/SortedSet;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			return args[0], nil
+		}
+		ts := v.NewObject("Ljava/util/TreeSet;")
+		_, _ = v.CallVirtual(ts, "<init>", "()V")
+		return vm.RefVal(ts), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "unmodifiableCollection", "(Ljava/util/Collection;)Ljava/util/Collection;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullListArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "unmodifiableMap", "(Ljava/util/Map;)Ljava/util/Map;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullMapArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedCollection", "(Ljava/util/Collection;)Ljava/util/Collection;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullListArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedList", "(Ljava/util/List;)Ljava/util/List;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullListArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedSet", "(Ljava/util/Set;)Ljava/util/Set;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullSetArg(v, args[0]), nil
+	})
+	v.RegisterNative("Ljava/util/Collections;", "synchronizedMap", "(Ljava/util/Map;)Ljava/util/Map;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return nonNullMapArg(v, args[0]), nil
 	})
 	v.RegisterNative("Ljava/util/Collections;", "addAll", "(Ljava/util/Collection;[Ljava/lang/Object;)Z", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		col, arr := args[0].Ref, args[1].Ref
@@ -2421,21 +2693,6 @@ func (e *Env) RegisterJDKUtilIO() {
 			changed = changed || added.Bool()
 		}
 		return vm.BoolVal(changed), nil
-	})
-	v.RegisterNative("Ljava/util/Collections;", "unmodifiableMap", "(Ljava/util/Map;)Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
-	})
-	v.RegisterNative("Ljava/util/Collections;", "synchronizedList", "(Ljava/util/List;)Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
-	})
-	v.RegisterNative("Ljava/util/Collections;", "synchronizedMap", "(Ljava/util/Map;)Ljava/util/Map;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
-	})
-	v.RegisterNative("Ljava/util/Collections;", "synchronizedSet", "(Ljava/util/Set;)Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
-	})
-	v.RegisterNative("Ljava/util/Collections;", "synchronizedCollection", "(Ljava/util/Collection;)Ljava/util/Collection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return args[0], nil
 	})
 	v.RegisterNative("Ljava/util/Collections;", "binarySearch", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		items := readListItems(v, args[0].Ref)
@@ -3562,25 +3819,229 @@ func (e *Env) RegisterJDKUtilIO() {
 		return vm.BoolVal(false), nil
 	})
 
-	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantLock;", "Ljava/lang/Object;")
-	for _, m := range []string{"<init>", "lock", "lockInterruptibly", "unlock", "tryLock", "isHeldByCurrentThread", "isLocked"} {
-		v.RegisterNative("Ljava/util/concurrent/locks/ReentrantLock;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.BoolVal(true), nil
+	v.RegisterHostInterface("Ljava/util/concurrent/locks/Lock;")
+	v.RegisterHostInterface("Ljava/util/concurrent/locks/ReadWriteLock;")
+	v.RegisterHostClass("Ljava/util/concurrent/locks/Condition;", "Ljava/lang/Object;")
+
+	var lockInitMu sync.Mutex
+	ensureReentrantLock := func(o *vm.Object) *javaReentrantLock {
+		if o == nil {
+			return newJavaReentrantLock()
+		}
+		lockInitMu.Lock()
+		lk, ok := o.Data.(*javaReentrantLock)
+		if !ok || lk == nil {
+			lk = newJavaReentrantLock()
+			o.Data = lk
+		}
+		lockInitMu.Unlock()
+		return lk
+	}
+	ensureCondition := func(o *vm.Object) *javaCondition {
+		if o == nil {
+			return &javaCondition{}
+		}
+		lockInitMu.Lock()
+		c, ok := o.Data.(*javaCondition)
+		if !ok || c == nil {
+			c = &javaCondition{}
+			o.Data = c
+		}
+		lockInitMu.Unlock()
+		return c
+	}
+	timeUnitToDuration := func(v *vm.VM, amount int64, unitObj *vm.Object) time.Duration {
+		if amount <= 0 {
+			return 0
+		}
+		if unitObj != nil {
+			if nv, exc := v.CallVirtual(unitObj, "toNanos", "(J)J", vm.LongVal(amount)); exc == nil {
+				return time.Duration(nv.Long())
+			}
+			switch v.GoString(unitObj.GetField("name").Ref) {
+			case "NANOSECONDS":
+				return time.Duration(amount)
+			case "MICROSECONDS":
+				return time.Duration(amount) * time.Microsecond
+			case "MILLISECONDS":
+				return time.Duration(amount) * time.Millisecond
+			case "SECONDS":
+				return time.Duration(amount) * time.Second
+			case "MINUTES":
+				return time.Duration(amount) * time.Minute
+			case "HOURS":
+				return time.Duration(amount) * time.Hour
+			case "DAYS":
+				return time.Duration(amount) * 24 * time.Hour
+			}
+		}
+		return time.Duration(amount) * time.Millisecond
+	}
+
+	for _, cm := range []string{"await", "awaitUninterruptibly"} {
+		v.RegisterNative("Ljava/util/concurrent/locks/Condition;", cm, "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			cond := ensureCondition(self)
+			_, _ = cond.awaitDuration(v, -1)
+			return vm.NullVal(), nil
 		})
 	}
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantLock;", "newCondition", "()Ljava/util/concurrent/locks/Condition;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/util/concurrent/locks/Condition;")), nil
-	})
-	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "Ljava/lang/Object;")
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Ljava/util/concurrent/locks/Condition;", "signal", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ensureCondition(self).signalOne()
 		return vm.NullVal(), nil
 	})
-	rwLockObj := v.NewObject("Ljava/util/concurrent/locks/ReentrantLock;")
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "readLock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(rwLockObj), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/Condition;", "signalAll", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ensureCondition(self).signalAll()
+		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "writeLock", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(rwLockObj), nil
+	v.RegisterNative("Ljava/util/concurrent/locks/Condition;", "awaitNanos", "(J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		nanos := args[0].Long()
+		if nanos <= 0 {
+			return vm.LongVal(nanos), nil
+		}
+		_, rem := ensureCondition(self).awaitDuration(v, time.Duration(nanos))
+		return vm.LongVal(rem.Nanoseconds()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/Condition;", "await", "(JLjava/util/concurrent/TimeUnit;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+		signaled, _ := ensureCondition(self).awaitDuration(v, dur)
+		return vm.BoolVal(signaled), nil
+	})
+
+	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;")
+	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/ReadWriteLock;", "Ljava/io/Serializable;")
+	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;")
+	v.RegisterHostClass("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", "Ljava/lang/Object;", "Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;")
+
+	for _, lockCls := range []string{
+		"Ljava/util/concurrent/locks/ReentrantLock;",
+		"Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
+		"Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;",
+	} {
+		v.RegisterNative(lockCls, "<init>", "", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			ensureReentrantLock(self)
+			return vm.NullVal(), nil
+		})
+		for _, lm := range []string{"lock", "lockInterruptibly"} {
+			v.RegisterNative(lockCls, lm, "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				ensureReentrantLock(self).lock(v, vm.CurrentGoroutineID())
+				return vm.NullVal(), nil
+			})
+		}
+		v.RegisterNative(lockCls, "unlock", "()V", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			ensureReentrantLock(self).unlock(vm.CurrentGoroutineID())
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(lockCls, "tryLock", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureReentrantLock(self).tryLock(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(lockCls, "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			dur := timeUnitToDuration(v, args[0].Long(), args[1].Ref)
+			return vm.BoolVal(ensureReentrantLock(self).tryLockTimeout(v, vm.CurrentGoroutineID(), dur)), nil
+		})
+		v.RegisterNative(lockCls, "isHeldByCurrentThread", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureReentrantLock(self).isHeldBy(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(lockCls, "isLocked", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(ensureReentrantLock(self).isLocked()), nil
+		})
+		v.RegisterNative(lockCls, "getHoldCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.IntVal(ensureReentrantLock(self).holdCount(vm.CurrentGoroutineID())), nil
+		})
+		v.RegisterNative(lockCls, "newCondition", "()Ljava/util/concurrent/locks/Condition;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			cond := v.NewObjectWithData("Ljava/util/concurrent/locks/Condition;", &javaCondition{lock: ensureReentrantLock(self)})
+			return vm.RefVal(cond), nil
+		})
+	}
+
+	ensureRWLockPair := func(v *vm.VM, self *vm.Object) (*vm.Object, *vm.Object) {
+		if self == nil {
+			rl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
+			wl := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
+			return rl, wl
+		}
+		lockInitMu.Lock()
+		rl := self.GetField("_readLock").Ref
+		wl := self.GetField("_writeLock").Ref
+		if rl == nil || wl == nil {
+			rl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
+			wl = v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
+			self.SetField("_readLock", vm.RefVal(rl))
+			self.SetField("_writeLock", vm.RefVal(wl))
+		}
+		lockInitMu.Unlock()
+		return rl, wl
+	}
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ensureRWLockPair(v, self)
+		if len(args) > 0 {
+			self.SetField("_fair", args[0])
+		}
+		return vm.NullVal(), nil
+	})
+	rwReadLockObj := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;", newJavaReentrantLock())
+	rwWriteLockObj := v.NewObjectWithData("Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;", newJavaReentrantLock())
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "readLock", "", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		rl, _ := ensureRWLockPair(v, self)
+		return vm.RefVal(rl), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "writeLock", "", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		_, wl := ensureRWLockPair(v, self)
+		return vm.RefVal(wl), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isFair", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(self != nil && self.GetField("_fair").Bool()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLocked", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		_, wl := ensureRWLockPair(v, self)
+		return vm.BoolVal(ensureReentrantLock(wl).isLocked()), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "isWriteLockedByCurrentThread", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		_, wl := ensureRWLockPair(v, self)
+		return vm.BoolVal(ensureReentrantLock(wl).isHeldBy(vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "hasQueuedThreads", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadLockCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		rl, _ := ensureRWLockPair(v, self)
+		if ensureReentrantLock(rl).isLocked() {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getReadHoldCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		rl, _ := ensureRWLockPair(v, self)
+		return vm.IntVal(ensureReentrantLock(rl).holdCount(vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getWriteHoldCount", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		_, wl := ensureRWLockPair(v, self)
+		return vm.IntVal(ensureReentrantLock(wl).holdCount(vm.CurrentGoroutineID())), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/ReentrantReadWriteLock;", "getQueueLength", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil
+	})
+	v.RegisterHostClass("Ljava/util/concurrent/locks/StampedLock;", "Ljava/lang/Object;", "Ljava/io/Serializable;")
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "<init>", "()V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	for _, slm := range []string{"writeLock", "readLock", "tryOptimisticRead", "tryWriteLock", "tryReadLock"} {
+		v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", slm, "", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.LongVal(256), nil
+		})
+	}
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "validate", "(J)Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	for _, slu := range []string{"unlockWrite", "unlockRead", "unlock"} {
+		v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", slu, "(J)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asReadLock", "()Ljava/util/concurrent/locks/Lock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(rwReadLockObj), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/locks/StampedLock;", "asWriteLock", "()Ljava/util/concurrent/locks/Lock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(rwWriteLockObj), nil
 	})
 	v.RegisterHostClass("Ljava/util/concurrent/CountDownLatch;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/util/concurrent/CountDownLatch;", "<init>", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -3599,6 +4060,11 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	v.RegisterNative("Ljava/util/concurrent/CountDownLatch;", "await", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		for i := 0; i < 8 && self.GetField("_count").Long() > 0; i++ {
+			v.DrainBackgroundQueue()
+		}
+		// Release the Dalvik GIL so Thread.start() / ThreadPoolExecutor goroutines can run and countDown().
+		for i := 0; i < 200 && self.GetField("_count").Long() > 0 && e.ActiveDialog == nil; i++ {
+			v.YieldGIL(func() { time.Sleep(2 * time.Millisecond) })
 			v.DrainBackgroundQueue()
 		}
 		if self.GetField("_count").Long() > 0 && e.ActiveDialog != nil && e.OnAwaitDialog != nil {
@@ -3623,7 +4089,8 @@ func (e *Env) RegisterJDKUtilIO() {
 }
 
 type ioInStream struct {
-	r io.Reader
+	r       io.Reader
+	markPos int64
 }
 
 func (s *ioInStream) Read(p []byte) (int, error) {
@@ -4062,6 +4529,51 @@ func (e *Env) registerJavaIO() {
 			}
 		}
 		self.Data = &ioInStream{r: bytes.NewReader(b)}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/io/InputStream;", "markSupported", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if is, ok := self.Data.(*ioInStream); ok && is != nil {
+			_, seekable := is.r.(io.Seeker)
+			return vm.BoolVal(seekable), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Ljava/io/InputStream;", "mark", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if is, ok := self.Data.(*ioInStream); ok && is != nil {
+			if sk, ok2 := is.r.(io.Seeker); ok2 {
+				pos, _ := sk.Seek(0, io.SeekCurrent)
+				is.markPos = pos
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/io/InputStream;", "reset", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if is, ok := self.Data.(*ioInStream); ok && is != nil {
+			if sk, ok2 := is.r.(io.Seeker); ok2 {
+				_, _ = sk.Seek(is.markPos, io.SeekStart)
+				return vm.NullVal(), nil
+			}
+		}
+		return vm.NullVal(), v.NewThrowable("Ljava/io/IOException;", "mark/reset not supported")
+	})
+	v.RegisterNative("Ljava/io/ByteArrayInputStream;", "markSupported", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Ljava/io/ByteArrayInputStream;", "mark", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if is, ok := self.Data.(*ioInStream); ok && is != nil {
+			if sk, ok2 := is.r.(io.Seeker); ok2 {
+				pos, _ := sk.Seek(0, io.SeekCurrent)
+				is.markPos = pos
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/io/ByteArrayInputStream;", "reset", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if is, ok := self.Data.(*ioInStream); ok && is != nil {
+			if sk, ok2 := is.r.(io.Seeker); ok2 {
+				_, _ = sk.Seek(is.markPos, io.SeekStart)
+			}
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/io/FileInputStream;", "<init>", "(Ljava/io/File;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -6405,9 +6917,59 @@ func (e *Env) registerCryptoZip() {
 	v.RegisterHostClass("Lsun/misc/Unsafe;", "Ljava/lang/Object;")
 	unsafeObj := v.NewObject("Lsun/misc/Unsafe;")
 	v.RegisterStaticField("Lsun/misc/Unsafe;", "theUnsafe", "Lsun/misc/Unsafe;", vm.RefVal(unsafeObj))
-	var nextFieldOff int64 = 100
-	fieldOffMap := map[int64]string{}
-	fieldNameOff := map[string]int64{}
+	var (
+		unsafeMu         sync.RWMutex
+		nextFieldOff     int64 = 128
+		fieldOffMap            = map[int64]string{}
+		fieldNameOff           = map[string]int64{}
+		staticFieldNames       = map[int64]string{}
+	)
+	lookupUnsafeField := func(off int64) (string, bool) {
+		unsafeMu.RLock()
+		fn, ok := fieldOffMap[off]
+		unsafeMu.RUnlock()
+		return fn, ok
+	}
+	lookupStaticUnsafeField := func(off int64) (string, bool) {
+		unsafeMu.RLock()
+		fn, ok := staticFieldNames[off]
+		unsafeMu.RUnlock()
+		return fn, ok
+	}
+	unsafeReadSlot := func(v *vm.VM, o *vm.Object, off int64) (vm.Val, bool) {
+		if o == nil {
+			return vm.NullVal(), false
+		}
+		if o.Class != nil && o.Class.Descriptor == "Ljava/lang/Class;" {
+			if c, ok := o.Data.(*vm.Class); ok && c != nil {
+				if sfn, ok2 := lookupStaticUnsafeField(off); ok2 {
+					return v.GetStaticField(c.Descriptor, sfn), true
+				}
+			}
+		}
+		if fn, ok := lookupUnsafeField(off); ok {
+			return o.GetField(fn), true
+		}
+		return vm.NullVal(), false
+	}
+	unsafeWriteSlot := func(v *vm.VM, o *vm.Object, off int64, val vm.Val) bool {
+		if o == nil {
+			return false
+		}
+		if o.Class != nil && o.Class.Descriptor == "Ljava/lang/Class;" {
+			if c, ok := o.Data.(*vm.Class); ok && c != nil {
+				if sfn, ok2 := lookupStaticUnsafeField(off); ok2 {
+					v.SetStaticField(c.Descriptor, sfn, val)
+					return true
+				}
+			}
+		}
+		if fn, ok := lookupUnsafeField(off); ok {
+			o.SetField(fn, val)
+			return true
+		}
+		return false
+	}
 	v.RegisterNative("Lsun/misc/Unsafe;", "objectFieldOffset", "(Ljava/lang/reflect/Field;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref == nil {
 			return vm.LongVal(0), nil
@@ -6420,6 +6982,14 @@ func (e *Env) registerCryptoZip() {
 		if f.Class != nil {
 			key = v.ResolveInstanceFieldKey(f.Class.Descriptor, f.Name)
 		}
+		unsafeMu.RLock()
+		if off, ok := fieldNameOff[key]; ok {
+			unsafeMu.RUnlock()
+			return vm.LongVal(off), nil
+		}
+		unsafeMu.RUnlock()
+		unsafeMu.Lock()
+		defer unsafeMu.Unlock()
 		if off, ok := fieldNameOff[key]; ok {
 			return vm.LongVal(off), nil
 		}
@@ -6429,6 +6999,42 @@ func (e *Env) registerCryptoZip() {
 		fieldOffMap[off] = key
 		return vm.LongVal(off), nil
 	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "staticFieldOffset", "(Ljava/lang/reflect/Field;)J", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.LongVal(0), nil
+		}
+		f, _ := args[0].Ref.Data.(*vm.Field)
+		if f == nil {
+			return vm.LongVal(0), nil
+		}
+		clsDesc := ""
+		if f.Class != nil {
+			clsDesc = f.Class.Descriptor
+		}
+		key := "static:" + clsDesc + "." + f.Name
+		unsafeMu.Lock()
+		defer unsafeMu.Unlock()
+		if off, ok := fieldNameOff[key]; ok {
+			return vm.LongVal(off), nil
+		}
+		off := nextFieldOff
+		nextFieldOff += 8
+		fieldNameOff[key] = off
+		staticFieldNames[off] = f.Name
+		return vm.LongVal(off), nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "staticFieldBase", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), nil
+		}
+		f, _ := args[0].Ref.Data.(*vm.Field)
+		if f == nil || f.Class == nil {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(v.ClassObject(f.Class)), nil
+	})
+	v.RegisterNative("Lsun/misc/Unsafe;", "pageSize", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(4096), nil })
+	v.RegisterNative("Lsun/misc/Unsafe;", "addressSize", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(8), nil })
 	v.RegisterNative("Lsun/misc/Unsafe;", "arrayBaseOffset", "(Ljava/lang/Class;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.IntVal(16), nil })
 	v.RegisterNative("Lsun/misc/Unsafe;", "arrayIndexScale", "(Ljava/lang/Class;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if args[0].Ref != nil {
@@ -6457,16 +7063,19 @@ func (e *Env) registerCryptoZip() {
 		}
 		return vm.NullVal(), nil
 	})
+	isArrayObj := func(o *vm.Object) bool {
+		return o != nil && o.Class != nil && o.Class.IsArray
+	}
 	unsafeGetObj := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Refs() != nil {
+			if isArrayObj(o) && o.Refs() != nil {
 				idx := int((off - 16) / 8)
 				if idx >= 0 && idx < len(o.Refs()) {
 					return vm.RefVal(o.Refs()[idx]), nil
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return o.GetField(fn), nil
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return val, nil
 			}
 		}
 		return vm.NullVal(), nil
@@ -6474,13 +7083,13 @@ func (e *Env) registerCryptoZip() {
 	unsafePutObj := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Refs() != nil {
+			if isArrayObj(o) && o.Refs() != nil {
 				idx := int((off - 16) / 8)
 				if idx >= 0 && idx < len(o.Refs()) {
 					o.Refs()[idx] = args[2].Ref
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
 			}
 		}
 		return vm.NullVal(), nil
@@ -6488,13 +7097,13 @@ func (e *Env) registerCryptoZip() {
 	unsafeGetInt := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Ints() != nil {
+			if isArrayObj(o) && o.Ints() != nil {
 				idx := int((off - 16) / 4)
 				if idx >= 0 && idx < len(o.Ints()) {
 					return vm.IntVal(int32(o.Ints()[idx])), nil
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return vm.IntVal(o.GetField(fn).Int()), nil
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.IntVal(val.Int()), nil
 			}
 		}
 		return vm.IntVal(0), nil
@@ -6502,13 +7111,13 @@ func (e *Env) registerCryptoZip() {
 	unsafePutInt := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Ints() != nil {
+			if isArrayObj(o) && o.Ints() != nil {
 				idx := int((off - 16) / 4)
 				if idx >= 0 && idx < len(o.Ints()) {
 					o.Ints()[idx] = int64(args[2].Int())
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
 			}
 		}
 		return vm.NullVal(), nil
@@ -6516,13 +7125,13 @@ func (e *Env) registerCryptoZip() {
 	unsafeGetLong := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Ints() != nil {
+			if isArrayObj(o) && o.Ints() != nil {
 				idx := int((off - 16) / 8)
 				if idx >= 0 && idx < len(o.Ints()) {
 					return vm.LongVal(o.Ints()[idx]), nil
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return vm.LongVal(o.GetField(fn).Long()), nil
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.LongVal(val.Long()), nil
 			}
 		}
 		return vm.LongVal(0), nil
@@ -6530,13 +7139,199 @@ func (e *Env) registerCryptoZip() {
 	unsafePutLong := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if o := args[0].Ref; o != nil {
 			off := args[1].Long()
-			if o.Ints() != nil {
+			if isArrayObj(o) && o.Ints() != nil {
 				idx := int((off - 16) / 8)
 				if idx >= 0 && idx < len(o.Ints()) {
 					o.Ints()[idx] = args[2].Long()
 				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetFloat := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 4)
+				if idx >= 0 && idx < len(o.Ints()) {
+					return vm.IntVal(int32(o.Ints()[idx])), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.FloatVal(val.Float()), nil
+			}
+		}
+		return vm.FloatVal(0), nil
+	}
+	unsafePutFloat := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 4)
+				if idx >= 0 && idx < len(o.Ints()) {
+					o.Ints()[idx] = int64(args[2].Int())
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetDouble := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 8)
+				if idx >= 0 && idx < len(o.Ints()) {
+					return vm.LongVal(o.Ints()[idx]), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.DoubleVal(val.Double()), nil
+			}
+		}
+		return vm.DoubleVal(0), nil
+	}
+	unsafePutDouble := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 8)
+				if idx >= 0 && idx < len(o.Ints()) {
+					o.Ints()[idx] = args[2].Long()
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetBool := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if o.Class != nil && o.Class.Descriptor == "[Z" {
+				idx := int(off - 16)
+				if bs := o.Bytes(); bs != nil {
+					if idx >= 0 && idx < len(bs) {
+						return vm.BoolVal(bs[idx] != 0), nil
+					}
+				} else if is := o.Ints(); is != nil && idx >= 0 && idx < len(is) {
+					return vm.BoolVal(is[idx] != 0), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.BoolVal(val.Bool()), nil
+			}
+		}
+		return vm.BoolVal(false), nil
+	}
+	unsafePutBool := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if o.Class != nil && o.Class.Descriptor == "[Z" {
+				idx := int(off - 16)
+				if bs := o.Bytes(); bs != nil {
+					if idx >= 0 && idx < len(bs) {
+						if args[2].Bool() {
+							bs[idx] = 1
+						} else {
+							bs[idx] = 0
+						}
+					}
+				} else if is := o.Ints(); is != nil && idx >= 0 && idx < len(is) {
+					if args[2].Bool() {
+						is[idx] = 1
+					} else {
+						is[idx] = 0
+					}
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetByte := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		o := args[0].Ref
+		off := args[1].Long()
+		if o != nil {
+			if o.Class != nil && o.Class.Descriptor == "[B" {
+				idx := int(off - 16)
+				if idx >= 0 && idx < len(o.Bytes()) {
+					return vm.IntVal(int32(int8(o.Bytes()[idx]))), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.IntVal(int32(int8(val.Int()))), nil
+			}
+		}
+		return vm.IntVal(0), nil
+	}
+	unsafePutByte := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		o := args[0].Ref
+		off := args[1].Long()
+		if o != nil {
+			if o.Class != nil && o.Class.Descriptor == "[B" {
+				idx := int(off - 16)
+				if idx >= 0 && idx < len(o.Bytes()) {
+					o.Bytes()[idx] = byte(args[2].Int())
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetShort := func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 2)
+				if idx >= 0 && idx < len(o.Ints()) {
+					return vm.IntVal(int32(int16(o.Ints()[idx]))), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.IntVal(int32(int16(val.Int()))), nil
+			}
+		}
+		return vm.IntVal(0), nil
+	}
+	unsafePutShort := func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 2)
+				if idx >= 0 && idx < len(o.Ints()) {
+					o.Ints()[idx] = int64(int16(args[2].Int()))
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
+			}
+		}
+		return vm.NullVal(), nil
+	}
+	unsafeGetChar := func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 2)
+				if idx >= 0 && idx < len(o.Ints()) {
+					return vm.IntVal(int32(uint16(o.Ints()[idx]))), nil
+				}
+			} else if val, ok := unsafeReadSlot(v, o, off); ok {
+				return vm.IntVal(int32(uint16(val.Int()))), nil
+			}
+		}
+		return vm.IntVal(0), nil
+	}
+	unsafePutChar := func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if o := args[0].Ref; o != nil {
+			off := args[1].Long()
+			if isArrayObj(o) && o.Ints() != nil {
+				idx := int((off - 16) / 2)
+				if idx >= 0 && idx < len(o.Ints()) {
+					o.Ints()[idx] = int64(uint16(args[2].Int()))
+				}
+			} else {
+				unsafeWriteSlot(v, o, off, args[2])
 			}
 		}
 		return vm.NullVal(), nil
@@ -6556,6 +7351,30 @@ func (e *Env) registerCryptoZip() {
 	v.RegisterNative("Lsun/misc/Unsafe;", "putLong", "(Ljava/lang/Object;JJ)V", unsafePutLong)
 	v.RegisterNative("Lsun/misc/Unsafe;", "putLongVolatile", "(Ljava/lang/Object;JJ)V", unsafePutLong)
 	v.RegisterNative("Lsun/misc/Unsafe;", "putOrderedLong", "(Ljava/lang/Object;JJ)V", unsafePutLong)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getFloat", "(Ljava/lang/Object;J)F", unsafeGetFloat)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getFloatVolatile", "(Ljava/lang/Object;J)F", unsafeGetFloat)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putFloat", "(Ljava/lang/Object;JF)V", unsafePutFloat)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putFloatVolatile", "(Ljava/lang/Object;JF)V", unsafePutFloat)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getDouble", "(Ljava/lang/Object;J)D", unsafeGetDouble)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getDoubleVolatile", "(Ljava/lang/Object;J)D", unsafeGetDouble)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putDouble", "(Ljava/lang/Object;JD)V", unsafePutDouble)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putDoubleVolatile", "(Ljava/lang/Object;JD)V", unsafePutDouble)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getBoolean", "(Ljava/lang/Object;J)Z", unsafeGetBool)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getBooleanVolatile", "(Ljava/lang/Object;J)Z", unsafeGetBool)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putBoolean", "(Ljava/lang/Object;JZ)V", unsafePutBool)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putBooleanVolatile", "(Ljava/lang/Object;JZ)V", unsafePutBool)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getByte", "(Ljava/lang/Object;J)B", unsafeGetByte)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getByteVolatile", "(Ljava/lang/Object;J)B", unsafeGetByte)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putByte", "(Ljava/lang/Object;JB)V", unsafePutByte)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putByteVolatile", "(Ljava/lang/Object;JB)V", unsafePutByte)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getShort", "(Ljava/lang/Object;J)S", unsafeGetShort)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getShortVolatile", "(Ljava/lang/Object;J)S", unsafeGetShort)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putShort", "(Ljava/lang/Object;JS)V", unsafePutShort)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putShortVolatile", "(Ljava/lang/Object;JS)V", unsafePutShort)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getChar", "(Ljava/lang/Object;J)C", unsafeGetChar)
+	v.RegisterNative("Lsun/misc/Unsafe;", "getCharVolatile", "(Ljava/lang/Object;J)C", unsafeGetChar)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putChar", "(Ljava/lang/Object;JC)V", unsafePutChar)
+	v.RegisterNative("Lsun/misc/Unsafe;", "putCharVolatile", "(Ljava/lang/Object;JC)V", unsafePutChar)
 	v.RegisterNative("Lsun/misc/Unsafe;", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cur, _ := unsafeGetObj(v, self, args[:2])
 		if cur.Ref == args[2].Ref {
@@ -6598,108 +7417,6 @@ func (e *Env) registerCryptoZip() {
 	for _, fence := range []string{"loadFence", "storeFence", "fullFence"} {
 		v.RegisterNative("Lsun/misc/Unsafe;", fence, "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	}
-	v.RegisterNative("Lsun/misc/Unsafe;", "getFloat", "(Ljava/lang/Object;J)F", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			off := args[1].Long()
-			if o.Ints() != nil {
-				idx := int((off - 16) / 4)
-				if idx >= 0 && idx < len(o.Ints()) {
-					return vm.IntVal(int32(o.Ints()[idx])), nil
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return vm.FloatVal(o.GetField(fn).Float()), nil
-			}
-		}
-		return vm.FloatVal(0), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putFloat", "(Ljava/lang/Object;JF)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			off := args[1].Long()
-			if o.Ints() != nil {
-				idx := int((off - 16) / 4)
-				if idx >= 0 && idx < len(o.Ints()) {
-					o.Ints()[idx] = int64(args[2].Int())
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getDouble", "(Ljava/lang/Object;J)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			off := args[1].Long()
-			if o.Ints() != nil {
-				idx := int((off - 16) / 8)
-				if idx >= 0 && idx < len(o.Ints()) {
-					return vm.LongVal(o.Ints()[idx]), nil
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return vm.DoubleVal(o.GetField(fn).Double()), nil
-			}
-		}
-		return vm.DoubleVal(0), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putDouble", "(Ljava/lang/Object;JD)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			off := args[1].Long()
-			if o.Ints() != nil {
-				idx := int((off - 16) / 8)
-				if idx >= 0 && idx < len(o.Ints()) {
-					o.Ints()[idx] = args[2].Long()
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getBoolean", "(Ljava/lang/Object;J)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			if fn, ok := fieldOffMap[args[1].Long()]; ok {
-				return vm.BoolVal(o.GetField(fn).Bool()), nil
-			}
-		}
-		return vm.BoolVal(false), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putBoolean", "(Ljava/lang/Object;JZ)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if o := args[0].Ref; o != nil {
-			if fn, ok := fieldOffMap[args[1].Long()]; ok {
-				o.SetField(fn, args[2])
-			}
-		}
-		return vm.NullVal(), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "getByte", "(Ljava/lang/Object;J)B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		o := args[0].Ref
-		off := args[1].Long()
-		if o != nil {
-			if o.Class != nil && o.Class.Descriptor == "[B" {
-				idx := int(off - 16)
-				if idx >= 0 && idx < len(o.Bytes()) {
-					return vm.IntVal(int32(int8(o.Bytes()[idx]))), nil
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				return vm.IntVal(int32(int8(o.GetField(fn).Int()))), nil
-			}
-		}
-		return vm.IntVal(0), nil
-	})
-	v.RegisterNative("Lsun/misc/Unsafe;", "putByte", "(Ljava/lang/Object;JB)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		o := args[0].Ref
-		off := args[1].Long()
-		if o != nil {
-			if o.Class != nil && o.Class.Descriptor == "[B" {
-				idx := int(off - 16)
-				if idx >= 0 && idx < len(o.Bytes()) {
-					o.Bytes()[idx] = byte(args[2].Int())
-				}
-			} else if fn, ok := fieldOffMap[off]; ok {
-				o.SetField(fn, args[2])
-			}
-		}
-		return vm.NullVal(), nil
-	})
 
 	// java.util.logging.{Logger, Level}
 	v.RegisterHostClass("Ljava/util/logging/Level;", "Ljava/lang/Object;")
@@ -6739,4 +7456,300 @@ func (e *Env) registerCryptoZip() {
 	for _, fm := range []string{"setFormatter", "setEncoding", "setFilter", "setLevel", "close", "flush", "publish"} {
 		v.RegisterNative("Ljava/util/logging/FileHandler;", fm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	}
+}
+
+
+type javaReentrantLock struct {
+	mu       sync.Mutex
+	ownerGID int64
+	holds    int32
+	waitCh   chan struct{}
+}
+
+func newJavaReentrantLock() *javaReentrantLock {
+	return &javaReentrantLock{waitCh: make(chan struct{})}
+}
+
+func (l *javaReentrantLock) tryLock(gid int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.holds == 0 {
+		l.ownerGID = gid
+		l.holds = 1
+		return true
+	}
+	if l.ownerGID == gid {
+		l.holds++
+		return true
+	}
+	return false
+}
+
+func (l *javaReentrantLock) lock(v *vm.VM, gid int64) {
+	for {
+		l.mu.Lock()
+		if l.holds == 0 {
+			l.ownerGID = gid
+			l.holds = 1
+			l.mu.Unlock()
+			return
+		}
+		if l.ownerGID == gid {
+			l.holds++
+			l.mu.Unlock()
+			return
+		}
+		wch := l.waitCh
+		l.mu.Unlock()
+
+		waitFn := func() {
+			select {
+			case <-wch:
+			case <-v.Done:
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if v != nil {
+			select {
+			case <-v.Done:
+				return
+			default:
+			}
+		}
+	}
+}
+
+func (l *javaReentrantLock) tryLockTimeout(v *vm.VM, gid int64, dur time.Duration) bool {
+	if l.tryLock(gid) {
+		return true
+	}
+	if dur <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(dur)
+	for {
+		l.mu.Lock()
+		if l.holds == 0 {
+			l.ownerGID = gid
+			l.holds = 1
+			l.mu.Unlock()
+			return true
+		}
+		if l.ownerGID == gid {
+			l.holds++
+			l.mu.Unlock()
+			return true
+		}
+		wch := l.waitCh
+		l.mu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timedOut := false
+		waitFn := func() {
+			tm := time.NewTimer(rem)
+			defer tm.Stop()
+			select {
+			case <-wch:
+			case <-tm.C:
+				timedOut = true
+			case <-v.Done:
+				timedOut = true
+			}
+		}
+		if v != nil && v.HasGIL() {
+			v.DrainBackgroundQueue()
+			v.YieldGIL(waitFn)
+		} else {
+			waitFn()
+		}
+		if timedOut {
+			return l.tryLock(gid)
+		}
+	}
+}
+
+func (l *javaReentrantLock) unlock(gid int64) {
+	l.mu.Lock()
+	if l.holds > 0 && l.ownerGID == gid {
+		l.holds--
+		if l.holds == 0 {
+			l.ownerGID = 0
+			close(l.waitCh)
+			l.waitCh = make(chan struct{})
+		}
+	}
+	l.mu.Unlock()
+}
+
+func (l *javaReentrantLock) releaseAll(gid int64) int32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.holds > 0 && l.ownerGID == gid {
+		saved := l.holds
+		l.holds = 0
+		l.ownerGID = 0
+		close(l.waitCh)
+		l.waitCh = make(chan struct{})
+		return saved
+	}
+	return 0
+}
+
+func (l *javaReentrantLock) reacquire(v *vm.VM, gid int64, holds int32) {
+	if holds <= 0 {
+		return
+	}
+	l.lock(v, gid)
+	if holds > 1 {
+		l.mu.Lock()
+		l.holds += holds - 1
+		l.mu.Unlock()
+	}
+}
+
+func (l *javaReentrantLock) isHeldBy(gid int64) bool {
+	l.mu.Lock()
+	ok := l.holds > 0 && l.ownerGID == gid
+	l.mu.Unlock()
+	return ok
+}
+
+func (l *javaReentrantLock) isLocked() bool {
+	l.mu.Lock()
+	ok := l.holds > 0
+	l.mu.Unlock()
+	return ok
+}
+
+func (l *javaReentrantLock) holdCount(gid int64) int32 {
+	l.mu.Lock()
+	var c int32
+	if l.holds > 0 && l.ownerGID == gid {
+		c = l.holds
+	}
+	l.mu.Unlock()
+	return c
+}
+
+type javaCondition struct {
+	mu      sync.Mutex
+	lock    *javaReentrantLock
+	waiters []chan struct{}
+}
+
+func (c *javaCondition) signalOne() {
+	c.mu.Lock()
+	var w chan struct{}
+	if len(c.waiters) > 0 {
+		w = c.waiters[0]
+		c.waiters = c.waiters[1:]
+	}
+	c.mu.Unlock()
+	if w != nil {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *javaCondition) signalAll() {
+	c.mu.Lock()
+	ws := c.waiters
+	c.waiters = nil
+	c.mu.Unlock()
+	for _, w := range ws {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// awaitDuration blocks until signaled or dur elapses (dur < 0 waits indefinitely up to VM shutdown,
+// or yields briefly on single-threaded cooperative queues if no background threads exist).
+func (c *javaCondition) awaitDuration(v *vm.VM, dur time.Duration) (bool, time.Duration) {
+	start := time.Now()
+	wch := make(chan struct{}, 1)
+	c.mu.Lock()
+	c.waiters = append(c.waiters, wch)
+	c.mu.Unlock()
+
+	gid := vm.CurrentGoroutineID()
+	var savedHolds int32
+	if c.lock != nil {
+		savedHolds = c.lock.releaseAll(gid)
+	}
+	defer func() {
+		if c.lock != nil && savedHolds > 0 {
+			c.lock.reacquire(v, gid, savedHolds)
+		}
+	}()
+
+	if dur == 0 {
+		c.removeWaiter(wch)
+		select {
+		case <-wch:
+			return true, 0
+		default:
+			return false, 0
+		}
+	}
+
+	signaled := false
+	waitFn := func() {
+		if dur > 0 {
+			tm := time.NewTimer(dur)
+			defer tm.Stop()
+			select {
+			case <-wch:
+				signaled = true
+			case <-tm.C:
+			case <-v.Done:
+			}
+		} else {
+			select {
+			case <-wch:
+				signaled = true
+			case <-v.Done:
+			}
+		}
+	}
+	if v != nil && v.HasGIL() {
+		v.DrainBackgroundQueue()
+		v.YieldGIL(waitFn)
+	} else {
+		waitFn()
+	}
+	if !signaled {
+		c.removeWaiter(wch)
+		select {
+		case <-wch:
+			signaled = true
+		default:
+		}
+	}
+	if dur > 0 {
+		return signaled, dur - time.Since(start)
+	}
+	return signaled, 0
+}
+
+func (c *javaCondition) removeWaiter(target chan struct{}) {
+	c.mu.Lock()
+	for i, w := range c.waiters {
+		if w == target {
+			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			break
+		}
+	}
+	c.mu.Unlock()
 }

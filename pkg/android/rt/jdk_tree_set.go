@@ -248,8 +248,10 @@ func compareTreeElements(v *vm.VM, comparator, a, b *vm.Object, args []vm.Val) (
 		return 0, v.NewThrowable("Ljava/lang/NullPointerException;", "TreeSet element")
 	}
 	method := v.LookupVirtual(a.Class, "compareTo", compareToObjectDesc)
-	if method == nil && a.Class.IsHost {
-		method = v.LookupVirtual(a.Class, "compareTo", "("+a.Class.Descriptor+")I")
+	if method == nil {
+		for cur := a.Class; cur != nil && method == nil; cur = cur.Super {
+			method = v.LookupVirtual(a.Class, "compareTo", "("+cur.Descriptor+")I")
+		}
 	}
 	if method == nil || (a.Class.IsHost && !v.IsAssignableFrom(b.Class, a.Class)) {
 		return 0, v.NewThrowable("Ljava/lang/ClassCastException;", "TreeSet elements are not comparable")

@@ -2467,6 +2467,190 @@
     });
   }
 
+  const MAX_WEBSTORAGE_BYTES = 5 * 1024 * 1024;
+  const MAX_WEBSTORAGE_KEYS = 1024;
+  const MAX_WEBSTORAGE_ORIGINS = 32;
+  const DEFAULT_WEBSTORAGE_ORIGIN = 'http://tauri.localhost';
+  const pendingWebStoragePayloads = new Map();
+
+  function sanitizeWebStorageOriginsMap(raw) {
+    const origins = Object.create(null);
+    if (!raw || typeof raw !== 'object') return origins;
+    const enc = new TextEncoder();
+    let totalKeys = 0;
+    let totalBytes = 0;
+    let originCount = 0;
+    const addEntry = (origKey, k, v) => {
+      if (!origKey || typeof k !== 'string' || k === '') return;
+      const normOrig = String(origKey).trim().toLowerCase();
+      if (!normOrig || normOrig === 'null') return;
+      const sv = String(v ?? '');
+      let bucket = origins[normOrig];
+      const hasBucket = !!bucket;
+      if (!hasBucket) {
+        if (originCount >= MAX_WEBSTORAGE_ORIGINS) return;
+        bucket = Object.create(null);
+      }
+      const exists = Object.prototype.hasOwnProperty.call(bucket, k);
+      const oldBytes = exists ? (enc.encode(k).byteLength + enc.encode(bucket[k]).byteLength) : 0;
+      const nextBytes = totalBytes - oldBytes + enc.encode(k).byteLength + enc.encode(sv).byteLength;
+      const nextKeys = exists ? totalKeys : totalKeys + 1;
+      if (nextKeys > MAX_WEBSTORAGE_KEYS || nextBytes > MAX_WEBSTORAGE_BYTES) return;
+      if (!hasBucket) {
+        origins[normOrig] = bucket;
+        originCount++;
+      }
+      bucket[k] = sv;
+      totalKeys = nextKeys;
+      totalBytes = nextBytes;
+    };
+    if (raw.__v === 2 && raw.origins && typeof raw.origins === 'object') {
+      for (const orig of Object.keys(raw.origins)) {
+        const bucket = raw.origins[orig];
+        if (!bucket || typeof bucket !== 'object') continue;
+        for (const k of Object.keys(bucket)) {
+          addEntry(orig, k, bucket[k]);
+        }
+      }
+    } else {
+      for (const k of Object.keys(raw)) {
+        if (k === '' || k === '__v' || k === 'origins') continue;
+        if (typeof raw[k] === 'string') {
+          addEntry(DEFAULT_WEBSTORAGE_ORIGIN, k, raw[k]);
+        }
+      }
+    }
+    return origins;
+  }
+
+  function readWebStorage(id) {
+    return withAppData(async () => {
+      const dir = installationDirs.get(id);
+      if (!dir) return { __v: 2, origins: Object.create(null) };
+      const bytes = await osReadFile(dir + '/data/webstorage.json');
+      if (!bytes) return { __v: 2, origins: Object.create(null) };
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(bytes));
+        return { __v: 2, origins: sanitizeWebStorageOriginsMap(parsed) };
+      } catch (_) {
+        return { __v: 2, origins: Object.create(null) };
+      }
+    });
+  }
+
+  function saveWebStorage(id, snapshotOrEdits) {
+    if (!id || !snapshotOrEdits) return Promise.resolve();
+    const existing = pendingWebStoragePayloads.get(id);
+    if (existing) {
+      if (!Array.isArray(snapshotOrEdits) && snapshotOrEdits.__v === 2) {
+        existing.snapshot = snapshotOrEdits;
+        existing.edits = null;
+      } else if (Array.isArray(snapshotOrEdits)) {
+        if (existing.snapshot) {
+          const origins = sanitizeWebStorageOriginsMap(existing.snapshot);
+          applyWebStorageEditsToOrigins(origins, snapshotOrEdits);
+          existing.snapshot = { __v: 2, origins };
+        } else {
+          existing.edits = (existing.edits || []).concat(snapshotOrEdits);
+        }
+      }
+      return existing.promise;
+    }
+    const entry = {
+      snapshot: (!Array.isArray(snapshotOrEdits) && snapshotOrEdits.__v === 2) ? snapshotOrEdits : null,
+      edits: Array.isArray(snapshotOrEdits) ? snapshotOrEdits.slice() : null,
+      promise: null,
+    };
+    entry.promise = withAppData(async () => {
+      pendingWebStoragePayloads.delete(id);
+      const dir = installationDirs.get(id);
+      if (!dir) return;
+      const meta = await osReadFile(dir + '/app.json');
+      if (!meta || JSON.parse(new TextDecoder().decode(meta)).id !== id) return;
+      const path = dir + '/data/webstorage.json';
+      let origins;
+      if (entry.snapshot) {
+        origins = sanitizeWebStorageOriginsMap(entry.snapshot);
+      } else if (entry.edits && entry.edits.length) {
+        let prior = null;
+        const bytes = await osReadFile(path);
+        if (bytes) {
+          try { prior = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) {}
+        }
+        origins = sanitizeWebStorageOriginsMap(prior);
+        applyWebStorageEditsToOrigins(origins, entry.edits);
+      } else {
+        return;
+      }
+      const payload = Object.assign(Object.create(null), { __v: 2, origins });
+      const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      await dbPut({ path, isDir: false, bytes: encoded, mtime: Date.now() }, true);
+    });
+    pendingWebStoragePayloads.set(id, entry);
+    return entry.promise;
+  }
+
+  function applyWebStorageEditsToOrigins(origins, edits) {
+    if (!Array.isArray(edits)) return;
+    const enc = new TextEncoder();
+    let totalKeys = 0;
+    let totalBytes = 0;
+    let originCount = 0;
+    for (const orig of Object.keys(origins)) {
+      originCount++;
+      const b = origins[orig];
+      for (const k of Object.keys(b)) {
+        totalKeys++;
+        totalBytes += enc.encode(k).byteLength + enc.encode(b[k]).byteLength;
+      }
+    }
+    for (const edit of edits) {
+      if (!edit || typeof edit !== 'object') continue;
+      const orig = String(edit.origin || DEFAULT_WEBSTORAGE_ORIGIN).trim().toLowerCase();
+      if (!orig || orig === 'null') continue;
+      if (edit.op === 'clear') {
+        const b = origins[orig];
+        if (!b) continue;
+        for (const k of Object.keys(b)) {
+          totalKeys--;
+          totalBytes -= (enc.encode(k).byteLength + enc.encode(b[k]).byteLength);
+        }
+        delete origins[orig];
+        originCount--;
+      } else if (edit.op === 'remove' && typeof edit.key === 'string' && edit.key !== '') {
+        const b = origins[orig];
+        if (!b || !Object.prototype.hasOwnProperty.call(b, edit.key)) continue;
+        totalKeys--;
+        totalBytes -= (enc.encode(edit.key).byteLength + enc.encode(b[edit.key]).byteLength);
+        delete b[edit.key];
+        if (Object.keys(b).length === 0) {
+          delete origins[orig];
+          originCount--;
+        }
+      } else if (edit.op === 'set' && typeof edit.key === 'string' && edit.key !== '') {
+        const sv = String(edit.value ?? '');
+        let b = origins[orig];
+        const hasB = !!b;
+        if (!hasB) {
+          if (originCount >= MAX_WEBSTORAGE_ORIGINS) continue;
+          b = Object.create(null);
+        }
+        const exists = Object.prototype.hasOwnProperty.call(b, edit.key);
+        const oldBytes = exists ? (enc.encode(edit.key).byteLength + enc.encode(b[edit.key]).byteLength) : 0;
+        const nextBytes = totalBytes - oldBytes + enc.encode(edit.key).byteLength + enc.encode(sv).byteLength;
+        const nextKeys = exists ? totalKeys : totalKeys + 1;
+        if (nextKeys > MAX_WEBSTORAGE_KEYS || nextBytes > MAX_WEBSTORAGE_BYTES) continue;
+        if (!hasB) {
+          origins[orig] = b;
+          originCount++;
+        }
+        b[edit.key] = sv;
+        totalKeys = nextKeys;
+        totalBytes = nextBytes;
+      }
+    }
+  }
+
   async function loadInstalledAppBytes(metaOrDir) {
     await ensureFSReady();
     const appDir = typeof metaOrDir === 'string' ? normPath(metaOrDir) : metaOrDir.appDir;
@@ -3553,6 +3737,8 @@
     loadInstalledAppBytes,
     readPreferences,
     savePreferences,
+    readWebStorage,
+    saveWebStorage,
     updateInstalledAppMeta,
     renameInstalledApp,
     uninstallApp,

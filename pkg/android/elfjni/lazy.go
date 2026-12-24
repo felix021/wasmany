@@ -124,7 +124,7 @@ func (r *Runtime) ensureNative() error {
 	r.symTramp = make(map[string]uint64)
 	r.hostSyms = make(map[string]uint64)
 	r.unimplLogged = make(map[string]bool)
-	r.traceTraps = os.Getenv("WASMANY_TRACE_TRAPS") != ""
+	r.TraceTraps = r.TraceTraps || os.Getenv("WASMANY_TRACE_TRAPS") != ""
 	r.sigActions = make(map[int]sigActionEntry)
 	r.nextTid = 2000
 	r.threads = make(map[uint64]*threadState)

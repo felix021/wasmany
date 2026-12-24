@@ -47,12 +47,13 @@ const (
 )
 
 type VFS struct {
-	mu       sync.RWMutex
-	RootDir  string // optional host temp dir for CLI sqlite; empty in Wasm
-	DataDir  string
-	Files    map[string][]byte
-	Dirs     map[string]bool
-	readOnly map[string]vfsReadOnlyMode
+	mu        sync.RWMutex
+	RootDir   string // optional host temp dir for CLI sqlite; empty in Wasm
+	DataDir   string
+	Files     map[string][]byte
+	lazyFiles map[string]func() ([]byte, bool)
+	Dirs      map[string]bool
+	readOnly  map[string]vfsReadOnlyMode
 	syncers  map[string]func()
 	HW       *hwsim.State
 	OnChange func(op, path string, data []byte)
@@ -181,6 +182,23 @@ func (v *VFS) mkdirAll(p string, notify bool) {
 // MountReadOnly shares an immutable byte slice at p without copying it to host disk.
 func (v *VFS) MountReadOnly(p string, data []byte) {
 	v.setFileView(p, data, true)
+}
+
+// MountLazyReadOnly registers an on-demand read-only file loader without keeping decoded bytes in RAM.
+func (v *VFS) MountLazyReadOnly(p string, loader func() ([]byte, bool)) {
+	if loader == nil {
+		return
+	}
+	np := v.Norm(p)
+	v.MkdirAllSilent(path.Dir(np))
+	v.mu.Lock()
+	if v.lazyFiles == nil {
+		v.lazyFiles = make(map[string]func() ([]byte, bool))
+	}
+	delete(v.Files, np)
+	v.lazyFiles[np] = loader
+	v.readOnly[np] = vfsReadOnlyMount
+	v.mu.Unlock()
 }
 
 // setFileView stores an immutable byte slice without changing existing permissions
@@ -321,9 +339,24 @@ func (v *VFS) ReadFileView(p string) ([]byte, bool) {
 	}
 	v.mu.RLock()
 	b, ok := v.Files[np]
+	lazyFn := v.lazyFiles[np]
 	v.mu.RUnlock()
 	if ok {
 		return b, true
+	}
+	if lazyFn != nil {
+		if lb, lok := lazyFn(); lok {
+			return lb, true
+		}
+	}
+	if np == "/proc/self/exe" || np == "/proc/4821/exe" || np == "/system/bin/app_process64" || np == "/system/bin/linker64" {
+		var hdr [64]byte
+		copy(hdr[:8], []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0})
+		hdr[16] = 3
+		hdr[18] = 0xb7
+		hdr[20] = 1
+		hdr[52] = 64
+		return hdr[:], true
 	}
 	if np == "/proc/self/cmdline" || np == "/proc/4821/cmdline" {
 		pkg := strings.TrimPrefix(v.DataDir, "/data/user/0/")
@@ -381,9 +414,12 @@ func (v *VFS) Exists(p string) (bool, bool) {
 	}
 	v.mu.RLock()
 	_, isFile := v.Files[np]
+	if !isFile && v.lazyFiles != nil {
+		_, isFile = v.lazyFiles[np]
+	}
 	isDir := v.Dirs[np]
 	v.mu.RUnlock()
-	if isFile {
+	if isFile || np == "/proc/self/exe" || np == "/proc/4821/exe" || np == "/system/bin/app_process64" || np == "/system/bin/linker64" {
 		return true, false
 	}
 	if isDir {
@@ -574,6 +610,7 @@ type Env struct {
 
 	APKFiles          map[string][]byte
 	lazyWebAssets     map[string]*zip.File
+	lazyAPKEntries    map[string]*zip.File
 	layoutXML         map[string]*dex.XMLNode
 	inflating         map[string]bool
 	SplitAPKPaths     []string
@@ -609,6 +646,7 @@ type Env struct {
 	ActiveThread      *vm.Object
 	threadSince       time.Duration
 	DialTCP           func(host string, port int) (io.ReadWriteCloser, error)
+	PreferHTTPBridge  bool
 
 	activityLaunchModes map[string]activityLaunchInfo
 	defaultTaskAffinity string
@@ -897,11 +935,25 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	}
 	e.layoutXML = nil
 	e.lazyWebAssets = nil
+	e.lazyAPKEntries = nil
+	v1SigFiles := make(map[string][]byte)
 	var dexNames []string
 	dexFiles := make(map[string]*zip.File)
 	var arscFile, protoARSCFile *zip.File
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || (strings.HasPrefix(f.Name, "META-INF/") && !strings.HasPrefix(f.Name, "META-INF/services/")) {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if strings.HasPrefix(f.Name, "META-INF/") && !strings.HasPrefix(f.Name, "META-INF/services/") {
+			up := strings.ToUpper(f.Name)
+			if f.UncompressedSize64 <= 64*1024 && (strings.HasSuffix(up, ".RSA") || strings.HasSuffix(up, ".DSA") || strings.HasSuffix(up, ".EC")) {
+				if rc, err := f.Open(); err == nil {
+					if sb, rerr := io.ReadAll(rc); rerr == nil {
+						v1SigFiles[f.Name] = sb
+					}
+					rc.Close()
+				}
+			}
 			continue
 		}
 		// Skip foreign-ABI native libraries (x86/x86_64/armeabi-v7a) on arm64-v8a runtime to save hundreds of MBs in universal APKs
@@ -921,8 +973,9 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			protoARSCFile = f
 			continue
 		}
-		// For massive APKs (>48MB), skip eager decompression of large non-XML media/archive blobs into APKFiles
-		if largePkg && f.UncompressedSize64 > 256*1024 && f.Name != "AndroidManifest.xml" && !strings.HasSuffix(f.Name, ".xml") && !strings.HasPrefix(f.Name, "lib/arm64-v8a/") {
+		// For massive APKs (>48MB), defer decompression of large non-XML assets, raw resources, and native .so libs until requested
+		if largePkg && f.UncompressedSize64 > 256*1024 && f.Name != "AndroidManifest.xml" && !strings.HasSuffix(f.Name, ".xml") {
+			e.deferAPKEntry(f)
 			if strings.HasPrefix(f.Name, "assets/") {
 				e.deferWebAsset(f)
 			}
@@ -939,6 +992,7 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 		}
 		e.APKFiles[f.Name] = b
 		delete(e.lazyWebAssets, f.Name)
+		delete(e.lazyAPKEntries, f.Name)
 	}
 	sort.Strings(dexNames)
 	parsedDexes := make([]*dex.File, 0, len(dexNames))
@@ -964,6 +1018,7 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 	dexFiles = nil
 	if len(parsedDexes) > 0 {
 		e.VM.BatchLoadDex(parsedDexes)
+		e.applySingleProcessFrameworkHooks()
 		parsedDexes = nil
 		if largePkg {
 			runtime.GC()
@@ -1021,6 +1076,19 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			if f.Name == "AndroidManifest.xml" || (strings.HasPrefix(f.Name, "META-INF/") && !strings.HasPrefix(f.Name, "META-INF/services/")) {
 				continue
 			}
+			if strings.HasPrefix(f.Name, "lib/") && !strings.HasPrefix(f.Name, "lib/arm64-v8a/") {
+				continue
+			}
+			if (largePkg || len(sp.Bytes) >= 16<<20) && f.UncompressedSize64 > 256*1024 &&
+				f.Name != "resources.arsc" && f.Name != "resources.pb" &&
+				!(strings.HasPrefix(f.Name, "classes") && strings.HasSuffix(f.Name, ".dex")) &&
+				!strings.HasSuffix(f.Name, ".xml") {
+				e.deferAPKEntry(f)
+				if strings.HasPrefix(f.Name, "assets/") {
+					e.deferWebAsset(f)
+				}
+				continue
+			}
 			rc, oerr := f.Open()
 			if oerr != nil {
 				continue
@@ -1052,6 +1120,7 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 			// Overlay lib/*, assets/*, res/* (config splits enrich base entries)
 			e.APKFiles[f.Name] = b
 			delete(e.lazyWebAssets, f.Name)
+			delete(e.lazyAPKEntries, f.Name)
 		}
 		sort.Strings(splitDexNames)
 		for _, dn := range splitDexNames {
@@ -1087,7 +1156,20 @@ func (e *Env) MountAPKWithSplits(apkBytes []byte, splits []SplitAPK) error {
 					e.VFS.MountReadOnly("/data/app/"+e.PkgName+"/lib/arm64/"+base, fb)
 				}
 			}
-			e.SigningCerts = extractAPKSigningCerts(apkBytes, e.APKFiles)
+			for fn := range e.lazyAPKEntries {
+				if strings.HasPrefix(fn, "lib/arm64-v8a/") && strings.HasSuffix(fn, ".so") {
+					entryName := fn
+					base := strings.TrimPrefix(fn, "lib/arm64-v8a/")
+					e.VFS.MountLazyReadOnly("/data/app/"+e.PkgName+"/lib/arm64/"+base, func() ([]byte, bool) {
+						return e.ReadAPKEntry(entryName)
+					})
+				}
+			}
+			sigMap := e.APKFiles
+			if len(v1SigFiles) > 0 {
+				sigMap = v1SigFiles
+			}
+			e.SigningCerts = extractAPKSigningCerts(apkBytes, sigMap)
 			if vn, ok := root.Attrs["versionName"]; ok && vn.RawValue != "" {
 				e.VersionName = vn.RawValue
 			}
@@ -1258,6 +1340,7 @@ func (e *Env) boot(snapshot []byte) error {
 	if e.AppClassName != "" {
 		appDesc = vm.ClassNameToDescriptor(e.AppClassName)
 	}
+	e.VM.EnsureStubClassExtends(e.VM.ResolveClass(appDesc), e.VM.ResolveClass("Landroid/app/Application;"))
 	appObj := e.VM.NewObject(appDesc)
 	e.AppObj = appObj
 	baseCtx := e.BaseCtx
@@ -1307,6 +1390,65 @@ func (e *Env) boot(snapshot []byte) error {
 	if e.ActThread != nil {
 		if realApp := e.ActThread.GetField("mInitialApplication").Ref; realApp != nil {
 			e.AppObj = realApp
+		}
+	}
+	// Generic delegate Application fallback: if the manifest declared a wrapper Application
+	// (via standard delegate meta-data or a Protected<AppName> wrapper class) whose native hook
+	// did not swap mInitialApplication, instantiate the concrete DEX Application subclass.
+	if e.AppObj == appObj && e.AppClassName != "" {
+		var candNames []string
+		for _, mk := range []string{"DELEGATE_APPLICATION_CLASS_NAME", "APP_CLASS_NAME", "REAL_APPLICATION", "application_name"} {
+			if sv, ok := e.AppMetaData[mk].(string); ok && sv != "" {
+				if strings.HasPrefix(sv, ".") {
+					sv = e.PkgName + sv
+				}
+				candNames = append(candNames, sv)
+			}
+		}
+		if dot := strings.LastIndexByte(e.AppClassName, '.'); dot >= 0 {
+			simple := e.AppClassName[dot+1:]
+			if strings.HasPrefix(simple, "Protected") && len(simple) > len("Protected") {
+				candNames = append(candNames, e.AppClassName[:dot+1]+strings.TrimPrefix(simple, "Protected"))
+			}
+		}
+		appBaseCls := e.VM.ResolveClass("Landroid/app/Application;")
+		for _, cn := range candNames {
+			cDesc := vm.ClassNameToDescriptor(cn)
+			if cDesc == appDesc {
+				continue
+			}
+			cCls := e.VM.FindDefinedClass(cDesc)
+			if cCls == nil || cCls.IsHost || cCls.IsStub || (appBaseCls != nil && !e.VM.IsAssignableFrom(cCls, appBaseCls)) {
+				continue
+			}
+			realApp := e.VM.NewObject(cDesc)
+			realApp.SetField("mBase", vm.RefVal(baseCtx))
+			e.AppObj = realApp
+			if e.LoadedApk != nil {
+				e.LoadedApk.SetField("mApplication", vm.RefVal(realApp))
+			}
+			if e.ActThread != nil {
+				e.ActThread.SetField("mInitialApplication", vm.RefVal(realApp))
+				if listObj := e.ActThread.GetField("mAllApplications").Ref; listObj != nil {
+					if sl, ok := listObj.Data.(*[]vm.Val); ok && sl != nil {
+						*sl = append(*sl, vm.RefVal(realApp))
+					}
+				}
+			}
+			if initM := e.VM.LookupDirectOrStatic(cDesc, "<init>", "()V"); initM != nil {
+				if _, exc := e.VM.ExecMethod(initM, realApp, nil); exc != nil {
+					e.VM.Log("[boot] Delegate Application.<init> exc: %s", e.VM.FormatException(exc))
+				}
+			}
+			if abm := e.VM.LookupVirtual(realApp.Class, "attachBaseContext", "(Landroid/content/Context;)V"); abm != nil && abm.Code != nil {
+				if _, exc := e.VM.ExecMethod(abm, realApp, []vm.Val{vm.RefVal(baseCtx)}); exc != nil {
+					e.VM.Log("[boot] Delegate Application.attachBaseContext exc: %s", e.VM.FormatException(exc))
+				}
+			}
+			if _, exc := e.VM.CallVirtual(realApp, "onCreate", "()V"); exc != nil {
+				e.VM.Log("[boot] Delegate Application.onCreate exc: %s", e.VM.FormatException(exc))
+			}
+			break
 		}
 	}
 	e.VM.DrainQueues(100)

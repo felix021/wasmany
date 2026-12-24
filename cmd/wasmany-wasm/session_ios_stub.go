@@ -40,3 +40,6 @@ func (s *appSession) webInterceptIOS(reqURL, method string, headers map[string]s
 func (s *appSession) webCallJSInterfaceIOS(iface, meth, rawArgsJSON string) (string, error) {
 	return "", fmt.Errorf("iOS runtime not included")
 }
+
+func (s *appSession) webEvaluationResultIOS(viewID, revision, request uint64, value, errMsg string) bool { return false }
+func (s *appSession) flushOpenFilesIOS()                                       {}

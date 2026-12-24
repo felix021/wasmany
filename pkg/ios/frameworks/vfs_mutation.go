@@ -21,9 +21,18 @@ var (
 func (v *VFS) fileType(clean string) (bool, error) {
 	if v.HostRoot != "" {
 		info, err := os.Stat(v.HostPath(clean))
-		return err == nil && info.IsDir(), err
+		if err == nil {
+			return info.IsDir(), nil
+		}
+		if _, ok := v.lazyFiles[clean]; ok {
+			return false, nil
+		}
+		return false, err
 	}
 	if _, ok := v.Files[clean]; ok {
+		return false, nil
+	}
+	if _, ok := v.lazyFiles[clean]; ok {
 		return false, nil
 	}
 	if v.Dirs[clean] {
@@ -163,6 +172,8 @@ func (v *VFS) writeLocked(c string, data []byte, opts fileWriteOptions) error {
 		}
 	}
 	v.Files[c] = data
+	delete(v.lazyFiles, c)
+	delete(v.lazySizes, c)
 	return nil
 }
 
@@ -240,12 +251,20 @@ func (v *VFS) removeLocked(c string) error {
 		}
 	}
 	delete(v.Files, c)
+	delete(v.lazyFiles, c)
+	delete(v.lazySizes, c)
 	if isDir {
 		delete(v.Dirs, c)
 		prefix := c + "/"
 		for p := range v.Files {
 			if strings.HasPrefix(p, prefix) {
 				delete(v.Files, p)
+			}
+		}
+		for p := range v.lazyFiles {
+			if strings.HasPrefix(p, prefix) {
+				delete(v.lazyFiles, p)
+				delete(v.lazySizes, p)
 			}
 		}
 		for p := range v.Dirs {
@@ -294,6 +313,45 @@ func (v *VFS) transferItem(from, to string, move bool) error {
 	return err
 }
 
+func (v *VFS) materializeLazySubtreeLocked(src string, isDir bool) error {
+	type lazyItem struct {
+		p  string
+		fn func() ([]byte, error)
+	}
+	var targets []lazyItem
+	if !isDir {
+		if fn := v.lazyFiles[src]; fn != nil {
+			targets = append(targets, lazyItem{p: src, fn: fn})
+		}
+	} else {
+		prefix := src + "/"
+		for p, fn := range v.lazyFiles {
+			if strings.HasPrefix(p, prefix) && fn != nil {
+				targets = append(targets, lazyItem{p: p, fn: fn})
+			}
+		}
+	}
+	for _, item := range targets {
+		b, err := item.fn()
+		if err != nil {
+			return err
+		}
+		if v.HostRoot != "" {
+			hp := v.HostPath(item.p)
+			if err := os.MkdirAll(filepath.Dir(hp), 0755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(hp, b, 0644); err != nil {
+				return err
+			}
+		}
+		v.Files[item.p] = b
+		delete(v.lazyFiles, item.p)
+		delete(v.lazySizes, item.p)
+	}
+	return nil
+}
+
 func (v *VFS) transferLocked(src, dst string, move bool) ([]vfsChange, error) {
 	isDir, err := v.fileType(src)
 	if err != nil {
@@ -305,6 +363,9 @@ func (v *VFS) transferLocked(src, dst string, move bool) ([]vfsChange, error) {
 		return nil, err
 	}
 	if err := v.requireDirectory(path.Dir(dst)); err != nil {
+		return nil, err
+	}
+	if err := v.materializeLazySubtreeLocked(src, isDir); err != nil {
 		return nil, err
 	}
 

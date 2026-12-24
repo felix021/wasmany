@@ -2,7 +2,11 @@ package rt
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
+	"time"
 	"encoding/binary"
 	"encoding/hex"
 	"strings"
@@ -257,16 +261,44 @@ func (e *Env) registerPackageSignatureClasses() {
 	})
 }
 
+// syntheticFallbackCertDER is a deterministic self-signed X.509 v3 DER certificate used when
+// synthetic system packages (e.g. com.google.android.gms) or unsigned test APKs query SigningInfo.
+var syntheticFallbackCertDER = mustBuildSyntheticFallbackCertDER()
+
+func mustBuildSyntheticFallbackCertDER() []byte {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x41 + i)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Android"},
+		NotBefore:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2034, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(bytes.NewReader(seed), tmpl, tmpl, priv.Public(), priv)
+	if err != nil {
+		panic(err)
+	}
+	return der
+}
+
 func (e *Env) populatePackageSignatures(pi *vm.Object) {
-	if pi == nil || len(e.SigningCerts) == 0 {
+	if pi == nil {
 		return
 	}
-	arr := e.VM.NewArray("[Landroid/content/pm/Signature;", len(e.SigningCerts))
-	for i, cert := range e.SigningCerts {
+	certs := e.SigningCerts
+	if len(certs) == 0 {
+		certs = [][]byte{syntheticFallbackCertDER}
+	}
+	arr := e.VM.NewArray("[Landroid/content/pm/Signature;", len(certs))
+	for i, cert := range certs {
 		cp := make([]byte, len(cert))
 		copy(cp, cert)
 		arr.Refs()[i] = e.VM.NewObjectWithData("Landroid/content/pm/Signature;", cp)
 	}
 	pi.SetField("signatures", vm.RefVal(arr))
-	pi.SetField("signingInfo", vm.RefVal(e.VM.NewObjectWithData("Landroid/content/pm/SigningInfo;", e.SigningCerts)))
+	pi.SetField("signingInfo", vm.RefVal(e.VM.NewObjectWithData("Landroid/content/pm/SigningInfo;", certs)))
 }

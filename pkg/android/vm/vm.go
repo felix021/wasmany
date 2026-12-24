@@ -202,7 +202,7 @@ type VM struct {
 	monMu          sync.Mutex
 	monitors       map[uint64]*objMonitor
 
-	NativeFallback func(m *Method, self *Object, args []Val) (Val, *Object)
+	NativeFallback      func(m *Method, self *Object, args []Val) (Val, *Object)
 	OnMainTask     func(fn func())
 
 	LogFunc       func(msg string)
@@ -232,7 +232,7 @@ func New() *VM {
 			FieldDefs:   make(map[string]*Field),
 			Methods:     make(map[string]*Method),
 		}
-		pc.Supers = []*Class{pc}
+		pc.setSupers([]*Class{pc})
 		pc.ensureLayout()
 		v.Classes[p] = pc
 	}
@@ -391,7 +391,7 @@ func (v *VM) batchLoadDex(files []*dex.File, keepExisting bool) []*Class {
 				existing.AccessFlags = cls.AccessFlags
 				existing.SuperName = cls.SuperName
 				existing.Super = nil
-				existing.Supers = nil
+				existing.setSupers(nil)
 				existing.Interfaces = cls.Interfaces
 				existing.Annotations = cls.Annotations
 				existing.ParsedAnnotations = cls.ParsedAnnotations
@@ -436,19 +436,22 @@ func (v *VM) batchLoadDex(files []*dex.File, keepExisting bool) []*Class {
 		}
 		v.mu.RUnlock()
 		for _, c := range all {
-			if c.IsHost || len(c.Supers) == 0 {
+			sups := c.SupersSlice()
+			if c.IsHost || len(sups) == 0 {
 				continue
 			}
 			stale := false
-			for _, sup := range c.Supers {
+			for _, sup := range sups {
 				if upgraded[sup] {
 					stale = true
 					break
 				}
 			}
 			if stale {
+				v.mu.Lock()
 				c.Super = nil
-				c.Supers = nil
+				c.setSupers(nil)
+				v.mu.Unlock()
 				c.layout.Store(nil)
 				c.clearPtrCache()
 				loaded = append(loaded, c)
@@ -502,15 +505,23 @@ func (v *VM) registerHostClassLocked(desc, superDesc string, ifaces ...string) *
 		if superDesc != "" && (c.SuperName == "" || (c.SuperName == "Ljava/lang/Object;" && superDesc != "Ljava/lang/Object;")) {
 			c.SuperName = superDesc
 			c.Super = nil
-			c.Supers = nil
+			c.setSupers(nil)
 			v.clearClassPointerCache()
 		}
 		if len(ifaces) > 0 {
 			c.Interfaces = append(c.Interfaces, ifaces...)
+			for _, ifc := range ifaces {
+				ic := v.registerHostClassLocked(ifc, "Ljava/lang/Object;")
+				ic.AccessFlags |= dex.AccInterface
+			}
 		}
 		c.IsHost = true
 		c.IsStub = false
 		return c
+	}
+	for _, ifc := range ifaces {
+		ic := v.registerHostClassLocked(ifc, "Ljava/lang/Object;")
+		ic.AccessFlags |= dex.AccInterface
 	}
 	effSuper := superDesc
 	if effSuper == "" || effSuper == "Ljava/lang/Object;" {
@@ -641,7 +652,7 @@ func (v *VM) ResolveClass(desc string) *Class {
 	}
 	if snap := v.classSnap.Load(); snap != nil {
 		if e := snap.lookupEntry(desc); e != nil {
-			if len(e.cls.Supers) == 0 {
+			if len(e.cls.SupersSlice()) == 0 {
 				v.linkSuper(e.cls)
 			}
 			if atomic.LoadInt32(&e.cls.InitState) == classInitialized {
@@ -722,35 +733,58 @@ func (v *VM) resolveClassSlow(desc string) *Class {
 }
 
 func (v *VM) linkSuper(c *Class) {
-	if c == nil || len(c.Supers) > 0 {
+	if c == nil || len(c.SupersSlice()) > 0 {
 		return
 	}
-	if c.SuperName == "" || c.SuperName == c.Descriptor || c.Descriptor == "Ljava/lang/Object;" {
-		c.Supers = []*Class{c}
+	v.mu.RLock()
+	supName := c.SuperName
+	curSup := c.Super
+	scope := c.Scope
+	v.mu.RUnlock()
+	if supName == "" || supName == c.Descriptor || c.Descriptor == "Ljava/lang/Object;" {
+		v.mu.Lock()
+		if len(c.SupersSlice()) == 0 {
+			c.setSupers([]*Class{c})
+		}
+		v.mu.Unlock()
 		return
 	}
-	if c.Super == nil {
-		sup := v.ResolveClassInScope(c.Scope, c.SuperName)
-		if sup != c {
-			c.Super = sup
+	if curSup == nil {
+		resolved := v.ResolveClassInScope(scope, supName)
+		if resolved != c {
+			curSup = resolved
 		}
 	}
-	if c.Super != nil && c.Super != c {
-		v.linkSuper(c.Super)
-		for _, anc := range c.Super.Supers {
+	if curSup != nil && curSup != c {
+		v.linkSuper(curSup)
+	}
+	v.mu.Lock()
+	if len(c.SupersSlice()) > 0 {
+		v.mu.Unlock()
+		return
+	}
+	if c.Super == nil && curSup != nil && curSup != c {
+		c.Super = curSup
+	}
+	sup := c.Super
+	if sup != nil && sup != c {
+		supChain := sup.SupersSlice()
+		for _, anc := range supChain {
 			if anc == c {
 				c.Super = nil
-				c.Supers = []*Class{c}
+				c.setSupers([]*Class{c})
+				v.mu.Unlock()
 				return
 			}
 		}
-		chain := make([]*Class, len(c.Super.Supers)+1)
-		copy(chain, c.Super.Supers)
-		chain[len(c.Super.Supers)] = c
-		c.Supers = chain
+		chain := make([]*Class, len(supChain)+1)
+		copy(chain, supChain)
+		chain[len(supChain)] = c
+		c.setSupers(chain)
 	} else {
-		c.Supers = []*Class{c}
+		c.setSupers([]*Class{c})
 	}
+	v.mu.Unlock()
 }
 
 const (
@@ -802,6 +836,96 @@ func (v *VM) EnsureInit(c *Class) *Object {
 	}
 }
 
+func (v *VM) materializeStaticVal(scope *ClassScope, fieldType string, raw any) (Val, bool) {
+	if raw == nil {
+		return NullVal(), true
+	}
+	switch sv := raw.(type) {
+	case bool:
+		return BoolVal(sv), true
+	case int64:
+		return Val{I: sv}, true
+	case float64:
+		if fieldType == "F" {
+			return FloatVal(float32(sv)), true
+		}
+		return DoubleVal(sv), true
+	case string:
+		return RefVal(v.NewString(sv)), true
+	case dex.TypeRef:
+		return RefVal(v.ClassObject(v.ResolveClassInScope(scope, string(sv)))), true
+	case dex.EnumRef:
+		ec := v.ResolveClassInScope(scope, sv.Type)
+		if ec != nil {
+			_ = v.EnsureInit(ec)
+			return *ec.ensureStaticCell(sv.Name), true
+		}
+		return NullVal(), false
+	case []any:
+		arrDesc := fieldType
+		if !strings.HasPrefix(arrDesc, "[") {
+			arrDesc = "[Ljava/lang/Object;"
+		}
+		elemDesc := arrDesc[1:]
+		arr := v.NewArray(arrDesc, len(sv))
+		switch elemDesc {
+		case "Z", "B":
+			bs := arr.Bytes()
+			for i, item := range sv {
+				if iv, ok := item.(int64); ok {
+					bs[i] = byte(iv)
+				} else if bv, ok := item.(bool); ok && bv {
+					bs[i] = 1
+				}
+			}
+		case "S", "C", "I":
+			is := arr.Ints()
+			for i, item := range sv {
+				if iv, ok := item.(int64); ok {
+					is[i] = int64(int32(iv))
+				}
+			}
+		case "J":
+			ls := arr.Ints()
+			for i, item := range sv {
+				if iv, ok := item.(int64); ok {
+					ls[i] = iv
+				}
+			}
+		case "F":
+			is := arr.Ints()
+			for i, item := range sv {
+				switch fv := item.(type) {
+				case float64:
+					is[i] = int64(int32(math.Float32bits(float32(fv))))
+				case int64:
+					is[i] = int64(int32(fv))
+				}
+			}
+		case "D":
+			ls := arr.Ints()
+			for i, item := range sv {
+				switch fv := item.(type) {
+				case float64:
+					ls[i] = int64(math.Float64bits(fv))
+				case int64:
+					ls[i] = fv
+				}
+			}
+		default:
+			rs := arr.Refs()
+			for i, item := range sv {
+				if ev, ok := v.materializeStaticVal(scope, elemDesc, item); ok {
+					rs[i] = ev.Ref
+				}
+			}
+		}
+		return RefVal(arr), true
+	default:
+		return NullVal(), false
+	}
+}
+
 func (v *VM) initializeClass(c *Class, attempt *classInitAttempt) *Object {
 	defer func() {
 		if atomic.LoadInt32(&c.InitState) == classInitializing {
@@ -823,27 +947,29 @@ func (v *VM) initializeClass(c *Class, attempt *classInitAttempt) *Object {
 		if (f.AccessFlags & dex.AccStatic) != 0 {
 			cell := c.ensureStaticCell(f.Name)
 			if f.StaticVal != nil {
-				var initVal Val
-				hasVal := true
-				switch sv := f.StaticVal.(type) {
-				case int64:
-					initVal = Val{I: sv}
-				case float64:
-					if f.Type == "F" {
-						initVal = FloatVal(float32(sv))
-					} else {
-						initVal = DoubleVal(sv)
-					}
-				case string:
-					initVal = RefVal(v.NewString(sv))
-				case dex.TypeRef:
-					initVal = RefVal(v.ClassObject(v.ResolveClassInScope(c.Scope, string(sv))))
-				default:
-					hasVal = false
-				}
-				if hasVal {
+				if initVal, ok := v.materializeStaticVal(c.Scope, f.Type, f.StaticVal); ok {
 					*cell = initVal
 				}
+			}
+		}
+	}
+	isBuildConfig := strings.HasSuffix(c.Descriptor, "/BuildConfig;") || c.Descriptor == "LBuildConfig;"
+	hydrateBuildConfigDefaults := func() {
+		if !isBuildConfig {
+			return
+		}
+		for _, f := range c.FieldOrder {
+			if (f.AccessFlags & dex.AccStatic) == 0 {
+				continue
+			}
+			cell := c.ensureStaticCell(f.Name)
+			if cell.Ref != nil {
+				continue
+			}
+			if f.Type == "Ljava/lang/String;" {
+				*cell = RefVal(v.NewString(""))
+			} else if strings.HasPrefix(f.Type, "[") {
+				*cell = RefVal(v.NewArray(f.Type, 0))
 			}
 		}
 	}
@@ -861,6 +987,7 @@ func (v *VM) initializeClass(c *Class, attempt *classInitAttempt) *Object {
 			return exc
 		}
 	}
+	hydrateBuildConfigDefaults()
 	atomic.StoreInt32(&c.InitState, classInitialized)
 	c.initAttempt.Store(nil)
 	return nil
@@ -1092,11 +1219,74 @@ func sameRuntimeType(a, b *Class) bool {
 	return a == b || (a.Scope == b.Scope && a.LoaderObject() == b.LoaderObject() && a.Descriptor == b.Descriptor)
 }
 
+// EnsureStubClassExtends links an unresolved non-system stub class (or stub ancestor)
+// to target strictly at class-link time before any instance layout is cached.
+func (v *VM) EnsureStubClassExtends(sub, target *Class) bool {
+	if sub == nil || target == nil || v.IsAssignableFrom(sub, target) {
+		return sub != nil && target != nil
+	}
+	if (sub.IsHost && !sub.IsStub) || sub.IsArray || target.IsArray {
+		return false
+	}
+	if isSystemFrameworkDescriptor(sub.Descriptor) {
+		return false
+	}
+	if (target.AccessFlags & (dex.AccInterface | dex.AccFinal)) != 0 {
+		return false
+	}
+	if target.Descriptor == "Ljava/lang/String;" || target.Descriptor == "Ljava/lang/Class;" {
+		return false
+	}
+	v.mu.Lock()
+	// Never mutate Super/layout once object slot layouts have been published for non-stub classes.
+	if !sub.IsStub && sub.layout.Load() != nil {
+		v.mu.Unlock()
+		return false
+	}
+	var stubAnc *Class
+	var path []*Class
+	for cur := sub; cur != nil; cur = cur.Super {
+		path = append(path, cur)
+		if cur.IsStub && !isSystemFrameworkDescriptor(cur.Descriptor) && (cur.Super == nil || cur.Super.Descriptor == "Ljava/lang/Object;") {
+			stubAnc = cur
+			break
+		}
+	}
+	if stubAnc == nil {
+		v.mu.Unlock()
+		return false
+	}
+	for cur := target; cur != nil; cur = cur.Super {
+		if cur == stubAnc || cur == sub {
+			v.mu.Unlock()
+			return false
+		}
+	}
+	stubAnc.Super = target
+	stubAnc.SuperName = target.Descriptor
+	for i := len(path) - 1; i >= 0; i-- {
+		path[i].setSupers(nil)
+		path[i].layout.Store(nil)
+		path[i].clearPtrCache()
+		path[i].ifaceCache.Clear()
+	}
+	atomic.AddUint32(&v.overrideGen, 1)
+	v.mu.Unlock()
+	v.linkSuper(sub)
+	return v.IsAssignableFrom(sub, target)
+}
+
 func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 	if sub == nil || super == nil {
 		return false
 	}
-	if sameRuntimeType(sub, super) || super.Descriptor == "Ljava/lang/Object;" {
+	if sameRuntimeType(sub, super) {
+		return true
+	}
+	if len(sub.Descriptor) == 1 || len(super.Descriptor) == 1 {
+		return false
+	}
+	if super.Descriptor == "Ljava/lang/Object;" {
 		return true
 	}
 	if sub.IsArray {
@@ -1108,22 +1298,28 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 	if super.IsArray {
 		return false
 	}
-	if len(sub.Supers) == 0 {
+	subSups := sub.SupersSlice()
+	if len(subSups) == 0 {
 		v.linkSuper(sub)
+		subSups = sub.SupersSlice()
 	}
-	if (super.AccessFlags&dex.AccInterface) == 0 && len(sub.Interfaces) == 0 {
-		if len(super.Supers) == 0 {
+	if (super.AccessFlags&dex.AccInterface) == 0 && !super.IsHost && len(sub.Interfaces) == 0 {
+		superSups := super.SupersSlice()
+		if len(superSups) == 0 {
 			v.linkSuper(super)
+			superSups = super.SupersSlice()
 		}
-		d := len(super.Supers) - 1
-		return d >= 0 && d < len(sub.Supers) && sub.Supers[d] == super
+		d := len(superSups) - 1
+		return d >= 0 && d < len(subSups) && subSups[d] == super
 	}
 	if (super.AccessFlags & dex.AccInterface) == 0 {
-		if len(super.Supers) == 0 {
+		superSups := super.SupersSlice()
+		if len(superSups) == 0 {
 			v.linkSuper(super)
+			superSups = super.SupersSlice()
 		}
-		d := len(super.Supers) - 1
-		if d >= 0 && d < len(sub.Supers) && sub.Supers[d] == super {
+		d := len(superSups) - 1
+		if d >= 0 && d < len(subSups) && subSups[d] == super {
 			return true
 		}
 	}
@@ -1149,10 +1345,12 @@ func (v *VM) IsAssignableFrom(sub, super *Class) bool {
 		if sameRuntimeType(c, super) {
 			return true
 		}
-		if len(c.Supers) == 0 {
+		cSups := c.SupersSlice()
+		if len(cSups) == 0 {
 			v.linkSuper(c)
+			cSups = c.SupersSlice()
 		}
-		if c.Super != nil && walk(c.Super) {
+		if len(cSups) >= 2 && walk(cSups[len(cSups)-2]) {
 			return true
 		}
 		for _, iface := range c.Interfaces {
@@ -1250,7 +1448,31 @@ func (v *VM) annotationValToVM(raw any, retType string) Val {
 	if er, ok := raw.(dex.EnumRef); ok {
 		return v.GetStaticField(er.Type, er.Name)
 	}
+	if subAnn, ok := raw.(dex.Annotation); ok {
+		return RefVal(v.NewAnnotationObject(subAnn))
+	}
 	return NullVal()
+}
+
+// LookupAnnotationDefault resolves the @dalvik.annotation.AnnotationDefault element value on an annotation interface.
+func (v *VM) LookupAnnotationDefault(annType, elemName string) (any, bool) {
+	if annType == "" || elemName == "" {
+		return nil, false
+	}
+	annCls := v.ResolveClass(annType)
+	if annCls == nil {
+		return nil, false
+	}
+	for _, ca := range annCls.ParsedAnnotations {
+		if ca.Type == "Ldalvik/annotation/AnnotationDefault;" && ca.Elements != nil {
+			if defAnn, ok := ca.Elements["value"].(dex.Annotation); ok && defAnn.Elements != nil {
+				if raw, exists := defAnn.Elements[elemName]; exists {
+					return raw, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
@@ -1303,6 +1525,13 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 					if raw, ok := ann.Elements[name]; ok {
 						return v.annotationValToVM(raw, ret), nil
 					}
+				}
+				if defRaw, ok := v.LookupAnnotationDefault(ann.Type, name); ok {
+					return v.annotationValToVM(defRaw, ret), nil
+				}
+				// Built-in Kotlin @Metadata standard defaults when R8 strips AnnotationDefault from kotlin.Metadata
+				if ann.Type == "Lkotlin/Metadata;" && name == "k" && ret == "I" {
+					return IntVal(1), nil
 				}
 				return v.annotationValToVM(nil, ret), nil
 			},
@@ -1375,7 +1604,7 @@ func (v *VM) LookupVirtual(cls *Class, name, desc string) *Method {
 func (v *VM) lookupVirtualUncached(cls *Class, name, desc, key string) *Method {
 	var abstractFallback *Method
 	for cur := cls; cur != nil; cur = cur.Super {
-		if len(cur.Supers) == 0 {
+		if len(cur.SupersSlice()) == 0 {
 			v.linkSuper(cur)
 		}
 		if ov, ok := v.Overrides[cur.Descriptor]; ok {
@@ -1411,7 +1640,7 @@ func (v *VM) lookupVirtualUncached(cls *Class, name, desc, key string) *Method {
 			return nil
 		}
 		visited[c.Descriptor] = true
-		if len(c.Supers) == 0 {
+		if len(c.SupersSlice()) == 0 {
 			v.linkSuper(c)
 		}
 		for _, iname := range c.Interfaces {
@@ -1470,7 +1699,7 @@ func (v *VM) LookupDirectOrStaticOfClass(cls *Class, name, desc string) *Method 
 
 func (v *VM) lookupDirectOrStaticUncached(cls *Class, name, desc, key string) *Method {
 	for cur := cls; cur != nil; cur = cur.Super {
-		if len(cur.Supers) == 0 {
+		if len(cur.SupersSlice()) == 0 {
 			v.linkSuper(cur)
 		}
 		if ov, ok := v.Overrides[cur.Descriptor]; ok {
@@ -1525,7 +1754,7 @@ func (v *VM) GetStaticFieldOfClass(cls *Class, name string) Val {
 		return NullVal()
 	}
 	for cur := cls; cur != nil; cur = cur.Super {
-		if len(cur.Supers) == 0 {
+		if len(cur.SupersSlice()) == 0 {
 			v.linkSuper(cur)
 		}
 		if cell, ok := cur.lookupStaticCell(name); ok {
@@ -1550,7 +1779,7 @@ func (v *VM) SetStaticFieldOfClass(cls *Class, name string, val Val) {
 		return
 	}
 	for cur := cls; cur != nil; cur = cur.Super {
-		if len(cur.Supers) == 0 {
+		if len(cur.SupersSlice()) == 0 {
 			v.linkSuper(cur)
 		}
 		if _, ok := cur.FieldDefs[name]; ok {
@@ -1735,6 +1964,71 @@ func defaultRetVal(desc string) Val {
 		return DoubleVal(0)
 	case "F":
 		return FloatVal(0)
+	default:
+		return NullVal()
+	}
+}
+
+// defaultMissingRetVal provides safe empty values ("" / T[0] / empty JSONObject) strictly when an
+// unimplemented method target belongs to a non-host guest class (e.g. an unbundled Play dynamic
+// feature split or missing codegen stub), while preserving NullVal() for all host framework classes.
+func isSystemFrameworkDescriptor(desc string) bool {
+	for _, pfx := range []string{
+		"Ljava/", "Ljavax/", "Landroid/", "Ldalvik/", "Lsun/", "Ljdk/",
+		"Lorg/json/", "Lorg/xml/", "Lorg/w3c/", "Lorg/apache/http/",
+	} {
+		if strings.HasPrefix(desc, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *VM) DefaultMissingMethodRet(m *Method) Val {
+	if m == nil || m.Class == nil {
+		return NullVal()
+	}
+	return v.defaultMissingRetVal(m.Class.Scope, m.Class.Descriptor, m.Descriptor)
+}
+
+func (v *VM) defaultMissingRetVal(scope *ClassScope, classDesc, methodDesc string) Val {
+	cls := v.ResolveClassInScope(scope, classDesc)
+	if cls == nil || isSystemFrameworkDescriptor(classDesc) || (cls.IsHost && !cls.IsStub) {
+		return defaultRetVal(methodDesc)
+	}
+	_, ret := ParseMethodParams(methodDesc)
+	switch {
+	case ret == "D":
+		return DoubleVal(0)
+	case ret == "F":
+		return FloatVal(0)
+	case ret == "Ljava/lang/String;" || ret == "Ljava/lang/CharSequence;":
+		return RefVal(v.NewString(""))
+	case strings.HasPrefix(ret, "["):
+		return RefVal(v.NewArray(ret, 0))
+	case ret == "Lorg/json/JSONObject;":
+		obj := v.NewObject("Lorg/json/JSONObject;")
+		_, _ = v.CallVirtual(obj, "<init>", "()V")
+		return RefVal(obj)
+	case ret == "Ljava/util/Set;" || ret == "Landroid/util/ArraySet;":
+		obj := v.NewObject(ret)
+		if ret == "Ljava/util/Set;" {
+			obj = v.NewObject("Ljava/util/HashSet;")
+		}
+		_, _ = v.CallVirtual(obj, "<init>", "()V")
+		return RefVal(obj)
+	case ret == "Landroid/util/ArrayMap;":
+		obj := v.NewObject("Landroid/util/ArrayMap;")
+		_, _ = v.CallVirtual(obj, "<init>", "()V")
+		return RefVal(obj)
+	case ret == "Ljava/util/List;" || ret == "Ljava/util/Collection;" || ret == "Ljava/lang/Iterable;":
+		obj := v.NewObject("Ljava/util/ArrayList;")
+		_, _ = v.CallVirtual(obj, "<init>", "()V")
+		return RefVal(obj)
+	case ret == "Ljava/util/Map;":
+		obj := v.NewObject("Ljava/util/HashMap;")
+		_, _ = v.CallVirtual(obj, "<init>", "()V")
+		return RefVal(obj)
 	default:
 		return NullVal()
 	}

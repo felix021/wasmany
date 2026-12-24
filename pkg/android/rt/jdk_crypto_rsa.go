@@ -150,6 +150,29 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 	v.RegisterNative("Ljava/math/BigInteger;", "bitLength", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(int32(bigIntOf(self).BitLen())), nil
 	})
+	v.RegisterNative("Ljava/math/BigInteger;", "signum", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bigIntOf(self).Sign())), nil
+	})
+	v.RegisterNative("Ljava/math/BigInteger;", "abs", "()Ljava/math/BigInteger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newBigIntObj(v, new(big.Int).Abs(bigIntOf(self)))), nil
+	})
+	v.RegisterNative("Ljava/math/BigInteger;", "shiftRight", "(I)Ljava/math/BigInteger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		n := int(args[0].Int())
+		if n >= 0 {
+			return vm.RefVal(newBigIntObj(v, new(big.Int).Rsh(bigIntOf(self), uint(n)))), nil
+		}
+		return vm.RefVal(newBigIntObj(v, new(big.Int).Lsh(bigIntOf(self), uint(-n)))), nil
+	})
+	v.RegisterNative("Ljava/math/BigInteger;", "shiftLeft", "(I)Ljava/math/BigInteger;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		n := int(args[0].Int())
+		if n >= 0 {
+			return vm.RefVal(newBigIntObj(v, new(big.Int).Lsh(bigIntOf(self), uint(n)))), nil
+		}
+		return vm.RefVal(newBigIntObj(v, new(big.Int).Rsh(bigIntOf(self), uint(-n)))), nil
+	})
+	v.RegisterNative("Ljava/math/BigInteger;", "compareTo", "(Ljava/math/BigInteger;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(bigIntOf(self).Cmp(bigIntOf(args[0].Ref)))), nil
+	})
 	v.RegisterNative("Ljava/math/BigInteger;", "toByteArray", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		bi := bigIntOf(self)
 		b := bi.Bytes()
@@ -229,11 +252,35 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		return vm.RefVal(newBigIntObj(v, big.NewInt(0))), nil
 	})
 
-	// KeySpec / EncodedKeySpec / X509EncodedKeySpec / PKCS8EncodedKeySpec / KeyFactory
+	// KeySpec / EncodedKeySpec / X509EncodedKeySpec / PKCS8EncodedKeySpec / RSAPublicKeySpec / RSAPrivateKeySpec / KeyFactory
 	v.RegisterHostInterface("Ljava/security/spec/KeySpec;")
 	v.RegisterHostClass("Ljava/security/spec/EncodedKeySpec;", "Ljava/lang/Object;", "Ljava/security/spec/KeySpec;")
 	v.RegisterHostClass("Ljava/security/spec/X509EncodedKeySpec;", "Ljava/security/spec/EncodedKeySpec;", "Ljava/security/spec/KeySpec;")
 	v.RegisterHostClass("Ljava/security/spec/PKCS8EncodedKeySpec;", "Ljava/security/spec/EncodedKeySpec;", "Ljava/security/spec/KeySpec;")
+	v.RegisterHostClass("Ljava/security/spec/RSAPublicKeySpec;", "Ljava/lang/Object;", "Ljava/security/spec/KeySpec;")
+	v.RegisterHostClass("Ljava/security/spec/RSAPrivateKeySpec;", "Ljava/lang/Object;", "Ljava/security/spec/KeySpec;")
+	v.RegisterNative("Ljava/security/spec/RSAPublicKeySpec;", "<init>", "(Ljava/math/BigInteger;Ljava/math/BigInteger;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_modulus", args[0])
+		self.SetField("_publicExponent", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/security/spec/RSAPublicKeySpec;", "getModulus", "()Ljava/math/BigInteger;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_modulus"), nil
+	})
+	v.RegisterNative("Ljava/security/spec/RSAPublicKeySpec;", "getPublicExponent", "()Ljava/math/BigInteger;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_publicExponent"), nil
+	})
+	v.RegisterNative("Ljava/security/spec/RSAPrivateKeySpec;", "<init>", "(Ljava/math/BigInteger;Ljava/math/BigInteger;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_modulus", args[0])
+		self.SetField("_privateExponent", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/security/spec/RSAPrivateKeySpec;", "getModulus", "()Ljava/math/BigInteger;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_modulus"), nil
+	})
+	v.RegisterNative("Ljava/security/spec/RSAPrivateKeySpec;", "getPrivateExponent", "()Ljava/math/BigInteger;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_privateExponent"), nil
+	})
 	for _, sc := range []string{"Ljava/security/spec/X509EncodedKeySpec;", "Ljava/security/spec/PKCS8EncodedKeySpec;"} {
 		v.RegisterNative(sc, "<init>", "([B)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if args[0].Ref != nil {
@@ -258,6 +305,16 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		if args[0].Ref == nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "null key spec")
 		}
+		if args[0].Ref.Class != nil && args[0].Ref.Class.Descriptor == "Ljava/security/spec/RSAPublicKeySpec;" {
+			n := bigIntOf(args[0].Ref.GetField("_modulus").Ref)
+			eExp := bigIntOf(args[0].Ref.GetField("_publicExponent").Ref)
+			if n.Sign() <= 0 || eExp.Sign() <= 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "invalid RSA public key parameters")
+			}
+			rp := &rsa.PublicKey{N: new(big.Int).Set(n), E: int(eExp.Int64())}
+			der, _ := x509.MarshalPKIXPublicKey(rp)
+			return vm.RefVal(v.NewObjectWithData("Ljava/security/WasmAnyRSAPublicKey;", &rsaKeyObj{pub: rp, der: der})), nil
+		}
 		der, _ := args[0].Ref.Data.([]byte)
 		pubAny, err := x509.ParsePKIXPublicKey(der)
 		if err != nil {
@@ -272,6 +329,15 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		if args[0].Ref == nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "null key spec")
 		}
+		if args[0].Ref.Class != nil && args[0].Ref.Class.Descriptor == "Ljava/security/spec/RSAPrivateKeySpec;" {
+			n := bigIntOf(args[0].Ref.GetField("_modulus").Ref)
+			d := bigIntOf(args[0].Ref.GetField("_privateExponent").Ref)
+			if n.Sign() <= 0 || d.Sign() <= 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "invalid RSA private key parameters")
+			}
+			rp := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: new(big.Int).Set(n), E: 65537}, D: new(big.Int).Set(d)}
+			return vm.RefVal(v.NewObjectWithData("Ljava/security/WasmAnyRSAPrivateKey;", &rsaKeyObj{pub: &rp.PublicKey, priv: rp})), nil
+		}
 		der, _ := args[0].Ref.Data.([]byte)
 		var rp *rsa.PrivateKey
 		if pk8, err := x509.ParsePKCS8PrivateKey(der); err == nil {
@@ -285,6 +351,93 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 			return vm.RefVal(v.NewObjectWithData("Ljava/security/WasmAnyRSAPrivateKey;", &rsaKeyObj{pub: &rp.PublicKey, priv: rp, der: append([]byte(nil), der...)})), nil
 		}
 		return vm.RefVal(v.NewObjectWithData("Ljava/security/PrivateKey;", der)), nil
+	})
+	v.RegisterNative("Ljava/security/KeyFactory;", "getKeySpec", "(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) < 2 || args[0].Ref == nil || args[1].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "null key or spec class")
+		}
+		keyObj := args[0].Ref
+		c, _ := args[1].Ref.Data.(*vm.Class)
+		if c == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "invalid keySpec class")
+		}
+		extractEncoded := func() []byte {
+			if rk, ok := keyObj.Data.(*rsaKeyObj); ok && rk != nil && len(rk.der) > 0 {
+				return append([]byte(nil), rk.der...)
+			}
+			if b, ok := keyObj.Data.([]byte); ok && len(b) > 0 {
+				return append([]byte(nil), b...)
+			}
+			if enc, exc := v.CallVirtual(keyObj, "getEncoded", "()[B"); exc == nil && enc.Ref != nil {
+				return append([]byte(nil), enc.Ref.Bytes()...)
+			}
+			return nil
+		}
+		switch c.Descriptor {
+		case "Landroid/security/keystore/KeyInfo;":
+			return vm.RefVal(v.NewObject("Landroid/security/keystore/KeyInfo;")), nil
+		case "Ljava/security/spec/X509EncodedKeySpec;":
+			der := extractEncoded()
+			if len(der) == 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "key has no X.509 encoding")
+			}
+			return vm.RefVal(v.NewObjectWithData("Ljava/security/spec/X509EncodedKeySpec;", der)), nil
+		case "Ljava/security/spec/PKCS8EncodedKeySpec;":
+			der := extractEncoded()
+			if len(der) == 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "key has no PKCS#8 encoding")
+			}
+			return vm.RefVal(v.NewObjectWithData("Ljava/security/spec/PKCS8EncodedKeySpec;", der)), nil
+		case "Ljava/security/spec/RSAPublicKeySpec;":
+			var mod, exp *big.Int
+			if rk, ok := keyObj.Data.(*rsaKeyObj); ok && rk != nil && rk.pub != nil {
+				mod = rk.pub.N
+				exp = big.NewInt(int64(rk.pub.E))
+			} else if der := extractEncoded(); len(der) > 0 {
+				if pubAny, err := x509.ParsePKIXPublicKey(der); err == nil {
+					if rp, ok := pubAny.(*rsa.PublicKey); ok {
+						mod = rp.N
+						exp = big.NewInt(int64(rp.E))
+					}
+				}
+			}
+			if mod == nil || exp == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "not an RSA public key")
+			}
+			spec := v.NewObject("Ljava/security/spec/RSAPublicKeySpec;")
+			spec.SetField("_modulus", vm.RefVal(newBigIntObj(v, mod)))
+			spec.SetField("_publicExponent", vm.RefVal(newBigIntObj(v, exp)))
+			return vm.RefVal(spec), nil
+		case "Ljava/security/spec/RSAPrivateKeySpec;":
+			var mod, privExp *big.Int
+			if rk, ok := keyObj.Data.(*rsaKeyObj); ok && rk != nil && rk.priv != nil {
+				mod = rk.priv.N
+				privExp = rk.priv.D
+			} else if der := extractEncoded(); len(der) > 0 {
+				if pk8, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+					if rp, ok := pk8.(*rsa.PrivateKey); ok {
+						mod, privExp = rp.N, rp.D
+					}
+				} else if pk1, err2 := x509.ParsePKCS1PrivateKey(der); err2 == nil {
+					mod, privExp = pk1.N, pk1.D
+				}
+			}
+			if mod == nil || privExp == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "not an RSA private key")
+			}
+			spec := v.NewObject("Ljava/security/spec/RSAPrivateKeySpec;")
+			spec.SetField("_modulus", vm.RefVal(newBigIntObj(v, mod)))
+			spec.SetField("_privateExponent", vm.RefVal(newBigIntObj(v, privExp)))
+			return vm.RefVal(spec), nil
+		default:
+			if keyInfoCls := v.ResolveClass("Landroid/security/keystore/KeyInfo;"); keyInfoCls != nil && v.IsAssignableFrom(c, keyInfoCls) {
+				return vm.RefVal(v.NewObject(c.Descriptor)), nil
+			}
+			if !c.IsHost {
+				return vm.RefVal(v.NewObject(c.Descriptor)), nil
+			}
+			return vm.NullVal(), v.NewThrowable("Ljava/security/spec/InvalidKeySpecException;", "unsupported KeySpec: "+c.Descriptor)
+		}
 	})
 
 	// Upgrade KeyPairGenerator to generate real RSA keys (and expose genKeyPair() alias)

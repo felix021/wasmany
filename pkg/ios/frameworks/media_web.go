@@ -57,6 +57,8 @@ type UIWebUserScript struct {
 }
 
 type UIWebViewSnap struct {
+	ViewID          uint64            `json:"viewId,omitempty"`
+	WebRevision     uint64            `json:"webRevision,omitempty"`
 	URL             string            `json:"url"`
 	HTML            string            `json:"html,omitempty"`
 	UserScripts     []UIWebUserScript `json:"userScripts,omitempty"`
@@ -727,10 +729,15 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKWebView", "setAllowsBackForwardNavigationGestures:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "setCustomUserAgent:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "setInspectable:", func(rt *objc.Runtime, self uint64, sel string) {})
+	bumpWebRevision := func(viewPtr uint64, vn *UIViewNode) {
+		vn.WebRevision++
+		e.cancelPendingWebEvalsForView(viewPtr)
+	}
 	rt.AddMethod("WKWebView", "loadRequest:", func(rt *objc.Runtime, self uint64, sel string) {
 		req := rt.CPU.X[2]
 		u := e.urlString(rt.CallObjC(req, "URL"))
 		vn := e.getView(self)
+		bumpWebRevision(self, vn)
 		vn.WebURL = u
 		vn.WebHTML = ""
 		if isFileURL(u) {
@@ -767,6 +774,7 @@ func (e *Env) RegisterMediaAndMisc() {
 		html := rt.GoString(rt.CPU.X[2])
 		base := e.urlString(rt.CPU.X[3])
 		vn := e.getView(self)
+		bumpWebRevision(self, vn)
 		vn.WebHTML = html
 		vn.WebBaseURL = base
 		vn.WebURL = ""
@@ -785,6 +793,7 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKWebView", "loadFileURL:allowingReadAccessToURL:", func(rt *objc.Runtime, self uint64, sel string) {
 		u := e.urlString(rt.CPU.X[2])
 		vn := e.getView(self)
+		bumpWebRevision(self, vn)
 		vn.WebURL = u
 		vn.WebHTML = e.webFileHTML(u)
 		e.ActiveWebView = self
@@ -802,17 +811,61 @@ func (e *Env) RegisterMediaAndMisc() {
 	rt.AddMethod("WKWebView", "evaluateJavaScript:completionHandler:", func(rt *objc.Runtime, self uint64, sel string) {
 		jsStr := rt.GoString(rt.CPU.X[2])
 		cb := rt.CopyBlock(rt.CPU.X[3])
-		if strings.Contains(jsStr, "navigator.userAgent") {
+		trimmedExpr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(jsStr), ";"))
+		if trimmedExpr == "navigator.userAgent" || trimmedExpr == "window.navigator.userAgent" {
+			ua := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+			if e.wkCustomUserAgent != nil && e.wkCustomUserAgent[self] != "" {
+				ua = e.wkCustomUserAgent[self]
+			}
 			if cb != 0 {
 				rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
 					Fn: func() {
-						rt.InvokeBlock(cb, rt.MakeNSString("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"), 0)
+						rt.InvokeBlock(cb, rt.MakeNSString(ua), 0)
 					},
 				})
 			}
 			return
 		}
-		if jsStr != "" && e.OnEvalJS != nil {
+		vn := e.getView(self)
+		hasDoc := vn.WebHTML != "" || vn.WebURL != "" || (self == e.ActiveWebView && (e.ActiveWebHTML != "" || e.ActiveWebURL != ""))
+		if jsStr != "" && hasDoc && e.OnEvaluateJS != nil {
+			if vn.WebRevision == 0 {
+				vn.WebRevision = 1
+			}
+			var reqID uint64
+			if cb != 0 {
+				e.webEvalMu.Lock()
+				if e.pendingWebEvals == nil {
+					e.pendingWebEvals = make(map[uint64]pendingWebEval)
+				}
+				// Bound pending map against leaked/unmounted iframes
+				if len(e.pendingWebEvals) >= 256 {
+					var oldestID uint64
+					for id := range e.pendingWebEvals {
+						if oldestID == 0 || id < oldestID {
+							oldestID = id
+						}
+					}
+					if oldestID != 0 {
+						oldCB := e.pendingWebEvals[oldestID].cb
+						delete(e.pendingWebEvals, oldestID)
+						if oldCB != 0 {
+							errObj := e.MakeNSError("WKErrorDomain", 5, "JavaScript evaluation queue overflow")
+							rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+								Fn: func() { rt.InvokeBlock(oldCB, 0, errObj) },
+							})
+						}
+					}
+				}
+				e.nextWebEvalID++
+				reqID = e.nextWebEvalID
+				e.pendingWebEvals[reqID] = pendingWebEval{cb: cb, viewID: self, revision: vn.WebRevision}
+				e.webEvalMu.Unlock()
+			}
+			e.OnEvaluateJS(jsStr, self, vn.WebRevision, reqID)
+			return
+		}
+		if jsStr != "" && hasDoc && e.OnEvalJS != nil {
 			e.OnEvalJS(jsStr)
 		}
 		if cb != 0 {
@@ -820,6 +873,29 @@ func (e *Env) RegisterMediaAndMisc() {
 				Fn: func() { rt.InvokeBlock(cb, 0, 0) },
 			})
 		}
+	})
+	rt.AddMethod("WKWebView", "setCustomUserAgent:", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.wkCustomUserAgent == nil {
+			e.wkCustomUserAgent = make(map[uint64]string)
+		}
+		e.wkCustomUserAgent[self] = rt.GoString(rt.CPU.X[2])
+	})
+	rt.AddMethod("WKWebView", "customUserAgent", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.wkCustomUserAgent != nil && e.wkCustomUserAgent[self] != "" {
+			rt.CPU.X[0] = rt.MakeNSString(e.wkCustomUserAgent[self])
+			return
+		}
+		rt.CPU.X[0] = 0
+	})
+	rt.AddMethod("WKWebView", "title", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.MakeNSString(e.AppName)
+	})
+	rt.AddMethod("WKWebView", "isLoading", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("WKWebView", "estimatedProgress", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.SetD(0, 1.0) })
+	rt.AddMethod("WKWebView", "canGoBack", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("WKWebView", "canGoForward", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("WKWebView", "reload", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.AllocHostObj("WKNavigation", e.getView(self).WebURL)
 	})
 	rt.AddMethod("WKWebView", "stopLoading", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("WKWebView", "URL", func(rt *objc.Runtime, self uint64, sel string) {
@@ -954,9 +1030,14 @@ func (e *Env) ExportActiveWebView() *UIWebViewSnap {
 	if !hasScripts && !hasHandlers && !hasSchemes {
 		return nil
 	}
+	if vn.WebRevision == 0 {
+		vn.WebRevision = 1
+	}
 	snap := &UIWebViewSnap{
-		URL:  rawURL,
-		HTML: html,
+		ViewID:      e.ActiveWebView,
+		WebRevision: vn.WebRevision,
+		URL:         rawURL,
+		HTML:        html,
 	}
 	if ucc != nil {
 		for _, sc := range ucc.Scripts {
@@ -1008,10 +1089,70 @@ func (e *Env) goValToNSObj(v any) uint64 {
 	}
 }
 
+func (e *Env) cancelPendingWebEvalsForView(viewID uint64) {
+	if e == nil || e.RT == nil {
+		return
+	}
+	var stale []uint64
+	e.webEvalMu.Lock()
+	for id, ent := range e.pendingWebEvals {
+		if ent.viewID == viewID {
+			stale = append(stale, ent.cb)
+			delete(e.pendingWebEvals, id)
+		}
+	}
+	e.webEvalMu.Unlock()
+	for _, cb := range stale {
+		if cb != 0 {
+			c := cb
+			errObj := e.MakeNSError("WKErrorDomain", 3, "JavaScript evaluation cancelled by navigation")
+			e.RT.MainQueue = append(e.RT.MainQueue, objc.DispatchTask{
+				Fn: func() { e.RT.InvokeBlock(c, 0, errObj) },
+			})
+		}
+	}
+}
+
+// CompleteWebEvaluation delivers the serialized JS result or error for a pending WKWebView evaluateJavaScript call.
+func (e *Env) CompleteWebEvaluation(viewID, revision, reqID uint64, jsonVal, errMsg string) bool {
+	if e == nil || e.RT == nil || reqID == 0 {
+		return false
+	}
+	e.webEvalMu.Lock()
+	ent, ok := e.pendingWebEvals[reqID]
+	if !ok || (viewID != 0 && ent.viewID != 0 && ent.viewID != viewID) || (revision != 0 && ent.revision != 0 && ent.revision != revision) {
+		e.webEvalMu.Unlock()
+		return false
+	}
+	delete(e.pendingWebEvals, reqID)
+	e.webEvalMu.Unlock()
+	if ent.cb == 0 {
+		return false
+	}
+	if errMsg != "" {
+		nsErr := e.MakeNSError("WKErrorDomain", 4, errMsg)
+		e.RT.InvokeBlock(ent.cb, 0, nsErr)
+		e.RT.DrainQueues(64)
+		return true
+	}
+	var nsVal uint64
+	trimmed := strings.TrimSpace(jsonVal)
+	if trimmed != "" && trimmed != "null" && trimmed != "undefined" {
+		var parsed any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed != nil {
+			nsVal = e.goValToNSObj(parsed)
+		} else {
+			nsVal = e.RT.MakeNSString(jsonVal)
+		}
+	}
+	e.RT.InvokeBlock(ent.cb, nsVal, 0)
+	e.RT.DrainQueues(64)
+	return true
+}
+
 // WebInterceptRequest dispatches a custom-scheme fetch from the browser iframe to WKURLSchemeHandler.
+// Serialization is owned by the session lock (s.mu), avoiding nested webIpcMu AB-BA lock inversion across OnAwaitIPC.
 func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]string, body []byte) (int, string, map[string]string, []byte, bool) {
-	e.webIpcMu.Lock()
-	defer e.webIpcMu.Unlock()
 	if e.ActiveWebView == 0 || e.RT == nil {
 		return 0, "", nil, nil, false
 	}
@@ -1095,31 +1236,34 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 				e.OnUIUpdate()
 			}
 			for waitAlert := 0; waitAlert < 800 && !td.done && !e.Stopped.Load() && e.ActiveAlert != 0; waitAlert++ {
-				e.webIpcMu.Unlock()
 				if e.OnAwaitAlert != nil {
 					e.OnAwaitAlert()
 				} else {
 					time.Sleep(25 * time.Millisecond)
 				}
-				e.webIpcMu.Lock()
+				if e.Stopped.Load() {
+					break
+				}
+				e.TickTimers()
 				e.RT.DrainQueues(200)
 				if e.PumpThreads != nil {
 					e.PumpThreads(2)
 				}
 				e.RT.DrainQueues(200)
 			}
-			if td.done {
+			if td.done || e.Stopped.Load() {
 				break
 			}
 		}
 		if !td.done && !e.Stopped.Load() && i >= 2 {
-			e.webIpcMu.Unlock()
 			if e.OnAwaitIPC != nil {
 				e.OnAwaitIPC()
 			} else {
 				time.Sleep(3 * time.Millisecond)
 			}
-			e.webIpcMu.Lock()
+			if e.Stopped.Load() {
+				break
+			}
 		}
 	}
 	if td.status == 0 {
@@ -1136,8 +1280,6 @@ func (e *Env) WebInterceptRequest(rawURL, method string, headers map[string]stri
 // WebCallScriptMessageHandler forwards window.webkit.messageHandlers.<name>.postMessage(body)
 // from the browser iframe to the registered guest WKScriptMessageHandler.
 func (e *Env) WebCallScriptMessageHandler(name string, rawArgsJSON string) (string, error) {
-	e.webIpcMu.Lock()
-	defer e.webIpcMu.Unlock()
 	if e.ActiveWebView == 0 || e.RT == nil {
 		return "", fmt.Errorf("no active WKWebView")
 	}

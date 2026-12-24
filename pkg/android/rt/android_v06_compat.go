@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -312,10 +314,9 @@ func (e *Env) RegisterAndroidV06Compat() {
 	v.RegisterNative("Landroid/content/res/AssetFileDescriptor;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	openAssetFD := func(name string) *vm.Object {
 		p := "assets/" + strings.TrimLeft(name, "/")
-		b, ok := e.APKFiles[p]
+		b, ok := e.ReadAPKEntry(p)
 		if !ok {
-			// Try without assets/ prefix (raw file path)
-			if b2, ok2 := e.APKFiles[strings.TrimLeft(name, "/")]; ok2 {
+			if b2, ok2 := e.ReadAPKEntry(strings.TrimLeft(name, "/")); ok2 {
 				b, ok = b2, true
 			}
 		}
@@ -330,17 +331,16 @@ func (e *Env) RegisterAndroidV06Compat() {
 			if ent, ok := resEntry(uint32(args[0].Int())); ok {
 				path = ent.StrVal
 				if path == "" && ent.Name != "" {
-					for k := range e.APKFiles {
-						if strings.HasPrefix(k, "res/raw/") && (k == "res/raw/"+ent.Name || strings.HasPrefix(k, "res/raw/"+ent.Name+".")) {
+					e.ForEachAPKEntryName(func(k string) {
+						if path == "" && strings.HasPrefix(k, "res/raw/") && (k == "res/raw/"+ent.Name || strings.HasPrefix(k, "res/raw/"+ent.Name+".")) {
 							path = k
-							break
 						}
-					}
+					})
 				}
 			}
 		}
-		b := e.APKFiles[path]
-		return vm.RefVal(v.NewObjectWithData("Landroid/content/res/AssetFileDescriptor;", &assetFDState{data: b, exist: path != ""})), nil
+		b, ok := e.ReadAPKEntry(path)
+		return vm.RefVal(v.NewObjectWithData("Landroid/content/res/AssetFileDescriptor;", &assetFDState{data: b, exist: ok && path != ""})), nil
 	})
 
 	v.RegisterNative("Landroid/media/RingtoneManager;", "getDefaultUri", "(I)Landroid/net/Uri;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -709,6 +709,352 @@ func (e *Env) RegisterAndroidV06Compat() {
 	v.RegisterNative("Ljava/lang/Character$UnicodeScript;", "forName", "(Ljava/lang/String;)Ljava/lang/Character$UnicodeScript;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljava/lang/Character$UnicodeScript;")), nil
 	})
+
+	// java.text.MessageFormat & DecimalFormatSymbols
+	v.RegisterHostClass("Ljava/text/MessageFormat;", "Ljava/text/Format;")
+	formatMsgPattern := func(pat string, arr *vm.Object) string {
+		var refs []*vm.Object
+		if arr != nil {
+			refs = arr.Refs()
+		}
+		var sb strings.Builder
+		sb.Grow(len(pat) + 16)
+		inQuote := false
+		for i := 0; i < len(pat); {
+			c := pat[i]
+			if c == 0x27 {
+				if i+1 < len(pat) && pat[i+1] == 0x27 {
+					sb.WriteByte(0x27)
+					i += 2
+					continue
+				}
+				inQuote = !inQuote
+				i++
+				continue
+			}
+			if !inQuote && c == '{' {
+				j := i + 1
+				idxVal := 0
+				hasDigits := false
+				for j < len(pat) && pat[j] >= '0' && pat[j] <= '9' {
+					hasDigits = true
+					idxVal = idxVal*10 + int(pat[j]-'0')
+					j++
+				}
+				if hasDigits && j < len(pat) && (pat[j] == '}' || pat[j] == ',') {
+					k := j
+					depth := 1
+					subQuote := false
+					for k < len(pat) {
+						if pat[k] == 0x27 {
+							if k+1 < len(pat) && pat[k+1] == 0x27 {
+								k += 2
+								continue
+							}
+							subQuote = !subQuote
+							k++
+							continue
+						}
+						if !subQuote {
+							if pat[k] == '{' {
+								depth++
+							} else if pat[k] == '}' {
+								depth--
+								if depth == 0 {
+									break
+								}
+							}
+						}
+						k++
+					}
+					if k < len(pat) && depth == 0 {
+						if arr != nil && idxVal >= 0 && idxVal < len(refs) {
+							if refs[idxVal] == nil {
+								sb.WriteString("null")
+							} else {
+								sb.WriteString(v.GoString(refs[idxVal]))
+							}
+						} else {
+							sb.WriteString(pat[i : k+1])
+						}
+						i = k + 1
+						continue
+					}
+				}
+			}
+			sb.WriteByte(c)
+			i++
+		}
+		return sb.String()
+	}
+	v.RegisterNative("Ljava/text/MessageFormat;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("pattern", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/MessageFormat;", "<init>", "(Ljava/lang/String;Ljava/util/Locale;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("pattern", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/MessageFormat;", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(formatMsgPattern(v.GoString(args[0].Ref), args[1].Ref))), nil
+	})
+	v.RegisterNative("Ljava/text/MessageFormat;", "format", "(Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := v.GoString(self.GetField("pattern").Ref)
+		return vm.RefVal(v.NewString(formatMsgPattern(pat, args[0].Ref))), nil
+	})
+
+	v.RegisterHostClass("Ljava/text/DecimalFormatSymbols;", "Ljava/lang/Object;")
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("decimalSeparator", vm.IntVal('.'))
+		self.SetField("groupingSeparator", vm.IntVal(','))
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "getInstance", "", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		obj := v.NewObject("Ljava/text/DecimalFormatSymbols;")
+		obj.SetField("decimalSeparator", vm.IntVal('.'))
+		obj.SetField("groupingSeparator", vm.IntVal(','))
+		return vm.RefVal(obj), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "setDecimalSeparator", "(C)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("decimalSeparator", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "getDecimalSeparator", "()C", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if c := self.GetField("decimalSeparator").Int(); c != 0 {
+			return vm.IntVal(c), nil
+		}
+		return vm.IntVal('.'), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "setGroupingSeparator", "(C)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("groupingSeparator", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormatSymbols;", "getGroupingSeparator", "()C", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if c := self.GetField("groupingSeparator").Int(); c != 0 {
+			return vm.IntVal(c), nil
+		}
+		return vm.IntVal(','), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormat;", "setDecimalFormatSymbols", "(Ljava/text/DecimalFormatSymbols;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("symbols", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormat;", "getDecimalFormatSymbols", "()Ljava/text/DecimalFormatSymbols;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if sym := self.GetField("symbols").Ref; sym != nil {
+			return vm.RefVal(sym), nil
+		}
+		obj := v.NewObject("Ljava/text/DecimalFormatSymbols;")
+		obj.SetField("decimalSeparator", vm.IntVal('.'))
+		obj.SetField("groupingSeparator", vm.IntVal(','))
+		return vm.RefVal(obj), nil
+	})
+
+	// Class.desiredAssertionStatus, Stack.lastElement/firstElement, TimingLogger, Context.startForegroundService
+	v.RegisterNative("Ljava/lang/Class;", "desiredAssertionStatus", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	for _, cls := range []string{"Ljava/util/Stack;", "Ljava/util/Vector;"} {
+		v.RegisterNative(cls, "lastElement", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			sz, _ := v.CallVirtual(self, "size", "()I")
+			if sz.Int() <= 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/util/NoSuchElementException;", "empty")
+			}
+			return v.CallVirtual(self, "get", "(I)Ljava/lang/Object;", vm.IntVal(sz.Int()-1))
+		})
+		v.RegisterNative(cls, "firstElement", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			sz, _ := v.CallVirtual(self, "size", "()I")
+			if sz.Int() <= 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/util/NoSuchElementException;", "empty")
+			}
+			return v.CallVirtual(self, "get", "(I)Ljava/lang/Object;", vm.IntVal(0))
+		})
+	}
+	v.RegisterHostClass("Landroid/util/TimingLogger;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/util/TimingLogger;", "<init>", "", zfn)
+	v.RegisterNative("Landroid/util/TimingLogger;", "addSplit", "(Ljava/lang/String;)V", zfn)
+	v.RegisterNative("Landroid/util/TimingLogger;", "dumpToLog", "()V", zfn)
+	v.RegisterNative("Landroid/util/TimingLogger;", "reset", "", zfn)
+	for _, ctxCls := range []string{"Landroid/content/Context;", "Landroid/content/ContextWrapper;"} {
+		v.RegisterNative(ctxCls, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return v.CallVirtual(self, "startService", "(Landroid/content/Intent;)Landroid/content/ComponentName;", args[0])
+		})
+	}
+
+	// Google Play Services AppSet (returns immediately completed Task<AppSetIdInfo>)
+	v.RegisterHostClass("Lcom/google/android/gms/appset/AppSetIdInfo;", "Ljava/lang/Object;")
+	v.RegisterNative("Lcom/google/android/gms/appset/AppSetIdInfo;", "getId", "()Ljava/lang/String;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString("00000000-0000-4000-8000-000000000001")), nil
+	})
+	v.RegisterNative("Lcom/google/android/gms/appset/AppSetIdInfo;", "getScope", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(1), nil
+	})
+	v.RegisterHostClass("Lcom/google/android/gms/appset/AppSetIdClient;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Lcom/google/android/gms/internal/appset/zzr;", "Ljava/lang/Object;", "Lcom/google/android/gms/appset/AppSetIdClient;")
+	v.RegisterNative("Lcom/google/android/gms/internal/appset/zzr;", "getAppSetIdInfo", "()Lcom/google/android/gms/tasks/Task;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		info := v.NewObject("Lcom/google/android/gms/appset/AppSetIdInfo;")
+		if v.HasClass("Lcom/google/android/gms/tasks/Tasks;") {
+			if res, exc := v.CallStatic("Lcom/google/android/gms/tasks/Tasks;", "forResult", "(Ljava/lang/Object;)Lcom/google/android/gms/tasks/Task;", vm.RefVal(info)); exc == nil && res.Ref != nil {
+				return res, nil
+			}
+		}
+		return vm.RefVal(v.NewObject("Lcom/google/android/gms/tasks/Task;")), nil
+	})
+	v.RegisterHostClass("Lcom/google/android/gms/appset/AppSet;", "Ljava/lang/Object;")
+	v.RegisterNative("Lcom/google/android/gms/appset/AppSet;", "getClient", "(Landroid/content/Context;)Lcom/google/android/gms/appset/AppSetIdClient;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Lcom/google/android/gms/internal/appset/zzr;")), nil
+	})
+
+	// Character codePoint (int) predicates
+	v.RegisterNative("Ljava/lang/Character;", "isLetter", "(I)Z", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r >= 0 && r <= unicode.MaxRune && unicode.IsLetter(r)), nil
+	})
+	v.RegisterNative("Ljava/lang/Character;", "isDigit", "(I)Z", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r >= 0 && r <= unicode.MaxRune && unicode.IsDigit(r)), nil
+	})
+	v.RegisterNative("Ljava/lang/Character;", "isLetterOrDigit", "(I)Z", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r >= 0 && r <= unicode.MaxRune && (unicode.IsLetter(r) || unicode.IsDigit(r))), nil
+	})
+	v.RegisterNative("Ljava/lang/Character;", "isWhitespace", "(I)Z", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r >= 0 && r <= unicode.MaxRune && r != 0xa0 && r != 0x2007 && r != 0x202f && unicode.IsSpace(r)), nil
+	})
+	v.RegisterNative("Ljava/lang/Character;", "isSpaceChar", "(I)Z", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r >= 0 && r <= unicode.MaxRune && unicode.Is(unicode.Zs, r)), nil
+	})
+
+	// Notification$Builder.build, Service.startForeground, Window.setLayout, HttpURLConnection, Security, X509Certificate
+	v.RegisterHostClass("Landroid/app/Notification;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/app/Notification$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/Notification$Builder;", "<init>", "", zfn)
+	v.RegisterNative("Landroid/app/Notification$Builder;", "build", "()Landroid/app/Notification;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/app/Notification;")), nil
+	})
+	v.RegisterNative("Landroid/app/Notification$Builder;", "getNotification", "()Landroid/app/Notification;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/app/Notification;")), nil
+	})
+	v.RegisterNative("Landroid/app/Service;", "startForeground", "(ILandroid/app/Notification;)V", zfn)
+	v.RegisterNative("Landroid/app/Service;", "stopForeground", "", zfn)
+	v.RegisterNative("Landroid/view/Window;", "setLayout", "(II)V", zfn)
+	v.RegisterNative("Landroid/view/Window;", "setGravity", "(I)V", zfn)
+	v.RegisterNative("Landroid/view/Window;", "setDimAmount", "(F)V", zfn)
+	v.RegisterNative("Landroid/view/Window;", "setWindowAnimations", "(I)V", zfn)
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/HttpURLConnection;", "getDate", "()J", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(time.Now().UnixMilli()), nil
+	})
+	v.RegisterNative("Ljava/security/Security;", "removeProvider", "(Ljava/lang/String;)V", zfn)
+	v.RegisterNative("Ljava/security/cert/Certificate;", "verify", "", zfn)
+	v.RegisterNative("Ljava/security/cert/X509Certificate;", "verify", "", zfn)
+
+	// SLF4J optional binder probe: throw NoClassDefFoundError so LoggerFactory selects NOP_FALLBACK_FACTORY cleanly
+	v.RegisterHostClass("Lorg/slf4j/impl/StaticLoggerBinder;", "Ljava/lang/Object;")
+	v.RegisterNative("Lorg/slf4j/impl/StaticLoggerBinder;", "getSingleton", "()Lorg/slf4j/impl/StaticLoggerBinder;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), v.NewThrowable("Ljava/lang/NoClassDefFoundError;", "org/slf4j/impl/StaticLoggerBinder")
+	})
+
+	// AudioManager mode & listener hooks (API 31+)
+	v.RegisterNative("Landroid/media/AudioManager;", "getMode", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil // MODE_NORMAL
+	})
+	v.RegisterNative("Landroid/media/AudioManager;", "getRingerMode", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(2), nil // RINGER_MODE_NORMAL
+	})
+	v.RegisterNative("Landroid/media/AudioManager;", "isMusicActive", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/media/AudioManager;", "addOnModeChangedListener", "", zfn)
+	v.RegisterNative("Landroid/media/AudioManager;", "removeOnModeChangedListener", "", zfn)
+
+	// Android Keystore KeyPairGeneratorSpec & KeyInfo compatibility
+	v.RegisterHostClass("Landroid/security/KeyPairGeneratorSpec;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/security/KeyPairGeneratorSpec$Builder;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/security/KeyPairGeneratorSpec$Builder;", "<init>", "", zfn)
+	selfRet := func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(self), nil
+	}
+	for _, m := range []string{"setAlias", "setStartDate", "setEndDate", "setSerialNumber", "setSubject", "setKeyType", "setKeySize", "setEncryptionRequired", "setAlgorithmParameterSpec"} {
+		v.RegisterNative("Landroid/security/KeyPairGeneratorSpec$Builder;", m, "", selfRet)
+	}
+	v.RegisterNative("Landroid/security/KeyPairGeneratorSpec$Builder;", "build", "()Landroid/security/KeyPairGeneratorSpec;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/security/KeyPairGeneratorSpec;")), nil
+	})
+	v.RegisterHostClass("Landroid/security/keystore/KeyInfo;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "isInsideSecureHardware", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "isUserAuthenticationRequired", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "getSecurityLevel", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(1), nil // SECURITY_LEVEL_TRUSTED_ENVIRONMENT / SOFTWARE
+	})
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "getKeystoreAlias", "()Ljava/lang/String;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString("default")), nil
+	})
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "getKeySize", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(256), nil
+	})
+	v.RegisterNative("Landroid/security/keystore/KeyInfo;", "getPurposes", "()I", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0x0f), nil
+	})
+	v.RegisterNative("Landroid/text/TextUtils;", "getLayoutDirectionFromLocale", "(Ljava/util/Locale;)I", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			lang := strings.ToLower(v.GoString(args[0].Ref.GetField("lang").Ref))
+			switch lang {
+			case "ar", "fa", "he", "iw", "ur", "yi":
+				return vm.IntVal(1), nil // LAYOUT_DIRECTION_RTL
+			}
+		}
+		return vm.IntVal(0), nil // LAYOUT_DIRECTION_LTR
+	})
+	v.RegisterNative("Landroid/content/ContentProvider;", "onCreate", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterHostClass("Landroid/app/LocaleConfig;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/LocaleConfig;", "<init>", "", zfn)
+	v.RegisterHostClass("Landroid/app/LocaleManager;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/LocaleManager;", "setOverrideLocaleConfig", "(Landroid/app/LocaleConfig;)V", zfn)
+	v.RegisterNative("Landroid/app/LocaleManager;", "getOverrideLocaleConfig", "()Landroid/app/LocaleConfig;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/LocaleManager;", "setApplicationLocales", "(Landroid/os/LocaleList;)V", zfn)
+	v.RegisterNative("Landroid/app/LocaleManager;", "getApplicationLocales", "()Landroid/os/LocaleList;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/os/LocaleList;")), nil
+	})
+	v.RegisterNative("Landroid/app/LocaleManager;", "getSystemLocales", "()Landroid/os/LocaleList;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/os/LocaleList;")), nil
+	})
+
+
+	// JobInfo$Builder API 26-34 setters
+	for _, m := range []string{"setImportantWhileForeground", "setRequiresBatteryNotLow", "setRequiresStorageNotLow", "setExpedited", "setPrefetch", "setEstimatedNetworkBytes"} {
+		v.RegisterNative("Landroid/app/job/JobInfo$Builder;", m, "", selfRet)
+	}
+	for _, m := range []string{"setAlgorithmParameterSpec", "setCertificateSubject", "setCertificateSerialNumber", "setCertificateNotBefore", "setCertificateNotAfter", "setKeyValidityStart", "setKeyValidityEnd", "setAttestationChallenge", "setIsStrongBoxBacked", "setUnlockedDeviceRequired"} {
+		v.RegisterNative("Landroid/security/keystore/KeyGenParameterSpec$Builder;", m, "", selfRet)
+	}
+
+	// Character Java identifier classification (used by kotlin-reflect Name/FqName validation)
+	isJavaStart := func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r == '$' || r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || unicode.IsLetter(r)), nil
+	}
+	isJavaPart := func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		r := rune(args[0].Int())
+		return vm.BoolVal(r == '$' || r == '_' || (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || unicode.IsLetter(r) || unicode.IsDigit(r)), nil
+	}
+	for _, sig := range []string{"(C)Z", "(I)Z"} {
+		v.RegisterNative("Ljava/lang/Character;", "isJavaIdentifierStart", sig, isJavaStart)
+		v.RegisterNative("Ljava/lang/Character;", "isUnicodeIdentifierStart", sig, isJavaStart)
+		v.RegisterNative("Ljava/lang/Character;", "isJavaIdentifierPart", sig, isJavaPart)
+		v.RegisterNative("Ljava/lang/Character;", "isUnicodeIdentifierPart", sig, isJavaPart)
+	}
 }
 
 type assetFDState struct {

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"strings"
 	"sync/atomic"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
@@ -173,6 +174,13 @@ func (v *VM) resolveDexStaticFieldInScope(f *dex.File, dc *dexCache, idx uint16,
 		return nil, exc
 	}
 	cell := owner.ensureStaticCell(fid.Name)
+	if cell.Ref == nil && (strings.HasSuffix(owner.Descriptor, "/BuildConfig;") || owner.Descriptor == "LBuildConfig;") {
+		if fid.Type == "Ljava/lang/String;" {
+			*cell = RefVal(v.NewString(""))
+		} else if strings.HasPrefix(fid.Type, "[") {
+			*cell = RefVal(v.NewArray(fid.Type, 0))
+		}
+	}
 	// A recursive read or write in <clinit> can use the cell, but must
 	// not publish it to the fast path until initialization succeeds.
 	if atomic.LoadInt32(&owner.InitState) == classInitialized {

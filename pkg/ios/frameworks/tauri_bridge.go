@@ -187,4 +187,57 @@ func (e *Env) RegisterGuestPluginBridges() {
 			}
 		}
 	}
+	// Graceful cancellation responses for file picker & barcode scanner plugin commands in browser sandbox
+	if dialogCls := rt.Classes["_TtC19tauri_plugin_dialog12DialogPlugin"]; dialogCls != nil {
+		for _, selName := range []string{"showFilePicker:error:", "showOpenDialog:error:", "showSaveDialog:error:"} {
+			if dialogCls.Methods[selName] != nil {
+				rt.AddMethod("_TtC19tauri_plugin_dialog12DialogPlugin", selName, func(rt *objc.Runtime, self uint64, sel string) {
+					inv := rt.CPU.X[2]
+					if errOut := rt.CPU.X[3]; errOut != 0 {
+						rt.Mem.Write64(errOut, 0)
+					}
+					if inv != 0 {
+						callbackID := rt.Mem.Read64(inv + 24)
+						sendFn := rt.Mem.Read64(inv + 56)
+						sendCtx := rt.Mem.Read64(inv + 64)
+						callTauriInvokeSendResponse(rt, sendFn, sendCtx, callbackID, "null")
+					}
+					rt.CPU.X[0] = 1
+				})
+			}
+		}
+	}
+	if scanCls := rt.Classes["_TtC28tauri_plugin_barcode_scanner20BarcodeScannerPlugin"]; scanCls != nil {
+		for _, selName := range []string{"scan:error:", "cancel:error:", "checkPermissions:error:", "requestPermissions:error:"} {
+			if scanCls.Methods[selName] != nil {
+				sName := selName
+				rt.AddMethod("_TtC28tauri_plugin_barcode_scanner20BarcodeScannerPlugin", sName, func(rt *objc.Runtime, self uint64, sel string) {
+					inv := rt.CPU.X[2]
+					errOut := rt.CPU.X[3]
+					if sName == "scan:error:" {
+						// Reject scan via Swift @objc throws ABI (returns NO with *error populated so Tauri invokes error callback).
+						if errOut != 0 {
+							rt.Mem.Write64(errOut, e.MakeNSError("TauriBarcodeScanner", 1, "camera permission denied"))
+						}
+						rt.CPU.X[0] = 0
+						return
+					}
+					if errOut != 0 {
+						rt.Mem.Write64(errOut, 0)
+					}
+					if inv != 0 {
+						callbackID := rt.Mem.Read64(inv + 24)
+						sendFn := rt.Mem.Read64(inv + 56)
+						sendCtx := rt.Mem.Read64(inv + 64)
+						resp := `{"camera":"denied"}`
+						if sName == "cancel:error:" {
+							resp = "null"
+						}
+						callTauriInvokeSendResponse(rt, sendFn, sendCtx, callbackID, resp)
+					}
+					rt.CPU.X[0] = 1
+				})
+			}
+		}
+	}
 }

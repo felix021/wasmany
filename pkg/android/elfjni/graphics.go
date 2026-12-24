@@ -348,7 +348,7 @@ func (r *Runtime) registerDLAndLibM() {
 		cpu.SetS(0, float32(v))
 		return nil
 	})
-	r.regSym("dlopen", func(cpu *arm64.CPU) error {
+	dlopenImpl := func(cpu *arm64.CPU) error {
 		name := r.Mem.ReadCString(cpu.X[0])
 		low := strings.ToLower(name)
 		// Gracefully report no Vulkan so engines (Unity, Godot 4, SDL2) automatically select OpenGL ES 3.0!
@@ -356,13 +356,24 @@ func (r *Runtime) registerDLAndLibM() {
 			cpu.X[0] = 0
 			return nil
 		}
-		// Known host-bridged Android libraries
+		// Known host-bridged & synthetic Android system libraries
 		if name == "" || strings.Contains(low, "libegl") || strings.Contains(low, "libgles") ||
 			strings.Contains(low, "libandroid") || strings.Contains(low, "libopensles") ||
 			strings.Contains(low, "libaaudio") || strings.Contains(low, "liblog") ||
 			strings.Contains(low, "libm.") || strings.Contains(low, "libz.") ||
-			strings.Contains(low, "libc.") || strings.Contains(low, "libdl.") ||
-			strings.Contains(low, "libmediandk") {
+			strings.Contains(low, "libc.") || strings.Contains(low, "libc++.") ||
+			strings.Contains(low, "libdl.") || strings.Contains(low, "libmediandk") ||
+			strings.Contains(low, "libart.") || strings.Contains(low, "libartbase.") ||
+			strings.Contains(low, "libdexfile") || strings.Contains(low, "linker64") ||
+			strings.Contains(low, "libstdc++") || strings.Contains(low, "libcutils.") ||
+			strings.Contains(low, "libutils.") || strings.Contains(low, "libbase.") ||
+			strings.Contains(low, "libbinder") || strings.Contains(low, "libselinux.") ||
+			strings.Contains(low, "libnativehelper.") || strings.Contains(low, "libnativewindow.") ||
+			strings.Contains(low, "libjavacore.") || strings.Contains(low, "libopenjdk.") ||
+			strings.Contains(low, "libjnigraphics.") || strings.Contains(low, "libsqlite.") ||
+			strings.Contains(low, "libcrypto.") || strings.Contains(low, "libssl.") ||
+			strings.Contains(low, "libicuuc.") || strings.Contains(low, "libicui18n.") ||
+			strings.Contains(low, "libcamera2ndk.") || strings.Contains(low, "libneuralnetworks.") {
 			r.gfx.mu.Lock()
 			h := r.gfx.nextDlHandle
 			r.gfx.nextDlHandle++
@@ -371,14 +382,16 @@ func (r *Runtime) registerDLAndLibM() {
 			cpu.X[0] = h
 			return nil
 		}
-		// Try loading APK .so if present
 		base := name
 		if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
 			base = base[idx+1:]
 		}
 		base = strings.TrimPrefix(base, "lib")
 		base = strings.TrimSuffix(base, ".so")
-		if err := r.loadFromAPKWithCPU(base, cpu); err == nil {
+		r.mu.Lock()
+		_, alreadyLoaded := r.LoadedLibs[base]
+		r.mu.Unlock()
+		if alreadyLoaded || r.loadFromAPKWithCPU(base, cpu) == nil {
 			r.gfx.mu.Lock()
 			h := r.gfx.nextDlHandle
 			r.gfx.nextDlHandle++
@@ -387,9 +400,21 @@ func (r *Runtime) registerDLAndLibM() {
 			cpu.X[0] = h
 			return nil
 		}
+		if r.TraceTraps {
+			r.log("[dlopen-miss] %q (flags=0x%x LR=0x%x)", name, cpu.X[1], cpu.X[30])
+		}
 		cpu.X[0] = 0
 		return nil
-	})
+	}
+	r.regSym("dlopen", dlopenImpl)
+	r.regSym("android_dlopen_ext", dlopenImpl)
+	r.regSym("__loader_dlopen", dlopenImpl)
+	r.regSym("__dl__Z8__dlopenPKciPKv", dlopenImpl)
+	r.regSym("__loader_android_dlopen_ext", dlopenImpl)
+	r.regSym("__dl__Z9do_dlopenPKciPK17android_dlextinfoPv", dlopenImpl)
+	r.regSym("__dl__Z9do_dlopenPKciPK17android_dlextinfoPKv", dlopenImpl)
+	r.regSym("__dl__ZL10dlopen_extPKciPK17android_dlextinfoPv", dlopenImpl)
+	r.regSym("__dl__ZL10dlopen_extPKciPK17android_dlextinfoPKv", dlopenImpl)
 	r.regSym("dlclose", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	r.regSym("dlerror", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 
@@ -1229,9 +1254,9 @@ func (r *Runtime) registerAndroidNDK() {
 	r.regSym("AAssetManager_fromJava", func(c *arm64.CPU) error { c.X[0] = 0x54000001; return nil })
 	r.regSym("AAssetManager_open", func(c *arm64.CPU) error {
 		rel := strings.TrimPrefix(r.Mem.ReadCString(c.X[1]), "/")
-		data, ok := r.Env.APKFiles["assets/"+rel]
+		data, ok := r.Env.ReadAPKEntry("assets/" + rel)
 		if !ok {
-			data, ok = r.Env.APKFiles[rel]
+			data, ok = r.Env.ReadAPKEntry(rel)
 		}
 		if !ok {
 			c.X[0] = 0
@@ -1253,7 +1278,7 @@ func (r *Runtime) registerAndroidNDK() {
 		}
 		seen := make(map[string]bool)
 		var names []string
-		for k := range r.Env.APKFiles {
+		r.Env.ForEachAPKEntryName(func(k string) {
 			if strings.HasPrefix(k, prefix) {
 				rest := strings.TrimPrefix(k, prefix)
 				if slash := strings.IndexByte(rest, '/'); slash < 0 && rest != "" && !seen[rest] {
@@ -1261,7 +1286,7 @@ func (r *Runtime) registerAndroidNDK() {
 					names = append(names, rest)
 				}
 			}
-		}
+		})
 		sort.Strings(names)
 		g.mu.Lock()
 		h := g.nextHandle

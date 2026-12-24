@@ -1006,6 +1006,12 @@ func (e *Env) RegisterAndroidUIMedia() {
 			root.Parent = content
 			content.Children = []*ViewNode{root}
 		}
+		if win.GetField("_isDialog").Int() != 0 {
+			if cb := win.GetField("_callback").Ref; cb != nil {
+				cb.SetField("_contentView", vm.RefVal(root.Obj))
+			}
+			return
+		}
 		act := win.GetField("_act").Ref
 		if act != nil {
 			act.SetField("_contentView", vm.RefVal(root.Obj))
@@ -1034,8 +1040,38 @@ func (e *Env) RegisterAndroidUIMedia() {
 		if found := findNodeByResID(e.getViewNode(dv), id); found != nil {
 			return vm.RefVal(found.Obj), nil
 		}
-		if found := findNodeByResID(e.RootView, id); found != nil {
-			return vm.RefVal(found.Obj), nil
+		if cb := self.GetField("_callback").Ref; cb != nil {
+			if cv := cb.GetField("_contentView").Ref; cv != nil {
+				if found := findNodeByResID(e.getViewNode(cv), id); found != nil {
+					return vm.RefVal(found.Obj), nil
+				}
+			}
+		}
+		if self.GetField("_isDialog").Int() == 0 {
+			if found := findNodeByResID(e.RootView, id); found != nil {
+				return vm.RefVal(found.Obj), nil
+			}
+		} else if id != 0 && e.ResTable != nil {
+			if ent, ok := e.ResTable.ByID[id]; ok {
+				switch ent.Name {
+				case "parentPanel", "topPanel", "contentPanel", "buttonPanel", "customPanel", "custom",
+					"scrollView", "title_template", "textSpacerNoTitle", "textSpacerNoButtons", "titleDividerNoCustom", "alertTitle":
+					clsDesc := "Landroid/widget/LinearLayout;"
+					if ent.Name == "alertTitle" {
+						clsDesc = "Landroid/widget/TextView;"
+					} else if ent.Name == "scrollView" {
+						clsDesc = "Landroid/widget/ScrollView;"
+					}
+					panel := v.NewObject(clsDesc)
+					pn := e.getViewNode(panel)
+					pn.ResID = id
+					pn.ResName = ent.Name
+					dn := e.getViewNode(dv)
+					pn.Parent = dn
+					dn.Children = append(dn.Children, pn)
+					return vm.RefVal(panel), nil
+				}
+			}
 		}
 		return vm.NullVal(), nil
 	})

@@ -62,14 +62,24 @@ func (r *Runtime) guestMmap(addr, length uint64, prot, flags uint32, fd int32, o
 	var data []byte
 	switch {
 	case fixed && addr < mem.LargeBase:
-		// Heap subranges can only replace pages from an existing guest mmap.
-		// Heap, thread stack, Java, and ELF image storage have other owners.
+		// Allow self-unpacking ELF segments (e.g. UPX / custom loaders) in [ImageBase..HeapBase)
+		// as well as subranges of existing heap mmapBackings.
 		for base, mapping := range r.mmapBackings {
 			if addr >= base && addr+size <= mapping.end {
 				data, _ = r.Mem.Slice(addr, size)
 				clear(data)
 				mapping.add(addr, addr+size)
 				break
+			}
+		}
+		if data == nil && addr >= mem.ImageBase && addr+size <= mem.HeapBase {
+			r.Mem.SetWritable(addr, size)
+			if sl, ok := r.Mem.Slice(addr, size); ok {
+				data = sl
+				clear(data)
+			} else {
+				data = make([]byte, size)
+				r.Mem.MapExact(addr, data, mmapRegion)
 			}
 		}
 		if data == nil {

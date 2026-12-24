@@ -50,7 +50,11 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	env.SavePreferences = bopts.savePrefs
 	dialer := netbus.NewDefaultDialer(bopts.origin)
 	s.authMu.Lock()
-	dialer.SetAuthToken(s.authToken)
+	tok := s.authToken
+	if tok == "" {
+		tok = bopts.authToken
+	}
+	dialer.SetAuthToken(tok)
 	s.ios.netDialer = dialer
 	s.authMu.Unlock()
 	env.NetDialer = dialer
@@ -63,11 +67,17 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	}
 	s.closeSQLite = func() {
 		env.Stopped.Store(true)
+		if env.FlushOpenFiles != nil {
+			env.FlushOpenFiles()
+		}
 		env.CloseNetworking()
 		env.CloseSQLite()
 	}
 	if err := bopts.restoreFiles(s.files); err != nil {
 		return err
+	}
+	if env.ReloadKeychain != nil {
+		env.ReloadKeychain()
 	}
 	vfs.OnChange = s.emitVFSChange
 	if len(bopts.processArgs) > 0 {
@@ -102,6 +112,9 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 	}
 	env.OnOpenURL = s.emitOpenURL
 	env.OnEvalJS = s.emitEvalJS
+	env.OnEvaluateJS = func(script string, viewID, revision, reqID uint64) {
+		s.emitEvalJSRequest(script, viewID, revision, reqID)
+	}
 	env.OnNeedVSync = s.emitNeedVSync
 	env.SurfaceWidth = bopts.surfW
 	env.SurfaceHeight = bopts.surfH
@@ -347,4 +360,21 @@ func (s *appSession) webCallJSInterfaceIOS(iface, meth, rawArgsJSON string) (str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ios.env.WebCallScriptMessageHandler(meth, rawArgsJSON)
+}
+
+func (s *appSession) webEvaluationResultIOS(viewID, revision, request uint64, value, errMsg string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if (s != sess && s != bootingSession) || s.ios.env == nil {
+		return false
+	}
+	return s.ios.env.CompleteWebEvaluation(viewID, revision, request, value, errMsg)
+}
+
+func (s *appSession) flushOpenFilesIOS() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ios.env != nil && s.ios.env.FlushOpenFiles != nil {
+		s.ios.env.FlushOpenFiles()
+	}
 }

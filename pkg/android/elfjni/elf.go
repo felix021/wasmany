@@ -13,16 +13,17 @@ import (
 
 // LoadedELF holds a mapped 64-bit AArch64 ELF shared object.
 type LoadedELF struct {
-	Name      string
-	NameAddr  uint64
-	Base      uint64
-	End       uint64
-	Bias      uint64
-	PhdrAddr  uint64
-	Phnum     uint16
-	Symbols   map[string]uint64
-	Needed    []string
-	InitFuncs []uint64
+	Name        string
+	NameAddr    uint64
+	Base        uint64
+	End         uint64
+	Bias        uint64
+	PhdrAddr    uint64
+	Phnum       uint16
+	Symbols     map[string]uint64
+	Needed      []string
+	InitFuncs   []uint64
+	IsSynthetic bool
 }
 
 const (
@@ -442,7 +443,7 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 			if r.Env == nil {
 				continue
 			}
-			if data, ok := r.Env.APKFiles["lib/arm64-v8a/"+dep]; ok {
+			if data, ok := r.Env.ReadAPKEntry("lib/arm64-v8a/"+dep); ok {
 				if lerr := r.loadLibraryWithCPU(depName, data, cpu); lerr != nil {
 					r.log("[elf] DT_NEEDED %s load err: %v", dep, lerr)
 				}
@@ -625,7 +626,7 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 					continue
 				}
 				visited[dep] = true
-				if depMod, ok := r.LoadedLibs[dep]; ok && depMod != nil {
+				if depMod, ok := r.LoadedLibs[dep]; ok && depMod != nil && !depMod.IsSynthetic {
 					if va, ok := depMod.Symbols[s.Name]; ok {
 						foundVA = va
 						break
@@ -788,11 +789,15 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 			defer r.releaseJNICPU(cpu)
 		}
 	}
+	initArgs := []uint64{1, r.initArgvAddr, r.initEnvpAddr}
 	if initVA != 0 {
 		initFn := bias + initVA
 		mod.InitFuncs = append(mod.InitFuncs, initFn)
-		if _, _, err := r.callARM64On(cpu, initFn, nil, nil); err != nil {
-			r.log("[elf] DT_INIT (0x%x) err: %v", initFn, err)
+		s0 := cpu.Steps
+		if _, _, err := r.callARM64On(cpu, initFn, initArgs, nil); err != nil {
+			r.log("[elf] DT_INIT (0x%x) err: %v (steps=%d)", initFn, err, cpu.Steps-s0)
+		} else if r.TraceSVC {
+			r.log("[elf] DT_INIT (0x%x) ok (steps=%d)", initFn, cpu.Steps-s0)
 		}
 	}
 
@@ -802,7 +807,7 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 			fn := r.Mem.Read64(bias + initArrayVA + off)
 			if fn != 0 && fn != ^uint64(0) {
 				mod.InitFuncs = append(mod.InitFuncs, fn)
-				if _, _, err := r.callARM64On(cpu, fn, nil, nil); err != nil {
+				if _, _, err := r.callARM64On(cpu, fn, initArgs, nil); err != nil {
 					r.log("[elf] init_array[%d] (0x%x) err: %v", off/8, fn, err)
 				}
 			}
@@ -947,12 +952,13 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 	r.mu.Unlock()
 	if hasOnLoad {
 		r.log("[elf] Calling JNI_OnLoad at 0x%x", onLoad)
+		s0 := cpu.Steps
 		ver, _, err := r.callARM64On(cpu, onLoad, []uint64{r.javaVMPtr, 0}, nil)
 		r.syncArtDexFiles()
 		if err != nil {
-			r.log("[elf] JNI_OnLoad err: %v", err)
+			r.log("[elf] JNI_OnLoad err: %v (steps=%d)", err, cpu.Steps-s0)
 		} else {
-			r.log("[elf] JNI_OnLoad returned 0x%x", ver)
+			r.log("[elf] JNI_OnLoad returned 0x%x (steps=%d)", ver, cpu.Steps-s0)
 		}
 	}
 

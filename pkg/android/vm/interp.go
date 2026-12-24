@@ -831,6 +831,10 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 				}
 			}
 			regs[dst] = *cell
+			if v.TraceMethods {
+				fid := dFile.Fields[fIdx]
+				v.Log("[vm-sget] @%d %s.%s:%s -> ref=%v i=%d", curPC, fid.Class, fid.Name, fid.Type, regs[dst].Ref != nil, regs[dst].I)
+			}
 			pc += 2
 
 		case 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d: // sput*
@@ -901,7 +905,11 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 
 			if target == nil {
 				v.logMissing(mid.Class, mid.Name, mid.Descriptor)
-				lastRes = defaultRetVal(mid.Descriptor)
+				var sc *ClassScope
+				if m != nil && m.Class != nil {
+					sc = m.Class.Scope
+				}
+				lastRes = v.defaultMissingRetVal(sc, mid.Class, mid.Descriptor)
 				pc += 3
 				continue
 			}

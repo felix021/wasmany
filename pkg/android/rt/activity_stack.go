@@ -131,6 +131,7 @@ func (e *Env) launchActivityFrom(intent *vm.Object, descriptor string, source, r
 }
 
 func (e *Env) newTaskActivity(intent *vm.Object, descriptor string, resultTo *vm.Object, request int32) *vm.Object {
+	e.VM.EnsureStubClassExtends(e.VM.ResolveClass(descriptor), e.VM.ResolveClass("Landroid/app/Activity;"))
 	act := e.VM.NewObject(descriptor)
 	act.SetField("_taskID", vm.IntVal(e.foregroundTask.ID))
 	act.SetField("_paused", vm.BoolVal(true))
@@ -201,6 +202,9 @@ func (e *Env) initializeActivity(act *vm.Object, state vm.Val) *vm.Object {
 	act.SetField("_creating", vm.BoolVal(true))
 	defer act.SetField("_creating", vm.BoolVal(false))
 	v := e.VM
+	if actBase := v.ResolveClass("Landroid/app/Activity;"); act.Class != nil && actBase != nil && !v.IsAssignableFrom(act.Class, actBase) {
+		v.EnsureStubClassExtends(act.Class, actBase)
+	}
 	if m := v.LookupDirectOrStatic(act.Class.Descriptor, "<init>", "()V"); m != nil {
 		if _, ex := v.ExecMethod(m, act, nil); ex != nil {
 			v.Log("[activity] <init>: %s", v.FormatException(ex))

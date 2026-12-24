@@ -316,6 +316,34 @@ func (e *Env) RegisterAndroidCore() {
 		}
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Landroid/net/Uri;", "getAuthority", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _ := self.Data.(string)
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			return vm.RefVal(v.NewString(u.Host)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/net/Uri;", "getEncodedPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _ := self.Data.(string)
+		if u, err := url.Parse(raw); err == nil {
+			return vm.RefVal(v.NewString(u.EscapedPath())), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/net/Uri;", "getEncodedQuery", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _ := self.Data.(string)
+		if u, err := url.Parse(raw); err == nil && u.RawQuery != "" {
+			return vm.RefVal(v.NewString(u.RawQuery)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/net/Uri;", "getFragment", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		raw, _ := self.Data.(string)
+		if u, err := url.Parse(raw); err == nil && u.Fragment != "" {
+			return vm.RefVal(v.NewString(u.Fragment)), nil
+		}
+		return vm.NullVal(), nil
+	})
 	v.RegisterNative("Landroid/net/Uri;", "getPath", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		raw, _ := self.Data.(string)
 		if u, err := url.Parse(raw); err == nil {
@@ -1429,9 +1457,12 @@ func (e *Env) RegisterAndroidCore() {
 
 	v.RegisterHostClass("Landroid/content/res/AssetManager;", "Ljava/lang/Object;")
 	amObj := v.NewObject("Landroid/content/res/AssetManager;")
-	v.RegisterNative("Landroid/content/res/AssetManager;", "open", "(Ljava/lang/String;)Ljava/io/InputStream;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	v.RegisterNative("Landroid/content/res/AssetManager;", "open", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 {
+			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", "")
+		}
 		p := "assets/" + strings.TrimLeft(v.GoString(args[0].Ref), "/")
-		b, ok := e.APKFiles[p]
+		b, ok := e.ReadAPKEntry(p)
 		if !ok {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/FileNotFoundException;", p)
 		}
@@ -1444,7 +1475,7 @@ func (e *Env) RegisterAndroidCore() {
 		}
 		seen := map[string]bool{}
 		var out []string
-		for k := range e.APKFiles {
+		e.ForEachAPKEntryName(func(k string) {
 			if strings.HasPrefix(k, prefix) {
 				rest := strings.TrimPrefix(k, prefix)
 				if rest != "" {
@@ -1455,7 +1486,7 @@ func (e *Env) RegisterAndroidCore() {
 					}
 				}
 			}
-		}
+		})
 		arr := v.NewArray("[Ljava/lang/String;", len(out))
 		for i, n := range out {
 			arr.Refs()[i] = v.NewString(n)
@@ -1542,14 +1573,20 @@ func (e *Env) RegisterAndroidCore() {
 			id := uint32(args[0].Int())
 			if ent, ok := e.ResTable.Lookup(id, e.resourcesDark(self)); ok {
 				if ent.StrVal != "" {
-					if data, ok2 := e.APKFiles[ent.StrVal]; ok2 {
+					if data, ok2 := e.ReadAPKEntry(ent.StrVal); ok2 {
 						return vm.RefVal(v.NewObjectWithData("Ljava/io/ByteArrayInputStream;", &ioInStream{r: bytes.NewReader(data)})), nil
 					}
 				}
 				if ent.Name != "" {
+					var match string
 					for _, prefix := range []string{"res/raw/", "res/"} {
-						for k, data := range e.APKFiles {
-							if strings.HasPrefix(k, prefix) && (k == prefix+ent.Name || strings.HasPrefix(k, prefix+ent.Name+".")) {
+						e.ForEachAPKEntryName(func(k string) {
+							if match == "" && strings.HasPrefix(k, prefix) && (k == prefix+ent.Name || strings.HasPrefix(k, prefix+ent.Name+".")) {
+								match = k
+							}
+						})
+						if match != "" {
+							if data, ok2 := e.ReadAPKEntry(match); ok2 {
 								return vm.RefVal(v.NewObjectWithData("Ljava/io/ByteArrayInputStream;", &ioInStream{r: bytes.NewReader(data)})), nil
 							}
 						}
@@ -1796,6 +1833,7 @@ func (e *Env) RegisterAndroidCore() {
 			ai.SetField("sourceDir", vm.RefVal(v.NewString("/system/priv-app/"+wantPkg+"/base.apk")))
 			ai.SetField("publicSourceDir", vm.RefVal(v.NewString("/system/priv-app/"+wantPkg+"/base.apk")))
 			pi.SetField("applicationInfo", vm.RefVal(ai))
+			e.populatePackageSignatures(pi)
 			return vm.RefVal(pi), nil
 		}
 		pkgInfo.SetField("packageName", appInfo.GetField("packageName"))
@@ -2325,6 +2363,29 @@ func (e *Env) RegisterAndroidCore() {
 	v.RegisterNative("Landroid/content/Context;", "getDatabasePath", "(Ljava/lang/String;)Ljava/io/File;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObjectWithData("Ljava/io/File;", e.VFS.DataDir+"/databases/"+v.GoString(args[0].Ref))), nil
 	})
+	v.RegisterNative("Landroid/content/Context;", "databaseList", "()[Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		raw := e.VFS.ListDir(e.VFS.DataDir + "/databases")
+		var names []string
+		for _, name := range raw {
+			if strings.HasSuffix(name, "-journal") || strings.HasSuffix(name, "-wal") || strings.HasSuffix(name, "-shm") {
+				continue
+			}
+			names = append(names, name)
+		}
+		arr := v.NewArray("[Ljava/lang/String;", len(names))
+		for i, name := range names {
+			arr.Refs()[i] = v.NewString(name)
+		}
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Landroid/content/Context;", "fileList", "()[Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		names := e.VFS.ListDir(e.VFS.DataDir + "/files")
+		arr := v.NewArray("[Ljava/lang/String;", len(names))
+		for i, name := range names {
+			arr.Refs()[i] = v.NewString(name)
+		}
+		return vm.RefVal(arr), nil
+	})
 	v.RegisterNative("Landroid/content/Context;", "getExternalFilesDirs", "(Ljava/lang/String;)[Ljava/io/File;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		sub := v.GoString(args[0].Ref)
 		p := e.VFS.DataDir + "/external_files"
@@ -2839,18 +2900,90 @@ func (e *Env) RegisterAndroidCore() {
 	// android.os.Parcel, android.os.IBinder, android.os.ServiceManager (standard Binder IPC primitives)
 	e.registerParcel()
 	v.RegisterHostClass("Landroid/os/IBinder;", "Ljava/lang/Object;")
-	v.RegisterHostClass("Landroid/os/BinderProxy;", "Landroid/os/IBinder;")
+	v.RegisterHostClass("Landroid/os/Binder;", "Ljava/lang/Object;", "Landroid/os/IBinder;")
+	v.RegisterHostClass("Landroid/os/BinderProxy;", "Landroid/os/Binder;", "Landroid/os/IBinder;")
+	v.RegisterNative("Landroid/os/Binder;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/os/Binder;", "attachInterface", "(Landroid/os/IInterface;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 2 {
+			self.SetField("mOwner", args[0])
+			self.SetField("mDescriptor", args[1])
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/os/Binder;", "queryLocalInterface", "(Ljava/lang/String;)Landroid/os/IInterface;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("mOwner"), nil
+	})
+	v.RegisterHostClass("Landroid/content/AttributionSource;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/content/Context;", "getAttributionSource", "()Landroid/content/AttributionSource;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObject("Landroid/content/AttributionSource;")), nil
+	})
+	v.RegisterNative("Landroid/webkit/WebView;", "setDataDirectorySuffix", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "setMaxSqlCacheSize", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Landroid/app/Fragment;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/app/Fragment;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Landroid/view/View;", "computeFitSystemWindows", "(Landroid/graphics/Rect;Landroid/graphics/Rect;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(false), nil
+	})
 	v.RegisterNative("Landroid/os/IBinder;", "transact", "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(true), nil
 	})
 	v.RegisterHostClass("Landroid/os/ServiceManager;", "Ljava/lang/Object;")
-	v.RegisterNative("Landroid/os/ServiceManager;", "getService", "(Ljava/lang/String;)Landroid/os/IBinder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	stdSystemServices := map[string]bool{
+		"accessibility": true, "account": true, "activity": true, "activity_task": true, "ActivityTaskManager": true,
+		"alarm": true, "android.security.keystore": true, "android.system.keystore2.IKeystoreService/default": true,
+		"appops": true, "ashmem": true, "audio": true, "autofill": true, "battery": true, "batteryproperties": true,
+		"batterystats": true, "biometric": true, "blob_store": true, "bluetooth_manager": true, "camera": true,
+		"clipboard": true, "companiondevice": true, "connectivity": true, "content": true, "cpuinfo": true,
+		"credential": true, "crossprofileapps": true, "dbinfo": true, "device_config": true, "device_identifiers": true,
+		"device_policy": true, "deviceidle": true, "devicestoragemonitor": true, "diskstats": true, "display": true,
+		"dreams": true, "dropbox": true, "ethernet": true, "face": true, "fingerprint": true, "font": true,
+		"game": true, "gfxinfo": true, "gpu": true, "grammatical_inflection": true, "graphicsstats": true,
+		"hardware_properties": true, "healthconnect": true, "incident": true, "input": true, "input_method": true,
+		"iphonesubinfo": true, "ipsec": true, "isms": true, "isub": true, "jobscheduler": true, "keystore": true,
+		"launcherapps": true, "locale": true, "location": true, "lock_settings": true, "media.audio_flinger": true,
+		"media.camera": true, "media.extractor": true, "media.metrics": true, "media.player": true,
+		"media.resource_manager": true, "media_communication": true, "media_projection": true, "media_router": true,
+		"media_session": true, "meminfo": true, "midi": true, "mount": true, "netd": true, "netpolicy": true,
+		"netstats": true, "network_management": true, "network_score": true, "network_stack": true, "nfc": true,
+		"notification": true, "overlay": true, "package": true, "package_native": true, "people": true,
+		"performance_hint": true, "permission": true, "permission_checker": true, "permissionmgr": true,
+		"phone": true, "platform_compat": true, "power": true, "powerstats": true, "print": true, "processinfo": true,
+		"procstats": true, "recovery": true, "restrictions": true, "role": true, "rollback": true,
+		"scheduling_policy": true, "sdk_sandbox": true, "search": true, "sec_key_att_app_id_provider": true,
+		"secure_element": true, "security": true, "sensitive_content_protection_service": true,
+		"sensor_privacy": true, "sensorservice": true, "serial": true, "servicediscovery": true,
+		"settings": true, "shortcut": true, "simphonebook": true, "slice": true, "soundtrigger": true,
+		"stats": true, "statscompanion": true, "statusbar": true, "storaged": true, "storagestats": true,
+		"SurfaceFlinger": true, "tare": true, "telecom": true, "telephony.registry": true, "telephony_ims": true,
+		"testharness": true, "textclassification": true, "textservices": true, "texttospeech": true,
+		"thermalservice": true, "time_detector": true, "time_zone_detector": true, "translation": true,
+		"trust": true, "tv_input": true, "uimode": true, "updatelock": true, "uri_grants": true,
+		"usagestats": true, "usb": true, "user": true, "uwb": true, "vibrator": true, "vibrator_manager": true,
+		"virtualdevice": true, "voiceinteraction": true, "vold": true, "vpn_management": true,
+		"vrmanager": true, "wallpaper": true, "webviewupdate": true, "wifi": true, "wifiaware": true,
+		"wifip2p": true, "wifirtt": true, "window": true,
+	}
+	svcLookup := func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		svc := ""
 		if len(args) > 0 {
 			svc = v.GoString(args[0].Ref)
 		}
-		return vm.RefVal(v.NewObjectWithData("Landroid/os/BinderProxy;", svc)), nil
-	})
+		ok := stdSystemServices[svc]
+		if v.TraceExceptions {
+			v.Log("[svc-mgr] getService(%q) -> %v", svc, ok)
+		}
+		if !ok {
+			return vm.NullVal(), nil
+		}
+		bp := v.NewObjectWithData("Landroid/os/BinderProxy;", svc)
+		return vm.RefVal(bp), nil
+	}
+	v.RegisterNative("Landroid/os/ServiceManager;", "getService", "(Ljava/lang/String;)Landroid/os/IBinder;", svcLookup)
+	v.RegisterNative("Landroid/os/ServiceManager;", "checkService", "(Ljava/lang/String;)Landroid/os/IBinder;", svcLookup)
 
 	// android.os.AsyncTask
 	v.RegisterHostClass("Landroid/os/AsyncTask$Status;", "Ljava/lang/Enum;")

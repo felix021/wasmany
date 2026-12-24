@@ -80,15 +80,21 @@ type Env struct {
 	OnUIUpdate  func()
 	OnOpenURL   func(url string)
 	OnPlayVideo func(url string, playerPtr uint64)
-	OnLoadWeb   func(url string, html string, baseURL string, webViewPtr uint64)
-	OnEvalJS    func(script string)
-	OnLog       func(line string)
-	OnNeedVSync func()
+	OnLoadWeb      func(url string, html string, baseURL string, webViewPtr uint64)
+	OnEvalJS       func(script string)
+	OnEvaluateJS   func(script string, viewID, revision, reqID uint64)
+	OnLog          func(line string)
+	OnNeedVSync    func()
+	ReloadKeychain func()
+	FlushOpenFiles func()
 
-	// WKWebView scheme handlers & user content controllers
-	wkSchemeHandlers map[uint64]map[string]uint64
-	wkUserContent    map[uint64]*wkUserContentData
-	webIpcMu         sync.Mutex
+	// WKWebView scheme handlers, user content controllers & async JS eval callbacks
+	wkSchemeHandlers  map[uint64]map[string]uint64
+	wkUserContent     map[uint64]*wkUserContentData
+	webEvalMu         sync.Mutex
+	nextWebEvalID     uint64
+	pendingWebEvals   map[uint64]pendingWebEval
+	wkCustomUserAgent map[uint64]string
 
 	// Hardware Graphics & Audio Backends
 	GLES          *gpu.GLESContext
@@ -160,6 +166,12 @@ type notifObserver struct {
 	Selector string
 	Object   uint64
 	Block    uint64
+}
+
+type pendingWebEval struct {
+	cb       uint64
+	viewID   uint64
+	revision uint64
 }
 
 type openFile struct {

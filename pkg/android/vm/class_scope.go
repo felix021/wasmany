@@ -208,13 +208,16 @@ func (v *VM) LoadDexInScope(scope *ClassScope, files []*dex.File, keepExisting b
 
 	defined := loaded[:len(loaded):len(loaded)]
 	for _, c := range all {
-		if c.IsHost || len(c.Supers) == 0 {
+		sups := c.SupersSlice()
+		if c.IsHost || len(sups) == 0 {
 			continue
 		}
-		for _, sup := range c.Supers {
+		for _, sup := range sups {
 			if upgraded[sup] {
+				v.mu.Lock()
 				c.Super = nil
-				c.Supers = nil
+				c.setSupers(nil)
+				v.mu.Unlock()
 				c.layout.Store(nil)
 				c.clearPtrCache()
 				loaded = append(loaded, c)
@@ -309,7 +312,7 @@ func upgradeStubClass(existing, cls *Class) {
 	existing.AccessFlags = cls.AccessFlags
 	existing.SuperName = cls.SuperName
 	existing.Super = nil
-	existing.Supers = nil
+	existing.setSupers(nil)
 	existing.Interfaces = cls.Interfaces
 	existing.Annotations = cls.Annotations
 	existing.ParsedAnnotations = cls.ParsedAnnotations
@@ -492,7 +495,7 @@ func (v *VM) ResolveClassInScope(scope *ClassScope, desc string) *Class {
 	cached := scope.loaded[desc]
 	scope.mu.RUnlock()
 	if cached != nil {
-		if len(cached.Supers) == 0 {
+		if len(cached.SupersSlice()) == 0 {
 			v.linkSuper(cached)
 		}
 		return cached
@@ -556,4 +559,60 @@ func (v *VM) callWithCaller(target, caller *Method, receiver *Object, args []Val
 		v.callerMu.Unlock()
 	}()
 	return target.Native(v, receiver, args)
+}
+
+// FindDeclaredMemberClasses returns all direct member classes declared inside c
+// when Dalvik MemberClasses metadata is absent.
+func (v *VM) FindDeclaredMemberClasses(c *Class) []*Class {
+	if c == nil || !strings.HasPrefix(c.Descriptor, "L") || !strings.HasSuffix(c.Descriptor, ";") {
+		return nil
+	}
+	prefix := c.Descriptor[:len(c.Descriptor)-1] + "$"
+	seen := make(map[string]bool)
+	var out []*Class
+	check := func(cand *Class) {
+		if cand == nil || (cand.IsStub && len(cand.Methods) == 0 && len(cand.FieldDefs) == 0) {
+			return
+		}
+		if !strings.HasPrefix(cand.Descriptor, prefix) || !strings.HasSuffix(cand.Descriptor, ";") {
+			return
+		}
+		rem := cand.Descriptor[len(prefix) : len(cand.Descriptor)-1]
+		if rem == "" || strings.IndexByte(rem, '$') >= 0 {
+			return
+		}
+		if rem[0] >= '0' && rem[0] <= '9' {
+			return
+		}
+		if !seen[cand.Descriptor] {
+			seen[cand.Descriptor] = true
+			v.linkSuper(cand)
+			out = append(out, cand)
+		}
+	}
+	for s := c.Scope; s != nil; s = s.parent {
+		s.mu.RLock()
+		var cands []*Class
+		for desc, cand := range s.defined {
+			if strings.HasPrefix(desc, prefix) {
+				cands = append(cands, cand)
+			}
+		}
+		s.mu.RUnlock()
+		for _, cand := range cands {
+			check(cand)
+		}
+	}
+	v.mu.RLock()
+	var globalCands []*Class
+	for desc, cand := range v.Classes {
+		if strings.HasPrefix(desc, prefix) {
+			globalCands = append(globalCands, cand)
+		}
+	}
+	v.mu.RUnlock()
+	for _, cand := range globalCands {
+		check(cand)
+	}
+	return out
 }

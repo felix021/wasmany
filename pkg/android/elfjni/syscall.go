@@ -16,9 +16,22 @@ import (
 
 // handleLinuxSVC dispatches direct Linux AArch64 SVC #0 syscalls (X8 = __NR_*, X0..X5 = args, X0 = result/-errno).
 // Many native Android/Linux libraries (BoringSSL, Rust/musl, Go, anti-tamper SDKs) issue inline SVC #0 directly.
-func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
+func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) (retErr error) {
 	r.threadActivity.Add(1)
 	cpu.BumpProgress()
+	if r.TraceSVC {
+		num, a0, a1, a2, a3, pc := cpu.X[8], cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3], cpu.PC
+		extra := ""
+		switch num {
+		case 34, 35, 48, 56, 78, 79: // mkdirat, unlinkat, faccessat, openat, readlinkat, newfstatat
+			extra = fmt.Sprintf(" path=%q", r.Mem.ReadCString(a1))
+		case 43, 221: // statfs, execve
+			extra = fmt.Sprintf(" path=%q", r.Mem.ReadCString(a0))
+		}
+		defer func() {
+			r.log("[svc] pc=0x%x nr=%d(0x%x, 0x%x, 0x%x, 0x%x)%s -> 0x%x (%d)", pc, num, a0, a1, a2, a3, extra, cpu.X[0], int64(cpu.X[0]))
+		}()
+	}
 	const (
 		ePERM        = 1
 		eNOENT       = 2
@@ -329,7 +342,16 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = 0
 		return nil
 	case 48, 439: // faccessat, faccessat2
-		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if cpu.X[1] == 0 {
+			cpu.X[0] = negErr(14) // EFAULT
+			return nil
+		}
+		rawP := r.Mem.ReadCString(cpu.X[1])
+		if rawP == "" {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		p := resolveAt(int32(cpu.X[0]), rawP)
 		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
 			cpu.X[0] = negErr(eNOENT)
 			return nil
@@ -348,7 +370,16 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		return nil
 
 	case 56: // openat(dirfd, pathname, flags, mode)
-		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if cpu.X[1] == 0 {
+			cpu.X[0] = negErr(14) // EFAULT
+			return nil
+		}
+		rawP := r.Mem.ReadCString(cpu.X[1])
+		if rawP == "" {
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		p := resolveAt(int32(cpu.X[0]), rawP)
 		flags := int(cpu.X[2])
 		if p == "/dev/null" {
 			cpu.X[0] = uint64(r.allocFD(&VFSFile{Path: p, Kind: "devnull", Flags: flags}))
@@ -652,9 +683,35 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = uint64(len(target))
 		return nil
 
+	case 71: // sendfile(out_fd, in_fd, offset_ptr, count)
+		return callBionic("sendfile")
+
 	case 79: // newfstatat(dirfd, pathname, statbuf, flags)
-		p := resolveAt(int32(cpu.X[0]), r.Mem.ReadCString(cpu.X[1]))
+		if cpu.X[1] == 0 {
+			cpu.X[0] = negErr(14) // EFAULT
+			return nil
+		}
+		rawP := r.Mem.ReadCString(cpu.X[1])
 		statbuf := cpu.X[2]
+		statFlags := cpu.X[3]
+		if rawP == "" {
+			if (statFlags & 0x1000) != 0 { // AT_EMPTY_PATH -> fstat(dirfd)
+				f := r.getFD(int32(cpu.X[0]))
+				if f == nil {
+					cpu.X[0] = negErr(eBADF)
+					return nil
+				}
+				f.mu.Lock()
+				fp, sz, isDir := f.Path, int64(len(f.Data)), f.IsDir
+				f.mu.Unlock()
+				writeAArch64Stat(statbuf, fp, sz, isDir)
+				cpu.X[0] = 0
+				return nil
+			}
+			cpu.X[0] = negErr(eNOENT)
+			return nil
+		}
+		p := resolveAt(int32(cpu.X[0]), rawP)
 		if r.Env != nil && r.Env.HW != nil && r.Env.HW.GetConfig().Device.HideRootAndEmulator && hwsim.IsSensitiveRootOrEmulatorPath(p) {
 			cpu.X[0] = negErr(eNOENT)
 			return nil
@@ -760,7 +817,13 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		cpu.X[0] = 0
 		return nil
 
-	case 134, 135: // rt_sigaction, rt_sigprocmask
+	case 134: // rt_sigaction
+		cpu.X[0] = 0
+		return nil
+	case 135: // rt_sigprocmask(how, set, oldset, sigsetsize)
+		if cpu.X[2] != 0 {
+			r.Mem.Write64(cpu.X[2], 0)
+		}
 		cpu.X[0] = 0
 		return nil
 
@@ -847,6 +910,36 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 	case 215: // munmap
 		cpu.X[0] = negErr(int64(r.guestMunmap(cpu.X[0], cpu.X[1])))
 		return nil
+	case 220: // clone(flags, newsp, ptid, tls, ctid)
+		cpu.X[0] = r.linuxClone(cpu, cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3], cpu.X[4])
+		return nil
+
+	case 260: // wait4(pid, wstatus, options, rusage)
+		if cpu.X[1] != 0 {
+			r.Mem.Write32(cpu.X[1], 0)
+		}
+		if int64(cpu.X[0]) > 0 {
+			// keep existing cpu.X[0]
+		} else {
+			cpu.X[0] = negErr(10) // ECHILD
+		}
+		return nil
+
+	case 261: // prlimit64(pid, resource, new_limit, old_limit)
+		if cpu.X[3] != 0 {
+			cur, max := ^uint64(0), ^uint64(0)
+			switch cpu.X[1] {
+			case 3: // RLIMIT_STACK
+				cur, max = 8*1024*1024, 64*1024*1024
+			case 7: // RLIMIT_NOFILE
+				cur, max = 4096, 4096
+			}
+			r.Mem.Write64(cpu.X[3], cur)
+			r.Mem.Write64(cpu.X[3]+8, max)
+		}
+		cpu.X[0] = 0
+		return nil
+
 	case 222: // mmap(addr, length, prot, flags, fd, offset)
 		address, errno := r.guestMmap(cpu.X[0], cpu.X[1], uint32(cpu.X[2]), uint32(cpu.X[3]), int32(cpu.X[4]), int64(cpu.X[5]))
 		cpu.X[0] = address
@@ -860,6 +953,17 @@ func (r *Runtime) handleLinuxSVC(cpu *arm64.CPU, imm16 uint32) error {
 		return nil
 	case 233: // madvise
 		cpu.X[0] = 0
+		return nil
+
+	case 279: // memfd_create(uname, flags)
+		name := "memfd"
+		if cpu.X[0] != 0 {
+			if s := r.Mem.ReadCString(cpu.X[0]); s != "" {
+				name = s
+			}
+		}
+		fd := r.allocFD(&VFSFile{Path: "/memfd:" + name, Data: []byte{}, Flags: 2})
+		cpu.X[0] = uint64(fd)
 		return nil
 
 	case 278: // getrandom(buf, buflen, flags)

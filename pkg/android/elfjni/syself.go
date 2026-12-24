@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/felix021/wasmany/pkg/ios/arm64"
+	"github.com/felix021/wasmany/pkg/ios/mem"
 )
 
 // buildSyntheticELF64 constructs a valid, self-consistent AArch64 ELF64 shared object
@@ -194,6 +195,13 @@ func buildSyntheticELF64(soname string, symNames []string, svcNums map[string]ui
 }
 
 func (r *Runtime) mountSystemELFs() {
+	// Back host trampoline range [ImportBase, ImportBase+256KiB) with valid AArch64 RET (0xd65f03c0) words
+	// so callers inspecting function prologues on JNI/libc pointers never read unmapped zero instructions.
+	trampStubs := make([]byte, 0x40000)
+	for off := 0; off+4 <= len(trampStubs); off += 4 {
+		binary.LittleEndian.PutUint32(trampStubs[off:off+4], 0xd65f03c0)
+	}
+	r.Mem.Map(mem.ImportBase, trampStubs, "sys:trampolines")
 	libcSyms := []string{
 		"open", "open64", "__open_2", "openat", "openat64", "__openat_2", "__openat",
 		"close", "__close", "___close", "read", "__read", "write", "__write",
@@ -244,6 +252,71 @@ func (r *Runtime) mountSystemELFs() {
 		"kill":       129,
 		"tgkill":     131,
 	}
+	// Register 64-bit / fortified / internal Bionic aliases BEFORE building synthetic libc traps
+	aliasSym := func(dst, srcSym string) {
+		r.trapMu.RLock()
+		tramp, hasTramp := r.symTramp[srcSym]
+		var fn TrapFunc
+		var isLeaf bool
+		if hasTramp {
+			fn = r.traps[tramp]
+			isLeaf = r.leafTraps[tramp]
+		}
+		r.trapMu.RUnlock()
+		if fn != nil {
+			r.trapMu.RLock()
+			_, exists := r.symTramp[dst]
+			r.trapMu.RUnlock()
+			if !exists {
+				if isLeaf {
+					r.regLeaf(dst, fn)
+				} else {
+					r.regSym(dst, fn)
+				}
+			}
+		}
+	}
+	aliasSym("open64", "open")
+	aliasSym("__open_2", "open")
+	aliasSym("openat64", "openat")
+	aliasSym("__openat_2", "openat")
+	aliasSym("__openat", "openat")
+	aliasSym("__close", "close")
+	aliasSym("___close", "close")
+	aliasSym("__read", "read")
+	aliasSym("__write", "write")
+	aliasSym("pread64", "pread")
+	aliasSym("__pread64", "pread")
+	aliasSym("lseek64", "lseek")
+	aliasSym("__lseek", "lseek")
+	aliasSym("mmap64", "mmap")
+	aliasSym("__mmap2", "mmap")
+	aliasSym("__fstat", "fstat")
+	aliasSym("rt_sigaction", "sigaction")
+	r.trapMu.RLock()
+	_, hasCloneSym := r.symTramp["clone"]
+	r.trapMu.RUnlock()
+	if !hasCloneSym {
+		// Bionic C wrapper: int clone(int (*fn)(void*), void* child_stack, int flags, void* arg, ...)
+		r.regSym("clone", func(cpu *arm64.CPU) error {
+			fnPtr, childStack, flags, arg := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
+			ptid, tlsVal, ctid := cpu.X[4], cpu.X[5], cpu.X[6]
+			if fnPtr == 0 || childStack == 0 {
+				r.setErrno(cpu, errEINVAL)
+				cpu.X[0] = ^uint64(0)
+				return nil
+			}
+			tid := r.bionicCloneFunc(cpu, fnPtr, childStack, flags, arg, ptid, tlsVal, ctid)
+			if int64(tid) < 0 {
+				r.setErrno(cpu, int32(-int64(tid)))
+				cpu.X[0] = ^uint64(0)
+				return nil
+			}
+			cpu.X[0] = tid
+			return nil
+		})
+	}
+
 	registerSysTraps := func(base uint64, syms []string, trapFnMap map[string]TrapFunc) {
 		r.trapMu.Lock()
 		defer r.trapMu.Unlock()
@@ -252,10 +325,16 @@ func (r *Runtime) mountSystemELFs() {
 			if fn, ok := trapFnMap[name]; ok {
 				r.traps[va] = fn
 				r.trapNames[va] = name
+				if _, exists := r.symTramp[name]; !exists {
+					r.symTramp[name] = va
+				}
 			} else if tramp, ok := r.symTramp[name]; ok {
 				if fn, ok2 := r.traps[tramp]; ok2 {
 					r.traps[va] = fn
 					r.trapNames[va] = name
+					if r.leafTraps[tramp] {
+						r.leafTraps[va] = true
+					}
 					continue
 				}
 			}
@@ -397,6 +476,49 @@ func (r *Runtime) mountSystemELFs() {
 	r.Mem.Map(0x7f80300000, dexfileMem, "sys:libdexfile.so")
 	registerSysTraps(0x7f80300000, dexfileSyms, artTrapFns)
 
+	linkerSyms := []string{
+		"dlopen", "dlsym", "dlclose", "dlerror", "dladdr", "dl_iterate_phdr",
+		"android_dlopen_ext", "__loader_dlopen", "__loader_dlsym", "__loader_android_dlopen_ext",
+		"__dl__Z8__dlopenPKciPKv",
+		"__dl__Z9do_dlopenPKciPK17android_dlextinfoPv",
+		"__dl__Z9do_dlopenPKciPK17android_dlextinfoPKv",
+		"__dl__ZL10dlopen_extPKciPK17android_dlextinfoPv",
+		"__dl__ZL10dlopen_extPKciPK17android_dlextinfoPKv",
+		"__dl__Z8do_dlsymPvPKcS1_PKvPS_",
+		"rtld_db_dlactivity",
+		"__dl_rtld_db_dlactivity",
+	}
+	linkerImg := buildSyntheticELF64("linker64", linkerSyms, nil, nil)
+	linkerMem := make([]byte, 0x40000)
+	copy(linkerMem, linkerImg)
+	r.Mem.Map(0x7f80400000, linkerMem, "sys:linker64")
+	registerSysTraps(0x7f80400000, linkerSyms, nil)
+
+	registerSysMod := func(key, fullPath string, base, size uint64, syms []string) {
+		symMap := make(map[string]uint64, len(syms))
+		for i, s := range syms {
+			symMap[s] = base + 0x2400 + uint64(i)*16
+		}
+		r.mu.Lock()
+		if _, exists := r.LoadedLibs[key]; !exists {
+			r.LoadedLibs[key] = &LoadedELF{
+				Name:        key,
+				NameAddr:    r.Mem.AllocCString(fullPath),
+				Base:        base,
+				End:         base + size,
+				PhdrAddr:    base + 0x40,
+				Phnum:       2,
+				Symbols:     symMap,
+				IsSynthetic: true,
+			}
+		}
+		r.mu.Unlock()
+	}
+	registerSysMod("c", "/apex/com.android.runtime/lib64/bionic/libc.so", 0x7f80000000, 0x120000, libcSyms)
+	registerSysMod("art", "/system/lib64/libart.so", 0x7f80200000, 0x80000, artSyms)
+	registerSysMod("dexfile", "/apex/com.android.art/lib64/libdexfile.so", 0x7f80300000, 0x40000, dexfileSyms)
+	registerSysMod("linker64", "/system/bin/linker64", 0x7f80400000, 0x40000, linkerSyms)
+
 	if r.Env != nil && r.Env.VFS != nil {
 		r.Env.VFS.MountReadOnly("/apex/com.android.runtime/lib64/bionic/libc.so", libcImg)
 		r.Env.VFS.MountReadOnly("/system/lib64/libc.so", libcImg)
@@ -404,35 +526,9 @@ func (r *Runtime) mountSystemELFs() {
 		r.Env.VFS.MountReadOnly("/apex/com.android.art/lib64/libart.so", artImg)
 		r.Env.VFS.MountReadOnly("/apex/com.android.art/lib64/libdexfile.so", dexfileImg)
 		r.Env.VFS.MountReadOnly("/system/lib64/libdexfile.so", dexfileImg)
+		r.Env.VFS.MountReadOnly("/system/bin/linker64", linkerImg)
+		r.Env.VFS.MountReadOnly("/apex/com.android.runtime/bin/linker64", linkerImg)
+		r.Env.VFS.MountReadOnly("/system/bin/app_process64", linkerImg)
 	}
 
-	// Register 64-bit / fortified file & mmap aliases used by Android packers & NDK libs
-	if openFn, ok := r.traps[r.symTramp["open"]]; ok {
-		r.regSym("open64", openFn)
-		r.regSym("__open_2", openFn)
-	}
-	if openatFn, ok := r.traps[r.symTramp["openat"]]; ok {
-		r.regSym("openat64", openatFn)
-		r.regSym("__openat_2", openatFn)
-	} else {
-		openatStub := func(cpu *arm64.CPU) error {
-			// openat(dirfd, path, flags, mode)
-			p := r.Mem.ReadCString(cpu.X[1])
-			flags := int(int32(cpu.X[2]))
-			fd := r.OpenVFSFile(p, flags)
-			if fd < 0 {
-				r.setErrno(cpu, errENOENT)
-				cpu.X[0] = ^uint64(0)
-			} else {
-				cpu.X[0] = uint64(fd)
-			}
-			return nil
-		}
-		r.regSym("openat", openatStub)
-		r.regSym("openat64", openatStub)
-		r.regSym("__openat_2", openatStub)
-	}
-	if mmapFn, ok := r.traps[r.symTramp["mmap"]]; ok {
-		r.regSym("mmap64", mmapFn)
-	}
 }

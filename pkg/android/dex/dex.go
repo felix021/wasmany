@@ -81,6 +81,18 @@ type EncodedField struct {
 
 type TypeRef string
 
+type FieldRef struct {
+	Class string
+	Name  string
+	Type  string
+}
+
+type MethodRef struct {
+	Class      string
+	Name       string
+	Descriptor string
+}
+
 type EnumRef struct {
 	Type string
 	Name string
@@ -737,8 +749,19 @@ func (f *File) parseEncodedValue(pos uint32) (any, uint32) {
 	case 0x18: // TYPE
 		idx, p := readUnsignedVal(d, pos, varg+1)
 		return TypeRef(f.Types[idx]), p
-	case 0x19, 0x1a: // FIELD, METHOD
-		_, p := readUnsignedVal(d, pos, varg+1)
+	case 0x19: // FIELD
+		idx, p := readUnsignedVal(d, pos, varg+1)
+		if int(idx) < len(f.Fields) {
+			fld := f.Fields[idx]
+			return FieldRef{Class: fld.Class, Name: fld.Name, Type: fld.Type}, p
+		}
+		return nil, p
+	case 0x1a: // METHOD
+		idx, p := readUnsignedVal(d, pos, varg+1)
+		if int(idx) < len(f.Methods) {
+			m := f.Methods[idx]
+			return MethodRef{Class: m.Class, Name: m.Name, Descriptor: m.Descriptor}, p
+		}
 		return nil, p
 	case 0x1b: // ENUM
 		idx, p := readUnsignedVal(d, pos, varg+1)
@@ -755,13 +778,26 @@ func (f *File) parseEncodedValue(pos uint32) (any, uint32) {
 		}
 		return arr, p
 	case 0x1d: // ANNOTATION
-		_, p := readULEB128(d, pos)
+		tIdx, p := readULEB128(d, pos)
 		sz, p := readULEB128(d, p)
-		for i := uint32(0); i < sz; i++ {
-			_, p = readULEB128(d, p)
-			_, p = f.parseEncodedValue(p)
+		var elems map[string]any
+		if sz > 0 && sz < 256 {
+			elems = make(map[string]any, sz)
 		}
-		return nil, p
+		for i := uint32(0); i < sz; i++ {
+			var nameIdx uint32
+			var val any
+			nameIdx, p = readULEB128(d, p)
+			val, p = f.parseEncodedValue(p)
+			if elems != nil && int(nameIdx) < len(f.Strings) {
+				elems[f.Strings[nameIdx]] = val
+			}
+		}
+		tName := ""
+		if int(tIdx) < len(f.Types) {
+			tName = f.Types[tIdx]
+		}
+		return Annotation{Visibility: 1, Type: tName, Elements: elems}, p
 	case 0x1e: // NULL
 		return nil, pos
 	case 0x1f: // BOOLEAN

@@ -937,7 +937,19 @@ func (e *Env) registerNIOZipAndSyncExtras() {
 	// java.util.jar.JarFile / JarEntry (subclass of ZipFile / ZipEntry)
 	v.RegisterHostClass("Ljava/util/jar/JarEntry;", "Ljava/util/zip/ZipEntry;")
 	v.RegisterNative("Ljava/util/jar/JarEntry;", "getCertificates", "()[Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.NullVal(), nil
+		if self != nil {
+			if zf, ok := self.Data.(*zip.File); ok && zf != nil && strings.HasPrefix(strings.ToUpper(zf.Name), "META-INF/") {
+				return vm.NullVal(), nil
+			}
+		}
+		if len(e.SigningCerts) == 0 {
+			return vm.NullVal(), nil
+		}
+		arr := v.NewArray("[Ljava/security/cert/Certificate;", len(e.SigningCerts))
+		for i, der := range e.SigningCerts {
+			arr.Refs()[i] = e.newAPKCertObject(der)
+		}
+		return vm.RefVal(arr), nil
 	})
 	v.RegisterHostClass("Ljava/util/jar/JarFile;", "Ljava/util/zip/ZipFile;")
 	initJarFile := func(v *vm.VM, self *vm.Object, path string) (vm.Val, *vm.Object) {

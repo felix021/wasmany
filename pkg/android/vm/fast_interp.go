@@ -1320,8 +1320,10 @@ func runTier2Hot(
 					return ip, resI, resR, steps, 0
 				}
 				if obj.Class != target {
-					d := len(target.Supers) - 1
-					if (target.AccessFlags&0x0200) != 0 || d < 0 || d >= len(obj.Class.Supers) || obj.Class.Supers[d] != target {
+					tSups := target.SupersSlice()
+					oSups := obj.Class.SupersSlice()
+					d := len(tSups) - 1
+					if (target.AccessFlags&0x0200) != 0 || d < 0 || d >= len(oSups) || oSups[d] != target {
 						steps--
 						copy(regIPtr[:nLocs], ri[:nLocs])
 						copy(regRPtr[:nLocs], rr[:nLocs])
@@ -1355,8 +1357,10 @@ func runTier2Hot(
 				if obj.Class == target {
 					ri[in.regA&31] = 1
 				} else if (target.AccessFlags & 0x0200) == 0 {
-					d := len(target.Supers) - 1
-					if d >= 0 && d < len(obj.Class.Supers) && obj.Class.Supers[d] == target {
+					tSups := target.SupersSlice()
+					oSups := obj.Class.SupersSlice()
+					d := len(tSups) - 1
+					if d >= 0 && d < len(oSups) && oSups[d] == target {
 						ri[in.regA&31] = 1
 					} else {
 						ri[in.regA&31] = 0
@@ -3043,7 +3047,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			if target == nil {
 				mid := &dFile.Methods[in.idx]
 				v.logMissing(mid.Class, mid.Name, mid.Descriptor)
-				dv := defaultRetVal(mid.Descriptor)
+				dv := v.defaultMissingRetVal(dc.classScope(), mid.Class, mid.Descriptor)
 				lastResI = dv.I
 				lastResR = dv.Ref
 				ip++

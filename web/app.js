@@ -5,6 +5,13 @@
   // Opaque-origin WebView guest boot: index.html/404.html may hand this document
   // straight to the sandboxed guest bootstrap (needsBoot handshake). Never init Studio then.
   if (window.__WASMANY_WV_BOOT__) return;
+  window.addEventListener('pagehide', () => {
+    try {
+      for (const inst of (typeof instances !== 'undefined' && instances instanceof Map ? instances.values() : [])) {
+        if (inst && typeof inst.flushWebStorageSave === 'function') inst.flushWebStorageSave();
+      }
+    } catch (_) {}
+  });
   const I18N = {
     zh: {
       subtitle: '纯浏览器 WebAssembly 运行时 · 同时运行多个 iOS (.ipa) & Android (.apk)',
@@ -1383,6 +1390,90 @@
   // other unknown path is served the same guarded 404 page by wasmany-server (or the
   // host's 404 page on static mirrors). Studio's own non-HTML assets and /api//runtime
   // collide with real resources, so those fall back to the srcdoc bootstrap.
+  const MAX_APP_WEBSTORAGE_BYTES = 5 * 1024 * 1024;
+  const MAX_APP_WEBSTORAGE_KEYS = 1024;
+  const MAX_APP_WEBSTORAGE_ORIGINS = 32;
+  const DEFAULT_APP_WEBSTORAGE_ORIGIN = 'http://tauri.localhost';
+  const webStorageEncoder = new TextEncoder();
+
+  function resolveWebViewStorageOrigin(cfg) {
+    if (!cfg || cfg.isSimBrowser === true) return null;
+    if (typeof cfg.storageOrigin === 'string' && cfg.storageOrigin && cfg.storageOrigin !== 'null') {
+      return cfg.storageOrigin.toLowerCase();
+    }
+    if (typeof cfg.origin === 'string' && cfg.origin && cfg.origin !== 'null') {
+      try {
+        const u = new URL(cfg.origin);
+        if (u.origin && u.origin !== 'null') return u.origin.toLowerCase();
+      } catch (_) {}
+    }
+    for (const raw of [cfg.baseURL, cfg.base]) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      try {
+        const u = new URL(raw);
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          return u.origin.toLowerCase();
+        }
+        if (u.protocol === 'tauri:' || u.protocol === 'ipc:' || u.protocol === 'asset:') {
+          return `${u.protocol}//${(u.host || 'localhost').toLowerCase()}`;
+        }
+        if (u.protocol === 'file:') {
+          return 'file://local';
+        }
+      } catch (_) {}
+    }
+    return 'app://inline';
+  }
+
+  function normalizeWebStorageOrigins(raw) {
+    const origins = Object.create(null);
+    if (!raw || typeof raw !== 'object') return origins;
+    let totalKeys = 0;
+    let totalBytes = 0;
+    let originCount = 0;
+    const putEntry = (orig, k, v) => {
+      if (!orig || typeof k !== 'string' || k === '') return;
+      const normOrig = String(orig).trim().toLowerCase();
+      if (!normOrig || normOrig === 'null') return;
+      const sv = String(v ?? '');
+      let bucket = origins[normOrig];
+      const hasBucket = !!bucket;
+      if (!hasBucket) {
+        if (originCount >= MAX_APP_WEBSTORAGE_ORIGINS) return;
+        bucket = Object.create(null);
+      }
+      const exists = Object.prototype.hasOwnProperty.call(bucket, k);
+      const oldBytes = exists ? (webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(bucket[k]).byteLength) : 0;
+      const nextBytes = totalBytes - oldBytes + webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(sv).byteLength;
+      const nextKeys = exists ? totalKeys : totalKeys + 1;
+      if (nextKeys > MAX_APP_WEBSTORAGE_KEYS || nextBytes > MAX_APP_WEBSTORAGE_BYTES) return;
+      if (!hasBucket) {
+        origins[normOrig] = bucket;
+        originCount++;
+      }
+      bucket[k] = sv;
+      totalKeys = nextKeys;
+      totalBytes = nextBytes;
+    };
+    if (raw.__v === 2 && raw.origins && typeof raw.origins === 'object') {
+      for (const orig of Object.keys(raw.origins)) {
+        const bucket = raw.origins[orig];
+        if (!bucket || typeof bucket !== 'object') continue;
+        for (const k of Object.keys(bucket)) {
+          putEntry(orig, k, bucket[k]);
+        }
+      }
+    } else {
+      for (const k of Object.keys(raw)) {
+        if (k === '' || k === '__v' || k === 'origins') continue;
+        if (typeof raw[k] === 'string') {
+          putEntry(DEFAULT_APP_WEBSTORAGE_ORIGIN, k, raw[k]);
+        }
+      }
+    }
+    return origins;
+  }
+
   function resolveWebViewVirtualPath(cfg) {
     if (!/^https?:$/.test(location.protocol)) return '';
     let virtualPath = typeof cfg.urlPath === 'string' ? cfg.urlPath.trim() : '';
@@ -1417,16 +1508,90 @@
     const installWebXHR = (0, eval)('(' + installWebXHRSrc + ')');
     const installWebElements = (0, eval)('(' + installWebElementsSrc + ')');
 
-    function installOpaqueStorageFallback(w) {
-      function makeStorage() {
+    function installOpaqueStorageFallback(w, notifyChange) {
+      const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
+      const MAX_STORAGE_KEYS = 1024;
+      const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+      const utf8Bytes = (s) => (enc ? enc.encode(s).byteLength : s.length * 2);
+      const throwQuotaError = () => {
+        let err;
+        try {
+          err = new w.DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        } catch (_) {
+          err = new Error('The quota has been exceeded.');
+          err.name = 'QuotaExceededError';
+        }
+        throw err;
+      };
+      let localMapRef = null;
+      function makeStorage(isLocal) {
         let map = Object.create(null);
+        let keyCount = 0;
+        let usedBytes = 0;
+        if (isLocal) {
+          localMapRef = {
+            hydrate(initObj) {
+              map = Object.create(null);
+              keyCount = 0;
+              usedBytes = 0;
+              if (!initObj || typeof initObj !== 'object') return;
+              for (const k of Object.keys(initObj)) {
+                const sk = String(k);
+                if (sk === '') continue;
+                const sv = String(initObj[k] ?? '');
+                const entryBytes = utf8Bytes(sk) + utf8Bytes(sv);
+                if (keyCount + 1 > MAX_STORAGE_KEYS || usedBytes + entryBytes > MAX_STORAGE_BYTES) break;
+                map[sk] = sv;
+                keyCount++;
+                usedBytes += entryBytes;
+              }
+            },
+          };
+        }
+        const emit = (op, k, v) => {
+          if (isLocal && typeof notifyChange === 'function') {
+            try { notifyChange(op, k, v); } catch (_) {}
+          }
+        };
+        const setEntry = (rawKey, rawVal) => {
+          const sk = String(rawKey);
+          if (sk === '') return;
+          const sv = String(rawVal);
+          const has = Object.prototype.hasOwnProperty.call(map, sk);
+          if (has && map[sk] === sv) return;
+          const oldBytes = has ? (utf8Bytes(sk) + utf8Bytes(map[sk])) : 0;
+          const nextBytes = usedBytes - oldBytes + utf8Bytes(sk) + utf8Bytes(sv);
+          const nextKeys = has ? keyCount : keyCount + 1;
+          if (nextKeys > MAX_STORAGE_KEYS || nextBytes > MAX_STORAGE_BYTES) {
+            throwQuotaError();
+          }
+          map[sk] = sv;
+          keyCount = nextKeys;
+          usedBytes = nextBytes;
+          emit('set', sk, sv);
+        };
+        const removeEntry = (rawKey) => {
+          const sk = String(rawKey);
+          if (sk === '' || !Object.prototype.hasOwnProperty.call(map, sk)) return;
+          usedBytes -= (utf8Bytes(sk) + utf8Bytes(map[sk]));
+          keyCount--;
+          delete map[sk];
+          emit('remove', sk, '');
+        };
+        const clearEntries = () => {
+          if (keyCount === 0) return;
+          map = Object.create(null);
+          keyCount = 0;
+          usedBytes = 0;
+          emit('clear', '', '');
+        };
         const api = {
-          get length() { return Object.keys(map).length; },
+          get length() { return keyCount; },
           key(n) { const ks = Object.keys(map); return n >= 0 && n < ks.length ? ks[n] : null; },
           getItem(k) { const s = String(k); return Object.prototype.hasOwnProperty.call(map, s) ? map[s] : null; },
-          setItem(k, v) { map[String(k)] = String(v); },
-          removeItem(k) { delete map[String(k)]; },
-          clear() { map = Object.create(null); },
+          setItem(k, v) { setEntry(k, v); },
+          removeItem(k) { removeEntry(k); },
+          clear() { clearEntries(); },
         };
         if (typeof Proxy !== 'function') return api;
         return new Proxy(api, {
@@ -1439,14 +1604,14 @@
           },
           set(target, prop, value) {
             if (typeof prop === 'string' && !(prop in target)) {
-              map[prop] = String(value);
+              setEntry(prop, value);
               return true;
             }
             return Reflect.set(target, prop, value);
           },
           deleteProperty(target, prop) {
             if (typeof prop === 'string' && !(prop in target)) {
-              delete map[prop];
+              removeEntry(prop);
               return true;
             }
             return true;
@@ -1872,11 +2037,11 @@
       }
       let ls = null, ss = null, idb = null, cookieJar = null, histHooked = false, histState = null;
       try { void w.localStorage.length; } catch (_) {
-        ls = makeStorage();
+        ls = makeStorage(true);
         try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (__) {}
       }
       try { void w.sessionStorage.length; } catch (_) {
-        ss = makeStorage();
+        ss = makeStorage(false);
         try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (__) {}
       }
       let needIDBShim = w.origin === 'null';
@@ -1891,7 +2056,7 @@
         idb = makeIndexedDB();
         try { Object.defineProperty(w, 'indexedDB', { value: idb, configurable: true }); } catch (_) {}
       }
-      return function reapplyDocStorage() {
+      function reapplyDocStorage() {
         if (ls) { try { Object.defineProperty(w, 'localStorage', { value: ls, configurable: true }); } catch (_) {} }
         if (ss) { try { Object.defineProperty(w, 'sessionStorage', { value: ss, configurable: true }); } catch (_) {} }
         if (idb) { try { Object.defineProperty(w, 'indexedDB', { value: idb, configurable: true }); } catch (_) {} }
@@ -1954,14 +2119,22 @@
             });
           } catch (__) {}
         }
+      }
+      reapplyDocStorage.hydrateLocal = (initObj) => {
+        if (localMapRef) localMapRef.hydrate(initObj);
       };
+      return reapplyDocStorage;
     }
 
-    const reapplyStorage = installOpaqueStorageFallback(window);
     const bootPort = typeof TOKEN_OR_PORT !== 'string' ? TOKEN_OR_PORT : null;
     const ch = bootPort ? null : new MessageChannel();
     const port = bootPort || ch.port1;
     let alive = true;
+    let suppressStorageSync = false;
+    const reapplyStorage = installOpaqueStorageFallback(window, (op, key, value) => {
+      if (!alive || suppressStorageSync) return;
+      try { port.postMessage({ type: 'webStorageSync', op, key, value }); } catch (_) {}
+    });
     let reqSeq = 1;
     let inFlightIpc = 0;
     let activeInstallBridges = null;
@@ -2123,6 +2296,10 @@
         return null;
       };
 
+      suppressStorageSync = cfg.isSimBrowser === true;
+      if (typeof reapplyStorage.hydrateLocal === 'function') {
+        reapplyStorage.hydrateLocal(cfg.isSimBrowser === true ? null : (cfg.initialLocalStorage || null));
+      }
       const installBridges = () => {
         reapplyStorage();
         window.addEventListener('message', onWindowThemeMessage);
@@ -4057,7 +4234,13 @@
       if (worker !== this.worker) return;
       if (this.nativeEdit) await this.nativeEdit;
       if (worker !== this.worker) return;
-      const state = await this.callWorker('saveActivityState');
+      await this.flushWebStorageSave();
+      if (worker !== this.worker) return;
+      let state = null;
+      try {
+        const raw = await this.callWorker('saveActivityState');
+        if (raw && raw.byteLength > 0) state = raw;
+      } catch (_) {}
       if (worker === this.worker) await this.start(state);
     }
 
@@ -4240,6 +4423,11 @@
         if (off2D) transfers.push(off2D);
         const buildCommit = (window.__WASMANY_BUILD__ && window.__WASMANY_BUILD__.commit) || '';
         const savedPreferences = installationId ? await window.__wasmanyFS.readPreferences(installationId) : '';
+        this.webStorageByOrigin = normalizeWebStorageOrigins(
+          installationId && window.__wasmanyFS?.readWebStorage
+            ? await window.__wasmanyFS.readWebStorage(installationId)
+            : null
+        );
         if (this.worker !== worker) return;
         const snapJSON = await this.callWorker(
           'boot',
@@ -4344,6 +4532,7 @@
     }
 
     teardownWorker(reason = new Error('Worker terminated')) {
+      this.flushWebStorageSave();
       this.cancelPointers();
       this.androidKeys.clear();
       clearTimeout(this.javaFrameTimer);
@@ -4655,7 +4844,7 @@
       }
       this.clearFullWebView();
       const inlineWeb = this.findIOSInlineWeb(snap.root);
-      const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
+      const webKey = inlineWeb ? `ios:${inlineWeb.ptr}:${inlineWeb.webRevision || 1}:${(inlineWeb.webHtml || '').length}:${inlineWeb.webUrl || ''}` : '';
       let preservedFrame = null;
       if (webKey && webKey === this.lastRenderedWebKey && this.inlineWebHTML === inlineWeb.webHtml) {
         preservedFrame = this.elScreen.querySelector('iframe.webview-frame');
@@ -4851,7 +5040,7 @@
             const ifr = document.createElement('iframe');
             ifr.className = 'webview-frame';
             ifr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');
-            if (node.webHtml || localWebURL(node.webUrl)) this.setInlineWebHTML(ifr, node.webHtml, node.webUrl);
+            if (node.webHtml || localWebURL(node.webUrl)) this.setInlineWebHTML(ifr, node.webHtml, node.webUrl, { id: node.ptr, webRevision: node.webRevision || 1 });
             else if (node.webUrl && !/^file:/i.test(node.webUrl)) ifr.src = proxyURL(node.webUrl);
             el.appendChild(ifr);
           }
@@ -5087,16 +5276,131 @@
         this.pendingDocumentScripts.push({ key, script, reply });
         return;
       }
+      const reply = request ? { viewId: 0, revision: 0, request } : null;
       if (!this.fullWebReady || !this.fullWebFrame || !this.fullWebFrame.contentWindow) {
-        this.pendingEvalScripts.push(script);
+        if (this.pendingEvalScripts.length >= 128) {
+          const dropped = this.pendingEvalScripts.shift();
+          if (dropped && dropped.reply) this.sendWebValue(dropped.reply, 'null');
+        }
+        this.pendingEvalScripts.push({ script, reply });
         return;
       }
-      this.evalInWebView(this.fullWebFrame, script);
+      this.evalInWebView(this.fullWebFrame, script, reply);
     }
 
-    sendWebValue(reply, value) {
-      this.callWorker('webEvaluationResult', { ...reply, value })
-        .catch(err => this.appendLog('[webview-reply] ' + err));
+    sendWebValue(reply, value, error = '') {
+      if (!this.worker || !reply) return;
+      this.callWorker('webEvaluationResult', {
+        ...reply,
+        value: String(value ?? 'null'),
+        error: String(error || ''),
+      }).catch(err => this.appendLog('[webview-reply] ' + err));
+    }
+
+    drainPendingEvalScripts(error = '') {
+      if (!Array.isArray(this.pendingEvalScripts) || !this.pendingEvalScripts.length) return;
+      const queued = this.pendingEvalScripts.splice(0);
+      for (const item of queued) {
+        if (item && item.reply) this.sendWebValue(item.reply, 'null', error);
+      }
+    }
+
+    getWebStorageForOrigin(storageOrigin, isSimBrowser = false) {
+      if (isSimBrowser || !storageOrigin) return null;
+      const bucket = this.webStorageByOrigin && this.webStorageByOrigin[storageOrigin];
+      return Object.assign(Object.create(null), bucket || null);
+    }
+
+    scheduleWebStorageSave() {
+      if (!this.spec?.installationId || !window.__wasmanyFS?.saveWebStorage) return;
+      this._webStorageDirty = true;
+      if (this._webStorageSaveTimer) return;
+      this._webStorageSaveTimer = setTimeout(() => {
+        this._webStorageSaveTimer = null;
+        this.flushWebStorageSave();
+      }, 100);
+    }
+
+    flushWebStorageSave() {
+      if (this._webStorageSaveTimer) {
+        clearTimeout(this._webStorageSaveTimer);
+        this._webStorageSaveTimer = null;
+      }
+      if (!this._webStorageDirty || !this.spec?.installationId || !window.__wasmanyFS?.saveWebStorage) {
+        this._webStorageDirty = false;
+        return Promise.resolve();
+      }
+      this._webStorageDirty = false;
+      const originsSnap = Object.create(null);
+      const src = this.webStorageByOrigin || Object.create(null);
+      for (const orig of Object.keys(src)) {
+        const b = src[orig];
+        if (!b || typeof b !== 'object') continue;
+        const copy = Object.assign(Object.create(null), b);
+        if (Object.keys(copy).length > 0) originsSnap[orig] = copy;
+      }
+      const payload = Object.assign(Object.create(null), { __v: 2, origins: originsSnap });
+      return window.__wasmanyFS.saveWebStorage(this.spec.installationId, payload)
+        .catch(err => this.appendLog('[webstorage] ' + (err && err.message ? err.message : err)));
+    }
+
+    applyWebStorageSync(cfg, msg) {
+      if (!cfg || cfg.isSimBrowser === true) return;
+      const storageOrigin = resolveWebViewStorageOrigin(cfg);
+      if (!storageOrigin) return;
+      const op = String(msg.op || '');
+      const k = typeof msg.key === 'string' ? msg.key : '';
+      const v = typeof msg.value === 'string' ? msg.value : String(msg.value ?? '');
+      this.webStorageByOrigin ??= Object.create(null);
+      if (op === 'clear') {
+        const bucket = this.webStorageByOrigin[storageOrigin];
+        if (!bucket || Object.keys(bucket).length === 0) return;
+        delete this.webStorageByOrigin[storageOrigin];
+        this.scheduleWebStorageSave();
+        return;
+      }
+      if (k === '') return;
+      if (op === 'remove') {
+        const bucket = this.webStorageByOrigin[storageOrigin];
+        if (!bucket || !Object.prototype.hasOwnProperty.call(bucket, k)) return;
+        delete bucket[k];
+        if (Object.keys(bucket).length === 0) delete this.webStorageByOrigin[storageOrigin];
+        this.scheduleWebStorageSave();
+        return;
+      }
+      if (op === 'set') {
+        let bucket = this.webStorageByOrigin[storageOrigin];
+        if (bucket && Object.prototype.hasOwnProperty.call(bucket, k) && bucket[k] === v) return;
+        let totalKeys = 0;
+        let totalBytes = 0;
+        let originCount = 0;
+        for (const orig of Object.keys(this.webStorageByOrigin)) {
+          originCount++;
+          const b = this.webStorageByOrigin[orig];
+          for (const ek of Object.keys(b)) {
+            totalKeys++;
+            totalBytes += webStorageEncoder.encode(ek).byteLength + webStorageEncoder.encode(b[ek]).byteLength;
+          }
+        }
+        if (!bucket && originCount >= MAX_APP_WEBSTORAGE_ORIGINS) {
+          this.appendLog('[webstorage] Origin quota exceeded');
+          return;
+        }
+        const exists = !!(bucket && Object.prototype.hasOwnProperty.call(bucket, k));
+        const oldBytes = exists ? (webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(bucket[k]).byteLength) : 0;
+        const nextBytes = totalBytes - oldBytes + webStorageEncoder.encode(k).byteLength + webStorageEncoder.encode(v).byteLength;
+        const nextKeys = exists ? totalKeys : totalKeys + 1;
+        if (nextKeys > MAX_APP_WEBSTORAGE_KEYS || nextBytes > MAX_APP_WEBSTORAGE_BYTES) {
+          this.appendLog('[webstorage] Storage quota exceeded');
+          return;
+        }
+        if (!bucket) {
+          bucket = Object.create(null);
+          this.webStorageByOrigin[storageOrigin] = bucket;
+        }
+        bucket[k] = v;
+        this.scheduleWebStorageSave();
+      }
     }
 
     evalInWebView(frame, script, reply) {
@@ -5438,8 +5742,12 @@
             const reply = frame.__wasmanyPendingEvals?.get(msg.evalId);
             if (reply) {
               frame.__wasmanyPendingEvals.delete(msg.evalId);
-              this.sendWebValue(reply, msg.value ?? 'null');
+              this.sendWebValue(reply, String(msg.value ?? 'null'), String(msg.error || ''));
             }
+            break;
+          }
+          case 'webStorageSync': {
+            this.applyWebStorageSync(cfg, msg);
             break;
           }
           case 'jsInterface': {
@@ -5565,12 +5873,19 @@
         }
         const ctl = frameAssetControllers.get(frame);
         const bridge = page?.webBridge || null;
+        const effBase = ctl ? ctl.base : (docURL || '');
+        const storageOrigin = resolveWebViewStorageOrigin({
+          origin: ctl ? ctl.origin : null,
+          base: effBase,
+          isSimBrowser: !!isSimBrowser,
+        });
         this.mountOpaqueWebView(frame, {
           html: source || '',
           assets: ctl ? ctl.assets : [],
           hasAssetBridge: !!ctl,
-          base: ctl ? ctl.base : (docURL || ''),
+          base: effBase,
           origin: ctl ? ctl.origin : null,
+          storageOrigin,
           local: ctl ? ctl.local : false,
           instanceId: this.id,
           isSimBrowser: !!isSimBrowser,
@@ -5583,6 +5898,7 @@
           wkUserScripts: [],
           customSchemes: [],
           fullWebIntercept: false,
+          initialLocalStorage: this.getWebStorageForOrigin(storageOrigin, !!isSimBrowser),
         });
       };
       if (localWebURL(url) || this.platform === 'android' && (page?.webIntercepted || /^file:\/\/(?:localhost)?\/+android_asset\//i.test(url))) {
@@ -5595,6 +5911,7 @@
     }
 
     clearFullWebView() {
+      this.drainPendingEvalScripts();
       if (!this.fullWebFrame) return;
       const oldFrame = this.fullWebFrame;
       this.fullWebFrame = null;
@@ -5659,14 +5976,22 @@
           }
           if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
           if (html == null) throw new Error('WebView document unavailable');
+          const effBase = ctl ? ctl.base : baseURL;
+          const storageOrigin = resolveWebViewStorageOrigin({
+            origin: ctl ? ctl.origin : null,
+            baseURL,
+            base: effBase,
+            isSimBrowser: false,
+          });
           this.mountOpaqueWebView(ifr, {
             html,
             assets: ctl ? ctl.assets : [],
             hasAssetBridge: !!ctl,
-            base: ctl ? ctl.base : baseURL,
+            base: effBase,
             baseURL,
             urlPath,
             origin: ctl ? ctl.origin : null,
+            storageOrigin,
             local: ctl ? ctl.local : false,
             instanceId: this.id,
             isSimBrowser: false,
@@ -5679,13 +6004,18 @@
             wkUserScripts,
             customSchemes,
             fullWebIntercept: true,
+            initialLocalStorage: this.getWebStorageForOrigin(storageOrigin, false),
           }, (guestHasContent) => {
             if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
             this.fullWebReady = true;
             this.appendLog(`[webview] Mounted ${baseURL} (${(wv.html || '').length}B, ifaces=[${jsIfaces.join(',')}], wkHandlers=[${wkHandlers.join(',')}], scripts=${wkUserScripts.length})`);
             const queued = this.pendingEvalScripts.splice(0);
-            for (const sc of queued) {
-              this.evalInWebView(ifr, sc);
+            for (const item of queued) {
+              if (item && typeof item === 'object') {
+                this.evalInWebView(ifr, item.script, item.reply);
+              } else {
+                this.evalInWebView(ifr, item);
+              }
             }
             const hasContent = Boolean(this.hasWebViewContent(wv.html, '', {}) || guestHasContent);
             this.fullWebMountState = hasContent ? 'content' : 'empty';
@@ -5695,6 +6025,7 @@
           if (this.fullWebFrame !== ifr || !ifr.isConnected) return;
           this.fullWebReady = false;
           this.fullWebMountState = 'failed';
+          this.drainPendingEvalScripts(String((err && err.message) || err));
           this.appendLog('[webview-mount-err] ' + String((err && err.message) || err));
         }
       })();

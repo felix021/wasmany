@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,7 +64,13 @@ func main() {
 	dumpUI := flag.Bool("ui", false, "Print full UI JSON snapshot after boot")
 	dumpVFS := flag.Bool("vfs", false, "List VFS files and sizes after boot")
 	traceExc := flag.Bool("trace-exc", false, "Log caught Dalvik exceptions")
+	traceSVC := flag.Bool("trace-svc", false, "Log native ARM64 SVC #0 syscalls")
+	traceTraps := flag.Bool("trace-traps", false, "Log native ARM64 Bionic/JNI trap calls")
+	traceHTTP := flag.Bool("trace-http", false, "Log guest HTTP/TCP network requests")
 	traceFilter := flag.String("trace-filter", "", "Log Dalvik method calls matching class substring")
+	rewriteArg := flag.String("rewrite", "", "Optional comma-separated URL prefix rewrites: https://api.example.com=http://127.0.0.1:18080")
+	mockServerArg := flag.String("mock-server", "", "Optional catch-all mock HTTP server base URL (forwards full target URL via X-WasmAny-Target-URL)")
+	tapDialogArg := flag.Int("tap-dialog", -1, "Optional post-boot dialog button index to click (e.g. 1 for Agree)")
 	profile := flag.Bool("profile", false, "Print top Dalvik methods by step count")
 	vfsDir := flag.String("vfs-dir", "", "Optional host directory to use as Android VFS root")
 	jsCall := flag.String("js-call", "", "Optional post-boot WebView JS bridge call: iface.method:arg")
@@ -259,13 +267,87 @@ func main() {
 	if platform == "ios" {
 		m := mem.New()
 		rt := objc.New(m)
-		vfs := iosfw.NewVFS(tmpDir)
+		vfsRoot := tmpDir
+		if *vfsDir != "" {
+			vfsRoot = *vfsDir
+		}
+		vfs := iosfw.NewVFS(vfsRoot)
 		machoBytes, execName, err := vfs.MountIPA(pkgBytes)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "mount ipa: %v\n", err)
 			os.Exit(1)
 		}
 		env := iosfw.NewEnv(rt, vfs)
+		if env.ReloadKeychain != nil {
+			env.ReloadKeychain()
+		}
+		var iosRewrites [][2]string
+		if *rewriteArg != "" {
+			for _, pair := range strings.Split(*rewriteArg, ",") {
+				if eq := strings.IndexByte(pair, '='); eq > 0 {
+					iosRewrites = append(iosRewrites, [2]string{strings.TrimSpace(pair[:eq]), strings.TrimSpace(pair[eq+1:])})
+				}
+			}
+		}
+		iosMockURL, merr := parseCLIMockServerURL(*mockServerArg)
+		if merr != nil {
+			fmt.Fprintf(os.Stderr, "invalid -mock-server: %v\n", merr)
+			os.Exit(1)
+		}
+		iosHTTPCli := newCLIHTTPClient(iosMockURL != nil)
+		env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) iosfw.HTTPResponse {
+			target := u
+			rewritten := false
+			for _, rw := range iosRewrites {
+				if strings.HasPrefix(target, rw[0]) {
+					target = rw[1] + target[len(rw[0]):]
+					rewritten = true
+					break
+				}
+			}
+			routedToMock := false
+			if !rewritten && iosMockURL != nil {
+				if mt, ok := rewriteURLToMock(u, iosMockURL); ok {
+					target = mt
+					routedToMock = true
+				}
+			}
+			if *traceHTTP {
+				fmt.Printf("[http-fetch] %s %s -> %s (body=%d)\n", method, u, target, len(body))
+			}
+			req, rerr := http.NewRequest(method, target, bytes.NewReader(body))
+			if rerr != nil {
+				return iosfw.HTTPResponse{Err: rerr}
+			}
+			for k, hv := range headers {
+				if strings.EqualFold(strings.TrimSpace(k), "X-WasmAny-Target-URL") {
+					continue
+				}
+				req.Header.Set(k, hv)
+			}
+			if routedToMock {
+				req.Header.Set("X-WasmAny-Target-URL", u)
+			}
+			resp, derr := iosHTTPCli.Do(req)
+			if derr != nil {
+				if *traceHTTP {
+					fmt.Printf("[http-fetch-err] %s %s: %v\n", method, u, derr)
+				}
+				return iosfw.HTTPResponse{Err: derr}
+			}
+			defer resp.Body.Close()
+			rb, _ := io.ReadAll(resp.Body)
+			rh := make(map[string]string, len(resp.Header))
+			for k, vals := range resp.Header {
+				if len(vals) > 0 {
+					rh[k] = vals[0]
+				}
+			}
+			if *traceHTTP {
+				fmt.Printf("[http-fetch-ok] %s %s -> status=%d bytes=%d\n", method, u, resp.StatusCode, len(rb))
+			}
+			return iosfw.HTTPResponse{StatusCode: resp.StatusCode, Headers: rh, Body: rb}
+		}
 		img, err := macho.Load(machoBytes, m, rt.ResolveMachODataSymbol)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "macho load: %v\n", err)
@@ -292,9 +374,22 @@ func main() {
 			env.RunLoopReady()
 		}
 		deadline := time.Now().Add(time.Duration(*waitMs) * time.Millisecond)
+		iosAlertTapped := false
 		for time.Now().Before(deadline) {
 			time.Sleep(min(30*time.Millisecond, time.Until(deadline)))
 			env.TickTimers()
+			if !iosAlertTapped && *tapDialogArg >= 0 {
+				if uiSnap := env.ExportUI(); uiSnap.Alert != nil {
+					fmt.Printf("[wasmany-cli] Tapping iOS alert id=%d action=%d (%q)\n", uiSnap.Alert.DialogID, *tapDialogArg, uiSnap.Alert.Title)
+					if env.SubmitAlert(uiSnap.Alert.DialogID, *tapDialogArg, nil) {
+						iosAlertTapped = true
+						env.TickTimers()
+					}
+				}
+			}
+		}
+		if env.FlushOpenFiles != nil {
+			env.FlushOpenFiles()
 		}
 		if *dumpVFS {
 			for p, data := range vfs.SnapshotFiles() {
@@ -319,9 +414,82 @@ func main() {
 		vfs := androidrt.NewVFS(vfsRoot)
 		env := androidrt.NewEnv(v, vfs)
 		natRT := elfjni.NewLazy(v, env)
+		natRT.TraceSVC = *traceSVC
+		natRT.TraceTraps = *traceTraps
 		natRT.NetDialer = elfjni.DirectNetDialer{}
 		env.DialTCP = func(host string, port int) (io.ReadWriteCloser, error) {
+			if *traceHTTP {
+				fmt.Printf("[http-tcp] dial %s:%d\n", host, port)
+			}
 			return elfjni.DirectNetDialer{}.DialTCP(host, port)
+		}
+		var rewrites [][2]string
+		if *rewriteArg != "" {
+			for _, pair := range strings.Split(*rewriteArg, ",") {
+				if eq := strings.IndexByte(pair, '='); eq > 0 {
+					rewrites = append(rewrites, [2]string{strings.TrimSpace(pair[:eq]), strings.TrimSpace(pair[eq+1:])})
+				}
+			}
+		}
+		mockURL, merr := parseCLIMockServerURL(*mockServerArg)
+		if merr != nil {
+			fmt.Fprintf(os.Stderr, "invalid -mock-server: %v\n", merr)
+			os.Exit(1)
+		}
+		env.PreferHTTPBridge = mockURL != nil
+		httpCli := newCLIHTTPClient(mockURL != nil)
+		env.HTTPFetch = func(method, u string, headers map[string]string, body []byte) androidrt.HTTPResponse {
+			target := u
+			rewritten := false
+			for _, rw := range rewrites {
+				if strings.HasPrefix(target, rw[0]) {
+					target = rw[1] + target[len(rw[0]):]
+					rewritten = true
+					break
+				}
+			}
+			routedToMock := false
+			if !rewritten && mockURL != nil {
+				if mt, ok := rewriteURLToMock(u, mockURL); ok {
+					target = mt
+					routedToMock = true
+				}
+			}
+			if *traceHTTP {
+				fmt.Printf("[http-fetch] %s %s -> %s (body=%d)\n", method, u, target, len(body))
+			}
+			req, rerr := http.NewRequest(method, target, bytes.NewReader(body))
+			if rerr != nil {
+				return androidrt.HTTPResponse{Err: rerr}
+			}
+			for k, hv := range headers {
+				if strings.EqualFold(strings.TrimSpace(k), "X-WasmAny-Target-URL") {
+					continue
+				}
+				req.Header.Set(k, hv)
+			}
+			if routedToMock {
+				req.Header.Set("X-WasmAny-Target-URL", u)
+			}
+			resp, derr := httpCli.Do(req)
+			if derr != nil {
+				if *traceHTTP {
+					fmt.Printf("[http-fetch-err] %s %s: %v\n", method, u, derr)
+				}
+				return androidrt.HTTPResponse{Err: derr}
+			}
+			defer resp.Body.Close()
+			rb, _ := io.ReadAll(resp.Body)
+			rh := make(map[string]string, len(resp.Header))
+			for k, vals := range resp.Header {
+				if len(vals) > 0 {
+					rh[k] = vals[0]
+				}
+			}
+			if *traceHTTP {
+				fmt.Printf("[http-fetch-ok] %s %s -> status=%d bytes=%d\n", method, u, resp.StatusCode, len(rb))
+			}
+			return androidrt.HTTPResponse{StatusCode: resp.StatusCode, Headers: rh, Body: rb}
 		}
 		defer natRT.Close()
 		env.LoadNativeLibrary = natRT.LoadFromAPK
@@ -382,12 +550,24 @@ func main() {
 		}
 		tapIdx := 0
 		nextTapIter := 6
+		dialogTapped := false
 		for i := 0; i < iters; i++ {
 			time.Sleep(50 * time.Millisecond)
 			natRT.PumpALooper()
 			v.DrainQueues(200)
 			env.LayoutIfNeeded()
 			env.TickVSync(float64(time.Now().UnixNano()) / 1e6)
+			if !dialogTapped && *tapDialogArg >= 0 && i >= 6 {
+				if uiSnap := env.ExportUI(); uiSnap.Dialog != nil {
+					fmt.Printf("[wasmany-cli] Tapping dialog id=%d action=%d (%q)\n", uiSnap.Dialog.DialogID, *tapDialogArg, uiSnap.Dialog.Title)
+					if env.SubmitDialog(uiSnap.Dialog.DialogID, *tapDialogArg, nil) {
+						dialogTapped = true
+						natRT.PumpALooper()
+						v.DrainQueues(500)
+						env.LayoutIfNeeded()
+					}
+				}
+			}
 			if tapIdx < len(tapSteps) && i >= nextTapIter {
 				if id := findByText(env.RootView, tapSteps[tapIdx]); id != 0 {
 					fmt.Printf("[wasmany-cli] Tapping view id=%d matching %q\n", id, tapSteps[tapIdx])
@@ -439,8 +619,15 @@ func main() {
 				}
 			}
 		}
+		actSummary := env.MainActivityClass
+		if env.TopAct != nil && env.TopAct.Class != nil {
+			topName := androidvm.DescriptorToClassName(env.TopAct.Class.Descriptor)
+			if topName != "" && topName != env.MainActivityClass {
+				actSummary = env.MainActivityClass + " -> " + topName
+			}
+		}
 		fmt.Printf("[wasmany-cli] Booted Android app %s / %s (%d DEX, %d classes, %d Dalvik steps, %d ARM64 steps)\n",
-			env.PkgName, env.MainActivityClass, len(v.DexFiles), len(v.Classes), v.Steps, natRT.TotalARM64Steps())
+			env.PkgName, actSummary, len(v.DexFiles), len(v.Classes), v.Steps, natRT.TotalARM64Steps())
 		v.Close()
 		if *profile {
 			type kv struct {
@@ -466,4 +653,43 @@ func main() {
 			fmt.Println(string(b))
 		}
 	}
+}
+
+func parseCLIMockServerURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
+		return nil, fmt.Errorf("expected http(s)://host[:port], got %q", raw)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	return u, nil
+}
+
+func newCLIHTTPClient(mockMode bool) *http.Client {
+	cli := &http.Client{Timeout: 8 * time.Second}
+	if mockMode {
+		cli.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return cli
+}
+
+func rewriteURLToMock(rawTarget string, mockBase *url.URL) (string, bool) {
+	if mockBase == nil {
+		return rawTarget, false
+	}
+	tu, err := url.Parse(strings.TrimSpace(rawTarget))
+	if err != nil || (!strings.EqualFold(tu.Scheme, "http") && !strings.EqualFold(tu.Scheme, "https")) || tu.Host == "" {
+		return rawTarget, false
+	}
+	baseStr := strings.TrimRight(mockBase.String(), "/")
+	reqURI := tu.RequestURI()
+	if reqURI == "" || !strings.HasPrefix(reqURI, "/") {
+		reqURI = "/" + reqURI
+	}
+	return baseStr + reqURI, true
 }

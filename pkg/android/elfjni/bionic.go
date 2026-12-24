@@ -93,11 +93,46 @@ func (r *Runtime) getFD(fd int32) *VFSFile {
 }
 
 func (r *Runtime) initBionic() {
-	// Allocate global data slots
-	envArr := r.Mem.Calloc(4, 8)
-	r.Mem.Write64(envArr, r.Mem.AllocCString("HOME="+r.Env.VFS.DataDir))
+	// Allocate global data slots: argv, envp, and trailing Linux Elf64_auxv_t vector
+	procArg0 := "app_process64"
+	if r.Env != nil && r.Env.PkgName != "" {
+		procArg0 = r.Env.PkgName
+	}
+	arg0Ptr := r.Mem.AllocCString(procArg0)
+	r.initArgvAddr = r.Mem.Calloc(2, 8)
+	r.Mem.Write64(r.initArgvAddr, arg0Ptr)
+	r.Mem.Write64(r.initArgvAddr+8, 0)
+
+	r.auxRandomAddr = r.Mem.Calloc(1, 16)
+	for i := uint64(0); i < 16; i++ {
+		r.Mem.Write8(r.auxRandomAddr+i, byte(0x5a+i*17))
+	}
+	// Immediately following 4 envp pointers + NULL terminator (5 qwords): Elf64_auxv_t pairs (2 qwords each).
+	auxPairs := [][2]uint64{
+		{3, 0x7f80400040},      // AT_PHDR
+		{4, 56},                // AT_PHENT
+		{5, 2},                 // AT_PHNUM
+		{6, 4096},              // AT_PAGESZ
+		{7, 0x7f80400000},      // AT_BASE (linker64)
+		{16, 0x3},              // AT_HWCAP
+		{17, 100},              // AT_CLKTCK
+		{23, 0},                // AT_SECURE
+		{25, r.auxRandomAddr},  // AT_RANDOM
+		{31, arg0Ptr},          // AT_EXECFN
+		{0, 0},                 // AT_NULL
+	}
+	envArr := r.Mem.Calloc(uint64(5+2*len(auxPairs)), 8)
+	r.Mem.Write64(envArr+0, r.Mem.AllocCString("HOME="+r.Env.VFS.DataDir))
 	r.Mem.Write64(envArr+8, r.Mem.AllocCString("TMPDIR="+r.Env.VFS.DataDir+"/cache"))
-	r.Mem.Write64(envArr+16, 0)
+	r.Mem.Write64(envArr+16, r.Mem.AllocCString("ANDROID_ROOT=/system"))
+	r.Mem.Write64(envArr+24, r.Mem.AllocCString("ANDROID_DATA=/data"))
+	r.Mem.Write64(envArr+32, 0) // end of envp
+	for i, kv := range auxPairs {
+		off := uint64(40 + i*16)
+		r.Mem.Write64(envArr+off, kv[0])
+		r.Mem.Write64(envArr+off+8, kv[1])
+	}
+	r.initEnvpAddr = envArr
 	r.environAddr = r.Mem.Calloc(1, 8)
 	r.Mem.Write64(r.environAddr, envArr)
 
@@ -898,6 +933,8 @@ func (r *Runtime) initBionic() {
 		}
 		return nil
 	})
+	r.regSym("setbuf", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("setvbuf", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	r.regSym("fflush", func(cpu *arm64.CPU) error {
 		fp := cpu.X[0]
 		if fp != 0 {
@@ -1433,6 +1470,12 @@ func (r *Runtime) initBionic() {
 	r.regSym("strtoul", func(cpu *arm64.CPU) error { return parseIntStr(cpu, true) })
 	r.regSym("strtoull", func(cpu *arm64.CPU) error { return parseIntStr(cpu, true) })
 	r.regSym("strtoll", func(cpu *arm64.CPU) error { return parseIntStr(cpu, false) })
+	r.regSym("strtoumax", func(cpu *arm64.CPU) error { return parseIntStr(cpu, true) })
+	r.regSym("strtoimax", func(cpu *arm64.CPU) error { return parseIntStr(cpu, false) })
+	r.regSym("__system_property_foreach", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
 	r.regSym("iswspace", func(cpu *arm64.CPU) error {
 		if unicode.IsSpace(rune(cpu.X[0])) {
 			cpu.X[0] = 1
@@ -2526,10 +2569,22 @@ func (r *Runtime) initBionic() {
 	})
 	r.regSym("getauxval", func(cpu *arm64.CPU) error {
 		switch cpu.X[0] {
+		case 3: // AT_PHDR
+			cpu.X[0] = 0x7f80400040
+		case 4: // AT_PHENT
+			cpu.X[0] = 56
+		case 5: // AT_PHNUM
+			cpu.X[0] = 2
 		case 6: // AT_PAGESZ
 			cpu.X[0] = 4096
-		case 16: // AT_HWCAP: report baseline ARMv8.0 FP + ASIMD only (no optional crypto/CRC32/LSE extensions)
+		case 7: // AT_BASE (/system/bin/linker64)
+			cpu.X[0] = 0x7f80400000
+		case 16: // AT_HWCAP: baseline ARMv8.0 FP + ASIMD
 			cpu.X[0] = 0x3
+		case 17: // AT_CLKTCK
+			cpu.X[0] = 100
+		case 25: // AT_RANDOM
+			cpu.X[0] = r.auxRandomAddr
 		default:
 			cpu.X[0] = 0
 		}
@@ -2583,12 +2638,229 @@ func (r *Runtime) initBionic() {
 				val = "arm64-v8a"
 			}
 		}
+		if r.TraceSVC {
+			r.log("[prop] get %q -> %q", k, val)
+		}
 		if dst != 0 {
 			_ = r.Mem.WriteBytes(dst, append([]byte(val), 0))
 		}
 		cpu.X[0] = uint64(len(val))
 		return nil
 	})
+	r.regSym("android_get_device_api_level", func(cpu *arm64.CPU) error {
+		sdk := 34
+		if r.Env != nil && r.Env.HW != nil {
+			if s := r.Env.HW.GetConfig().Device.SDKInt; s > 0 {
+				sdk = s
+			}
+		}
+		cpu.X[0] = uint64(sdk)
+		return nil
+	})
+	r.regSym("ASharedMemory_create", func(cpu *arm64.CPU) error {
+		name := "ashmem"
+		if cpu.X[0] != 0 {
+			if s := r.Mem.ReadCString(cpu.X[0]); s != "" {
+				name = s
+			}
+		}
+		sz := int(cpu.X[1])
+		if sz < 0 || sz > (128<<20) {
+			r.setErrno(cpu, errEINVAL)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		fd := r.allocFD(&VFSFile{Path: "/memfd:" + name, Data: make([]byte, sz), Flags: 2})
+		cpu.X[0] = uint64(int64(fd))
+		return nil
+	})
+	r.regSym("ASharedMemory_getSize", func(cpu *arm64.CPU) error {
+		if f := r.getFD(int32(cpu.X[0])); f != nil {
+			f.mu.Lock()
+			sz := len(f.Data)
+			f.mu.Unlock()
+			cpu.X[0] = uint64(sz)
+			return nil
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("ASharedMemory_setProt", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
+	sendfileFn := func(cpu *arm64.CPU) error {
+		outFD := int32(cpu.X[0])
+		inFD := int32(cpu.X[1])
+		offPtr := cpu.X[2]
+		count := int(cpu.X[3])
+		inF := r.getFD(inFD)
+		outF := r.getFD(outFD)
+		if inF == nil || outF == nil || count < 0 {
+			r.setErrno(cpu, errEBADF)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
+		inF.mu.Lock()
+		pos := int(inF.Offset)
+		if offPtr != 0 {
+			pos = int(int64(r.Mem.Read64(offPtr)))
+		}
+		if pos < 0 || pos >= len(inF.Data) {
+			inF.mu.Unlock()
+			cpu.X[0] = 0
+			return nil
+		}
+		end := pos + count
+		if end > len(inF.Data) {
+			end = len(inF.Data)
+		}
+		chunk := append([]byte(nil), inF.Data[pos:end]...)
+		if offPtr != 0 {
+			r.Mem.Write64(offPtr, uint64(end))
+		} else {
+			inF.Offset = int64(end)
+		}
+		inF.mu.Unlock()
+		outF.mu.Lock()
+		if int(outF.Offset) == len(outF.Data) {
+			outF.Data = append(outF.Data, chunk...)
+		} else {
+			need := int(outF.Offset) + len(chunk)
+			if need > len(outF.Data) {
+				next := make([]byte, need)
+				copy(next, outF.Data)
+				outF.Data = next
+			}
+			copy(outF.Data[int(outF.Offset):], chunk)
+		}
+		outF.Offset += int64(len(chunk))
+		p := outF.Path
+		snap := append([]byte(nil), outF.Data...)
+		outF.mu.Unlock()
+		if p != "" && !strings.HasPrefix(p, "/memfd:") && r.Env != nil && r.Env.VFS != nil {
+			_ = r.Env.VFS.WriteFile(p, snap)
+		}
+		cpu.X[0] = uint64(len(chunk))
+		return nil
+	}
+	r.regSym("sendfile", sendfileFn)
+	r.regSym("sendfile64", sendfileFn)
+	readWideASCII := func(wptr uint64) (string, int) {
+		if wptr == 0 {
+			return "", 0
+		}
+		var b []byte
+		for i := 0; i < 256; i++ {
+			wc := r.Mem.Read32(wptr + uint64(i*4))
+			if wc == 0 || wc >= 0x80 {
+				break
+			}
+			b = append(b, byte(wc))
+		}
+		return string(b), len(b)
+	}
+	for _, sym := range []string{"wcstoul", "wcstoull"} {
+		r.regSym(sym, func(cpu *arm64.CPU) error {
+			s, _ := readWideASCII(cpu.X[0])
+			endPtr := cpu.X[1]
+			base := int(int32(cpu.X[2]))
+			trim := strings.TrimLeft(s, " \t\n\r")
+			lead := len(s) - len(trim)
+			endIdx := 0
+			for endIdx < len(trim) {
+				c := trim[endIdx]
+				if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (endIdx == 0 && (c == '+' || c == '-')) {
+					endIdx++
+				} else {
+					break
+				}
+			}
+			u, err := strconv.ParseUint(strings.TrimPrefix(trim[:endIdx], "+"), base, 64)
+			if err != nil {
+				if endPtr != 0 {
+					r.Mem.Write64(endPtr, cpu.X[0])
+				}
+				cpu.X[0] = 0
+				return nil
+			}
+			if endPtr != 0 {
+				r.Mem.Write64(endPtr, cpu.X[0]+uint64((lead+endIdx)*4))
+			}
+			cpu.X[0] = u
+			return nil
+		})
+	}
+	for _, sym := range []string{"wcstol", "wcstoll"} {
+		r.regSym(sym, func(cpu *arm64.CPU) error {
+			s, _ := readWideASCII(cpu.X[0])
+			endPtr := cpu.X[1]
+			base := int(int32(cpu.X[2]))
+			trim := strings.TrimLeft(s, " \t\n\r")
+			lead := len(s) - len(trim)
+			endIdx := 0
+			for endIdx < len(trim) {
+				c := trim[endIdx]
+				if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (endIdx == 0 && (c == '+' || c == '-')) {
+					endIdx++
+				} else {
+					break
+				}
+			}
+			v, err := strconv.ParseInt(trim[:endIdx], base, 64)
+			if err != nil {
+				if endPtr != 0 {
+					r.Mem.Write64(endPtr, cpu.X[0])
+				}
+				cpu.X[0] = 0
+				return nil
+			}
+			if endPtr != 0 {
+				r.Mem.Write64(endPtr, cpu.X[0]+uint64((lead+endIdx)*4))
+			}
+			cpu.X[0] = uint64(v)
+			return nil
+		})
+	}
+	for _, sym := range []string{"wcstod", "wcstold", "wcstof"} {
+		symName := sym
+		r.regSym(symName, func(cpu *arm64.CPU) error {
+			s, _ := readWideASCII(cpu.X[0])
+			endPtr := cpu.X[1]
+			trim := strings.TrimLeft(s, " \t\n\r")
+			lead := len(s) - len(trim)
+			endIdx := 0
+			for endIdx < len(trim) {
+				c := trim[endIdx]
+				if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+					endIdx++
+				} else {
+					break
+				}
+			}
+			f, err := strconv.ParseFloat(trim[:endIdx], 64)
+			if err != nil {
+				if endPtr != 0 {
+					r.Mem.Write64(endPtr, cpu.X[0])
+				}
+				cpu.V[0][0], cpu.V[0][1] = 0, 0
+				return nil
+			}
+			if endPtr != 0 {
+				r.Mem.Write64(endPtr, cpu.X[0]+uint64((lead+endIdx)*4))
+			}
+			if symName == "wcstof" {
+				cpu.V[0][0] = uint64(math.Float32bits(float32(f)))
+				cpu.V[0][1] = 0
+			} else if symName == "wcstold" {
+				cpu.V[0][0], cpu.V[0][1] = float64ToBinary128(f)
+			} else {
+				cpu.V[0][0] = math.Float64bits(f)
+				cpu.V[0][1] = 0
+			}
+			return nil
+		})
+	}
 	r.regSym("__system_property_find", func(cpu *arm64.CPU) error {
 		k := r.Mem.ReadCString(cpu.X[0])
 		if r.Env != nil && r.Env.HW != nil {
@@ -2777,6 +3049,10 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
+	r.regSym("sigaction64", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
 	r.regSym("sigaction", func(cpu *arm64.CPU) error {
 		signum := int(cpu.X[0])
 		actPtr, oldPtr := cpu.X[1], cpu.X[2]
@@ -2875,7 +3151,58 @@ func (r *Runtime) initBionic() {
 			va = r.symTramp[name]
 			r.trapMu.RUnlock()
 		}
+		if va == 0 {
+			r.log("[dlsym-miss] %q (handle=0x%x LR=0x%x)", name, cpu.X[0], cpu.X[30])
+		} else if r.TraceSVC {
+			r.log("[dlsym] %q -> 0x%x", name, va)
+		}
 		cpu.X[0] = va
+		return nil
+	})
+	resolveSymByName := func(name string) uint64 {
+		switch name {
+		case "environ":
+			return r.environAddr
+		case "stderr":
+			return r.stderrAddr
+		case "__sF":
+			return r.sFAddr
+		}
+		r.mu.Lock()
+		va, ok := r.ExportSyms[name]
+		r.mu.Unlock()
+		if !ok {
+			r.trapMu.RLock()
+			va = r.symTramp[name]
+			r.trapMu.RUnlock()
+		}
+		return va
+	}
+	r.regSym("__loader_dlsym", func(cpu *arm64.CPU) error {
+		name := r.Mem.ReadCString(cpu.X[1])
+		va := resolveSymByName(name)
+		if va == 0 {
+			r.log("[dlsym-miss] __loader_dlsym %q (handle=0x%x caller=0x%x LR=0x%x)", name, cpu.X[0], cpu.X[2], cpu.X[30])
+		}
+		cpu.X[0] = va
+		return nil
+	})
+	// Bionic linker64 internal do_dlsym(void* handle, const char* sym_name, const char* sym_ver, const void* caller_addr, void** symbol)
+	r.regSym("__dl__Z8do_dlsymPvPKcS1_PKvPS_", func(cpu *arm64.CPU) error {
+		name := r.Mem.ReadCString(cpu.X[1])
+		outSymPtr := cpu.X[4]
+		va := resolveSymByName(name)
+		if va == 0 {
+			r.log("[dlsym-miss] do_dlsym %q (handle=0x%x caller=0x%x LR=0x%x)", name, cpu.X[0], cpu.X[3], cpu.X[30])
+		}
+		if outSymPtr != 0 {
+			r.Mem.Write64(outSymPtr, va)
+		}
+		if va != 0 {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
 		return nil
 	})
 	r.regSym("dladdr", func(cpu *arm64.CPU) error {
@@ -2908,17 +3235,41 @@ func (r *Runtime) initBionic() {
 		}
 		r.mu.Unlock()
 		if hit == nil {
+			r.trapMu.RLock()
+			jniName := r.jniFuncNames[addr]
+			trpName := r.trapNames[addr]
+			r.trapMu.RUnlock()
+			if jniName != "" {
+				r.Mem.Write64(infoPtr+0, r.internDladdrString("/system/lib64/libart.so"))
+				r.Mem.Write64(infoPtr+8, 0x7f80200000)
+				r.Mem.Write64(infoPtr+16, r.internDladdrString(jniName))
+				r.Mem.Write64(infoPtr+24, addr)
+				cpu.X[0] = 1
+				return nil
+			}
+			if trpName != "" {
+				r.Mem.Write64(infoPtr+0, r.internDladdrString("/apex/com.android.runtime/lib64/bionic/libc.so"))
+				r.Mem.Write64(infoPtr+8, 0x7f80000000)
+				r.Mem.Write64(infoPtr+16, r.internDladdrString(trpName))
+				r.Mem.Write64(infoPtr+24, addr)
+				cpu.X[0] = 1
+				return nil
+			}
 			cpu.X[0] = 0
 			return nil
 		}
-		libPath := "/data/app/app/lib/arm64/lib" + hit.Name + ".so"
-		if r.Env != nil && r.Env.PkgName != "" {
-			libPath = "/data/app/" + r.Env.PkgName + "/lib/arm64/lib" + hit.Name + ".so"
+		if hit.NameAddr != 0 {
+			r.Mem.Write64(infoPtr+0, hit.NameAddr)
+		} else {
+			libPath := "/data/app/app/lib/arm64/lib" + hit.Name + ".so"
+			if r.Env != nil && r.Env.PkgName != "" {
+				libPath = "/data/app/" + r.Env.PkgName + "/lib/arm64/lib" + hit.Name + ".so"
+			}
+			r.Mem.Write64(infoPtr+0, r.internDladdrString(libPath))
 		}
-		r.Mem.Write64(infoPtr+0, r.Mem.AllocCString(libPath))
 		r.Mem.Write64(infoPtr+8, hit.Base)
 		if bestName != "" {
-			r.Mem.Write64(infoPtr+16, r.Mem.AllocCString(bestName))
+			r.Mem.Write64(infoPtr+16, r.internDladdrString(bestName))
 			r.Mem.Write64(infoPtr+24, bestAddr)
 		}
 		cpu.X[0] = 1
@@ -3556,13 +3907,173 @@ func (r *Runtime) initBionic() {
 	})
 
 	// ---- Process stubs (not applicable in browser sandbox) ----
-	for _, fn := range []string{"fork", "execvp", "waitpid"} {
+	for _, fn := range []string{"fork", "vfork"} {
+		r.regSym(fn, func(cpu *arm64.CPU) error {
+			r.setErrno(cpu, errEAGAIN)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		})
+	}
+	for _, fn := range []string{"execvp", "execve", "execv", "waitpid"} {
 		r.regSym(fn, func(cpu *arm64.CPU) error {
 			r.setErrno(cpu, errENOSYS)
 			cpu.X[0] = ^uint64(0)
 			return nil
 		})
 	}
+	var rand48Mu sync.Mutex
+	var rand48State uint64 = 0x1234abcd330e
+	stepRand48 := func() uint64 {
+		rand48Mu.Lock()
+		rand48State = (0x5deece66d*rand48State + 0xb) & ((1 << 48) - 1)
+		v := rand48State
+		rand48Mu.Unlock()
+		return v
+	}
+	r.regSym("srand48", func(cpu *arm64.CPU) error {
+		rand48Mu.Lock()
+		rand48State = ((cpu.X[0] & 0xffffffff) << 16) | 0x330e
+		rand48Mu.Unlock()
+		return nil
+	})
+	r.regSym("lrand48", func(cpu *arm64.CPU) error {
+		cpu.X[0] = stepRand48() >> 17
+		return nil
+	})
+	r.regSym("mrand48", func(cpu *arm64.CPU) error {
+		cpu.X[0] = uint64(int64(int32(stepRand48() >> 16)))
+		return nil
+	})
+	r.regSym("drand48", func(cpu *arm64.CPU) error {
+		f := float64(stepRand48()) / float64(uint64(1)<<48)
+		cpu.V[0][0] = math.Float64bits(f)
+		cpu.V[0][1] = 0
+		return nil
+	})
+	// IEEE-754 classification functions (libm / WebKit JSC / Yoga Flexbox)
+	isNaN64 := func(cpu *arm64.CPU) error {
+		if math.IsNaN(math.Float64frombits(cpu.V[0][0])) {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isNaN32 := func(cpu *arm64.CPU) error {
+		if math.IsNaN(float64(math.Float32frombits(uint32(cpu.V[0][0])))) {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isInf64 := func(cpu *arm64.CPU) error {
+		f := math.Float64frombits(cpu.V[0][0])
+		if math.IsInf(f, 1) {
+			cpu.X[0] = 1
+		} else if math.IsInf(f, -1) {
+			cpu.X[0] = ^uint64(0)
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isInf32 := func(cpu *arm64.CPU) error {
+		f := float64(math.Float32frombits(uint32(cpu.V[0][0])))
+		if math.IsInf(f, 1) {
+			cpu.X[0] = 1
+		} else if math.IsInf(f, -1) {
+			cpu.X[0] = ^uint64(0)
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isFin64 := func(cpu *arm64.CPU) error {
+		f := math.Float64frombits(cpu.V[0][0])
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isFin32 := func(cpu *arm64.CPU) error {
+		f := float64(math.Float32frombits(uint32(cpu.V[0][0])))
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isNaN128 := func(cpu *arm64.CPU) error {
+		na, _, _ := classifyBinary128(cpu.V[0][0], cpu.V[0][1])
+		if na {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isInf128 := func(cpu *arm64.CPU) error {
+		_, infSign, _ := classifyBinary128(cpu.V[0][0], cpu.V[0][1])
+		if infSign > 0 {
+			cpu.X[0] = 1
+		} else if infSign < 0 {
+			cpu.X[0] = ^uint64(0)
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	isFin128 := func(cpu *arm64.CPU) error {
+		_, _, fin := classifyBinary128(cpu.V[0][0], cpu.V[0][1])
+		if fin {
+			cpu.X[0] = 1
+		} else {
+			cpu.X[0] = 0
+		}
+		return nil
+	}
+	for _, sym := range []string{"isnan", "__isnan"} {
+		r.regSym(sym, isNaN64)
+	}
+	for _, sym := range []string{"isnanl", "__isnanl"} {
+		r.regSym(sym, isNaN128)
+	}
+	for _, sym := range []string{"isnanf", "__isnanf"} {
+		r.regSym(sym, isNaN32)
+	}
+	for _, sym := range []string{"isinf", "__isinf"} {
+		r.regSym(sym, isInf64)
+	}
+	for _, sym := range []string{"isinfl", "__isinfl"} {
+		r.regSym(sym, isInf128)
+	}
+	for _, sym := range []string{"isinff", "__isinff"} {
+		r.regSym(sym, isInf32)
+	}
+	for _, sym := range []string{"isfinite", "__isfinite", "finite"} {
+		r.regSym(sym, isFin64)
+	}
+	for _, sym := range []string{"isfinitel", "__isfinitel"} {
+		r.regSym(sym, isFin128)
+	}
+	for _, sym := range []string{"isfinitef", "__isfinitef", "finitef"} {
+		r.regSym(sym, isFin32)
+	}
+	r.regSym("sigaltstack", func(cpu *arm64.CPU) error {
+		if oldSS := cpu.X[1]; oldSS != 0 {
+			r.Mem.Write64(oldSS+0, 0)
+			r.Mem.Write32(oldSS+8, 2) // SS_DISABLE
+			r.Mem.Write64(oldSS+16, 0)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("rtld_db_dlactivity", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("__dl_rtld_db_dlactivity", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	for _, fn := range []string{"setsid", "setpgid", "setuid", "setgid", "setgroups", "chroot"} {
 		r.regSym(fn, func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	}
@@ -3676,13 +4187,33 @@ func (r *Runtime) initBionicFS() {
 	}
 
 	r.regSym("open", func(cpu *arm64.CPU) error {
+		if cpu.X[0] == 0 {
+			r.setErrno(cpu, 14) // EFAULT
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		p := r.Mem.ReadCString(cpu.X[0])
+		if p == "" {
+			r.setErrno(cpu, errENOENT)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		fd := openPath(cpu, p, int(cpu.X[1]))
 		cpu.X[0] = uint64(int64(fd))
 		return nil
 	})
 	r.regSym("__open_2", func(cpu *arm64.CPU) error {
+		if cpu.X[0] == 0 {
+			r.setErrno(cpu, 14)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		p := r.Mem.ReadCString(cpu.X[0])
+		if p == "" {
+			r.setErrno(cpu, errENOENT)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		fd := openPath(cpu, p, int(cpu.X[1]))
 		cpu.X[0] = uint64(int64(fd))
 		return nil
@@ -3699,8 +4230,18 @@ func (r *Runtime) initBionicFS() {
 		return readFn(cpu)
 	})
 	r.regSym("openat", func(cpu *arm64.CPU) error {
+		if cpu.X[1] == 0 {
+			r.setErrno(cpu, 14)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		dirfd := int32(cpu.X[0])
 		p := r.Mem.ReadCString(cpu.X[1])
+		if p == "" {
+			r.setErrno(cpu, errENOENT)
+			cpu.X[0] = ^uint64(0)
+			return nil
+		}
 		flags := int(cpu.X[2])
 		if !strings.HasPrefix(p, "/") && dirfd >= 0 {
 			if df := r.getFD(dirfd); df != nil {
@@ -4681,13 +5222,78 @@ func (r *Runtime) initBionicFS() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regSym("sigprocmask", func(cpu *arm64.CPU) error {
+	sigprocmaskFn := func(cpu *arm64.CPU) error {
 		if old := cpu.X[2]; old != 0 {
 			r.Mem.Write64(old, 0)
 		}
 		cpu.X[0] = 0
 		return nil
+	}
+	r.regSym("sigprocmask", sigprocmaskFn)
+	r.regSym("sigprocmask64", sigprocmaskFn)
+	// Android NDK ASensorManager stubs (libandroid.so)
+	sensorMgrHandle := r.Mem.Malloc(64)
+	sensorQueueHandle := r.Mem.Malloc(64)
+	r.regSym("ASensorManager_getInstance", func(cpu *arm64.CPU) error {
+		cpu.X[0] = sensorMgrHandle
+		return nil
 	})
+	r.regSym("ASensorManager_getInstanceForPackage", func(cpu *arm64.CPU) error {
+		cpu.X[0] = sensorMgrHandle
+		return nil
+	})
+	r.regSym("ASensorManager_getDefaultSensor", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0 // no physical hardware sensor attached
+		return nil
+	})
+	r.regSym("ASensorManager_getDefaultSensorEx", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("ASensorManager_getSensorList", func(cpu *arm64.CPU) error {
+		if listPtr := cpu.X[1]; listPtr != 0 {
+			r.Mem.Write64(listPtr, 0)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("ASensorManager_createEventQueue", func(cpu *arm64.CPU) error {
+		cpu.X[0] = sensorQueueHandle
+		return nil
+	})
+	r.regSym("ASensorManager_destroyEventQueue", func(cpu *arm64.CPU) error {
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("ASensorEventQueue_enableSensor", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("ASensorEventQueue_disableSensor", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("ASensorEventQueue_setEventRate", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("ASensorEventQueue_hasEvents", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("ASensorEventQueue_getEvents", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	for _, ssym := range []string{"ASensor_getFifoMaxEventCount", "ASensor_getFifoReservedEventCount", "ASensor_getReportingMode", "ASensor_isWakeUpSensor", "ASensor_isDirectChannelTypeSupported", "ASensor_getHighestDirectReportRateLevel", "ASensor_getMinDelay", "ASensor_getType"} {
+		r.regSym(ssym, func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	}
+	emptySensorStr := r.Mem.AllocCString("android.sensor.accelerometer")
+	r.regSym("ASensor_getStringType", func(cpu *arm64.CPU) error { cpu.X[0] = emptySensorStr; return nil })
+	r.regSym("ASensor_getName", func(cpu *arm64.CPU) error { cpu.X[0] = emptySensorStr; return nil })
+	r.regSym("ASensor_getVendor", func(cpu *arm64.CPU) error { cpu.X[0] = emptySensorStr; return nil })
+	r.regSym("sigfillset64", func(cpu *arm64.CPU) error {
+		if cpu.X[0] != 0 {
+			r.Mem.Write64(cpu.X[0], ^uint64(0))
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("sigemptyset64", func(cpu *arm64.CPU) error {
+		if cpu.X[0] != 0 {
+			r.Mem.Write64(cpu.X[0], 0)
+		}
+		cpu.X[0] = 0
+		return nil
+	})
+	r.regSym("sigaddset64", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("sigdelset64", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
+	r.regSym("sigismember64", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	r.regSym("getpagesize", func(cpu *arm64.CPU) error {
 		cpu.X[0] = 4096
 		return nil
@@ -5299,4 +5905,53 @@ func (r *Runtime) initBionicFS() {
 		}
 		return nil
 	})
+}
+
+
+// float64ToBinary128 converts a float64 into AArch64 LP64 IEEE-754 binary128 (Q0 low/high 64-bit words).
+func float64ToBinary128(f float64) (lo, hi uint64) {
+	bits := math.Float64bits(f)
+	sign := (bits >> 63) << 63
+	exp11 := (bits >> 52) & 0x7ff
+	frac52 := bits & ((1 << 52) - 1)
+	switch exp11 {
+	case 0x7ff:
+		if frac52 != 0 {
+			return 0, sign | (uint64(0x7fff) << 48) | (uint64(1) << 47)
+		}
+		return 0, sign | (uint64(0x7fff) << 48)
+	case 0:
+		if frac52 == 0 {
+			return 0, sign
+		}
+		exp := int64(1 - 1023 + 16383)
+		for (frac52 & (1 << 52)) == 0 {
+			frac52 <<= 1
+			exp--
+		}
+		frac52 &^= (1 << 52)
+		hi = sign | (uint64(exp) << 48) | (frac52 >> 4)
+		lo = (frac52 & 0xf) << 60
+		return lo, hi
+	default:
+		exp15 := uint64(int64(exp11) - 1023 + 16383)
+		hi = sign | (exp15 << 48) | (frac52 >> 4)
+		lo = (frac52 & 0xf) << 60
+		return lo, hi
+	}
+}
+
+func classifyBinary128(lo, hi uint64) (isNaN bool, infSign int, isFinite bool) {
+	exp15 := (hi >> 48) & 0x7fff
+	fracHi := hi & 0x0000ffffffffffff
+	if exp15 != 0x7fff {
+		return false, 0, true
+	}
+	if fracHi != 0 || lo != 0 {
+		return true, 0, false
+	}
+	if (hi >> 63) == 0 {
+		return false, 1, false
+	}
+	return false, -1, false
 }

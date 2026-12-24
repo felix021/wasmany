@@ -41,6 +41,11 @@ func (v *VM) Close() {
 }
 
 // HasGIL reports whether the current goroutine holds the VM GIL.
+// CurrentGoroutineID returns the active Go goroutine identifier for Java Lock/Condition ownership tracking.
+func CurrentGoroutineID() int64 {
+	return curGoroutineID()
+}
+
 func (v *VM) HasGIL() bool {
 	if v == nil {
 		return false

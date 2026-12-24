@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net"
 	"strconv"
@@ -1633,33 +1634,119 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterHostClass("Ljava/time/Instant;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljava/util/Date;", "toInstant", "()Ljava/time/Instant;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		if ms == 0 {
-			ms = time.Now().UnixMilli()
+		var ms int64
+		if self != nil {
+			if d, ok := self.Data.(int64); ok {
+				ms = d
+			} else {
+				ms = self.GetField("fastTime").Long()
+			}
 		}
-		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", ms)), nil
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.UnixMilli(ms).UTC())), nil
 	})
 	v.RegisterNative("Ljava/time/Instant;", "now", "()Ljava/time/Instant;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Now().UnixMilli())), nil
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Now().UTC())), nil
 	})
 	v.RegisterNative("Ljava/time/Instant;", "toEpochMilli", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		return vm.LongVal(ms), nil
+		return vm.LongVal(extractJavaTimeInstant(self).UnixMilli()), nil
 	})
 	v.RegisterNative("Ljava/time/Instant;", "getEpochSecond", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		return vm.LongVal(ms / 1000), nil
+		return vm.LongVal(extractJavaTimeInstant(self).Unix()), nil
 	})
-	v.RegisterHostClass("Ljava/time/ZoneOffset;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/time/ZoneId;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/time/ZoneOffset;", "Ljava/time/ZoneId;")
 	v.RegisterHostClass("Ljava/time/OffsetDateTime;", "Ljava/lang/Object;")
-	v.RegisterStaticField("Ljava/time/ZoneOffset;", "UTC", "Ljava/time/ZoneOffset;", vm.RefVal(v.NewObject("Ljava/time/ZoneOffset;")))
+	utcZone := v.NewObjectWithData("Ljava/time/ZoneOffset;", "UTC")
+	v.RegisterStaticField("Ljava/time/ZoneOffset;", "UTC", "Ljava/time/ZoneOffset;", vm.RefVal(utcZone))
+	v.RegisterNative("Ljava/time/ZoneId;", "systemDefault", "()Ljava/time/ZoneId;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(utcZone), nil
+	})
+	v.RegisterNative("Ljava/time/ZoneId;", "of", "(Ljava/lang/String;)Ljava/time/ZoneId;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		zid := "UTC"
+		if len(args) > 0 && args[0].Ref != nil {
+			zid = v.GoString(args[0].Ref)
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/ZoneId;", zid)), nil
+	})
+	v.RegisterNative("Ljava/time/ZoneId;", "getId", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if s, ok := self.Data.(string); ok && s != "" {
+			return vm.RefVal(v.NewString(s)), nil
+		}
+		return vm.RefVal(v.NewString("UTC")), nil
+	})
+	v.RegisterHostClass("Ljava/time/Clock;", "Ljava/lang/Object;")
+	sysClock := v.NewObjectWithData("Ljava/time/Clock;", utcZone)
+	v.RegisterNative("Ljava/time/Clock;", "systemUTC", "()Ljava/time/Clock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(sysClock), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "systemDefaultZone", "()Ljava/time/Clock;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(sysClock), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "system", "(Ljava/time/ZoneId;)Ljava/time/Clock;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		z := utcZone
+		if len(args) > 0 && args[0].Ref != nil {
+			z = args[0].Ref
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Clock;", z)), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "millis", "()J", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(time.Now().UnixMilli()), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "instant", "()Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "getZone", "()Ljava/time/ZoneId;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			if z, ok := self.Data.(*vm.Object); ok && z != nil {
+				return vm.RefVal(z), nil
+			}
+		}
+		return vm.RefVal(utcZone), nil
+	})
+	v.RegisterNative("Ljava/time/Clock;", "withZone", "(Ljava/time/ZoneId;)Ljava/time/Clock;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		z := utcZone
+		if len(args) > 0 && args[0].Ref != nil {
+			z = args[0].Ref
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Clock;", z)), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "now", "(Ljava/time/Clock;)Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			return v.CallVirtual(args[0].Ref, "instant", "()Ljava/time/Instant;")
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Now().UnixMilli())), nil
+	})
+	v.RegisterStaticField("Ljava/time/Instant;", "EPOCH", "Ljava/time/Instant;", vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Unix(0, 0).UTC())))
+	v.RegisterNative("Ljava/time/Instant;", "ofEpochMilli", "(J)Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.UnixMilli(args[0].Long()).UTC())), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "ofEpochSecond", "(J)Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Unix(args[0].Long(), 0).UTC())), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "ofEpochSecond", "(JJ)Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", time.Unix(args[0].Long(), args[1].Long()).UTC())), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Instant;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), "")
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", t)), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "getNano", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(extractJavaTimeInstant(self).Format(time.RFC3339Nano))), nil
+	})
 	v.RegisterNative("Ljava/time/Instant;", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", ms)), nil
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", extractJavaTimeInstant(self))), nil
 	})
 	v.RegisterNative("Ljava/time/OffsetDateTime;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		return vm.RefVal(v.NewString(time.UnixMilli(ms).UTC().Format(time.RFC3339))), nil
+		return vm.RefVal(v.NewString(extractJavaTimeInstant(self).Format(time.RFC3339))), nil
 	})
 	// Context storage & file helpers
 	v.RegisterNative("Landroid/content/Context;", "createDeviceProtectedStorageContext", "()Landroid/content/Context;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1690,7 +1777,7 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		if clsObj != nil {
 			if c, ok := clsObj.Data.(*vm.Class); ok && c != nil {
 				svcName := vm.DescriptorToClassName(c.Descriptor)
-				if raw, ok2 := e.APKFiles["META-INF/services/"+svcName]; ok2 {
+				if raw, ok2 := e.ReadAPKEntry("META-INF/services/" + svcName); ok2 {
 					seen := make(map[string]bool)
 					for _, ln := range strings.Split(string(raw), "\n") {
 						if idx := strings.IndexByte(ln, '#'); idx >= 0 {
@@ -1832,6 +1919,42 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterNative("Ljava/util/Calendar;", "setTimeInMillis", "(J)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.Data = args[0].Long()
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Calendar;", "setTime", "(Ljava/util/Date;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if d := args[0].Ref; d != nil {
+			if ms, ok := d.Data.(int64); ok {
+				self.Data = ms
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/util/Calendar;", "add", "(II)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ms, ok := self.Data.(int64)
+		if !ok {
+			ms = time.Now().UnixMilli()
+		}
+		t := time.UnixMilli(ms)
+		amt := int(args[1].Int())
+		switch args[0].Int() {
+		case 1: // YEAR
+			t = t.AddDate(amt, 0, 0)
+		case 2: // MONTH
+			t = t.AddDate(0, amt, 0)
+		case 3, 4: // WEEK_OF_YEAR, WEEK_OF_MONTH
+			t = t.AddDate(0, 0, amt*7)
+		case 5, 6, 7: // DAY_OF_MONTH, DAY_OF_YEAR, DAY_OF_WEEK
+			t = t.AddDate(0, 0, amt)
+		case 10, 11: // HOUR, HOUR_OF_DAY
+			t = t.Add(time.Duration(amt) * time.Hour)
+		case 12: // MINUTE
+			t = t.Add(time.Duration(amt) * time.Minute)
+		case 13: // SECOND
+			t = t.Add(time.Duration(amt) * time.Second)
+		case 14: // MILLISECOND
+			t = t.Add(time.Duration(amt) * time.Millisecond)
+		}
+		self.Data = t.UnixMilli()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/Calendar;", "getTime", "()Ljava/util/Date;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -2388,11 +2511,14 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/time/LocalDateTime;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ms, _ := self.Data.(int64)
-		if ms == 0 {
-			ms = time.Now().UnixMilli()
+		t := extractJavaTimeInstant(self)
+		layout := "2006-01-02T15:04:05"
+		if len(args) > 0 && args[0].Ref != nil {
+			if pat, ok := args[0].Ref.Data.(string); ok && pat != "" {
+				layout = javaDatePatternToGoLayout(pat)
+			}
 		}
-		return vm.RefVal(v.NewString(time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05"))), nil
+		return vm.RefVal(v.NewString(t.Format(layout))), nil
 	})
 	v.RegisterNative("Ljava/util/regex/Pattern;", "quote", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		s := v.GoString(args[0].Ref)
@@ -2415,6 +2541,9 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	})
 	v.RegisterNative("Ljava/lang/Throwable;", "addSuppressed", "(Ljava/lang/Throwable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/lang/Throwable;", "getSuppressed", "()[Ljava/lang/Throwable;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewArray("[Ljava/lang/Throwable;", 0)), nil
 	})
 	v.RegisterHostClass("Ljava/lang/Thread$UncaughtExceptionHandler;", "Ljava/lang/Object;")
 	defaultUEH := v.NewObject("Ljava/lang/Thread$UncaughtExceptionHandler;")
@@ -2649,23 +2778,43 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	v.RegisterNative("Landroid/app/Dialog;", "setCanceledOnTouchOutside", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
-	v.RegisterNative("Landroid/app/Dialog;", "getWindow", "()Landroid/view/Window;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	getOrCreateDialogWindow := func(self *vm.Object) *vm.Object {
 		w := self.GetField("_window").Ref
 		if w == nil {
 			w = v.NewObject("Landroid/view/Window;")
 			w.SetField("_callback", vm.RefVal(self))
-			if ctx := self.GetField("_context").Ref; ctx != nil {
-				w.SetField("_act", vm.RefVal(ctx))
-			}
+			w.SetField("_isDialog", vm.IntVal(1))
 			self.SetField("_window", vm.RefVal(w))
-		} else if w.GetField("_callback").Ref == nil {
-			w.SetField("_callback", vm.RefVal(self))
+		} else {
+			w.SetField("_isDialog", vm.IntVal(1))
+			if w.GetField("_callback").Ref == nil {
+				w.SetField("_callback", vm.RefVal(self))
+			}
 		}
-		return vm.RefVal(w), nil
+		return w
+	}
+	v.RegisterNative("Landroid/app/Dialog;", "getWindow", "()Landroid/view/Window;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(getOrCreateDialogWindow(self)), nil
 	})
 	v.RegisterNative("Landroid/app/Dialog;", "setContentView", "(Landroid/view/View;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_contentView", args[0])
+		w := getOrCreateDialogWindow(self)
+		_, _ = v.CallVirtual(w, "setContentView", "(Landroid/view/View;)V", args[0])
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "setContentView", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		w := getOrCreateDialogWindow(self)
+		_, _ = v.CallVirtual(w, "setContentView", "(I)V", args[0])
+		if wc := w.GetField("_windowContent").Ref; wc != nil {
+			if vn := e.getViewNode(wc); vn != nil && len(vn.Children) > 0 {
+				self.SetField("_contentView", vm.RefVal(vn.Children[0].Obj))
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/app/Dialog;", "findViewById", "(I)Landroid/view/View;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		w := getOrCreateDialogWindow(self)
+		return v.CallVirtual(w, "findViewById", "(I)Landroid/view/View;", args[0])
 	})
 	v.RegisterNative("Ljava/lang/System;", "getSecurityManager", "()Ljava/lang/SecurityManager;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
@@ -2892,6 +3041,987 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return vm.BoolVal(false), nil
 	})
+
+	// Holistic java.time.* & java.time.format.* API family (LocalDateTime, LocalTime, ZonedDateTime, OffsetDateTime, Duration, DateTimeFormatter)
+	v.RegisterHostClass("Ljava/time/temporal/TemporalAccessor;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/time/temporal/Temporal;", "Ljava/lang/Object;", "Ljava/time/temporal/TemporalAccessor;")
+	v.RegisterHostClass("Ljava/time/format/DateTimeFormatter;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Ljava/time/format/FormatStyle;", "Ljava/lang/Enum;")
+	v.RegisterHostClass("Ljava/time/format/ResolverStyle;", "Ljava/lang/Enum;")
+	v.RegisterHostClass("Ljava/time/LocalTime;", "Ljava/lang/Object;", "Ljava/time/temporal/Temporal;", "Ljava/lang/Comparable;")
+	v.RegisterHostClass("Ljava/time/ZonedDateTime;", "Ljava/lang/Object;", "Ljava/time/temporal/Temporal;", "Ljava/lang/Comparable;")
+	v.RegisterHostClass("Ljava/time/Duration;", "Ljava/lang/Object;", "Ljava/lang/Comparable;")
+
+	newDTF := func(pat string) *vm.Object {
+		return v.NewObjectWithData("Ljava/time/format/DateTimeFormatter;", pat)
+	}
+	for _, preset := range []struct{ field, pat string }{
+		{"ISO_LOCAL_DATE", "yyyy-MM-dd"},
+		{"ISO_DATE", "yyyy-MM-dd"},
+		{"BASIC_ISO_DATE", "yyyyMMdd"},
+		{"ISO_LOCAL_TIME", "HH:mm:ss"},
+		{"ISO_TIME", "HH:mm:ss"},
+		{"ISO_LOCAL_DATE_TIME", "yyyy-MM-dd'T'HH:mm:ss"},
+		{"ISO_OFFSET_DATE_TIME", "yyyy-MM-dd'T'HH:mm:ssXXX"},
+		{"ISO_ZONED_DATE_TIME", "yyyy-MM-dd'T'HH:mm:ssXXX"},
+		{"ISO_DATE_TIME", "yyyy-MM-dd'T'HH:mm:ssXXX"},
+		{"ISO_INSTANT", "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"},
+		{"RFC_1123_DATE_TIME", "EEE, dd MMM yyyy HH:mm:ss 'GMT'"},
+	} {
+		v.RegisterStaticField("Ljava/time/format/DateTimeFormatter;", preset.field, "Ljava/time/format/DateTimeFormatter;", vm.RefVal(newDTF(preset.pat)))
+	}
+	v.RegisterNative("Ljava/time/format/DateTimeFormatter;", "ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := "yyyy-MM-dd'T'HH:mm:ss"
+		if len(args) > 0 && args[0].Ref != nil {
+			pat = v.GoString(args[0].Ref)
+		}
+		return vm.RefVal(newDTF(pat)), nil
+	})
+	v.RegisterNative("Ljava/time/format/DateTimeFormatter;", "ofPattern", "(Ljava/lang/String;Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := "yyyy-MM-dd'T'HH:mm:ss"
+		if len(args) > 0 && args[0].Ref != nil {
+			pat = v.GoString(args[0].Ref)
+		}
+		return vm.RefVal(newDTF(pat)), nil
+	})
+	for _, fn := range []string{"ofLocalizedDate", "ofLocalizedTime", "ofLocalizedDateTime"} {
+		fname := fn
+		v.RegisterNative("Ljava/time/format/DateTimeFormatter;", fname, "", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			if fname == "ofLocalizedDate" {
+				return vm.RefVal(newDTF("yyyy-MM-dd")), nil
+			}
+			if fname == "ofLocalizedTime" {
+				return vm.RefVal(newDTF("HH:mm:ss")), nil
+			}
+			return vm.RefVal(newDTF("yyyy-MM-dd HH:mm:ss")), nil
+		})
+	}
+	for _, mod := range []string{"withZone", "withLocale", "withChronology", "withResolverStyle", "withDecimalStyle"} {
+		v.RegisterNative("Ljava/time/format/DateTimeFormatter;", mod, "", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(self), nil
+		})
+	}
+	v.RegisterNative("Ljava/time/format/DateTimeFormatter;", "format", "(Ljava/time/temporal/TemporalAccessor;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if self != nil {
+			pat, _ = self.Data.(string)
+		}
+		var target *vm.Object
+		if len(args) > 0 {
+			target = args[0].Ref
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(target), pat, "2006-01-02T15:04:05"))), nil
+	})
+
+	// LocalDateTime constructors, factories, queries & arithmetic
+	newLDT := func(ms int64) *vm.Object {
+		return v.NewObjectWithData("Ljava/time/LocalDateTime;", ms)
+	}
+	v.RegisterNative("Ljava/time/LocalDateTime;", "now", "()Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "now", "(Ljava/time/Clock;)Ljava/time/LocalDateTime;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			if res, exc := v.CallVirtual(args[0].Ref, "millis", "()J"); exc == nil && res.Long() != 0 {
+				return vm.RefVal(newLDT(res.Long())), nil
+			}
+		}
+		return vm.RefVal(newLDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "of", "(IIIII)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		t := time.Date(int(args[0].Int()), time.Month(args[1].Int()), int(args[2].Int()), int(args[3].Int()), int(args[4].Int()), 0, 0, time.UTC)
+		return vm.RefVal(newLDT(t.UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "of", "(IIIIII)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		t := time.Date(int(args[0].Int()), time.Month(args[1].Int()), int(args[2].Int()), int(args[3].Int()), int(args[4].Int()), int(args[5].Int()), 0, time.UTC)
+		return vm.RefVal(newLDT(t.UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "of", "(IIIIIII)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		t := time.Date(int(args[0].Int()), time.Month(args[1].Int()), int(args[2].Int()), int(args[3].Int()), int(args[4].Int()), int(args[5].Int()), int(args[6].Int()), time.UTC)
+		return vm.RefVal(newLDT(t.UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "of", "(Ljava/time/LocalDate;Ljava/time/LocalTime;)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		d := extractJavaTimeInstant(args[0].Ref)
+		tm := extractJavaTimeInstant(args[1].Ref)
+		t := time.Date(d.Year(), d.Month(), d.Day(), tm.Hour(), tm.Minute(), tm.Second(), tm.Nanosecond(), time.UTC)
+		return vm.RefVal(newLDT(t.UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLDT(extractJavaTimeInstant(args[0].Ref).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "ofEpochSecond", "(JILjava/time/ZoneOffset;)Ljava/time/LocalDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLDT(args[0].Long()*1000 + int64(args[1].Int())/1e6)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			pat, _ = args[0].Ref.Data.(string)
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(self), pat, "2006-01-02T15:04:05"))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDateTime;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), "")
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDateTime;", t)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDateTime;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		pat := ""
+		if len(args) > 1 && args[1].Ref != nil {
+			pat, _ = args[1].Ref.Data.(string)
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), pat)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDateTime;", t)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(extractJavaTimeInstant(self).Format("2006-01-02T15:04:05"))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "toLocalDate", "()Ljava/time/LocalDate;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", extractJavaTimeInstant(self))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "toLocalTime", "()Ljava/time/LocalTime;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalTime;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/ZonedDateTime;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "toInstant", "(Ljava/time/ZoneOffset;)Ljava/time/Instant;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "toEpochSecond", "(Ljava/time/ZoneOffset;)J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(extractJavaTimeInstant(self).Unix()), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getYear", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Year())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getMonthValue", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Month())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getDayOfMonth", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Day())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getHour", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Hour())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getMinute", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Minute())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getSecond", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Second())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "getNano", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Nanosecond())), nil
+	})
+	for _, op := range []struct {
+		name string
+		mul  int64
+	}{
+		{"plusDays", 86400_000}, {"minusDays", -86400_000},
+		{"plusHours", 3600_000}, {"minusHours", -3600_000},
+		{"plusMinutes", 60_000}, {"minusMinutes", -60_000},
+		{"plusSeconds", 1_000}, {"minusSeconds", -1_000},
+	} {
+		delta := op.mul
+		v.RegisterNative("Ljava/time/LocalDateTime;", op.name, "(J)Ljava/time/LocalDateTime;", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(newLDT(extractJavaTimeInstant(self).UnixMilli() + args[0].Long()*delta)), nil
+		})
+	}
+	v.RegisterNative("Ljava/time/LocalDateTime;", "isBefore", "(Ljava/time/chrono/ChronoLocalDateTime;)Z", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(extractJavaTimeInstant(self).Before(extractJavaTimeInstant(args[0].Ref))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "isAfter", "(Ljava/time/chrono/ChronoLocalDateTime;)Z", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(extractJavaTimeInstant(self).After(extractJavaTimeInstant(args[0].Ref))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDateTime;", "compareTo", "(Ljava/lang/Object;)I", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		a, b := extractJavaTimeInstant(self).UnixMilli(), extractJavaTimeInstant(args[0].Ref).UnixMilli()
+		if a < b {
+			return vm.IntVal(-1), nil
+		}
+		if a > b {
+			return vm.IntVal(1), nil
+		}
+		return vm.IntVal(0), nil
+	})
+
+	// ZonedDateTime, OffsetDateTime, LocalDate & Instant cross-methods
+	newZDT := func(ms int64) *vm.Object { return v.NewObjectWithData("Ljava/time/ZonedDateTime;", ms) }
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "now", "()Ljava/time/ZonedDateTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newZDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "now", "(Ljava/time/Clock;)Ljava/time/ZonedDateTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newZDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "now", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newZDT(time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "ofInstant", "(Ljava/time/Instant;Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newZDT(extractJavaTimeInstant(args[0].Ref).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "toInstant", "()Ljava/time/Instant;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "toLocalDateTime", "()Ljava/time/LocalDateTime;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLDT(extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "toLocalDate", "()Ljava/time/LocalDate;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", extractJavaTimeInstant(self))), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "toEpochSecond", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.LongVal(extractJavaTimeInstant(self).Unix()), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			pat, _ = args[0].Ref.Data.(string)
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(self), pat, time.RFC3339))), nil
+	})
+	v.RegisterNative("Ljava/time/ZonedDateTime;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewString(extractJavaTimeInstant(self).Format(time.RFC3339))), nil
+	})
+	v.RegisterNative("Ljava/time/OffsetDateTime;", "now", "()Ljava/time/OffsetDateTime;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/OffsetDateTime;", "now", "(Ljava/time/Clock;)Ljava/time/OffsetDateTime;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/OffsetDateTime;", "now", "(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/OffsetDateTime;", time.Now().UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/OffsetDateTime;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			pat, _ = args[0].Ref.Data.(string)
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(self), pat, time.RFC3339))), nil
+	})
+	v.RegisterNative("Ljava/time/OffsetDateTime;", "toInstant", "()Ljava/time/Instant;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/Instant;", extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/Instant;", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newZDT(extractJavaTimeInstant(self).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "now", "(Ljava/time/Clock;)Ljava/time/LocalDate;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", time.Now().UTC())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalDate;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", time.Now().UTC())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			pat, _ = args[0].Ref.Data.(string)
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(self), pat, "2006-01-02"))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDate;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), "yyyy-MM-dd")
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", t)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDate;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		pat := ""
+		if len(args) > 1 && args[1].Ref != nil {
+			pat, _ = args[1].Ref.Data.(string)
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), pat)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDate;", t)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalDate;", "atStartOfDay", "()Ljava/time/LocalDateTime;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		d := extractJavaTimeInstant(self)
+		return vm.RefVal(v.NewObjectWithData("Ljava/time/LocalDateTime;", time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC))), nil
+	})
+
+	// java.time.LocalTime complete methods
+	newLT := func(h, m, s, ns int) *vm.Object {
+		return v.NewObjectWithData("Ljava/time/LocalTime;", time.Date(1970, 1, 1, h, m, s, ns, time.UTC))
+	}
+	v.RegisterStaticField("Ljava/time/LocalTime;", "MIN", "Ljava/time/LocalTime;", vm.RefVal(newLT(0, 0, 0, 0)))
+	v.RegisterStaticField("Ljava/time/LocalTime;", "MIDNIGHT", "Ljava/time/LocalTime;", vm.RefVal(newLT(0, 0, 0, 0)))
+	v.RegisterStaticField("Ljava/time/LocalTime;", "NOON", "Ljava/time/LocalTime;", vm.RefVal(newLT(12, 0, 0, 0)))
+	v.RegisterStaticField("Ljava/time/LocalTime;", "MAX", "Ljava/time/LocalTime;", vm.RefVal(newLT(23, 59, 59, 999_999_999)))
+	v.RegisterNative("Ljava/time/LocalTime;", "now", "()Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		n := time.Now().UTC()
+		return vm.RefVal(newLT(n.Hour(), n.Minute(), n.Second(), n.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		n := time.Now().UTC()
+		return vm.RefVal(newLT(n.Hour(), n.Minute(), n.Second(), n.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "now", "(Ljava/time/Clock;)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		n := time.Now().UTC()
+		return vm.RefVal(newLT(n.Hour(), n.Minute(), n.Second(), n.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "of", "(II)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLT(int(args[0].Int()), int(args[1].Int()), 0, 0)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "of", "(III)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLT(int(args[0].Int()), int(args[1].Int()), int(args[2].Int()), 0)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "of", "(IIII)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newLT(int(args[0].Int()), int(args[1].Int()), int(args[2].Int()), int(args[3].Int()))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "ofSecondOfDay", "(J)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		sec := int(args[0].Long() % 86400)
+		return vm.RefVal(newLT(sec/3600, (sec%3600)/60, sec%60, 0)), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "ofNanoOfDay", "(J)Ljava/time/LocalTime;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ns := args[0].Long() % (86400 * 1_000_000_000)
+		sec := int(ns / 1_000_000_000)
+		return vm.RefVal(newLT(sec/3600, (sec%3600)/60, sec%60, int(ns%1_000_000_000))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalTime;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), "")
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(newLT(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalTime;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "text")
+		}
+		pat := ""
+		if len(args) > 1 && args[1].Ref != nil {
+			pat, _ = args[1].Ref.Data.(string)
+		}
+		t, err := parseJavaDateTimeStrict(v.GoString(args[0].Ref), pat)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/time/format/DateTimeParseException;", err.Error())
+		}
+		return vm.RefVal(newLT(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "getHour", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Hour())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "getMinute", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Minute())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "getSecond", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Second())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "getNano", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(int32(extractJavaTimeInstant(self).Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "toSecondOfDay", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		t := extractJavaTimeInstant(self)
+		return vm.IntVal(int32(t.Hour()*3600 + t.Minute()*60 + t.Second())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "toNanoOfDay", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		t := extractJavaTimeInstant(self)
+		return vm.LongVal(int64(t.Hour()*3600+t.Minute()*60+t.Second())*1_000_000_000 + int64(t.Nanosecond())), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		pat := ""
+		if len(args) > 0 && args[0].Ref != nil {
+			pat, _ = args[0].Ref.Data.(string)
+		}
+		return vm.RefVal(v.NewString(formatJavaTimePattern(extractJavaTimeInstant(self), pat, "15:04:05"))), nil
+	})
+	v.RegisterNative("Ljava/time/LocalTime;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		t := extractJavaTimeInstant(self)
+		if t.Nanosecond() != 0 {
+			return vm.RefVal(v.NewString(t.Format("15:04:05.999999999"))), nil
+		}
+		return vm.RefVal(v.NewString(t.Format("15:04:05"))), nil
+	})
+
+	// java.time.Duration
+	newDur := func(ms int64) *vm.Object { return v.NewObjectWithData("Ljava/time/Duration;", ms) }
+	v.RegisterStaticField("Ljava/time/Duration;", "ZERO", "Ljava/time/Duration;", vm.RefVal(newDur(0)))
+	v.RegisterNative("Ljava/time/Duration;", "ofMillis", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long())), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofSeconds", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long() * 1000)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofSeconds", "(JJ)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long()*1000 + args[1].Long()/1e6)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofMinutes", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long() * 60_000)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofHours", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long() * 3600_000)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofDays", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long() * 86400_000)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "ofNanos", "(J)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(args[0].Long() / 1e6)), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "between", "(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)Ljava/time/Duration;", func(_ *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newDur(extractJavaTimeInstant(args[1].Ref).UnixMilli() - extractJavaTimeInstant(args[0].Ref).UnixMilli())), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "toMillis", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ms, _ := self.Data.(int64)
+		return vm.LongVal(ms), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "getSeconds", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ms, _ := self.Data.(int64)
+		return vm.LongVal(ms / 1000), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "toSeconds", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ms, _ := self.Data.(int64)
+		return vm.LongVal(ms / 1000), nil
+	})
+	v.RegisterNative("Ljava/time/Duration;", "toMinutes", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		ms, _ := self.Data.(int64)
+		return vm.LongVal(ms / 60_000), nil
+	})
+
+	// java.util.concurrent.ConcurrentHashMap$KeySetView live map-backed view
+	v.RegisterHostClass("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "Ljava/lang/Object;", "Ljava/util/Set;", "Ljava/util/Collection;", "Ljava/lang/Iterable;", "Ljava/io/Serializable;")
+	makeBackedKeySetView := func(v *vm.VM, mapObj, defVal *vm.Object) *vm.Object {
+		if mapObj == nil {
+			mapObj = v.NewObject("Ljava/util/concurrent/ConcurrentHashMap;")
+			_, _ = v.CallVirtual(mapObj, "<init>", "()V")
+		}
+		ks := v.NewObject("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;")
+		ks.SetField("_map", vm.RefVal(mapObj))
+		ks.SetField("_val", vm.RefVal(defVal))
+		return ks
+	}
+	boolTrueVal := func(v *vm.VM) *vm.Object {
+		if b := v.GetStaticField("Ljava/lang/Boolean;", "TRUE").Ref; b != nil {
+			return b
+		}
+		b := v.NewObject("Ljava/lang/Boolean;")
+		b.SetField("value", vm.BoolVal(true))
+		return b
+	}
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap;", "newKeySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(makeBackedKeySetView(v, nil, boolTrueVal(v))), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap;", "newKeySet", "(I)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(makeBackedKeySetView(v, nil, boolTrueVal(v))), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap;", "keySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(makeBackedKeySetView(v, self, nil)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap;", "keySet", "()Ljava/util/Set;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(makeBackedKeySetView(v, self, nil)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap;", "keySet", "(Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "mappedValue == null")
+		}
+		return vm.RefVal(makeBackedKeySetView(v, self, args[0].Ref)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "getMap", "()Ljava/util/concurrent/ConcurrentHashMap;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_map"), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "getMappedValue", "()Ljava/lang/Object;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_val"), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "size", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self.GetField("_map").Ref, "size", "()I")
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "isEmpty", "()Z", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self.GetField("_map").Ref, "isEmpty", "()Z")
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "contains", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self.GetField("_map").Ref, "containsKey", "(Ljava/lang/Object;)Z", args[0])
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "remove", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		old, exc := v.CallVirtual(self.GetField("_map").Ref, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", args[0])
+		if exc != nil {
+			return vm.BoolVal(false), exc
+		}
+		return vm.BoolVal(old.Ref != nil), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "clear", "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return v.CallVirtual(self.GetField("_map").Ref, "clear", "()V")
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "add", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		defVal := self.GetField("_val").Ref
+		if defVal == nil {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "KeySetView without mappedValue")
+		}
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/NullPointerException;", "key == null")
+		}
+		old, exc := v.CallVirtual(self.GetField("_map").Ref, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", args[0], vm.RefVal(defVal))
+		if exc != nil {
+			return vm.BoolVal(false), exc
+		}
+		return vm.BoolVal(old.Ref == nil), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "addAll", "(Ljava/util/Collection;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		defVal := self.GetField("_val").Ref
+		if defVal == nil {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "KeySetView without mappedValue")
+		}
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/NullPointerException;", "c == null")
+		}
+		itVal, exc := v.CallVirtual(args[0].Ref, "iterator", "()Ljava/util/Iterator;")
+		if exc != nil || itVal.Ref == nil {
+			return vm.BoolVal(false), exc
+		}
+		changed := false
+		for {
+			hn, exc := v.CallVirtual(itVal.Ref, "hasNext", "()Z")
+			if exc != nil || !hn.Bool() {
+				break
+			}
+			el, exc := v.CallVirtual(itVal.Ref, "next", "()Ljava/lang/Object;")
+			if exc != nil {
+				return vm.BoolVal(changed), exc
+			}
+			added, exc := v.CallVirtual(self, "add", "(Ljava/lang/Object;)Z", el)
+			if exc != nil {
+				return vm.BoolVal(changed), exc
+			}
+			if added.Bool() {
+				changed = true
+			}
+		}
+		return vm.BoolVal(changed), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "iterator", "()Ljava/util/Iterator;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		mObj := self.GetField("_map").Ref
+		if mObj != nil {
+			if jm, ok := mObj.Data.(*javaMap); ok {
+				jm.mu.RLock()
+				items := make([]*vm.Object, len(jm.entries))
+				for i, ent := range jm.entries {
+					items[i] = ent.key
+				}
+				jm.mu.RUnlock()
+				return vm.RefVal(v.NewObjectWithData("Ljava/util/SimpleIterator;", &javaIter{items: items})), nil
+			}
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljava/util/SimpleIterator;", &javaIter{})), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "toArray", "()[Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		mObj := self.GetField("_map").Ref
+		var items []*vm.Object
+		if mObj != nil {
+			if jm, ok := mObj.Data.(*javaMap); ok {
+				jm.mu.RLock()
+				items = make([]*vm.Object, len(jm.entries))
+				for i, ent := range jm.entries {
+					items[i] = ent.key
+				}
+				jm.mu.RUnlock()
+			}
+		}
+		arr := v.NewArray("[Ljava/lang/Object;", len(items))
+		copy(arr.Refs(), items)
+		return vm.RefVal(arr), nil
+	})
+	for _, ofArity := range []struct {
+		desc    string
+		varargs bool
+	}{
+		{"()Ljava/util/Set;", false},
+		{"(Ljava/lang/Object;)Ljava/util/Set;", false},
+		{"(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", false},
+		{"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", false},
+		{"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", false},
+		{"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", false},
+		{"([Ljava/lang/Object;)Ljava/util/Set;", true},
+		{"", false},
+	} {
+		isVar := ofArity.varargs
+		rawDesc := ofArity.desc
+		v.RegisterNative("Ljava/util/Set;", "of", rawDesc, func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			hs := v.NewObject("Ljava/util/LinkedHashSet;")
+			_, _ = v.CallVirtual(hs, "<init>", "()V")
+			addElem := func(el *vm.Object) *vm.Object {
+				if el == nil {
+					return v.NewThrowable("Ljava/lang/NullPointerException;", "Set.of null element")
+				}
+				added, exc := v.CallVirtual(hs, "add", "(Ljava/lang/Object;)Z", vm.RefVal(el))
+				if exc != nil {
+					return exc
+				}
+				if !added.Bool() {
+					return v.NewThrowable("Ljava/lang/IllegalArgumentException;", "duplicate element")
+				}
+				return nil
+			}
+			if isVar || (rawDesc == "" && len(args) == 1 && args[0].Ref != nil && args[0].Ref.Class != nil && args[0].Ref.Class.Descriptor == "[Ljava/lang/Object;") {
+				if len(args) == 0 || args[0].Ref == nil {
+					return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Set.of null array")
+				}
+				for _, el := range args[0].Ref.Refs() {
+					if exc := addElem(el); exc != nil {
+						return vm.NullVal(), exc
+					}
+				}
+				return vm.RefVal(hs), nil
+			}
+			for _, a := range args {
+				if exc := addElem(a.Ref); exc != nil {
+					return vm.NullVal(), exc
+				}
+			}
+			return vm.RefVal(hs), nil
+		})
+	}
+	v.RegisterNative("Ljava/util/Set;", "copyOf", "(Ljava/util/Collection;)Ljava/util/Set;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		hs := v.NewObject("Ljava/util/LinkedHashSet;")
+		_, _ = v.CallVirtual(hs, "<init>", "()V")
+		if len(args) > 0 && args[0].Ref != nil {
+			_, _ = v.CallVirtual(hs, "addAll", "(Ljava/util/Collection;)Z", args[0])
+		}
+		return vm.RefVal(hs), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/CopyOnWriteArrayList;", "addIfAbsent", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		has, exc := v.CallVirtual(self, "contains", "(Ljava/lang/Object;)Z", args[0])
+		if exc != nil {
+			return vm.BoolVal(false), exc
+		}
+		if has.Bool() {
+			return vm.BoolVal(false), nil
+		}
+		return v.CallVirtual(self, "add", "(Ljava/lang/Object;)Z", args[0])
+	})
+	v.RegisterNative("Ljava/util/concurrent/CopyOnWriteArrayList;", "addAllAbsent", "(Ljava/util/Collection;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/NullPointerException;", "c == null")
+		}
+		itVal, exc := v.CallVirtual(args[0].Ref, "iterator", "()Ljava/util/Iterator;")
+		if exc != nil || itVal.Ref == nil {
+			return vm.IntVal(0), exc
+		}
+		var added int32
+		for {
+			hn, exc := v.CallVirtual(itVal.Ref, "hasNext", "()Z")
+			if exc != nil || !hn.Bool() {
+				break
+			}
+			elem, exc := v.CallVirtual(itVal.Ref, "next", "()Ljava/lang/Object;")
+			if exc != nil {
+				return vm.IntVal(added), exc
+			}
+			has, _ := v.CallVirtual(self, "contains", "(Ljava/lang/Object;)Z", elem)
+			if !has.Bool() {
+				if ok, _ := v.CallVirtual(self, "add", "(Ljava/lang/Object;)Z", elem); ok.Bool() {
+					added++
+				}
+			}
+		}
+		return vm.IntVal(added), nil
+	})
+
+	// android.view.WindowInsetsAnimation & Callback & Bounds (Android 11+ IME/bars animation API used by AndroidX Core)
+	v.RegisterHostClass("Landroid/view/WindowInsetsAnimation;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/view/WindowInsetsAnimation$Callback;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/view/WindowInsetsAnimation$Bounds;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "<init>", "(ILandroid/view/animation/Interpolator;J)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_typeMask", args[0])
+		self.SetField("_interpolator", args[1])
+		self.SetField("_durationMillis", args[2])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "getTypeMask", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_typeMask"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "getFraction", "()F", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_fraction"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "getInterpolatedFraction", "()F", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_fraction"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "setFraction", "(F)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_fraction", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation;", "getDurationMillis", "()J", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_durationMillis"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation$Callback;", "<init>", "(I)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_dispatchMode", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation$Callback;", "getDispatchMode", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_dispatchMode"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation$Bounds;", "<init>", "(Landroid/graphics/Insets;Landroid/graphics/Insets;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_lower", args[0])
+		self.SetField("_upper", args[1])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation$Bounds;", "getLowerBound", "()Landroid/graphics/Insets;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_lower"), nil
+	})
+	v.RegisterNative("Landroid/view/WindowInsetsAnimation$Bounds;", "getUpperBound", "()Landroid/graphics/Insets;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_upper"), nil
+	})
+	v.RegisterNative("Landroid/view/View;", "setWindowInsetsAnimationCallback", "(Landroid/view/WindowInsetsAnimation$Callback;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_insetsAnimCb", args[0])
+		return vm.NullVal(), nil
+	})
+}
+
+func extractJavaTimeInstant(obj *vm.Object) time.Time {
+	if obj != nil {
+		switch d := obj.Data.(type) {
+		case int64:
+			return time.UnixMilli(d).UTC()
+		case time.Time:
+			if !d.IsZero() {
+				return d.UTC()
+			}
+		}
+	}
+	return time.Now().UTC()
+}
+
+func javaDatePatternToGoLayout(pat string) string {
+	if pat == "" {
+		return "2006-01-02T15:04:05"
+	}
+	var out strings.Builder
+	n := len(pat)
+	for i := 0; i < n; {
+		if pat[i] == 0x27 {
+			if i+1 < n && pat[i+1] == 0x27 {
+				out.WriteByte(0x27)
+				i += 2
+				continue
+			}
+			j := i + 1
+			for j < n && pat[j] != 0x27 {
+				j++
+			}
+			out.WriteString(pat[i+1 : j])
+			if j < n {
+				i = j + 1
+			} else {
+				i = n
+			}
+			continue
+		}
+		ch := pat[i]
+		j := i + 1
+		for j < n && pat[j] == ch {
+			j++
+		}
+		cnt := j - i
+		switch ch {
+		case 'y', 'u', 'Y':
+			if cnt == 2 {
+				out.WriteString("06")
+			} else {
+				out.WriteString("2006")
+			}
+		case 'M', 'L':
+			switch {
+			case cnt >= 4:
+				out.WriteString("January")
+			case cnt == 3:
+				out.WriteString("Jan")
+			case cnt == 2:
+				out.WriteString("01")
+			default:
+				out.WriteString("1")
+			}
+		case 'd':
+			if cnt >= 2 {
+				out.WriteString("02")
+			} else {
+				out.WriteString("2")
+			}
+		case 'E', 'e', 'c':
+			if cnt >= 4 {
+				out.WriteString("Monday")
+			} else {
+				out.WriteString("Mon")
+			}
+		case 'H', 'k':
+			out.WriteString("15")
+		case 'h', 'K':
+			if cnt >= 2 {
+				out.WriteString("03")
+			} else {
+				out.WriteString("3")
+			}
+		case 'm':
+			if cnt >= 2 {
+				out.WriteString("04")
+			} else {
+				out.WriteString("4")
+			}
+		case 's':
+			if cnt >= 2 {
+				out.WriteString("05")
+			} else {
+				out.WriteString("5")
+			}
+		case 'S', 'n':
+			if cnt > 9 {
+				cnt = 9
+			}
+			out.WriteString(strings.Repeat("0", cnt))
+		case 'a':
+			out.WriteString("PM")
+		case 'X', 'x':
+			if cnt == 1 {
+				out.WriteString("Z07")
+			} else if cnt == 2 {
+				out.WriteString("Z0700")
+			} else {
+				out.WriteString("Z07:00")
+			}
+		case 'Z':
+			out.WriteString("-0700")
+		case 'z', 'V':
+			out.WriteString("MST")
+		default:
+			out.WriteString(pat[i:j])
+		}
+		i = j
+	}
+	return out.String()
+}
+
+func formatJavaTimePattern(t time.Time, pat, defaultLayout string) string {
+	if pat == "" {
+		return t.Format(defaultLayout)
+	}
+	var out strings.Builder
+	n := len(pat)
+	for i := 0; i < n; {
+		if pat[i] == 0x27 {
+			if i+1 < n && pat[i+1] == 0x27 {
+				out.WriteByte(0x27)
+				i += 2
+				continue
+			}
+			j := i + 1
+			for j < n && pat[j] != 0x27 {
+				j++
+			}
+			out.WriteString(pat[i+1 : j])
+			if j < n {
+				i = j + 1
+			} else {
+				i = n
+			}
+			continue
+		}
+		ch := pat[i]
+		j := i + 1
+		for j < n && pat[j] == ch {
+			j++
+		}
+		cnt := j - i
+		if ch == 'S' || ch == 'n' {
+			if cnt > 9 {
+				cnt = 9
+			}
+			nsStr := fmt.Sprintf("%09d", t.Nanosecond())
+			out.WriteString(nsStr[:cnt])
+			i = j
+			continue
+		}
+		out.WriteString(t.Format(javaDatePatternToGoLayout(pat[i:j])))
+		i = j
+	}
+	return out.String()
+}
+
+func parseJavaDateTimeStrict(s, pat string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, fmt.Errorf("empty date-time text")
+	}
+	if pat != "" {
+		normPat, normInput := normalizeDotlessMillis(pat, s)
+		t, err := time.Parse(javaDatePatternToGoLayout(normPat), normInput)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return t.UTC(), nil
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+		"15:04:05.999999999",
+		"15:04:05",
+		"15:04",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("text %q could not be parsed", s)
+}
+
+func normalizeDotlessMillis(pat, input string) (string, string) {
+	inQuote := false
+	rawIdx := 0
+	for i := 0; i < len(pat); {
+		if pat[i] == 0x27 {
+			if i+1 < len(pat) && pat[i+1] == 0x27 {
+				rawIdx++
+				i += 2
+				continue
+			}
+			inQuote = !inQuote
+			i++
+			continue
+		}
+		if inQuote {
+			rawIdx++
+			i++
+			continue
+		}
+		ch := pat[i]
+		j := i + 1
+		for j < len(pat) && pat[j] == ch {
+			j++
+		}
+		cnt := j - i
+		if (ch == 'S' || ch == 'n') && (i == 0 || pat[i-1] != '.') {
+			if rawIdx <= len(input) {
+				return pat[:i] + "." + pat[i:], input[:rawIdx] + "." + input[rawIdx:]
+			}
+			return pat, input
+		}
+		rawIdx += cnt
+		i = j
+	}
+	return pat, input
 }
 
 func formatFloat64(f float64) string {

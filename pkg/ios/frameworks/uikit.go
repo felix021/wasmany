@@ -3,6 +3,7 @@ package frameworks
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/felix021/wasmany/pkg/ios/objc"
@@ -78,6 +79,7 @@ type UIViewNode struct {
 	VideoURL        string
 	WebURL          string
 	WebHTML         string
+	WebRevision     uint64
 	WebBaseURL      string
 	ImageName       string
 	transform       *affineTransform
@@ -163,6 +165,7 @@ type UISnapshotNode struct {
 	VideoURL        string            `json:"videoUrl,omitempty"`
 	WebURL          string            `json:"webUrl,omitempty"`
 	WebHTML         string            `json:"webHtml,omitempty"`
+	WebRevision     uint64             `json:"webRevision,omitempty"`
 	WebBaseURL      string            `json:"webBaseUrl,omitempty"`
 	Children        []*UISnapshotNode `json:"children,omitempty"`
 }
@@ -651,23 +654,68 @@ func (e *Env) registerUIKitClasses() {
 			rt.CallObjC(del, "application:didFinishLaunchingWithOptions:", app, 0)
 		}
 		// iOS 13+ UIScene lifecycle: if no KeyWindow was attached by AppDelegate,
-		// connect the default UIWindowScene to any registered SceneDelegate class.
+		// connect the default UIWindowScene to any guest SceneDelegate class.
 		if e.KeyWindow == 0 {
-			for name, cls := range rt.Classes {
-				if name == "SceneDelegate" || strings.HasSuffix(name, ".SceneDelegate") || strings.HasSuffix(name, "13SceneDelegate") {
-					if rt.LookupMethod(cls, "scene:willConnectToSession:options:") != nil {
-						sceneDel := rt.AllocInstance(cls)
-						sceneDel = rt.CallObjC(sceneDel, "init")
-						winScene := rt.AllocHostObj("UIWindowScene", nil)
-						session := rt.AllocHostObj("UISceneSession", nil)
-						opts := rt.AllocHostObj("UISceneConnectionOptions", nil)
-						e.windowScene, e.sceneDelegate = winScene, sceneDel
-						rt.CallObjC(sceneDel, "scene:willConnectToSession:options:", winScene, session, opts)
-						e.visibilityCallback("sceneWillEnterForeground:", "")
-						e.PostNotification("UISceneWillEnterForegroundNotification", winScene, 0)
-						break
+			var chosen *objc.Class
+			if e.VFS != nil && e.VFS.BundleDir != "" {
+				if plBytes, ok := e.VFS.ReadFile(e.VFS.BundleDir + "/Info.plist"); ok {
+					plStr := string(plBytes)
+					if idx := strings.Index(plStr, "UISceneDelegateClassName"); idx >= 0 {
+						rest := plStr[idx:]
+						if s1 := strings.Index(rest, "<string>"); s1 >= 0 {
+							rest = rest[s1+8:]
+							if s2 := strings.Index(rest, "</string>"); s2 > 0 {
+								candName := strings.TrimSpace(rest[:s2])
+								if cls := rt.Classes[candName]; cls != nil && !cls.IsHost {
+									chosen = cls
+								} else if dot := strings.LastIndexByte(candName, '.'); dot >= 0 {
+									short := candName[dot+1:]
+									var matches []string
+									for n, c := range rt.Classes {
+										if !c.IsHost && strings.HasSuffix(n, short) {
+											matches = append(matches, n)
+										}
+									}
+									sort.Strings(matches)
+									if len(matches) > 0 {
+										chosen = rt.Classes[matches[0]]
+									}
+								}
+							}
+						}
 					}
 				}
+			}
+			if chosen == nil {
+				var sceneNamed, otherNamed []string
+				for name, cls := range rt.Classes {
+					if cls.IsHost || rt.LookupMethod(cls, "scene:willConnectToSession:options:") == nil {
+						continue
+					}
+					if strings.Contains(name, "SceneDelegate") {
+						sceneNamed = append(sceneNamed, name)
+					} else {
+						otherNamed = append(otherNamed, name)
+					}
+				}
+				sort.Strings(sceneNamed)
+				sort.Strings(otherNamed)
+				if len(sceneNamed) > 0 {
+					chosen = rt.Classes[sceneNamed[0]]
+				} else if len(otherNamed) > 0 {
+					chosen = rt.Classes[otherNamed[0]]
+				}
+			}
+			if chosen != nil {
+				sceneDel := rt.AllocInstance(chosen)
+				sceneDel = rt.CallObjC(sceneDel, "init")
+				winScene := rt.AllocHostObj("UIWindowScene", nil)
+				session := rt.AllocHostObj("UISceneSession", nil)
+				opts := rt.AllocHostObj("UISceneConnectionOptions", nil)
+				e.windowScene, e.sceneDelegate = winScene, sceneDel
+				rt.CallObjC(sceneDel, "scene:willConnectToSession:options:", winScene, session, opts)
+				e.visibilityCallback("sceneWillEnterForeground:", "")
+				e.PostNotification("UISceneWillEnterForegroundNotification", winScene, 0)
 			}
 		}
 		e.PostNotification("UIApplicationDidFinishLaunchingNotification", app, 0)
@@ -762,6 +810,55 @@ func (e *Env) registerUIKitClasses() {
 		}
 	})
 	rt.AddMethod("UIView", "setMultipleTouchEnabled:", func(rt *objc.Runtime, self uint64, sel string) {})
+
+	// BackgroundTasks.framework (iOS 13+ BGTaskScheduler / BGAppRefreshTaskRequest / BGProcessingTaskRequest)
+	rt.RegisterHostClass("BGTaskScheduler", "NSObject")
+	rt.RegisterHostClass("BGTaskRequest", "NSObject")
+	rt.RegisterHostClass("BGAppRefreshTaskRequest", "BGTaskRequest")
+	rt.RegisterHostClass("BGProcessingTaskRequest", "BGTaskRequest")
+	rt.RegisterHostClass("BGTask", "NSObject")
+	rt.RegisterHostClass("BGAppRefreshTask", "BGTask")
+	rt.RegisterHostClass("BGProcessingTask", "BGTask")
+	bgScheduler := rt.AllocHostObj("BGTaskScheduler", nil)
+	rt.AddClassMethod("BGTaskScheduler", "sharedScheduler", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = bgScheduler
+	})
+	rt.AddMethod("BGTaskScheduler", "registerForTaskWithIdentifier:usingQueue:launchHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 1
+	})
+	rt.AddMethod("BGTaskScheduler", "submitTaskRequest:error:", func(rt *objc.Runtime, self uint64, sel string) {
+		if errPtr := rt.CPU.X[3]; errPtr != 0 {
+			rt.Mem.Write64(errPtr, 0)
+		}
+		rt.CPU.X[0] = 1
+	})
+	rt.AddMethod("BGTaskScheduler", "cancelTaskRequestWithIdentifier:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGTaskScheduler", "cancelAllTaskRequests", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGTaskScheduler", "getPendingTaskRequestsWithCompletionHandler:", func(rt *objc.Runtime, self uint64, sel string) {
+		if blk := rt.CopyBlock(rt.CPU.X[2]); blk != 0 {
+			emptyArr := rt.AllocHostObj("NSArray", &nsArrayData{})
+			rt.MainQueue = append(rt.MainQueue, objc.DispatchTask{
+				Fn: func() { rt.InvokeBlock(blk, emptyArr) },
+			})
+		}
+	})
+	rt.AddMethod("BGTaskRequest", "initWithIdentifier:", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.EnsureHostObj(self).Data = rt.GoString(rt.CPU.X[2])
+		rt.CPU.X[0] = self
+	})
+	rt.AddMethod("BGTaskRequest", "identifier", func(rt *objc.Runtime, self uint64, sel string) {
+		var s string
+		if ho := rt.GetHostObj(self); ho != nil {
+			s, _ = ho.Data.(string)
+		}
+		rt.CPU.X[0] = rt.MakeNSString(s)
+	})
+	rt.AddMethod("BGTaskRequest", "setEarliestBeginDate:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGTaskRequest", "earliestBeginDate", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = 0 })
+	rt.AddMethod("BGProcessingTaskRequest", "setRequiresNetworkConnectivity:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGProcessingTaskRequest", "setRequiresExternalPower:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGTask", "setTaskCompletedWithSuccess:", func(rt *objc.Runtime, self uint64, sel string) {})
+	rt.AddMethod("BGTask", "setExpirationHandler:", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIView", "setNeedsDisplay", func(rt *objc.Runtime, self uint64, sel string) {})
 	rt.AddMethod("UIScreen", "coordinateSpace", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = self
@@ -1889,6 +1986,7 @@ func (e *Env) ExportUI() UISnapshot {
 			WebURL:          vn.WebURL,
 			WebHTML:         vn.WebHTML,
 			WebBaseURL:      vn.WebBaseURL,
+			WebRevision:     vn.WebRevision,
 		}
 		if vn.textField != nil {
 			node.SecureTextEntry = vn.textField.secure

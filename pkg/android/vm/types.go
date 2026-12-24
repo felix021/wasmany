@@ -177,7 +177,7 @@ type ptrCacheItem struct {
 	ptr      *byte
 	keyLen   int
 	pin      string
-	fastPrim uint16 // uint16(primSlot) when kind == slotPrim; 0xffff otherwise!
+	fastPrim uint16 // uint16(primSlot) when kind == slotPrim; 0xffff othertransfer_app!
 	kind     uint8
 	primSlot int16
 	refSlot  int16
@@ -283,7 +283,7 @@ type Class struct {
 	AccessFlags       uint32
 	SuperName         string
 	Super             *Class
-	Supers            []*Class
+	supersPtr         atomic.Pointer[[]*Class]
 	Interfaces        []string
 	Annotations       []string
 	ParsedAnnotations []dex.Annotation
@@ -1004,4 +1004,26 @@ func ParseMethodParams(desc string) ([]string, string) {
 		ret = desc[i+1:]
 	}
 	return params, ret
+}
+
+func (c *Class) SupersSlice() []*Class {
+	if c == nil {
+		return nil
+	}
+	if p := c.supersPtr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (c *Class) setSupers(s []*Class) {
+	if c == nil {
+		return
+	}
+	if len(s) == 0 {
+		c.supersPtr.Store(nil)
+		return
+	}
+	cp := s
+	c.supersPtr.Store(&cp)
 }

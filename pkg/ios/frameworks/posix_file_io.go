@@ -77,9 +77,18 @@ func (f *darwinFileIO) linkedContents(path string) ([]byte, error) {
 		return v.readFile(path)
 	}
 	v.mu.RLock()
-	defer v.mu.RUnlock()
 	if data, ok := v.Files[path]; ok {
+		v.mu.RUnlock()
 		return data, nil // Published VFS buffers are immutable.
+	}
+	hasLazy := v.lazyFiles[path] != nil
+	v.mu.RUnlock()
+	if hasLazy {
+		b, _, err := v.materializeLazy(path)
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
 	}
 	return nil, fs.ErrNotExist
 }
@@ -89,6 +98,12 @@ func (f *darwinFileIO) size(ent *darwinFD) (int64, error) {
 		return int64(len(*data)), nil
 	}
 	v := f.env.VFS
+	v.mu.RLock()
+	if sz, ok := v.lazySizes[ent.path]; ok {
+		v.mu.RUnlock()
+		return int64(sz), nil
+	}
+	v.mu.RUnlock()
 	if v.HostRoot != "" {
 		info, err := os.Stat(v.HostPath(ent.path))
 		if err != nil {
@@ -103,6 +118,14 @@ func (f *darwinFileIO) size(ent *darwinFD) (int64, error) {
 func (f *darwinFileIO) readAt(ent *darwinFD, offset, count int64) ([]byte, error) {
 	if v := f.env.VFS; v.HostRoot != "" && ent.unlinked == nil {
 		file, err := os.Open(v.HostPath(ent.path))
+		if errors.Is(err, os.ErrNotExist) {
+			if _, hadLazy, lerr := v.materializeLazy(ent.path); hadLazy {
+				if lerr != nil {
+					return nil, lerr
+				}
+				file, err = os.Open(v.HostPath(ent.path))
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

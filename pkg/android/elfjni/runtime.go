@@ -105,7 +105,8 @@ type Runtime struct {
 	mainCPUMu    sync.Mutex
 	booted       atomic.Bool
 	mainGID      int64
-	traceTraps   bool
+	TraceTraps   bool
+	TraceSVC     bool
 	jniPoolMu    sync.Mutex
 	jniPool      []*arm64.CPU
 	nextLoadBase uint64
@@ -123,9 +124,12 @@ type Runtime struct {
 	unimplLogged map[string]bool
 
 	// Bionic / POSIX / Threading state
-	environAddr uint64
-	stderrAddr  uint64
-	sFAddr      uint64
+	environAddr   uint64
+	initArgvAddr  uint64
+	initEnvpAddr  uint64
+	auxRandomAddr uint64
+	stderrAddr    uint64
+	sFAddr        uint64
 	fdMu        sync.Mutex
 	nextFD      int32
 	fds         map[int32]*VFSFile
@@ -219,6 +223,12 @@ type Runtime struct {
 	// Java->native callbacks reuse the originating native thread's CPU (same ThreadID/TLS/stack).
 	curCPUMu    sync.Mutex
 	curCPUByGid map[int64]*arm64.CPU
+
+	dladdrStrMu sync.Mutex
+	dladdrStrs  map[string]uint64
+
+	superJniMu     sync.Mutex
+	superJniActive map[string]bool
 }
 
 type looperWatch struct {
@@ -383,7 +393,30 @@ func (r *Runtime) HasLoadedLibraries() bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.LoadedLibs) != 0
+	for _, lib := range r.LoadedLibs {
+		if lib != nil && !lib.IsSynthetic {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) internDladdrString(s string) uint64 {
+	if s == "" {
+		return 0
+	}
+	r.dladdrStrMu.Lock()
+	if r.dladdrStrs == nil {
+		r.dladdrStrs = make(map[string]uint64)
+	}
+	if ptr, ok := r.dladdrStrs[s]; ok {
+		r.dladdrStrMu.Unlock()
+		return ptr
+	}
+	ptr := r.Mem.AllocCString(s)
+	r.dladdrStrs[s] = ptr
+	r.dladdrStrMu.Unlock()
+	return ptr
 }
 
 func (r *Runtime) threadOf(cpu *arm64.CPU) *threadState {
@@ -453,7 +486,7 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 	r.threadActivity.Add(1)
 	r.trapMu.RLock()
 	fn, ok := r.traps[pc]
-	if ok && r.leafTraps[pc] && !r.traceTraps {
+	if ok && r.leafTraps[pc] && !r.TraceTraps {
 		r.trapMu.RUnlock()
 		return fn(cpu)
 	}
@@ -486,7 +519,7 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 				err = errPthreadExit
 			}
 		}()
-		if r.traceTraps {
+		if r.TraceTraps {
 			if name == "strcmp" || name == "strncmp" {
 				if cpu.ThreadID == 1000 && !strings.Contains(r.Mem.ReadCString(cpu.X[1]), "classes.dex") {
 					r.log("[trap t=%d] %s LR=0x%x X0=0x%x(%q) X1=0x%x(%q) X2=%d", cpu.ThreadID, name, cpu.X[30], cpu.X[0], r.Mem.ReadCString(cpu.X[0]), cpu.X[1], r.Mem.ReadCString(cpu.X[1]), cpu.X[2])
@@ -507,8 +540,8 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 					r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(r.Mem.Read64(fp))))+8))
 			} else if name == "sscanf" || name == "JNI:FindClass" || name == "JNI:GetMethodID" || name == "JNI:GetStaticMethodID" || name == "JNI:GetFieldID" || name == "open" || name == "fopen" || name == "__open_2" {
 				r.log("[trap t=%d] %s LR=0x%x X0=0x%x(%q) X1=0x%x(%q) X2=0x%x(%q)", cpu.ThreadID, name, cpu.X[30], cpu.X[0], r.Mem.ReadCString(cpu.X[0]), cpu.X[1], r.Mem.ReadCString(cpu.X[1]), cpu.X[2], r.Mem.ReadCString(cpu.X[2]))
-			} else if cpu.ThreadID == 1000 && name != "fread" && name != "fseek" && name != "inflate" && name != "crc32" && name != "memchr" && name != "memcmp" && name != "memset" && name != "memcpy" && name != "malloc" && name != "free" && name != "strlen" {
-				r.log("[trap t=%d] %s LR=0x%x X0=0x%x X1=0x%x", cpu.ThreadID, name, cpu.X[30], cpu.X[0], cpu.X[1])
+			} else if name != "fread" && name != "fseek" && name != "inflate" && name != "crc32" && name != "memchr" && name != "memcmp" && name != "memset" && name != "memcpy" && name != "malloc" && name != "free" && name != "strlen" {
+				r.log("[trap t=%d] %s LR=0x%x X0=0x%x X1=0x%x X2=0x%x", cpu.ThreadID, name, cpu.X[30], cpu.X[0], cpu.X[1], cpu.X[2])
 			}
 		}
 		return fn(cpu)
@@ -579,7 +612,7 @@ func (r *Runtime) loadFromAPKWithCPU(libName string, cpu *arm64.CPU) error {
 	var found string
 	for _, c := range candidates {
 		if r.Env != nil {
-			if b, ok := r.Env.APKFiles[c]; ok {
+			if b, ok := r.Env.ReadAPKEntry(c); ok {
 				data = b
 				found = c
 				break
