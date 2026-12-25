@@ -68,6 +68,7 @@ static constexpr uint32_t OFF_TLB_BASE    = 0x360;
 static constexpr uint32_t OFF_TLB_LIM     = 0x368;
 static constexpr uint32_t OFF_TLB_WLIM    = 0x370;
 static constexpr uint32_t OFF_TLB_PTR     = 0x378;
+static constexpr uint32_t OFF_FP_MODE     = 0x388;
 
 // MemMap field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_HEAP_BASE  = 24;
@@ -94,6 +95,29 @@ static inline int64_t sext(uint64_t v, uint32_t n) {
 
 static inline uint32_t clz32(uint32_t v) {
     return v == 0 ? 32u : static_cast<uint32_t>(__builtin_clz(v));
+}
+
+// Whether host arithmetic makes the NaNs ARM does: a positive default one, and a
+// signalling operand before the first quiet one. x86 differs in both.
+template <typename F, typename U>
+static bool host_has_arm_nans() {
+    typedef F Vec __attribute__((vector_size(16)));
+    const U one = static_cast<U>(1), quiet = one << (sizeof(F) == 8 ? 51 : 22);
+    const U inf = static_cast<U>(~static_cast<U>(0)) >> 1 & ~(quiet | (quiet - one));
+    volatile U in; // keeps the compiler from folding the sums below
+    F v[4];
+    for (U i = 0; i < 4; i++) { // infinity, a quiet, a signalling and another quiet NaN
+        in = inf | (i << 1) | (i & 1 ? quiet : 0);
+        U b = in;
+        __builtin_memcpy(&v[i], &b, sizeof b);
+    }
+    auto is = [](F got, U want) { U b; __builtin_memcpy(&b, &got, sizeof b); return b == want; };
+    if (!is(v[0] - v[0], inf | quiet) || !is(v[1] + v[2], inf | quiet | 4u) || !is(v[1] * v[3], inf | quiet | 2u)) return false;
+    Vec a = {}, b = {};
+    a[0] = v[0]; a[1] = v[1];
+    b[0] = v[0]; b[1] = v[2];
+    Vec d = a - b, s = a + b;
+    return is(d[0], inf | quiet) && is(s[1], inf | quiet | 4u);
 }
 
 static inline bool decode_bitmasks(uint32_t n, uint32_t imms, uint32_t immr, bool sf, uint64_t* out) {
@@ -326,6 +350,8 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
         if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / HINT / barriers)
             if ((ins & 0xffffffe0u) == 0xd50b7520u) return in; // IC IVAU ends the region: Tier-1 reports it to the host
             if (ins == 0xd5033f5fu || (ins & 0xffffffe0u) == 0xd50b7420u) return via_tier1(in); // CLREX / DC ZVA
+            // MRS/MSR FPCR and FPSR too: they can change how the rest has to run.
+            if ((ins & 0xffd00000u) == 0xd5100000u && ((ins >> 6) & 0x3fffu) == 0x2d10u) return in;
             in.supported = true;
             if ((ins & 0xfff00000u) == 0xd5300000u) {
                 uint32_t sysreg = (ins >> 5) & 0x7fffu;
@@ -596,6 +622,14 @@ struct DBTCompiler {
     uint32_t loc_pc;      // i64: guest PC at exit
     uint32_t loc_v[32];   // v128 locals for used V registers
     uint32_t loc_vt, loc_vt2, loc_vf[4]; // v128 scratch
+    uint32_t loc_vchk;       // v128: result waiting for its NaN test
+    bool checking = false;   // setQ writes loc_vchk
+    bool has_fp = false;
+    static constexpr uint32_t MAX_FP_SAVE = 8;
+    uint32_t loc_acc[3], loc_save[MAX_FP_SAVE]; // v128, see emit_fp_run
+    bool acc_valid = false;
+    bool rare_fp_inline = false; // see WASMANY_DBT_RARE_FP_INLINE
+    bool host_is_arm = true; // as far as its NaNs tell
 
     // Emission position
     uint32_t cur_bi;
@@ -932,6 +966,7 @@ struct DBTCompiler {
 
                 is_via_tier1[total_insns] = in.via_tier1;
                 insns[total_insns++] = ins;
+                if ((ins & 0x0e000000u) == 0x0e000000u) has_fp = true;
                 bb.count++;
                 read_mask |= in.read_mask;
                 write_mask |= in.write_mask;
@@ -1070,10 +1105,13 @@ struct DBTCompiler {
         if (v_used != 0u) {
             loc_vt = next++;
             loc_vt2 = next++;
+            loc_vchk = next++;
+            for (uint32_t& l : loc_acc) l = next++;
+            for (uint32_t& l : loc_save) l = next++;
             for (uint32_t& l : loc_vf) l = next++;
             for (uint32_t r = 0; r < 32; r++) loc_v[r] = (v_used & (1u << r)) ? next++ : 0xffffffffu;
         } else {
-            loc_vt = loc_vt2 = 0xffffffffu;
+            loc_vt = loc_vt2 = loc_vchk = 0xffffffffu;
             for (uint32_t& l : loc_vf) l = 0xffffffffu;
             for (uint32_t r = 0; r < 32; r++) loc_v[r] = 0xffffffffu;
         }
@@ -1170,7 +1208,7 @@ struct DBTCompiler {
 
     // Run one instruction in Tier-1. Only registers its operand fields can name are
     // synchronised; anything else it could touch is not cached in locals by design.
-    void emit_via_tier1(uint32_t bi, uint32_t index, uint32_t ins, uint64_t pc) {
+    void emit_via_tier1(uint32_t bi, uint32_t index, uint32_t ins, uint64_t pc, uint32_t extra = 0) {
         uint32_t d = ins & 31u, n = (ins >> 5) & 31u, a = (ins >> 10) & 31u, m = (ins >> 16) & 31u;
         uint32_t x = (1u << d) | (1u << n) | (1u << a) | (1u << m) |
                      (1u << ((d + 1u) & 31u)) | (1u << ((m + 1u) & 31u));       // CASP pairs
@@ -1189,7 +1227,7 @@ struct DBTCompiler {
             w.local_get(loc_steps); w.i64_const(static_cast<int64_t>(blocks[bi].count - index)); w.u8(wasm::OP_I64_SUB);
             w.local_set(loc_steps);
             w.i64_const(static_cast<int64_t>(pc)); w.local_get(loc_i32_0);
-            w.br(exit_depth(1));
+            w.br(exit_depth(1u + extra));
         w.u8(wasm::OP_END);
         for (uint32_t r = 0; r < 32u; r++) if ((x & used_mask) >> r & 1u) load_x(r);
         for (uint32_t r = 0; r < 32u; r++) if ((v & v_used) >> r & 1u) load_v(r);
@@ -2704,7 +2742,9 @@ struct DBTCompiler {
                     }
                 }
             }
+            if (uint32_t n = emit_fp_run(bi, i)) { i += n - 1u; continue; }
             if (is_via_tier1[bb.insns_off + i]) emit_via_tier1(bi, i, ins, pc);
+            else if ((ins & 0x0e000000u) == 0x0e000000u && wants_nan_check(ins)) emit_fpsimd_checked(bi, i, ins, pc);
             else emit_insn(bi, ins, pc);
         }
 
@@ -2798,6 +2838,14 @@ struct DBTCompiler {
         w.u32(num_i32_locals); w.u8(wasm::VAL_I32);
         if (num_v128_locals) { w.u32(num_v128_locals); w.u8(wasm::VAL_V128); }
 
+        // Only Tier-1 implements the FPCR modes and FPSR. The dispatcher runs it.
+        if (has_fp) {
+            w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_FP_MODE);
+            w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+                w.i32_const(WASMANY_EXIT_COMPILED_PC); w.u8(wasm::OP_RETURN);
+            w.u8(wasm::OP_END);
+        }
+
         // Prologue: load used registers from $cpu
         for (uint32_t r = 0; r < 32u; r++) if (used_mask & (1u << r)) load_x(r);
         for (uint32_t r = 0; r < 32u; r++) if (v_used & (1u << r)) load_v(r);
@@ -2874,7 +2922,8 @@ uint32_t wasmany_dbt_compile(
     uint64_t start_pc,
     uint8_t* out_wasm,
     uint32_t out_cap,
-    uint32_t max_insns
+    uint32_t max_insns,
+    uint32_t flags
 ) {
     if (!mem || !out_wasm || out_cap < 256u + WASMANY_META_BYTES) return 0;
     out_cap -= WASMANY_META_BYTES;
@@ -2882,6 +2931,8 @@ uint32_t wasmany_dbt_compile(
     c.mem = mem;
     c.dry = false;
     c.sp_based = false;
+    c.rare_fp_inline = (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
+    c.host_is_arm = host_has_arm_nans<double, uint64_t>() && host_has_arm_nans<float, uint32_t>();
     c.w.init(nullptr, 0);
     if (!c.build_cfg(start_pc, max_insns)) return 0;
     c.allocate_locals();

@@ -218,7 +218,7 @@ func (m *nativeModule) createPthread(c *arm64.CPU) uint64 {
 	worker := arm64.New(memory, m.trap)
 	worker.ThreadID, worker.TLSAddr, worker.SP = tls, tls, stack+size
 	worker.PC, worker.X[0], worker.X[30] = x[2], x[3], mem.SentinelRet
-	worker.OnSVC, worker.DisableCpp = c.OnSVC, c.DisableCpp
+	worker.OnSVC, worker.DisableCpp, worker.FPCR = c.OnSVC, c.DisableCpp, c.FPCR
 	t := &nativePthread{cpu: worker, id: tls, stack: stack, charge: charge, detached: detached}
 	state.threads[slices.Index(state.threads[:], nil)] = t
 	m.rt.nativeThreadCount++

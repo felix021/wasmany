@@ -18,10 +18,12 @@ static inline int64_t sx(uint64_t v, uint32_t sz) {
     return static_cast<int64_t>(v << s) >> s;
 }
 static inline i128 widen(uint64_t v, uint32_t sz, bool uns) { return uns ? static_cast<i128>(v) : static_cast<i128>(sx(v, sz)); }
-static inline uint64_t sat_to(i128 v, uint32_t sz, bool uns) {
+inline uint64_t sat_to(i128 v, uint32_t sz, bool uns) { // records saturation in FPSR.QC
     uint32_t bits = 8u << sz;
     i128 hi = (static_cast<i128>(1) << (uns ? bits : bits - 1u)) - 1, lo = uns ? 0 : -hi - 1;
-    return static_cast<uint64_t>(v > hi ? hi : v < lo ? lo : v);
+    if (v <= hi && v >= lo) return static_cast<uint64_t>(v);
+    cpu->fpsr |= FP_QC;
+    return static_cast<uint64_t>(v > hi ? hi : lo);
 }
 
 struct Lanes {
@@ -129,7 +131,7 @@ static inline double rint_range(double v, bool to64, bool exact_mode) {
 }
 
 // SSHL / SQSHL / SRSHL / SQRSHL and the unsigned forms: shift by a signed amount.
-static inline uint64_t shift_reg(uint64_t a, uint64_t b, uint32_t sz, bool uns, bool round, bool sat) {
+inline uint64_t shift_reg(uint64_t a, uint64_t b, uint32_t sz, bool uns, bool round, bool sat) {
     int32_t s = static_cast<int8_t>(b), bits = 8 << sz;
     i128 v = widen(a, sz, uns);
     if (s >= 0) {
@@ -147,7 +149,7 @@ static inline uint64_t shift_reg(uint64_t a, uint64_t b, uint32_t sz, bool uns, 
 }
 
 // SQDMULH family: (acc << esize) +- 2 * a * b, optionally rounded, high half.
-static inline uint64_t dmulh(i128 acc, uint64_t a, uint64_t b, uint32_t sz, bool sub, bool round) {
+inline uint64_t dmulh(i128 acc, uint64_t a, uint64_t b, uint32_t sz, bool sub, bool round) {
     uint32_t bits = 8u << sz;
     i128 p = static_cast<i128>(sx(a, sz)) * sx(b, sz) * 2;
     i128 v = acc * (static_cast<i128>(1) << bits) + (sub ? -p : p);
@@ -200,6 +202,14 @@ uint32_t ext_2misc(uint32_t rd, uint32_t rn, bool scalar, bool q, bool u, uint32
         if (op == 0x03u) { // SUQADD / USQADD
             for (uint32_t i = 0; i < n; i++)
                 o.set(size, i, sat_to(widen(lane(rd, size, i), size, u) + widen(lane(rn, size, i), size, !u), size, u));
+            return put(rd, o);
+        }
+        if (op == 0x07u) { // SQABS / SQNEG
+            if (size == 3u && !q) return WASMANY_EXIT_UNHANDLED_INS;
+            for (uint32_t i = 0; i < n; i++) {
+                i128 v = widen(lane(rn, size, i), size, false);
+                o.set(size, i, sat_to(u || v < 0 ? -v : v, size, false));
+            }
             return put(rd, o);
         }
         if ((op == 0x12u && !(scalar && !u)) || op == 0x14u) { // XTN, SQXTUN, SQXTN, UQXTN
@@ -320,7 +330,7 @@ uint32_t ext_shift_imm(uint32_t rd, uint32_t rn, bool scalar, bool q, bool u, ui
 }
 
 // acc +- sat(2 * a * b) in double-width lanes: SQDMLAL, SQDMLSL, SQDMULL. acc_op: 0 none, 1 add, 2 subtract.
-static inline uint64_t dmull(uint64_t acc, uint64_t a, uint64_t b, uint32_t sz, uint32_t acc_op) {
+inline uint64_t dmull(uint64_t acc, uint64_t a, uint64_t b, uint32_t sz, uint32_t acc_op) {
     i128 p = widen(sat_to(static_cast<i128>(sx(a, sz)) * sx(b, sz) * 2, sz + 1u, false), sz + 1u, false);
     if (acc_op == 0u) return static_cast<uint64_t>(p);
     i128 c = widen(acc, sz + 1u, false);
@@ -461,6 +471,15 @@ uint32_t execSimdExt(uint32_t ins) {
             if (size == 3u && !q) return WASMANY_EXIT_UNHANDLED_INS;
             for (uint32_t i = 0; i < (scalar ? 1u : bytes >> size); i++)
                 o.set(size, i, shift_reg(lane(rn, size, i), lane(rm, size, i), size, u, op & 2u, op & 1u));
+            return put(rd, o);
+        }
+        if (op == 0x01u || op == 0x05u) { // SQADD, UQADD, SQSUB, UQSUB
+            Lanes o;
+            if (size == 3u && !q) return WASMANY_EXIT_UNHANDLED_INS;
+            for (uint32_t i = 0; i < (scalar ? 1u : bytes >> size); i++) {
+                i128 x = widen(lane(rn, size, i), size, u), y = widen(lane(rm, size, i), size, u);
+                o.set(size, i, sat_to(op == 0x01u ? x + y : x - y, size, u));
+            }
             return put(rd, o);
         }
         if (op == 0x16u && (size == 1u || size == 2u)) { // SQDMULH / SQRDMULH

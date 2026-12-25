@@ -1015,7 +1015,10 @@ func (r *Runtime) initZlibAndExtraBionic() {
 	r.toupperPtrAddr = r.Mem.Calloc(1, 8)
 	r.Mem.Write64(r.toupperPtrAddr, toupperTab)
 
+	defaultEnv := r.Mem.Calloc(1, 8)
 	r.trapMu.Lock()
+	r.symTramp["__fe_dfl_env"] = defaultEnv
+	r.hostSyms["__fe_dfl_env"] = defaultEnv
 	r.symTramp["_ctype_"] = r.ctypePtrAddr
 	r.symTramp["_C_ctype_"] = r.ctypeTabAddr
 	r.symTramp["_tolower_tab_"] = r.tolowerPtrAddr

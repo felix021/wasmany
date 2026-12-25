@@ -326,6 +326,11 @@ func (e *Env) RegisterLibSystem() {
 	arm64math.Register(func(name string, fn func(*arm64.CPU)) {
 		rt.RegisterSymbol("_"+name, func(rt *objc.Runtime) { fn(rt.CPU) })
 	}, math.MinInt32, math.MinInt32)
+	arm64math.RegisterFenv(func(name string, fn func(*arm64.CPU)) {
+		rt.RegisterSymbol("_"+name, func(rt *objc.Runtime) { fn(rt.CPU) })
+	}, arm64math.DarwinFenv)
+	rt.AllocDataSymbol("__FE_DFL_ENV", 16)
+	rt.Mem.Write64(rt.AllocDataSymbol("__FE_DFL_DISABLE_DENORMS_ENV", 16)+8, 1<<24) // FPCR.FZ
 	rt.RegisterSymbol("___sincos_stret", func(rt *objc.Runtime) {
 		s, c := math.Sincos(rt.CPU.GetD(0))
 		rt.CPU.SetD(0, s)

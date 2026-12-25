@@ -811,6 +811,7 @@ struct Interp {
     }
 
 #include "arm64_simd_ext.inc"
+#include "arm64_softfp.inc"
 
     inline bool cond(uint32_t cc) const {
         uint32_t n = (nzcv >> 31) & 1u;
@@ -1210,6 +1211,11 @@ struct Interp {
                     setX(cpu, rt, 0x04ULL);
                 } else if (sysreg == 0x5801u) {
                     setX(cpu, rt, 0x9444c004ULL);
+                } else if (sysreg == 0x5a20u) {
+                    setX(cpu, rt, cpu->fpcr);
+                } else if (sysreg == 0x5a21u) {
+                    cpu->fp_mode |= WASMANY_FP_EXACT;
+                    setX(cpu, rt, cpu->fpsr);
                 } else {
                     setX(cpu, rt, 0);
                 }
@@ -1231,6 +1237,12 @@ struct Interp {
                     nzcv = static_cast<uint32_t>(val) & 0xf0000000u;
                 } else if (sysreg == 0x5e82u) {
                     cpu->tpidr = val;
+                } else if (sysreg == 0x5a20u) {
+                    cpu->fpcr = static_cast<uint32_t>(val) & WASMANY_FPCR_MASK;
+                    cpu->fp_mode = (cpu->fp_mode & ~static_cast<uint32_t>(WASMANY_FP_CONTROL)) | (cpu->fpcr ? WASMANY_FP_CONTROL : 0u);
+                } else if (sysreg == 0x5a21u) {
+                    cpu->fp_mode |= WASMANY_FP_EXACT; // code that reads the flags clears them first
+                    cpu->fpsr = static_cast<uint32_t>(val) & WASMANY_FPSR_MASK;
                 }
                 return 0;
             }
@@ -1968,8 +1980,25 @@ struct Interp {
     }
 
     uint32_t execFPSIMD(uint32_t ins) {
-        uint32_t status = execFPSIMDCommon(ins);
-        return status == WASMANY_EXIT_UNHANDLED_INS ? execSimdExt(ins) : status;
+        const uint32_t rd = ins & 31u, old_nzcv = nzcv;
+        const uint64_t old_vd[2] = {cpu->v[rd][0], cpu->v[rd][1]};
+        // execSimdExt has every saturating instruction and records QC.
+        const bool exact = (cpu->fp_mode & WASMANY_FP_EXACT) != 0u;
+        uint32_t status = exact ? execSimdExt(ins) : execFPSIMDCommon(ins);
+        if (status == WASMANY_EXIT_UNHANDLED_INS) status = exact ? execFPSIMDCommon(ins) : execSimdExt(ins);
+        if (status == WASMANY_EXIT_UNHANDLED_INS) return softFP(ins, old_vd, old_nzcv) ? 0u : status; // BF16
+        if (cpu->fp_mode != 0u || may_hold_nan(cpu->v[rd][0]) || may_hold_nan(cpu->v[rd][1]) || is_minmaxnm(ins))
+            softFP(ins, old_vd, old_nzcv);
+        return status;
+    }
+    // Any 16-bit lane with five exponent bits set: true for a NaN of every size.
+    static inline bool may_hold_nan(uint64_t v) {
+        return (((v & 0x7c007c007c007c00ULL) + 0x0400040004000400ULL) & 0x8000800080008000ULL) != 0ULL;
+    }
+    // FMAXNM and FMINNM in all forms: a signalling NaN operand wins, but the fast path may return a number.
+    static inline bool is_minmaxnm(uint32_t ins) {
+        return (ins & 0xff20ec00u) == 0x1e206800u || (ins & 0x9f20fc00u) == 0x0e20c400u ||
+               (ins & 0x9f60fc00u) == 0x0e400400u || (ins & 0x8f3efc00u) == 0x0e30c800u;
     }
     uint32_t execFPSIMDCommon(uint32_t ins) {
         uint32_t rd = ins & 31u;
@@ -3240,8 +3269,7 @@ struct Interp {
                         double f = fp_trunc(u64_to_f64(v));
                         outD[p] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
                     } else if (isAbsNeg) {
-                        double f = u64_to_f64(v);
-                        outD[p] = f64_to_u64(u == 0u ? (f < 0.0 ? -f : f) : -f);
+                        outD[p] = u == 0u ? v & 0x7fffffffffffffffULL : v ^ 0x8000000000000000ULL;
                     } else if (isSqrt) {
                         outD[p] = f64_to_u64(__builtin_sqrt(u64_to_f64(v)));
                     } else outD[p] = v;
@@ -3264,8 +3292,7 @@ struct Interp {
                             double f = fp_trunc(static_cast<double>(u32_to_f32(bits)));
                             ob = (u == 0u) ? static_cast<uint32_t>(fp_to_i32(f)) : fp_to_u32(f);
                         } else if (isAbsNeg) {
-                            float f = u32_to_f32(bits);
-                            ob = f32_to_u32(u == 0u ? (f < 0.0f ? -f : f) : -f);
+                            ob = u == 0u ? bits & 0x7fffffffu : bits ^ 0x80000000u;
                         } else if (isSqrt) {
                             ob = f32_to_u32(__builtin_sqrtf(u32_to_f32(bits)));
                         }
@@ -4181,6 +4208,15 @@ uint32_t wasmany_exec_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32
 double wasmany_fma64(double a, double b, double c) { return fp_fma64(a, b, c); }
 
 #if defined(__wasm__)
+// 64 exits within a window of 2^20 instructions. fp_rare: window number, 8-bit count.
+static bool rare_fp_is_frequent(WasmAnyCPUState* cpu) {
+    const uint32_t window = static_cast<uint32_t>(cpu->steps >> 20) << 8;
+    cpu->fp_rare = (cpu->fp_rare & ~0xffu) == window ? cpu->fp_rare + 1u : window + 1u;
+    if ((cpu->fp_rare & 0xffu) < 64u) return false;
+    cpu->fp_rare = window;
+    return true;
+}
+
 uint32_t wasmany_arm64_exec(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
@@ -4206,6 +4242,12 @@ uint32_t wasmany_arm64_exec(
             cpu->t2_steps += cpu->steps - steps;
             cpu->t2_calls++;
             if (reason == WASMANY_EXIT_CONTINUE) continue;
+            if (reason != WASMANY_EXIT_COMPILED_PC) break;
+            // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
+            // rare case it has no code for.
+            if (cpu->fp_mode == 0u && rare_fp_is_frequent(cpu)) { reason = WASMANY_EXIT_RARE_FP; break; }
+            reason = run_tier1(cpu, mem, profile, epoch, end - steps);
+            if (reason == WASMANY_EXIT_COMPILED_PC) continue;
             break;
         }
         // Tier-2 arrived somewhere that is not compiled: this is how return sites

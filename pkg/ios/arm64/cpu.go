@@ -25,7 +25,9 @@ type CPU struct {
 	PC            uint64
 	V             [32][2]uint64 // V0..V31 (low 64, high 64)
 	N, Z, C, O    bool          // NZCV flags (O = V overflow)
+	FPCR          uint32        // rounding and flushing modes; the C++ core obeys them, the Go interpreter does not
 	FPSR          uint32        // cumulative exception and saturation bits
+	FPExact       bool          // the guest looks at FPSR, so the core keeps every bit of it
 	Mem           *mem.Memory
 	TLSAddr       uint64
 	ThreadID      uint64
@@ -209,6 +211,15 @@ func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
 		nzcv |= 1 << 28
 	}
 	st.NZCV = nzcv
+	st.FPCR = c.FPCR & arm64cpp.FPCRMask
+	st.FPSR = c.FPSR & arm64cpp.FPSRMask
+	st.FPMode = 0
+	if st.FPCR != 0 {
+		st.FPMode = arm64cpp.FPControl
+	}
+	if c.FPExact {
+		st.FPMode |= arm64cpp.FPExact
+	}
 	if c.exclValid {
 		st.ExclValid = 1
 	} else {
@@ -231,6 +242,8 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 	c.Z = (st.NZCV & (1 << 30)) != 0
 	c.C = (st.NZCV & (1 << 29)) != 0
 	c.O = (st.NZCV & (1 << 28)) != 0
+	c.FPCR, c.FPSR = st.FPCR, st.FPSR
+	c.FPExact = st.FPMode&arm64cpp.FPExact != 0
 	c.exclValid = st.ExclValid != 0
 	if st.Steps != c.Steps {
 		atomic.AddUint64(&c.progressSteps, 1)
@@ -1197,6 +1210,13 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				}
 				c.setX(rt, nzcv)
 				return nil
+			case 0x5a20:
+				c.setX(rt, uint64(c.FPCR))
+				return nil
+			case 0x5a21:
+				c.FPExact = true
+				c.setX(rt, uint64(c.FPSR))
+				return nil
 			case 0x5f00: // CNTFRQ_EL0 (1 GHz -> 1 tick = 1 ns)
 				c.setX(rt, 1_000_000_000)
 				return nil
@@ -1231,6 +1251,11 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				c.Z = (val & (1 << 30)) != 0
 				c.C = (val & (1 << 29)) != 0
 				c.O = (val & (1 << 28)) != 0
+			} else if sysreg == 0x5a20 {
+				c.FPCR = uint32(val) & arm64cpp.FPCRMask
+			} else if sysreg == 0x5a21 {
+				c.FPExact = true
+				c.FPSR = uint32(val) & arm64cpp.FPSRMask
 			} else if sysreg == 0x5e82 { // TPIDR_EL0
 				c.TLSAddr = val
 			}

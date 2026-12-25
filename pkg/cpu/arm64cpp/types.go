@@ -19,6 +19,12 @@ const (
 	ExitCompiledPC   uint32 = 8
 	ExitContinue     uint32 = 9
 
+	// CPUState.FPMode
+	FPControl uint32 = 1 // FPCR is not the default
+	FPExact   uint32 = 2 // the guest reads FPSR
+	FPCRMask  uint32 = 0x03c80000
+	FPSRMask  uint32 = 0x0800009f
+
 	MaxExtraRegions = 256
 	ProfileSlots    = 8192
 	ScratchArenaCap = 256 * 1024 // 256 KB scratch arena for DBT Wasm emission
@@ -45,6 +51,10 @@ type CPUState struct {
 	T2Steps    uint64
 	T2Calls    uint64
 	TLB        [4]uint64 // base, readable limit, writable limit, host pointer
+	FPCR       uint32
+	FPSR       uint32
+	FPMode     uint32
+	_          uint32
 }
 
 // MemRegion mirrors WasmAnyMemRegion in arm64_abi.h.
@@ -90,12 +100,13 @@ type ExecContext struct {
 
 func init() {
 	var st CPUState
-	if unsafe.Sizeof(st) != 896 {
-		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 896", unsafe.Sizeof(st)))
+	if unsafe.Sizeof(st) != 912 {
+		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 912", unsafe.Sizeof(st)))
 	}
 	if unsafe.Offsetof(st.SP) != 0x0F8 || unsafe.Offsetof(st.PC) != 0x100 ||
 		unsafe.Offsetof(st.NZCV) != 0x110 || unsafe.Offsetof(st.Steps) != 0x120 ||
-		unsafe.Offsetof(st.V) != 0x130 || unsafe.Offsetof(st.TLB) != 0x360 {
+		unsafe.Offsetof(st.V) != 0x130 || unsafe.Offsetof(st.TLB) != 0x360 ||
+		unsafe.Offsetof(st.FPMode) != 0x388 {
 		panic("arm64cpp.CPUState field offset mismatch with arm64_abi.h")
 	}
 	var mm MemMap

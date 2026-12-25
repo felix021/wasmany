@@ -40,8 +40,18 @@ func Register(put func(string, func(*arm64.CPU)), ilogb0, ilogbNaN int32) {
 	unary("ceil", math.Ceil)
 	unary("round", math.Round)
 	unary("trunc", math.Trunc)
-	unary("rint", math.RoundToEven)
-	unary("nearbyint", math.RoundToEven)
+	for _, name := range []string{"rint", "nearbyint"} {
+		put(name, func(c *arm64.CPU) { c.SetD(0, roundCurrent(c, c.GetD(0))) })
+		put(name+"f", func(c *arm64.CPU) { c.SetS(0, float32(roundCurrent(c, float64(c.GetS(0))))) })
+	}
+	for _, name := range []string{"lrint", "llrint"} {
+		put(name, func(c *arm64.CPU) { c.X[0] = toInt64(roundCurrent(c, c.GetD(0))) })
+		put(name+"f", func(c *arm64.CPU) { c.X[0] = toInt64(roundCurrent(c, float64(c.GetS(0)))) })
+	}
+	for _, name := range []string{"lround", "llround"} {
+		put(name, func(c *arm64.CPU) { c.X[0] = toInt64(math.Round(c.GetD(0))) })
+		put(name+"f", func(c *arm64.CPU) { c.X[0] = toInt64(math.Round(float64(c.GetS(0)))) })
+	}
 	unary("fabs", math.Abs)
 	unary("erf", math.Erf)
 	unary("erfc", math.Erfc)

@@ -10,8 +10,10 @@ import (
 var nativeMath = map[string]func(*arm64.CPU){}
 
 func init() {
-	arm64math.Register(func(name string, fn func(*arm64.CPU)) {
+	put := func(name string, fn func(*arm64.CPU)) {
 		nativeMath[name] = fn
 		nativeLibc[name] = true
-	}, math.MinInt32, math.MinInt32)
+	}
+	arm64math.Register(put, math.MinInt32, math.MinInt32)
+	arm64math.RegisterFenv(put, arm64math.LinuxFenv)
 }
