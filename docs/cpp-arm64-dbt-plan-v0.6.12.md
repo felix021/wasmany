@@ -82,7 +82,92 @@ fuzzer 比较什么（读 `fuzz.js`/`native.c` 确认）：
 - **被容忍掉的差异比报告的大一个数量级。** 每 20,000 个序列有 134–182 个只在 NaN 位模式上不同（`nan1`）。对种子 101、102 的 311 例做同样的最小化：`FCMLA` 181（58%），`FMADD` 族 52，`FMLA/FMLS` 25，`FMLAL/FMLSL` 22，`FMULX` 7，`FMUL`（按元素）5，`FSUB`（向量）6，其它两条指令组合 13。B 类就是这批差异流到内存或整数指令后的可见部分。
 - 差异的三种具体形态（均来自最小化输出）：默认 NaN 的符号反了（要 `7fc00000` 得 `ffc00000`，或相反）；应传播某个输入 NaN 却给了另一个输入或默认 NaN；FP16→FP32 扩展时 payload 位置不同（要 `ffffffff` 得 `ffffe000`）。
 
-设计部分（FPCR/FPSR、BF16、sNaN、NaN 传播、缺页策略）：未完成。
+### 2.2 现状（读码确认）
+
+- 三个引擎都没有 FPCR/FPSR 状态。`MRS` 对未知系统寄存器返回 0，`MSR` 静默丢弃（`arm64_interp.cpp:1197-1237`）：guest 写 FPCR 无效，读 FPSR 恒为 0。
+- Tier-2 的标量 `FMAXNM`/`FMINNM` 用 `select(rn, rm, rn==rn)` 把任何 NaN 都当作「输」（`arm64_dbt_simd.inc:851-856`）；Tier-1 的 `fp_maxnm`（`arm64_interp.cpp:171-180`）在转成 double 之后才判断，单精度与半精度的 sNaN 在转换时已被 quiet。
+- 乘加用「double 里算乘积再修正」（`fp_fused`，`249-257`）或软件 `fp_fma64`（`184-244`）；NaN 输入时直接落到宿主的 `a*b + c`（`187`、`250-251`），优先级是「乘积的 NaN」，ARM 是「加数优先、sNaN 优先」。
+- 未映射读返回 0、写被丢弃，两层与 Go 一致（`arm64_interp.cpp:901-936`，`pkg/ios/mem/mem.go:968-984`、`1054-1073`）。`WASMANY_EXIT_MEM_MISS` 已定义但从不产生；只有取指失败或指令字为 0 才报 `EXIT_FAULT`（`3903-3926`）。
+- 对 guest 通告的特性：Android `AT_HWCAP = 0x3`（仅 FP、ASIMD，`elfjni/bionic.go:2582`）；iOS 的 `sysctlbyname("hw.optional.*")` 返回 -1（`frameworks/libsystem.go:1375-1398`）。做运行时检测的库因此不会走 FP16、DotProd、BF16 等路径，只有静态编译进这些指令的代码才会执行到。
+- 本机 M3 的相关特性（`sysctl hw.optional.arm.*`）：`FEAT_AFP=1`、`FEAT_BF16=1`、`FEAT_EBF16=0`、`FEAT_FP16=1`、`FEAT_FCMA=1`、`FEAT_FRINTTS=1`。
+
+### 2.3 设计
+
+**(a) NaN 规则统一成一个按位 helper（解决 A、B 两类和被容忍的差异）。**
+
+- `arm64_interp.cpp` 新增 `fp_nan2(a_bits, b_bits, width)`、`fp_nan3(addend, a, b, width)`（即 Arm 伪代码的 `FPProcessNaNs`/`FPProcessNaNs3`：sNaN 优先并 quiet，其次按操作数顺序取 qNaN；乘加里加数排第一；`Inf×0 + qNaN` 给默认 NaN）与 `fp_default_nan(width)`（符号为 0）。`FPCR.DN=1` 时一律默认 NaN。全部在**原始位宽**上判断，不经过 double 转换。
+- `FMAXNM`/`FMINNM` 系列：恰有一个操作数是 qNaN 时取另一个；否则任何 NaN 走 `fp_nan2`。
+- 所有浮点运算的结果路径改为「先按现在的方式算；结果是 NaN 时（冷路径）丢弃宿主给的位模式，用 helper 从操作数重算」。`FCMLA`/`FCADD` 按伪代码先对元素做 `FPNeg`（会翻转 NaN 的符号）再进 `FPMulAdd`；`FMLAL`/`FMLSL` 的半精度操作数按 `FPConvertNaN` 扩展。
+- Tier-1 与 Go 解释器（`pkg/ios/arm64/fp.go`）无条件这样做。这同时消除 x86-64 宿主（cgo、桌面浏览器里的 core.wasm）与 ARM 宿主的差异，见第 7 节。
+- Tier-2 的代价控制：
+  - 乘加族、`FCMLA`、`FMULX`、`FMLAL`、`FMAXNM` 族：快路径后加一次「结果或操作数是否含 NaN」的判断（标量 `x != x`，向量 `v128.any_true(fNxM.ne(r, r))`），为真则走 `emit_via_tier1` 让 Tier-1 重做这条指令。这些指令本来就不是单条 Wasm 指令，多一次比较的相对代价小。
+  - 普通 `FADD/FSUB/FMUL/FDIV/FSQRT`：Wasm 规范不规定 NaN 位模式，实际取决于宿主指令。引擎初始化时做一次宿主探测（`Inf−Inf` 的符号位、双 qNaN 时传播哪一个、sNaN 是否被 quiet 并优先），结果作为编译选项传给 `wasmany_dbt_compile`。宿主与 ARM 一致时（Apple Silicon、Android、iOS）这些指令保持裸发射，**零代价**；不一致时（x86）加同样的 NaN 检查。被容忍样本里的 `FSUB`（向量）与按元素 `FMUL` 共 11 例发生在 ARM 宿主上，原因未查明（假设：发射时交换了操作数或用了取负再加），实现时逐例对照。
+- 预算：`b9_float` 与 `b8_neon` 在 M3 上对 v0.6.11 的配对比值 ≥ 0.97。
+
+**(b) FPCR。**
+
+- `WasmAnyCPUState` 末尾追加 `uint32_t fpcr`（`0x380`）、`uint32_t fpsr`（`0x384`）；`types.go` 镜像、`dbt_test.go` 偏移检查、Go `CPU` 结构与 `syncToCpp/syncFromCpp` 同步增加。`MRS`/`MSR` 的 `FPCR`（`0x5a20`）、`FPSR`（`0x5a21`）读写这两个字段。新线程的初值：Darwin 为默认值，Linux `clone` 继承父线程；池化的 JNIEnv worker CPU 复用时必须重置。
+- 建模的位：`RMode[23:22]`、`FZ[24]`、`DN[25]`、`FZ16[19]`。不建模并规定为「写入忽略、读回 0」：陷阱使能位 `[15:8]`、`AHP[26]`、`AH/FIZ/NEP[2:0]`（M3 有 `FEAT_AFP`，但引擎不向 guest 通告，guest 没有理由置位）、`EBF[13]`（M3 无 `FEAT_EBF16`）。这是文档化的边界。
+- 快路径不变：`fpcr` 的建模位全 0 时，所有现有代码路径原样执行。
+- 非默认时：
+  - Tier-1 与 Go：浮点指令走慢路径。`DN`：NaN 结果换默认 NaN。`FZ`：输入的非规格化数当 0，舍入前为 tiny 的结果冲成带符号 0。`RMode`：加/减/乘/除/开方/乘加用无误差变换（`TwoSum`，以及基于现有 `fp_fma64` 的乘、除、开方余项）得到误差项的符号，再把最近舍入的结果调到指定方向；`FRINTI`、`FRINTX`、`SCVTF`/`UCVTF`、`FCVT`（缩窄）也受 `RMode` 控制。
+  - Tier-2 **不为非默认 FPCR 生成代码**。`WasmAnyProfileFlags` 增加一位 `FP_SENSITIVE`，编译时区域内出现任何受 FPCR 影响的指令即置位（`wasmany_dbt_compile` 的元数据多带一个标志，`wasmany_profile_mark` 写入）。分发器 `wasmany_arm64_exec` 在 `fpcr` 非默认时跳过带该位的区域，改用 Tier-1；纯整数区域照常运行。`MSR FPCR` 在 Tier-2 里翻译成「经 `exec_one` 执行后以 `EXIT_CONTINUE` 结束区域」，保证模式切换一定经过分发器。
+  - 代价：默认 FPCR 下为零（分发器只在已有的慢路径上多读一个字段）。设了 `FZ` 的线程（音频代码常见）其浮点区域退回 Tier-1；为 `FZ`/`DN` 生成专用 Tier-2 代码留到下一轮，前提是第 5 节的样本里确实出现。
+
+**(c) FPSR。**
+
+- 位：`IOC`、`DZC`、`OFC`、`UFC`、`IXC`、`IDC` 与 `QC`，全部是粘滞位。
+- 无条件精确跟踪 `IXC` 与 `QC` 的代价不可接受（每条浮点指令要算误差项；Wasm 的饱和指令不报告是否饱和）。策略是**按可观察性开启**：
+  - 映像加载和每次 Tier-2 翻译时扫描可执行段中的 `MRS Xt, FPSR`（`0xd53b4420 | rt`）；绑定导入时检查 `fetestexcept`、`fegetexceptflag`、`feholdexcept`、`feupdateenv`、`fegetenv`、`feraiseexcept` 等符号。两者都没有时 FPSR 不可观察，不做任何跟踪。
+  - 一旦发现，该地址空间进入「精确标志」模式：浮点与饱和指令都算作 `FP_SENSITIVE`，在 Tier-1 执行并置位。`IOC/DZC/OFC/UFC/IDC` 由操作数与结果的分类得出，`IXC` 由 (b) 中同一套误差项得出，`QC` 在 Tier-1 的饱和路径里置位。
+  - 相应的 Go handler（`fetestexcept` 等）改为读写 `cpu.fpsr`/`cpu.fpcr`。
+- `MRS FPSR` 出现在数据里或运行时生成的代码里而未被扫描到的情形：翻译时再扫一次，Tier-1 执行到 `MRS FPSR` 时若模式未开则开启并记一条日志；此前累积的标志丢失，这是文档化的边界。
+
+**(d) BF16。**
+
+- 实现 `BFDOT`（向量、按元素）、`BFMMLA`、`BFMLALB/T`（向量、按元素）、`BFCVT`、`BFCVTN/BFCVTN2`，只在 Tier-1（`arm64_simd_ext.inc`）；Tier-2 经现有的 `exec_one` 回退执行。Go 解释器不实现（见第 3 节的边界）。
+- 语义按 Arm 伪代码的 `BFDotAdd`/`BFMatMulAdd`/`BFMulAddH`，取 `EBF=0` 的分支（M3 无 `FEAT_EBF16`）。BF16 是单精度的高 16 位，扩展是精确的；两个乘积在 double 里精确，求和复用 `fp_fused` 的 round-to-odd 手法后再舍入到单精度。NaN 与舍入模式在 `EBF=0` 下的固定行为逐条对照伪代码，以真机结果为准。
+- 优先级低于 (a)(b)：不向 guest 通告 BF16，真实应用几乎不会执行到。做它的理由是 fuzzer 里 21.7/20,000 的「未处理」，以及补全硬件向量。
+
+**(e) 未映射访问的 fault。**
+
+- 兼容性风险是实在的：框架 shim 返回 0 或未背书内存的宿主对象地址时，guest 读到 0 后「恰好」继续运行；改成 fault 会把这些被掩盖的缺口变成崩溃。有多少应用依赖这一点目前没有数据。
+- 三档策略，放在 `WasmAnyMemMap` 的一个新字段 `fault_mode`，由 Go 按运行时设置：
+  - `0` 兼容（本轮默认）：行为与现在完全相同。
+  - `1` 审计：行为同 0，但在已有的解析失败慢路径上计数，并把前 N 条（PC、地址、大小、读/写）记入 Go 分配的环形缓冲区（`MemMap` 里放指针）。快路径零代价。CLI 摘要与 `arm64Stats` 输出计数。第 5 节的样本一律在审计档下跑。
+  - `2` 严格：访问失败时不产生任何副作用（含基址回写），PC 停在该指令，`cpu->fault_addr` 记录地址，返回 `WASMANY_EXIT_MEM_MISS`。Go 侧：guest 注册了 `SIGSEGV`/`SIGBUS` 处理函数则投递，否则终止并输出诊断。Tier-2 的做法：helper 置 `cpu->fault_pending`，helper 调用之后的冷分支检查它并以 `MEM_MISS` 退出区域；检查只在冷路径上。前提是区域内「访问先于回写」的发射顺序成立（假设，实现时核对 `emit_insn` 的各寻址模式）。
+- 默认档的切换不在本轮决定。规则：样本集在审计档下 `[0, 0x1000)` 之外的未映射访问计数为 0 的平台，下一轮可把默认档改为「空指针页严格、其余兼容」；否则先补 shim。
+- 严格档本轮用于测试与 fuzz，并通过 `-fault=strict`（CLI）和 Worker 启动参数提供给使用者。
+
+### 2.4 文件级改动
+
+| 文件 | 改动 |
+|---|---|
+| `pkg/cpu/arm64cpp/arm64_abi.h`、`types.go`、`web/runtime/arm64-engine.js` | `fpcr`/`fpsr`/`fault_addr`/`fault_pending` 字段，`fault_mode` 与审计缓冲区指针，`FP_SENSITIVE` 标志，编译选项里的宿主 NaN 类型 |
+| `arm64_interp.cpp`、`arm64_simd_ext.inc` | NaN helper 及全部浮点结果路径；`MRS/MSR FPCR/FPSR`；非默认 FPCR 的慢路径；精确标志模式；BF16；严格档 fault |
+| `arm64_dbt.cpp`、`arm64_dbt_simd.inc` | 乘加族与 `FMAXNM` 族的 NaN 检查；宿主非 ARM 时普通运算的 NaN 检查；`FP_SENSITIVE` 标记；`MSR FPCR` 结束区域；helper 之后的 `fault_pending` 检查 |
+| `pkg/ios/arm64/cpu.go`、`fp.go`、`isa_ext.go` | 同样的 NaN 规则、FPCR/FPSR 状态与同步、严格档 fault |
+| `pkg/ios/mem`、`pkg/ios/frameworks`、`pkg/android/elfjni` | `fault_mode` 的设置与审计输出；fenv 系列 handler 读写 `fpcr`/`fpsr`；线程创建时的 FPCR 初值 |
+| `pkg/ios/arm64/testdata/hwvectors.c` 与 `.bin` | 新增「结果为 NaN」、非默认 FPCR、FPSR、BF16 的向量（在 M3 上重新生成） |
+| fuzz 工具（仓库外） | 修正 `bf()` 过滤表或直接去掉；新增严格 NaN 比较开关；新增 `fpcr` 类（随机 `RMode/FZ/DN`，比较 FPSR）与 `fault` 类 |
+
+### 2.5 风险
+
+- NaN helper 改动面覆盖所有浮点指令，容易在非 NaN 路径引入回归：靠 hwvectors（2,490 个）和 `int`/`simd`/`mem` 三类单指令 fuzz 守住。
+- 宿主探测若误判（例如某浏览器的 Wasm 后端对标量与 SIMD 行为不同），ARM 宿主上会残留差异：探测同时覆盖标量 f32/f64 与 `f32x4`/`f64x2`，任何一项不符即按「不一致」处理。
+- `RMode` 的无误差变换在溢出、下溢边界容易出错：新增向量必须覆盖最大有限数、最小规格化数、非规格化数附近。
+- 「按可观察性开启 FPSR」依赖扫描；见 (c) 的边界。
+- `FP_SENSITIVE` 让设置了 `FZ` 的线程变慢，可能是用户可见的性能回退：在第 5 节样本上统计 `MSR FPCR` 的出现次数和非默认 FPCR 下执行的步数占比。
+
+### 2.6 验收
+
+1. 现有口径（`fuzz.js <dir> mix 20000 <seed> 8`，种子 101–112）：每个种子 `bad1`、`bad2` ≤ 2，`un1`、`un2` = 0（去掉 BF16 过滤后）。
+2. 严格 NaN 口径（NaN 也逐位比较，ARM 宿主）：同样 12 个种子，每个种子 Tier-1 与 Tier-2 的差异 ≤ 2；剩余的每一例最小化后写入文档并归因。
+3. 新增 `fpcr` 类（随机 `RMode/FZ/DN`，比较 FPSR 的 7 个标志位）：Tier-1 每 20,000 个序列 ≤ 2；Tier-2 与 Tier-1 零差异。
+4. 新增 `fault` 类（严格档）：真机收到 `SIGSEGV/SIGBUS` 的用例，引擎必须返回 `MEM_MISS` 且寄存器与内存和执行前一致；反之亦然。
+5. hwvectors：新增向量在 `native`、`tier1`、`dbt` 三种模式下全过；Go 解释器对它支持的指令全过。
+6. 性能：默认 FPCR、ARM 宿主下，10 个内核对 v0.6.11 的配对比值 ≥ 0.97。
+7. 兼容档下，第 5 节样本的 UI 树与步数与改动前一致。
 
 ## 3. Go 回退解释器不支持的 535 个硬件向量
 
