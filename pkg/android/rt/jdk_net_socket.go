@@ -3,6 +3,7 @@ package rt
 import (
 	"bufio"
 	"bytes"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -648,9 +649,10 @@ func (s *javaSocket) ensureTLS() error {
 }
 
 type x509CertData struct {
-	host string
-	raw  []byte
-	cert *x509.Certificate
+	host   string
+	raw    []byte
+	cert   *x509.Certificate
+	pubKey *vm.Object
 }
 
 func (e *Env) newAPKCertObject(der []byte) *vm.Object {
@@ -1056,8 +1058,19 @@ func (e *Env) registerJavaSocketsAndTLS() {
 		return vm.RefVal(v.NewByteArray(nil)), nil
 	}
 	certGetPubKey := func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		pk := v.NewObject("Ljava/security/PublicKey;")
 		cd, _ := self.Data.(*x509CertData)
+		if cd != nil && cd.pubKey != nil {
+			return vm.RefVal(cd.pubKey), nil
+		}
+		if cd != nil && cd.cert != nil {
+			if rsaPub, ok := cd.cert.PublicKey.(*rsa.PublicKey); ok && rsaPub != nil {
+				return vm.RefVal(v.NewObjectWithData("Ljava/security/WasmAnyRSAPublicKey;", &rsaKeyObj{
+					pub: rsaPub,
+					der: cd.cert.RawSubjectPublicKeyInfo,
+				})), nil
+			}
+		}
+		pk := v.NewObject("Ljava/security/PublicKey;")
 		if cd != nil && cd.cert != nil && len(cd.cert.RawSubjectPublicKeyInfo) > 0 {
 			pk.Data = cd.cert.RawSubjectPublicKeyInfo
 		} else if cd != nil && len(cd.raw) > 0 {
@@ -1123,6 +1136,42 @@ func (e *Env) registerJavaSocketsAndTLS() {
 			return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", err.Error())
 		}
 		return vm.RefVal(e.newAPKCertObject(raw)), nil
+	})
+	v.RegisterNative("Ljava/security/cert/CertificateFactory;", "generateCertificates", "(Ljava/io/InputStream;)Ljava/util/Collection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", "Missing input stream")
+		}
+		raw := readCertStream(args[0].Ref)
+		if len(raw) == 0 {
+			return vm.RefVal(e.NewJavaList(nil)), nil
+		}
+		var certs []*vm.Object
+		rest := raw
+		for {
+			blk, rem := pem.Decode(rest)
+			if blk == nil {
+				break
+			}
+			rest = rem
+			if len(blk.Bytes) == 0 {
+				continue
+			}
+			if _, err := x509.ParseCertificate(blk.Bytes); err == nil {
+				certs = append(certs, e.newAPKCertObject(blk.Bytes))
+			}
+		}
+		if len(certs) == 0 {
+			if parsed, err := x509.ParseCertificates(raw); err == nil {
+				for _, c := range parsed {
+					certs = append(certs, e.newAPKCertObject(c.Raw))
+				}
+			} else if _, err := x509.ParseCertificate(raw); err == nil {
+				certs = append(certs, e.newAPKCertObject(raw))
+			} else {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/cert/CertificateException;", err.Error())
+			}
+		}
+		return vm.RefVal(e.NewJavaList(certs)), nil
 	})
 
 	// SSLSession

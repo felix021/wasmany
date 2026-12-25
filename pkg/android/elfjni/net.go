@@ -2,6 +2,7 @@ package elfjni
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -591,7 +592,15 @@ func (r *Runtime) startTCPConnect(s *NetSocket, host string, port int, ipU32 uin
 		return fmt.Errorf("no network dialer")
 	}
 	r.log("[net/tcp] Dial %s:%d", host, port)
-	conn, err := dialer.DialTCP(host, port)
+	var (
+		conn NetConn
+		err  error
+	)
+	if r.VM != nil {
+		r.VM.YieldGIL(func() { conn, err = dialer.DialTCP(host, port) })
+	} else {
+		conn, err = dialer.DialTCP(host, port)
+	}
 	if err != nil {
 		r.log("[net/tcp] Dial %s:%d failed: %v", host, port, err)
 		s.mu.Lock()
@@ -606,9 +615,11 @@ func (r *Runtime) startTCPConnect(s *NetSocket, host string, port int, ipU32 uin
 	r.log("[net/tcp] Connected %s:%d", host, port)
 	s.mu.Lock()
 	if s.closed {
+		s.connecting = false
+		s.connectErr = errEBADF
 		s.mu.Unlock()
 		_ = conn.Close()
-		return nil
+		return net.ErrClosed
 	}
 	s.tcpConn = conn
 	s.peerHost = host
@@ -764,7 +775,11 @@ func (r *Runtime) initBionicNet() {
 			return nil
 		}
 		if err := r.startTCPConnect(s, host, port, ipU32); err != nil {
-			r.setErrno(cpu, errECONNREFUSED)
+			if errors.Is(err, net.ErrClosed) {
+				r.setErrno(cpu, errEBADF)
+			} else {
+				r.setErrno(cpu, errECONNREFUSED)
+			}
 			cpu.X[0] = ^uint64(0)
 			return nil
 		}

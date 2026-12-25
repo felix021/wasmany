@@ -520,6 +520,12 @@ func main() {
 			fmt.Fprintf(os.Stderr, "boot apk/aab: %v\n", err)
 			os.Exit(1)
 		}
+		advanceAndroidStepBudget := func(extra uint64) {
+			v.LockGIL()
+			v.MaxSteps = v.Steps + extra
+			v.UnlockGIL()
+		}
+		advanceAndroidStepBudget(200_000_000)
 		iters := *waitMs / 50
 		if iters < 1 {
 			iters = 1
@@ -571,6 +577,7 @@ func main() {
 			if tapIdx < len(tapSteps) && i >= nextTapIter {
 				if id := findByText(env.RootView, tapSteps[tapIdx]); id != 0 {
 					fmt.Printf("[wasmany-cli] Tapping view id=%d matching %q\n", id, tapSteps[tapIdx])
+					advanceAndroidStepBudget(200_000_000)
 					env.TapView(id)
 					tapIdx++
 					nextTapIter = i + 80

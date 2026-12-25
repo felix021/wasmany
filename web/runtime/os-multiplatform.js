@@ -1109,17 +1109,43 @@
       ? studio.handleIncomingPackageFiles.bind(studio)
       : async () => [];
 
+    const fileRootFolder = (f) => {
+      if (!f) return '';
+      if (f.__parentFolder) return String(f.__parentFolder);
+      if (f.webkitRelativePath) {
+        const seg = String(f.webkitRelativePath).split('/')[0];
+        return seg || '';
+      }
+      return '';
+    };
+
     studio.handleIncomingPackageFiles = async function (rawFiles, opts = {}) {
       const all = Array.from(rawFiles || []).filter((f) => Boolean(f && f.size > 0));
       const nativeMobile = [];
-      const out = [];
+      const mobileFolders = new Set();
+      const nonMobile = [];
       for (const f of all) {
         const l = (f.name || '').toLowerCase();
         if (/\.(ipa|apk|apks|xapk|apkm)$/i.test(l)) {
           nativeMobile.push(f);
+          const folder = fileRootFolder(f);
+          if (folder) mobileFolders.add(folder);
         } else {
-          out.push(await handleMultiPlatformFile(f, studio, origHandleFiles, opts));
+          nonMobile.push(f);
         }
+      }
+      const out = [];
+      for (const f of nonMobile) {
+        const folder = fileRootFolder(f);
+        // When a directory or split-APK selection contains mobile packages, skip sibling native libs / assets (.so, .gz, .obb, .idsig, etc.).
+        if (nativeMobile.length > 0) {
+          if (folder && mobileFolders.has(folder)) continue;
+          const l = (f.name || '').toLowerCase();
+          if (/\.(so|obb|idsig|dex|vdex|odex|art|prof|profm|dm|sig|gz|json|txt|xml|properties|ds_store)$/i.test(l) || l === '.ds_store') {
+            continue;
+          }
+        }
+        out.push(await handleMultiPlatformFile(f, studio, origHandleFiles, opts));
       }
       if (nativeMobile.length > 0) {
         const res = await origHandleFiles(nativeMobile, opts);
@@ -1147,14 +1173,29 @@
       }, true);
     }
 
+    const clearDropOverlays = () => {
+      if (document.body) document.body.classList.remove('drag-active');
+      document.querySelectorAll('#osInstallDropzone.over, .os-install-dropzone.over').forEach((el) => el.classList.remove('over'));
+    };
+
     window.addEventListener('drop', async (ev) => {
       const dt = ev.dataTransfer;
       if (!dt || !dt.files || dt.files.length === 0) return;
+      const hasDirEntry = dt.items && Array.from(dt.items).some((it) => {
+        try {
+          const ent = typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null;
+          return Boolean(ent && ent.isDirectory);
+        } catch (_) {
+          return false;
+        }
+      });
+      if (hasDirEntry) return;
       const dropped = Array.from(dt.files);
       const hasExtra = dropped.some((f) => !/\.(ipa|apk|apks|xapk|apkm)$/i.test(f.name || ''));
       if (hasExtra) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
+        clearDropOverlays();
         await studio.handleIncomingPackageFiles(dropped);
       }
     }, true);

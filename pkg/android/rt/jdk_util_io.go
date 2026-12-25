@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -32,7 +34,8 @@ import (
 // canonicalCharset returns the JDK name shared by String and NIO operations.
 func canonicalCharset(name string) string {
 	switch name {
-	case "UTF-8", "ISO-8859-1", "US-ASCII", "UTF-16", "UTF-16LE", "UTF-16BE", "GB2312", "GBK":
+	case "UTF-8", "ISO-8859-1", "US-ASCII", "UTF-16", "UTF-16LE", "UTF-16BE", "GB2312", "GBK",
+		"Shift_JIS", "EUC-JP", "Big5", "EUC-KR", "windows-1252":
 		return name
 	}
 	switch strings.ToLower(name) {
@@ -55,6 +58,16 @@ func canonicalCharset(name string) string {
 		return "GB2312"
 	case "gbk", "cp936", "ms936", "windows-936", "windows-936-2000":
 		return "GBK"
+	case "shift_jis", "shift-jis", "sjis", "ms_kanji", "csshiftjis", "windows-31j", "ms932", "cp932", "x-sjis":
+		return "Shift_JIS"
+	case "euc-jp", "euc_jp", "eucjp", "cseucpkdfmtjapanese", "x-euc-jp":
+		return "EUC-JP"
+	case "big5", "csbig5", "cp950", "ms950", "windows-950", "x-mswin-950":
+		return "Big5"
+	case "euc-kr", "euc_kr", "euckr", "cseuckr", "cp949", "ms949", "windows-949":
+		return "EUC-KR"
+	case "windows-1252", "cp1252", "ibm1252", "ms1252":
+		return "windows-1252"
 	default:
 		return ""
 	}
@@ -474,6 +487,9 @@ func (e *Env) RegisterJDKUtilIO() {
 		return vm.RefVal(o), nil
 	})
 
+	// Shared cycle/depth guards live at package level (enterActiveEq / enterActiveHash)
+	// so HashMap/ArrayList/HashSet and Android ArrayMap share one per-goroutine stack.
+
 	objEq := func(v *vm.VM, a, b *vm.Object) bool {
 		if a == b {
 			return true
@@ -584,6 +600,41 @@ func (e *Env) RegisterJDKUtilIO() {
 			return func() []*vm.Object { items, _ := tree.snapshot(v); return items }()
 		}
 		return nil
+	}
+	elemHash := func(v *vm.VM, self, x *vm.Object) int32 {
+		if x == nil || x == self {
+			return 0
+		}
+		h, exc := v.CallVirtual(x, "hashCode", "()I")
+		if exc != nil {
+			return 0
+		}
+		return h.Int()
+	}
+	snapshotCollectionItems := func(v *vm.VM, obj *vm.Object) ([]*vm.Object, bool) {
+		if obj == nil {
+			return nil, false
+		}
+		if obj.Class == nil || obj.Class.IsHost {
+			return readListItems(v, obj), true
+		}
+		itVal, exc := v.CallVirtual(obj, "iterator", "()Ljava/util/Iterator;")
+		if exc != nil || itVal.Ref == nil {
+			return readListItems(v, obj), true
+		}
+		var out []*vm.Object
+		for len(out) < 1_000_000 {
+			hn, ex1 := v.CallVirtual(itVal.Ref, "hasNext", "()Z")
+			if ex1 != nil || !hn.Bool() {
+				break
+			}
+			nx, ex2 := v.CallVirtual(itVal.Ref, "next", "()Ljava/lang/Object;")
+			if ex2 != nil {
+				return nil, false
+			}
+			out = append(out, nx.Ref)
+		}
+		return out, true
 	}
 	const descendingIter = "Ljava/util/DescendingDequeIterator;"
 	v.RegisterHostClass(descendingIter, "Ljava/lang/Object;", "Ljava/util/Iterator;")
@@ -743,10 +794,28 @@ func (e *Env) RegisterJDKUtilIO() {
 			super, ifaces = abstractCollection, []string{"Ljava/util/Set;"}
 		case abstractQueue:
 			super, ifaces = abstractCollection, []string{"Ljava/util/Queue;"}
+		case "Ljava/util/ArrayList;", "Ljava/util/Vector;":
+			super = abstractList
+		case "Ljava/util/Stack;":
+			super = "Ljava/util/Vector;"
+		case "Ljava/util/HashSet;", "Ljava/util/EnumSet;", "Ljava/util/concurrent/CopyOnWriteArraySet;":
+			super = abstractSet
 		case "Ljava/util/LinkedHashSet;":
 			super = "Ljava/util/HashSet;"
 		case "Ljava/util/LinkedList;":
 			super = abstractSequentialList
+		case "Ljava/util/ArrayDeque;":
+			super = abstractCollection
+		case "Ljava/util/PriorityQueue;",
+			"Ljava/util/concurrent/LinkedBlockingQueue;",
+			"Ljava/util/concurrent/ArrayBlockingQueue;",
+			"Ljava/util/concurrent/PriorityBlockingQueue;",
+			"Ljava/util/concurrent/SynchronousQueue;",
+			"Ljava/util/concurrent/LinkedBlockingDeque;",
+			"Ljava/util/concurrent/DelayQueue;",
+			"Ljava/util/concurrent/ConcurrentLinkedQueue;",
+			"Ljava/util/concurrent/ConcurrentLinkedDeque;":
+			super = abstractQueue
 		}
 		v.RegisterHostClass(cls, super, ifaces...)
 		v.RegisterNative(cls, "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1295,6 +1364,89 @@ func (e *Env) RegisterJDKUtilIO() {
 			}
 			return vm.RefVal(e.NewJavaList(append([]*vm.Object(nil), l.items[st:en]...))), nil
 		})
+		isTrueList := cls == abstractList || cls == "Ljava/util/ArrayList;" || cls == "Ljava/util/LinkedList;" ||
+			cls == "Ljava/util/Vector;" || cls == "Ljava/util/Stack;" || cls == "Ljava/util/concurrent/CopyOnWriteArrayList;"
+		if isTrueList {
+			v.RegisterNative(cls, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				other := args[0].Ref
+				if other == self {
+					return vm.BoolVal(true), nil
+				}
+				if other == nil || (other.Class == nil || !v.IsAssignableFrom(other.Class, v.ResolveClass("Ljava/util/List;"))) {
+					return vm.BoolVal(false), nil
+				}
+				seen, tooDeep, leave := enterActiveEq(self, other)
+				if seen {
+					return vm.BoolVal(true), nil
+				}
+				if tooDeep {
+					return vm.BoolVal(false), nil
+				}
+				defer leave()
+				a, okA := snapshotCollectionItems(v, self)
+				b, okB := snapshotCollectionItems(v, other)
+				if !okA || !okB || len(a) != len(b) {
+					return vm.BoolVal(false), nil
+				}
+				for i := range a {
+					if !objEq(v, a[i], b[i]) {
+						return vm.BoolVal(false), nil
+					}
+				}
+				return vm.BoolVal(true), nil
+			})
+			v.RegisterNative(cls, "hashCode", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				seen, leave := enterActiveHash(self)
+				if seen {
+					return vm.IntVal(0), nil
+				}
+				defer leave()
+				a, _ := snapshotCollectionItems(v, self)
+				h := int32(1)
+				for _, it := range a {
+					h = 31*h + elemHash(v, self, it)
+				}
+				return vm.IntVal(h), nil
+			})
+		} else if isSet {
+			v.RegisterNative(cls, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+				other := args[0].Ref
+				if other == self {
+					return vm.BoolVal(true), nil
+				}
+				if other == nil || (other.Class == nil || !v.IsAssignableFrom(other.Class, v.ResolveClass("Ljava/util/Set;"))) {
+					return vm.BoolVal(false), nil
+				}
+				seen, tooDeep, leave := enterActiveEq(self, other)
+				if seen {
+					return vm.BoolVal(true), nil
+				}
+				if tooDeep {
+					return vm.BoolVal(false), nil
+				}
+				defer leave()
+				sz1, ex1 := v.CallVirtual(self, "size", "()I")
+				sz2, ex2 := v.CallVirtual(other, "size", "()I")
+				if ex1 != nil || ex2 != nil || sz1.Int() != sz2.Int() {
+					return vm.BoolVal(false), nil
+				}
+				ca, ex3 := v.CallVirtual(self, "containsAll", "(Ljava/util/Collection;)Z", args[0])
+				return vm.BoolVal(ex3 == nil && ca.Bool()), nil
+			})
+			v.RegisterNative(cls, "hashCode", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+				seen, leave := enterActiveHash(self)
+				if seen {
+					return vm.IntVal(0), nil
+				}
+				defer leave()
+				a, _ := snapshotCollectionItems(v, self)
+				var h int32
+				for _, it := range a {
+					h += elemHash(v, self, it)
+				}
+				return vm.IntVal(h), nil
+			})
+		}
 	}
 
 	// Map$Entry implementations
@@ -1315,6 +1467,37 @@ func (e *Env) RegisterJDKUtilIO() {
 			old := self.GetField("value")
 			self.SetField("value", args[0])
 			return old, nil
+		})
+		v.RegisterNative(entryCls, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			other := args[0].Ref
+			if other == self {
+				return vm.BoolVal(true), nil
+			}
+			if other == nil || (other.Class == nil || !v.IsAssignableFrom(other.Class, v.ResolveClass("Ljava/util/Map$Entry;"))) {
+				return vm.BoolVal(false), nil
+			}
+			seen, tooDeep, leave := enterActiveEq(self, other)
+			if seen {
+				return vm.BoolVal(true), nil
+			}
+			if tooDeep {
+				return vm.BoolVal(false), nil
+			}
+			defer leave()
+			okVal, ex1 := v.CallVirtual(other, "getKey", "()Ljava/lang/Object;")
+			ovVal, ex2 := v.CallVirtual(other, "getValue", "()Ljava/lang/Object;")
+			if ex1 != nil || ex2 != nil {
+				return vm.BoolVal(false), nil
+			}
+			return vm.BoolVal(objEq(v, self.GetField("key").Ref, okVal.Ref) && objEq(v, self.GetField("value").Ref, ovVal.Ref)), nil
+		})
+		v.RegisterNative(entryCls, "hashCode", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			seen, leave := enterActiveHash(self)
+			if seen {
+				return vm.IntVal(0), nil
+			}
+			defer leave()
+			return vm.IntVal(elemHash(v, self, self.GetField("key").Ref) ^ elemHash(v, self, self.GetField("value").Ref)), nil
 		})
 	}
 
@@ -1383,6 +1566,44 @@ func (e *Env) RegisterJDKUtilIO() {
 		"Ljava/util/Hashtable;", "Ljava/util/Properties;", "Ljava/util/TreeMap;", "Ljava/util/concurrent/ConcurrentHashMap;",
 		"Ljava/util/WeakHashMap;", "Ljava/util/IdentityHashMap;", "Ljava/util/EnumMap;",
 	}
+	isBuiltinJavaMapClass := func(desc string) bool {
+		for _, mc := range mapClasses {
+			if mc == desc {
+				return true
+			}
+		}
+		return false
+	}
+	hasCustomEntrySet := func(v *vm.VM, obj *vm.Object) bool {
+		if obj == nil || obj.Class == nil {
+			return false
+		}
+		esM := v.LookupVirtual(obj.Class, "entrySet", "()Ljava/util/Set;")
+		return esM != nil && esM.Class != nil && !isBuiltinJavaMapClass(esM.Class.Descriptor)
+	}
+	snapshotCustomEntrySet := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool) {
+		esVal, exc := v.CallVirtual(obj, "entrySet", "()Ljava/util/Set;")
+		if exc != nil || esVal.Ref == nil {
+			return nil, false
+		}
+		items, ok := snapshotCollectionItems(v, esVal.Ref)
+		if !ok {
+			return nil, false
+		}
+		out := make([]javaMapEntry, 0, len(items))
+		for _, entObj := range items {
+			if entObj == nil {
+				continue
+			}
+			kv, ex1 := v.CallVirtual(entObj, "getKey", "()Ljava/lang/Object;")
+			vv, ex2 := v.CallVirtual(entObj, "getValue", "()Ljava/lang/Object;")
+			if ex1 != nil || ex2 != nil {
+				return nil, false
+			}
+			out = append(out, javaMapEntry{key: kv.Ref, val: vv.Ref})
+		}
+		return out, true
+	}
 	for _, cls := range mapClasses {
 		super := "Ljava/util/AbstractMap;"
 		if cls == "Ljava/util/AbstractMap;" {
@@ -1437,10 +1658,32 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(cls, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if hasCustomEntrySet(v, self) {
+				entries, ok := snapshotCustomEntrySet(v, self)
+				if ok {
+					for _, ent := range entries {
+						if objEq(v, args[0].Ref, ent.key) {
+							return vm.RefVal(ent.val), nil
+						}
+					}
+				}
+				return vm.NullVal(), nil
+			}
 			val, _ := getMap(self).get(v, args[0].Ref)
 			return vm.RefVal(val), nil
 		})
 		v.RegisterNative(cls, "containsKey", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if hasCustomEntrySet(v, self) {
+				entries, ok := snapshotCustomEntrySet(v, self)
+				if ok {
+					for _, ent := range entries {
+						if objEq(v, args[0].Ref, ent.key) {
+							return vm.BoolVal(true), nil
+						}
+					}
+				}
+				return vm.BoolVal(false), nil
+			}
 			_, ok := getMap(self).get(v, args[0].Ref)
 			return vm.BoolVal(ok), nil
 		})
@@ -1460,6 +1703,13 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.RefVal(getMap(self).remove(v, args[0].Ref)), nil
 		})
 		v.RegisterNative(cls, "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if hasCustomEntrySet(v, self) {
+				esVal, exc := v.CallVirtual(self, "entrySet", "()Ljava/util/Set;")
+				if exc != nil || esVal.Ref == nil {
+					return vm.IntVal(0), exc
+				}
+				return v.CallVirtual(esVal.Ref, "size", "()I")
+			}
 			m := getMap(self)
 			m.mu.RLock()
 			n := len(m.entries)
@@ -1467,6 +1717,10 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.IntVal(int32(n)), nil
 		})
 		v.RegisterNative(cls, "isEmpty", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if hasCustomEntrySet(v, self) {
+				sz, exc := v.CallVirtual(self, "size", "()I")
+				return vm.BoolVal(sz.Int() == 0), exc
+			}
 			m := getMap(self)
 			m.mu.RLock()
 			empty := len(m.entries) == 0
@@ -1480,6 +1734,96 @@ func (e *Env) RegisterJDKUtilIO() {
 			m.buckets = nil
 			m.mu.Unlock()
 			return vm.NullVal(), nil
+		})
+		snapshotMapEntries := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool) {
+			if obj == nil {
+				return nil, false
+			}
+			if hasCustomEntrySet(v, obj) {
+				return snapshotCustomEntrySet(v, obj)
+			}
+			if m, ok := obj.Data.(*javaMap); ok && m != nil {
+				m.mu.RLock()
+				cp := append([]javaMapEntry(nil), m.entries...)
+				m.mu.RUnlock()
+				return cp, true
+			}
+			return nil, true
+		}
+		isIdentityMap := cls == "Ljava/util/IdentityHashMap;"
+		v.RegisterNative(cls, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			other := args[0].Ref
+			if other == self {
+				return vm.BoolVal(true), nil
+			}
+			if other == nil || (other.Class == nil || !v.IsAssignableFrom(other.Class, v.ResolveClass("Ljava/util/Map;"))) {
+				return vm.BoolVal(false), nil
+			}
+			seen, tooDeep, leave := enterActiveEq(self, other)
+			if seen {
+				return vm.BoolVal(true), nil
+			}
+			if tooDeep {
+				return vm.BoolVal(false), nil
+			}
+			defer leave()
+			cp, okMap := snapshotMapEntries(v, self)
+			if !okMap {
+				return vm.BoolVal(false), nil
+			}
+			szVal, ex := v.CallVirtual(other, "size", "()I")
+			if ex != nil || int(szVal.Int()) != len(cp) {
+				return vm.BoolVal(false), nil
+			}
+			for _, ent := range cp {
+				ov, ex1 := v.CallVirtual(other, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(ent.key))
+				if ex1 != nil {
+					return vm.BoolVal(false), nil
+				}
+				if ent.val == nil {
+					if ov.Ref != nil {
+						return vm.BoolVal(false), nil
+					}
+					ck, ex2 := v.CallVirtual(other, "containsKey", "(Ljava/lang/Object;)Z", vm.RefVal(ent.key))
+					if ex2 != nil || !ck.Bool() {
+						return vm.BoolVal(false), nil
+					}
+				} else if isIdentityMap {
+					if ent.val != ov.Ref {
+						return vm.BoolVal(false), nil
+					}
+				} else if !objEq(v, ent.val, ov.Ref) {
+					return vm.BoolVal(false), nil
+				}
+			}
+			return vm.BoolVal(true), nil
+		})
+		v.RegisterNative(cls, "hashCode", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			seen, leave := enterActiveHash(self)
+			if seen {
+				return vm.IntVal(0), nil
+			}
+			defer leave()
+			cp, okMap := snapshotMapEntries(v, self)
+			if !okMap {
+				return vm.IntVal(0), nil
+			}
+			var h int32
+			for _, ent := range cp {
+				if isIdentityMap {
+					var kh, vh int32
+					if ent.key != nil {
+						kh = int32(ent.key.ID)
+					}
+					if ent.val != nil {
+						vh = int32(ent.val.ID)
+					}
+					h += kh ^ vh
+				} else {
+					h += elemHash(v, self, ent.key) ^ elemHash(v, self, ent.val)
+				}
+			}
+			return vm.IntVal(h), nil
 		})
 	}
 	// TreeMap NavigableMap / SortedMap primitives
@@ -2973,10 +3317,15 @@ func (e *Env) RegisterJDKUtilIO() {
 		return re
 	}
 	v.RegisterNative("Ljava/util/regex/Pattern;", "compile", "(Ljava/lang/String;)Ljava/util/regex/Pattern;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljava/util/regex/Pattern;", compileRegex(v.GoString(args[0].Ref), 0))), nil
+		obj := v.NewObjectWithData("Ljava/util/regex/Pattern;", compileRegex(v.GoString(args[0].Ref), 0))
+		obj.SetField("_rawPattern", args[0])
+		return vm.RefVal(obj), nil
 	})
 	v.RegisterNative("Ljava/util/regex/Pattern;", "compile", "(Ljava/lang/String;I)Ljava/util/regex/Pattern;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljava/util/regex/Pattern;", compileRegex(v.GoString(args[0].Ref), args[1].Int()))), nil
+		obj := v.NewObjectWithData("Ljava/util/regex/Pattern;", compileRegex(v.GoString(args[0].Ref), args[1].Int()))
+		obj.SetField("_rawPattern", args[0])
+		obj.SetField("_flags", args[1])
+		return vm.RefVal(obj), nil
 	})
 	v.RegisterNative("Ljava/util/regex/Pattern;", "matches", "(Ljava/lang/String;Ljava/lang/CharSequence;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		re := compileRegex(v.GoString(args[0].Ref), 0)
@@ -3069,6 +3418,64 @@ func (e *Env) RegisterJDKUtilIO() {
 		md.matched = true
 		return vm.BoolVal(true), nil
 	})
+	v.RegisterNative("Ljava/util/regex/Matcher;", "find", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		md, _ := self.Data.(*matcherData)
+		if md == nil {
+			return vm.BoolVal(false), nil
+		}
+		start := int(args[0].Int())
+		// Convert UTF-16 code unit index to UTF-8 byte offset.
+		u16Len := 0
+		byteOff := -1
+		if start < 0 {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "Illegal start index")
+		}
+		for i, r := range md.input {
+			if u16Len == start {
+				byteOff = i
+				break
+			}
+			if r > 0xffff {
+				u16Len += 2
+			} else {
+				u16Len++
+			}
+		}
+		if byteOff < 0 {
+			if start == u16Len {
+				byteOff = len(md.input)
+			} else {
+				return vm.BoolVal(false), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "Illegal start index")
+			}
+		}
+		md.lastAppendEnd = 0
+		md.matched = false
+		md.idx = -1
+		if md.re == nil {
+			return vm.BoolVal(false), nil
+		}
+		subLocs := md.re.FindAllStringSubmatchIndex(md.input[byteOff:], -1)
+		if len(subLocs) == 0 {
+			md.locs = nil
+			return vm.BoolVal(false), nil
+		}
+		shifted := make([][]int, len(subLocs))
+		for i, loc := range subLocs {
+			cp := make([]int, len(loc))
+			for j, off := range loc {
+				if off >= 0 {
+					cp[j] = off + byteOff
+				} else {
+					cp[j] = -1
+				}
+			}
+			shifted[i] = cp
+		}
+		md.locs = shifted
+		md.idx = 0
+		md.matched = true
+		return vm.BoolVal(true), nil
+	})
 	v.RegisterNative("Ljava/util/regex/Matcher;", "matches", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		md, _ := self.Data.(*matcherData)
 		if md == nil {
@@ -3083,19 +3490,60 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.BoolVal(false), nil
 	})
+	byteToUTF16Off := func(str string, byteOff int) int32 {
+		if byteOff < 0 {
+			return -1
+		}
+		if byteOff > len(str) {
+			byteOff = len(str)
+		}
+		u16 := int32(0)
+		for _, r := range str[:byteOff] {
+			if r > 0xffff {
+				u16 += 2
+			} else {
+				u16++
+			}
+		}
+		return u16
+	}
 	v.RegisterNative("Ljava/util/regex/Matcher;", "start", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		md, _ := self.Data.(*matcherData)
 		if md != nil && md.matched && md.idx >= 0 && md.idx < len(md.locs) {
-			return vm.IntVal(int32(md.locs[md.idx][0])), nil
+			return vm.IntVal(byteToUTF16Off(md.input, md.locs[md.idx][0])), nil
 		}
 		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/util/regex/Matcher;", "start", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		md, _ := self.Data.(*matcherData)
+		g := int(args[0].Int())
+		if md == nil || !md.matched || md.idx < 0 || md.idx >= len(md.locs) {
+			return vm.IntVal(-1), v.NewThrowable("Ljava/lang/IllegalStateException;", "No match available")
+		}
+		loc := md.locs[md.idx]
+		if g < 0 || g*2 >= len(loc) {
+			return vm.IntVal(-1), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "No group")
+		}
+		return vm.IntVal(byteToUTF16Off(md.input, loc[g*2])), nil
 	})
 	v.RegisterNative("Ljava/util/regex/Matcher;", "end", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		md, _ := self.Data.(*matcherData)
 		if md != nil && md.matched && md.idx >= 0 && md.idx < len(md.locs) {
-			return vm.IntVal(int32(md.locs[md.idx][1])), nil
+			return vm.IntVal(byteToUTF16Off(md.input, md.locs[md.idx][1])), nil
 		}
 		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Ljava/util/regex/Matcher;", "end", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		md, _ := self.Data.(*matcherData)
+		g := int(args[0].Int())
+		if md == nil || !md.matched || md.idx < 0 || md.idx >= len(md.locs) {
+			return vm.IntVal(-1), v.NewThrowable("Ljava/lang/IllegalStateException;", "No match available")
+		}
+		loc := md.locs[md.idx]
+		if g < 0 || g*2+1 >= len(loc) {
+			return vm.IntVal(-1), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "No group")
+		}
+		return vm.IntVal(byteToUTF16Off(md.input, loc[g*2+1])), nil
 	})
 	v.RegisterNative("Ljava/util/regex/Matcher;", "group", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		md, _ := self.Data.(*matcherData)
@@ -3297,18 +3745,68 @@ func (e *Env) RegisterJDKUtilIO() {
 		v.DrainBackgroundQueue()
 		return vm.NullVal(), nil
 	})
-	execObj := func() *vm.Object { return v.NewObject("Ljava/util/concurrent/ThreadPoolExecutor;") }
+	v.RegisterHostClass("Ljava/util/concurrent/RejectedExecutionException;", "Ljava/lang/RuntimeException;")
+	execObjWithSize := func(core, mx int32) *vm.Object {
+		p := v.NewObject("Ljava/util/concurrent/ThreadPoolExecutor;")
+		p.SetField("_corePoolSize", vm.IntVal(core))
+		p.SetField("_maxPoolSize", vm.IntVal(mx))
+		return p
+	}
 	schedObj := func() *vm.Object { return v.NewObject("Ljava/util/concurrent/ScheduledThreadPoolExecutor;") }
-	for _, fn := range []string{"newSingleThreadExecutor", "newFixedThreadPool", "newCachedThreadPool", "newWorkStealingPool"} {
-		v.RegisterNative("Ljava/util/concurrent/Executors;", fn, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.RefVal(execObj()), nil
+	schedObjWithSize := func(core, mx int32) *vm.Object {
+		p := schedObj()
+		p.SetField("_corePoolSize", vm.IntVal(core))
+		p.SetField("_maxPoolSize", vm.IntVal(mx))
+		return p
+	}
+	v.RegisterNative("Ljava/util/concurrent/Executors;", "newSingleThreadExecutor", "", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(execObjWithSize(1, 1)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/Executors;", "newFixedThreadPool", "", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		n := int32(1)
+		if len(args) > 0 {
+			if args[0].Int() <= 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "nThreads <= 0")
+			}
+			n = args[0].Int()
+		}
+		return vm.RefVal(execObjWithSize(n, n)), nil
+	})
+	for _, fn := range []string{"newCachedThreadPool", "newWorkStealingPool"} {
+		v.RegisterNative("Ljava/util/concurrent/Executors;", fn, "", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			n := int32(4)
+			if len(args) > 0 && args[0].Ref == nil && args[0].Int() > 0 {
+				n = args[0].Int()
+			}
+			return vm.RefVal(execObjWithSize(2, n)), nil
 		})
 	}
-	for _, fn := range []string{"newScheduledThreadPool", "newSingleThreadScheduledExecutor"} {
-		v.RegisterNative("Ljava/util/concurrent/Executors;", fn, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.RefVal(schedObj()), nil
-		})
-	}
+	v.RegisterNative("Ljava/util/concurrent/Executors;", "newSingleThreadScheduledExecutor", "", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(schedObjWithSize(1, 1)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/Executors;", "newScheduledThreadPool", "", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		n := int32(1)
+		if len(args) > 0 {
+			if args[0].Int() < 0 {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "corePoolSize < 0")
+			}
+			if args[0].Int() > 0 {
+				n = args[0].Int()
+			}
+		}
+		return vm.RefVal(schedObjWithSize(n, n)), nil
+	})
+	v.RegisterNative("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "<init>", "", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) >= 1 {
+			c := args[0].Int()
+			if c <= 0 {
+				c = 1
+			}
+			self.SetField("_corePoolSize", vm.IntVal(c))
+			self.SetField("_maxPoolSize", vm.IntVal(c))
+		}
+		return vm.NullVal(), nil
+	})
 	for _, fn := range []string{"unconfigurableExecutorService", "unconfigurableScheduledExecutorService"} {
 		v.RegisterNative("Ljava/util/concurrent/Executors;", fn, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if len(args) > 0 && args[0].Ref != nil {
@@ -3340,144 +3838,461 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return vm.NullVal(), nil
 	})
-	var poolWorkerSeq int64
+	var poolWorkerSeq atomic.Int64
 	newPoolThread := func() *vm.Object {
-		poolWorkerSeq++
+		id := poolWorkerSeq.Add(1)
 		th := v.NewObject("Ljava/lang/Thread;")
-		th.SetField("name", vm.RefVal(v.NewString(fmt.Sprintf("pool-worker-%d", poolWorkerSeq))))
+		th.SetField("name", vm.RefVal(v.NewString(fmt.Sprintf("pool-worker-%d", id))))
 		return th
 	}
-	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "execute", "(Ljava/lang/Runnable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		r := args[0].Ref
-		if r != nil {
-			pool := self
-			pool.SetField("_active", vm.IntVal(pool.GetField("_active").Int()+1))
-			pool.SetField("_tasks", vm.LongVal(pool.GetField("_tasks").Long()+1))
-			workerThread := newPoolThread()
-			runTask := func() {
-				prev := e.ActiveThread
-				e.setActiveThread(workerThread)
-				defer func() {
-					e.setActiveThread(prev)
-					cur := pool.GetField("_active").Int() - 1
-					if cur < 0 {
-						cur = 0
+	type poolExecState struct {
+		mu       sync.Mutex
+		queue    []*vm.Object
+		workers  int
+		shutdown bool
+		stopNow  bool
+		notifyCh chan struct{}
+	}
+	type futureTaskState struct {
+		mu        sync.Mutex
+		submitted bool
+		started   bool
+		done      bool
+		cancelled bool
+		res       vm.Val
+		exc       *vm.Object
+		doneCh    chan struct{}
+	}
+	var execStateInitMu sync.Mutex
+	getPoolState := func(pool *vm.Object) *poolExecState {
+		if pool == nil {
+			return &poolExecState{notifyCh: make(chan struct{})}
+		}
+		execStateInitMu.Lock()
+		st, ok := pool.Data.(*poolExecState)
+		if !ok || st == nil {
+			st = &poolExecState{notifyCh: make(chan struct{})}
+			pool.Data = st
+		}
+		execStateInitMu.Unlock()
+		return st
+	}
+	poolBroadcastLocked := func(st *poolExecState) {
+		if st.notifyCh != nil {
+			close(st.notifyCh)
+		}
+		st.notifyCh = make(chan struct{})
+	}
+	getFTState := func(ft *vm.Object) *futureTaskState {
+		if ft == nil {
+			return &futureTaskState{doneCh: make(chan struct{})}
+		}
+		execStateInitMu.Lock()
+		st, ok := ft.Data.(*futureTaskState)
+		if !ok || st == nil {
+			st = &futureTaskState{doneCh: make(chan struct{})}
+			ft.Data = st
+		}
+		execStateInitMu.Unlock()
+		return st
+	}
+	poolMaxWorkers := func(pool *vm.Object) int {
+		core := int(pool.GetField("_corePoolSize").Int())
+		mx := int(pool.GetField("_maxPoolSize").Int())
+		if core == 1 && (mx == 1 || mx == 0) {
+			return 1
+		}
+		w := mx
+		if w <= 0 {
+			w = core
+		}
+		if w <= 0 {
+			w = 2
+		}
+		if w > 8 {
+			w = 8
+		}
+		return w
+	}
+	futureTaskCls := v.RegisterHostClass("Ljava/util/concurrent/FutureTask;", "Ljava/lang/Object;", "Ljava/lang/Runnable;", "Ljava/util/concurrent/Future;", "Ljava/util/concurrent/RunnableFuture;")
+	enqueuePoolTask := func(pool, r *vm.Object) *vm.Object {
+		if r == nil {
+			return v.NewThrowable("Ljava/lang/NullPointerException;", "Runnable is null")
+		}
+		if pool == nil {
+			return nil
+		}
+		st := getPoolState(pool)
+		maxW := poolMaxWorkers(pool)
+		st.mu.Lock()
+		if st.shutdown || pool.GetField("_shutdown").Bool() {
+			st.shutdown = true
+			st.mu.Unlock()
+			return v.NewThrowable("Ljava/util/concurrent/RejectedExecutionException;", "Task rejected from shut down executor")
+		}
+		if r.Class != nil && v.IsAssignableFrom(r.Class, futureTaskCls) {
+			ftSt := getFTState(r)
+			ftSt.mu.Lock()
+			ftSt.submitted = true
+			ftSt.mu.Unlock()
+		}
+		st.queue = append(st.queue, r)
+		needSpawn := st.workers < maxW
+		if needSpawn {
+			st.workers++
+		}
+		st.mu.Unlock()
+		pool.SetField("_tasks", vm.LongVal(pool.GetField("_tasks").Long()+1))
+		if !needSpawn {
+			return nil
+		}
+		workerThread := newPoolThread()
+		workerLoop := func() {
+			prev := e.ActiveThread
+			e.setActiveThread(workerThread)
+			defer func() { e.setActiveThread(prev) }()
+			for {
+				closedNow := v.IsClosed()
+				if !closedNow && v.Done != nil {
+					select {
+					case <-v.Done:
+						closedNow = true
+					default:
 					}
-					pool.SetField("_active", vm.IntVal(cur))
-					pool.SetField("_completed", vm.LongVal(pool.GetField("_completed").Long()+1))
-				}()
-				_, exc := v.CallVirtual(r, "run", "()V")
-				if exc != nil && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
-					v.Log("[pool-exc] %s: %s", r.Class.Descriptor, v.FormatException(exc))
 				}
+				st.mu.Lock()
+				if closedNow || st.stopNow || len(st.queue) == 0 {
+					st.workers--
+					if st.workers <= 0 {
+						st.workers = 0
+						poolBroadcastLocked(st)
+					}
+					st.mu.Unlock()
+					return
+				}
+				task := st.queue[0]
+				st.queue[0] = nil
+				st.queue = st.queue[1:]
+				st.mu.Unlock()
+
+				pool.SetField("_active", vm.IntVal(pool.GetField("_active").Int()+1))
+				if task != nil && task.Class != nil {
+					_, exc := v.CallVirtual(task, "run", "()V")
+					if exc != nil && (exc.Class == nil || exc.Class.Descriptor != "Lwasmany/internal/ParkYield;") {
+						v.Log("[pool-exc] %s: %s", task.Class.Descriptor, v.FormatException(exc))
+					}
+				}
+				cur := pool.GetField("_active").Int() - 1
+				if cur < 0 {
+					cur = 0
+				}
+				pool.SetField("_active", vm.IntVal(cur))
+				pool.SetField("_completed", vm.LongVal(pool.GetField("_completed").Long()+1))
 			}
-			if !v.SpawnThread(runTask) {
-				v.PostBg(0, runTask)
+		}
+		if !v.SpawnThread(workerLoop) {
+			st.mu.Lock()
+			if st.workers > 1 {
+				// Existing worker(s) on this pool will drain st.queue cleanly.
+				st.workers--
+				st.mu.Unlock()
+				return nil
 			}
+			st.mu.Unlock()
+			v.PostBg(0, workerLoop)
+		}
+		return nil
+	}
+	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "execute", "(Ljava/lang/Runnable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if exc := enqueuePoolTask(self, args[0].Ref); exc != nil {
+			return vm.NullVal(), exc
 		}
 		return vm.NullVal(), nil
 	})
-	v.RegisterHostClass("Ljava/util/concurrent/FutureTask;", "Ljava/lang/Object;", "Ljava/lang/Runnable;", "Ljava/util/concurrent/Future;")
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "<init>", "(Ljava/lang/Runnable;Ljava/lang/Object;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Runnable is null")
+		}
 		self.SetField("_runnable", args[0])
 		self.SetField("_res", args[1])
+		st := getFTState(self)
+		st.mu.Lock()
+		st.res = args[1]
+		st.mu.Unlock()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "<init>", "(Ljava/util/concurrent/Callable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Callable is null")
+		}
 		self.SetField("_callable", args[0])
+		_ = getFTState(self)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "run", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getFTState(self)
+		st.mu.Lock()
+		if st.started || st.done || st.cancelled {
+			st.mu.Unlock()
+			return vm.NullVal(), nil
+		}
+		st.started = true
+		st.mu.Unlock()
+
+		var res vm.Val = self.GetField("_res")
+		var exc *vm.Object
 		if r := self.GetField("_runnable").Ref; r != nil {
-			_, _ = v.CallVirtual(r, "run", "()V")
+			_, exc = v.CallVirtual(r, "run", "()V")
 		} else if c := self.GetField("_callable").Ref; c != nil {
-			res, _ := v.CallVirtual(c, "call", "()Ljava/lang/Object;")
-			self.SetField("_res", res)
+			res, exc = v.CallVirtual(c, "call", "()Ljava/lang/Object;")
+			if exc == nil {
+				self.SetField("_res", res)
+			}
 		}
 		self.SetField("_done", vm.BoolVal(true))
+		st.mu.Lock()
+		st.res = res
+		st.exc = exc
+		if !st.done {
+			st.done = true
+			close(st.doneCh)
+		}
+		st.mu.Unlock()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "get", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if !self.GetField("_done").Bool() {
+		st := getFTState(self)
+		hasTimeout := len(args) >= 2
+		st.mu.Lock()
+		done := st.done
+		started := st.started
+		submitted := st.submitted
+		cancelled := st.cancelled
+		doneCh := st.doneCh
+		st.mu.Unlock()
+		if cancelled {
+			return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/CancellationException;", "FutureTask cancelled")
+		}
+		if !done && !v.IsBackgroundGoroutine() {
+			v.DrainBackgroundQueue()
+			st.mu.Lock()
+			done = st.done
+			started = st.started
+			submitted = st.submitted
+			cancelled = st.cancelled
+			st.mu.Unlock()
+			if cancelled {
+				return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/CancellationException;", "FutureTask cancelled")
+			}
+		}
+		if !done && !started && !submitted && !hasTimeout && v.ActiveBackgroundThreads() == 0 {
+			// Fallback only for unsubmitted FutureTask on single-threaded queues with no active workers.
 			prev := e.ActiveThread
 			e.setActiveThread(newPoolThread())
 			_, _ = v.CallVirtual(self, "run", "()V")
 			e.setActiveThread(prev)
+		} else if !done {
+			waitDur := 30 * time.Second
+			if hasTimeout {
+				ms := args[0].Long()
+				if args[1].Ref == nil {
+					return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "TimeUnit is null")
+				}
+				if mv, ex := v.CallVirtual(args[1].Ref, "toMillis", "(J)J", args[0]); ex == nil {
+					ms = mv.Long()
+				}
+				if ms < 0 {
+					ms = 0
+				}
+				if ms > 60_000 {
+					ms = 60_000
+				}
+				waitDur = time.Duration(ms) * time.Millisecond
+			}
+			deadline := time.Now().Add(waitDur)
+			timedOut := false
+			for {
+				st.mu.Lock()
+				nowDone := st.done
+				st.mu.Unlock()
+				if nowDone || v.IsClosed() {
+					break
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					timedOut = true
+					break
+				}
+				slice := rem
+				if !v.IsBackgroundGoroutine() && slice > 20*time.Millisecond {
+					slice = 20 * time.Millisecond
+				}
+				aborted := false
+				v.YieldGIL(func() {
+					t := time.NewTimer(slice)
+					defer t.Stop()
+					select {
+					case <-doneCh:
+					case <-v.Done:
+						aborted = true
+					case <-t.C:
+					}
+				})
+				if aborted || v.IsClosed() {
+					break
+				}
+				if !v.IsBackgroundGoroutine() {
+					v.DrainBackgroundQueue()
+				}
+			}
+			if timedOut && hasTimeout {
+				st.mu.Lock()
+				nowDone := st.done
+				st.mu.Unlock()
+				if !nowDone {
+					return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/TimeoutException;", "FutureTask.get timed out")
+				}
+			}
+		}
+		st.mu.Lock()
+		res, exc, isCanc := st.res, st.exc, st.cancelled
+		st.mu.Unlock()
+		if isCanc {
+			return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/CancellationException;", "FutureTask cancelled")
+		}
+		if exc != nil {
+			wrap := v.NewThrowable("Ljava/util/concurrent/ExecutionException;", v.FormatException(exc))
+			wrap.SetField("cause", vm.RefVal(exc))
+			return vm.NullVal(), wrap
+		}
+		if res.Ref != nil {
+			return res, nil
 		}
 		return self.GetField("_res"), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "cancel", "(Z)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getFTState(self)
+		st.mu.Lock()
+		if st.done || st.cancelled {
+			st.mu.Unlock()
+			return vm.BoolVal(false), nil
+		}
+		st.cancelled = true
+		st.done = true
+		close(st.doneCh)
+		st.mu.Unlock()
 		self.SetField("_cancelled", vm.BoolVal(true))
+		self.SetField("_done", vm.BoolVal(true))
 		return vm.BoolVal(true), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "isCancelled", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return self.GetField("_cancelled"), nil
+		st := getFTState(self)
+		st.mu.Lock()
+		c := st.cancelled
+		st.mu.Unlock()
+		return vm.BoolVal(c || self.GetField("_cancelled").Bool()), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/FutureTask;", "isDone", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return self.GetField("_done"), nil
+		st := getFTState(self)
+		st.mu.Lock()
+		d := st.done
+		st.mu.Unlock()
+		return vm.BoolVal(d || self.GetField("_done").Bool()), nil
 	})
-	runOnBg := func(fn func()) {
-		workerThread := newPoolThread()
-		v.PostBg(0, func() {
-			prev := e.ActiveThread
-			e.setActiveThread(workerThread)
-			defer func() { e.setActiveThread(prev) }()
-			fn()
-		})
-	}
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r := args[0].Ref
+		if r == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Runnable is null")
+		}
 		ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
 		ft.SetField("_runnable", vm.RefVal(r))
-		if r != nil {
-			runOnBg(func() {
-				if !ft.GetField("_done").Bool() {
-					_, _ = v.CallVirtual(ft, "run", "()V")
-				}
-			})
+		st := getFTState(ft)
+		st.mu.Lock()
+		st.submitted = true
+		st.mu.Unlock()
+		if _, exc := v.CallVirtual(self, "execute", "(Ljava/lang/Runnable;)V", vm.RefVal(ft)); exc != nil {
+			return vm.NullVal(), exc
 		}
 		return vm.RefVal(ft), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "submit", "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		r := args[0].Ref
+		if r == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Runnable is null")
+		}
 		ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
 		ft.SetField("_runnable", vm.RefVal(r))
 		ft.SetField("_res", args[1])
-		if r != nil {
-			runOnBg(func() {
-				if !ft.GetField("_done").Bool() {
-					_, _ = v.CallVirtual(ft, "run", "()V")
-				}
-			})
+		st := getFTState(ft)
+		st.mu.Lock()
+		st.res = args[1]
+		st.submitted = true
+		st.mu.Unlock()
+		if _, exc := v.CallVirtual(self, "execute", "(Ljava/lang/Runnable;)V", vm.RefVal(ft)); exc != nil {
+			return vm.NullVal(), exc
 		}
 		return vm.RefVal(ft), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		c := args[0].Ref
+		if c == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Callable is null")
+		}
 		ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
 		ft.SetField("_callable", vm.RefVal(c))
-		if c != nil {
-			runOnBg(func() {
-				if !ft.GetField("_done").Bool() {
-					_, _ = v.CallVirtual(ft, "run", "()V")
-				}
-			})
+		st := getFTState(ft)
+		st.mu.Lock()
+		st.submitted = true
+		st.mu.Unlock()
+		if _, exc := v.CallVirtual(self, "execute", "(Ljava/lang/Runnable;)V", vm.RefVal(ft)); exc != nil {
+			return vm.NullVal(), exc
 		}
 		return vm.RefVal(ft), nil
 	})
 	invokeAllImpl := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil {
+			if st, ok := self.Data.(*poolExecState); ok && st != nil {
+				st.mu.Lock()
+				isShut := st.shutdown
+				st.mu.Unlock()
+				if isShut {
+					return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/RejectedExecutionException;", "ExecutorService has been shut down")
+				}
+			}
+		}
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "tasks collection is null")
+		}
+		items, ok := snapshotCollectionItems(v, args[0].Ref)
+		if !ok {
+			items = readListItems(v, args[0].Ref)
+		}
+		for _, c := range items {
+			if c == nil {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "null Callable in invokeAll")
+			}
+		}
 		var futures []*vm.Object
 		prev := e.ActiveThread
 		e.setActiveThread(newPoolThread())
 		defer func() { e.setActiveThread(prev) }()
-		for _, c := range readListItems(v, args[0].Ref) {
+		for _, c := range items {
 			ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
 			ft.SetField("_callable", vm.RefVal(c))
-			if c != nil {
-				res, _ := v.CallVirtual(c, "call", "()Ljava/lang/Object;")
+			st := getFTState(ft)
+			res, exc := v.CallVirtual(c, "call", "()Ljava/lang/Object;")
+			if exc == nil {
 				ft.SetField("_res", res)
 			}
 			ft.SetField("_done", vm.BoolVal(true))
+			st.mu.Lock()
+			st.submitted = true
+			st.started = true
+			st.done = true
+			st.res = res
+			st.exc = exc
+			close(st.doneCh)
+			st.mu.Unlock()
 			futures = append(futures, ft)
 		}
 		return vm.RefVal(e.NewJavaList(futures)), nil
@@ -3575,21 +4390,39 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	v.RegisterNative("Ljava/util/Scanner;", "close", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "schedule", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) < 2 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "Scheduled task is null")
+		}
+		pst := getPoolState(self)
+		pst.mu.Lock()
+		isSD := pst.shutdown || self.GetField("_shutdown").Bool()
+		pst.mu.Unlock()
+		if isSD {
+			return vm.NullVal(), v.NewThrowable("Ljava/util/concurrent/RejectedExecutionException;", "Task rejected from shut down executor")
+		}
 		ft := v.NewObject("Ljava/util/concurrent/FutureTask;")
-		if len(args) >= 2 && args[0].Ref != nil {
-			r := args[0].Ref
-			delay := args[1].Long()
-			if len(args) >= 3 && args[2].Ref != nil {
-				if u, ok := args[2].Ref.Data.(string); ok {
-					delay = convertTimeUnit(delay, u, "MILLISECONDS")
-				}
+		r := args[0].Ref
+		delay := args[1].Long()
+		if len(args) >= 3 && args[2].Ref != nil {
+			if u, ok := args[2].Ref.Data.(string); ok {
+				delay = convertTimeUnit(delay, u, "MILLISECONDS")
 			}
-			if r.Class != nil && v.LookupVirtual(r.Class, "call", "()Ljava/lang/Object;") != nil && v.LookupVirtual(r.Class, "run", "()V") == nil {
-				ft.SetField("_callable", vm.RefVal(r))
-			} else {
-				ft.SetField("_runnable", vm.RefVal(r))
+		}
+		if r.Class != nil && v.LookupVirtual(r.Class, "call", "()Ljava/lang/Object;") != nil && v.LookupVirtual(r.Class, "run", "()V") == nil {
+			ft.SetField("_callable", vm.RefVal(r))
+		} else {
+			ft.SetField("_runnable", vm.RefVal(r))
+		}
+		ftSt := getFTState(ft)
+		ftSt.mu.Lock()
+		ftSt.submitted = true
+		ftSt.mu.Unlock()
+		if delay <= 0 {
+			if exc := enqueuePoolTask(self, ft); exc != nil {
+				return vm.NullVal(), exc
 			}
-			v.PostBg(delay, func() { _, _ = v.CallVirtual(ft, "run", "()V") })
+		} else {
+			v.PostBg(delay, func() { _ = enqueuePoolTask(self, ft) })
 		}
 		return vm.RefVal(ft), nil
 	})
@@ -3645,21 +4478,99 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "shutdown", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_shutdown", vm.BoolVal(true))
+		st := getPoolState(self)
+		st.mu.Lock()
+		st.shutdown = true
+		if st.workers == 0 && len(st.queue) == 0 {
+			poolBroadcastLocked(st)
+		}
+		st.mu.Unlock()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "shutdownNow", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_shutdown", vm.BoolVal(true))
-		return vm.RefVal(e.NewJavaList(nil)), nil
+		st := getPoolState(self)
+		st.mu.Lock()
+		st.shutdown = true
+		st.stopNow = true
+		drained := st.queue
+		st.queue = nil
+		if st.workers == 0 {
+			poolBroadcastLocked(st)
+		}
+		st.mu.Unlock()
+		return vm.RefVal(e.NewJavaList(drained)), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "isShutdown", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return self.GetField("_shutdown"), nil
+		st := getPoolState(self)
+		st.mu.Lock()
+		sd := st.shutdown
+		st.mu.Unlock()
+		return vm.BoolVal(sd || self.GetField("_shutdown").Bool()), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "isTerminated", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return self.GetField("_shutdown"), nil
+		st := getPoolState(self)
+		st.mu.Lock()
+		term := (st.shutdown || self.GetField("_shutdown").Bool()) && st.workers == 0 && len(st.queue) == 0
+		st.mu.Unlock()
+		return vm.BoolVal(term), nil
 	})
 	v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", "awaitTermination", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		v.DrainBackgroundQueue()
-		return vm.BoolVal(true), nil
+		st := getPoolState(self)
+		waitDur := 5 * time.Second
+		if len(args) >= 2 {
+			ms := args[0].Long()
+			if args[1].Ref != nil {
+				if mv, ex := v.CallVirtual(args[1].Ref, "toMillis", "(J)J", args[0]); ex == nil {
+					ms = mv.Long()
+				}
+			}
+			if ms < 0 {
+				ms = 0
+			}
+			if ms > 60_000 {
+				ms = 60_000
+			}
+			waitDur = time.Duration(ms) * time.Millisecond
+		}
+		deadline := time.Now().Add(waitDur)
+		for {
+			if !v.IsBackgroundGoroutine() {
+				v.DrainBackgroundQueue()
+			}
+			st.mu.Lock()
+			term := (st.shutdown || self.GetField("_shutdown").Bool()) && st.workers == 0 && len(st.queue) == 0
+			ch := st.notifyCh
+			st.mu.Unlock()
+			if term {
+				return vm.BoolVal(true), nil
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 || v.IsClosed() {
+				return vm.BoolVal(false), nil
+			}
+			slice := rem
+			if slice > 20*time.Millisecond {
+				slice = 20 * time.Millisecond
+			}
+			aborted := false
+			v.YieldGIL(func() {
+				t := time.NewTimer(slice)
+				defer t.Stop()
+				select {
+				case <-ch:
+				case <-v.Done:
+					aborted = true
+				case <-t.C:
+				}
+			})
+			if aborted || v.IsClosed() {
+				st.mu.Lock()
+				termNow := (st.shutdown || self.GetField("_shutdown").Bool()) && st.workers == 0 && len(st.queue) == 0
+				st.mu.Unlock()
+				return vm.BoolVal(termNow), nil
+			}
+		}
 	})
 	for _, m := range []string{"allowCoreThreadTimeOut", "prestartCoreThread", "prestartAllCoreThreads", "setKeepAliveTime", "setRejectedExecutionHandler", "remove", "purge"} {
 		v.RegisterNative("Ljava/util/concurrent/ThreadPoolExecutor;", m, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -4374,7 +5285,13 @@ func (e *Env) registerJavaIO() {
 		return vm.LongVal(0), nil
 	})
 	v.RegisterNative("Ljava/io/File;", "lastModified", "()J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.LongVal(time.Now().UnixMilli()), nil
+		return vm.LongVal(e.VFS.ModTimeMilli(filePath(self))), nil
+	})
+	v.RegisterNative("Ljava/io/File;", "setLastModified", "(J)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Long() < 0 {
+			return vm.BoolVal(false), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Negative time")
+		}
+		return vm.BoolVal(e.VFS.SetModTimeMilli(filePath(self), args[0].Long())), nil
 	})
 	v.RegisterNative("Ljava/io/File;", "mkdir", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		e.VFS.MkdirAll(filePath(self))
@@ -6197,8 +7114,13 @@ func (e *Env) registerJavaIO() {
 	const standardCharsets = "Ljava/nio/charset/StandardCharsets;"
 	v.RegisterHostClass(standardCharsets, "Ljava/lang/Object;")
 	charsets := map[string]*vm.Object{
-		"GB2312": v.NewObjectWithData(javaCharsetClass, "GB2312"),
-		"GBK":    v.NewObjectWithData(javaCharsetClass, "GBK"),
+		"GB2312":       v.NewObjectWithData(javaCharsetClass, "GB2312"),
+		"GBK":          v.NewObjectWithData(javaCharsetClass, "GBK"),
+		"Shift_JIS":    v.NewObjectWithData(javaCharsetClass, "Shift_JIS"),
+		"EUC-JP":       v.NewObjectWithData(javaCharsetClass, "EUC-JP"),
+		"Big5":         v.NewObjectWithData(javaCharsetClass, "Big5"),
+		"EUC-KR":       v.NewObjectWithData(javaCharsetClass, "EUC-KR"),
+		"windows-1252": v.NewObjectWithData(javaCharsetClass, "windows-1252"),
 	}
 	for _, pair := range [][2]string{
 		{"UTF_8", "UTF-8"}, {"ISO_8859_1", "ISO-8859-1"}, {"US_ASCII", "US-ASCII"},
@@ -6472,7 +7394,12 @@ func (e *Env) registerJavaIO() {
 	})
 	for _, tm := range []string{"creationTime", "lastModifiedTime", "lastAccessTime"} {
 		v.RegisterNative("Ljava/nio/file/attribute/BasicFileAttributes;", tm, "()Ljava/nio/file/attribute/FileTime;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.RefVal(v.NewObjectWithData("Ljava/nio/file/attribute/FileTime;", time.Now().UnixMilli()-43200_000)), nil
+			p, _ := self.Data.(string)
+			ms := e.VFS.ModTimeMilli(p)
+			if ms <= 0 {
+				ms = 1735689600_000
+			}
+			return vm.RefVal(v.NewObjectWithData("Ljava/nio/file/attribute/FileTime;", ms)), nil
 		})
 	}
 	v.RegisterNative("Ljava/nio/file/attribute/PosixFileAttributes;", "owner", "()Ljava/nio/file/attribute/UserPrincipal;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -6492,6 +7419,39 @@ func (e *Env) registerJavaIO() {
 			return vm.NullVal(), v.NewThrowable("Ljava/io/IOException;", "not found: "+p)
 		}
 		return vm.RefVal(v.NewByteArray(b)), nil
+	})
+	v.RegisterHostInterface("Ljava/nio/file/DirectoryStream;", "Ljava/io/Closeable;", "Ljava/lang/Iterable;")
+	const dirStreamImpl = "Ljava/nio/file/DirectoryStream$HostImpl;"
+	v.RegisterHostClass(dirStreamImpl, "Ljava/lang/Object;", "Ljava/nio/file/DirectoryStream;")
+	v.RegisterNative(dirStreamImpl, "close", "()V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(dirStreamImpl, "iterator", "()Ljava/util/Iterator;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		lst, _ := self.Data.(*vm.Object)
+		if lst == nil {
+			lst = v.NewObject("Ljava/util/ArrayList;")
+			_, _ = v.CallVirtual(lst, "<init>", "()V")
+		}
+		return v.CallVirtual(lst, "iterator", "()Ljava/util/Iterator;")
+	})
+	v.RegisterNative("Ljava/nio/file/Files;", "newDirectoryStream", "(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "dir == null")
+		}
+		p, _ := args[0].Ref.Data.(string)
+		np := e.VFS.Norm(p)
+		ex, isDir := e.VFS.Exists(np)
+		if !ex || !isDir {
+			return vm.NullVal(), v.NewThrowable("Ljava/nio/file/NotDirectoryException;", np)
+		}
+		lst := v.NewObject("Ljava/util/ArrayList;")
+		_, _ = v.CallVirtual(lst, "<init>", "()V")
+		for _, name := range e.VFS.ListDir(np) {
+			child := path.Join(np, name)
+			po := v.NewObjectWithData("Ljava/nio/file/Path;", child)
+			_, _ = v.CallVirtual(lst, "add", "(Ljava/lang/Object;)Z", vm.RefVal(po))
+		}
+		return vm.RefVal(v.NewObjectWithData(dirStreamImpl, lst)), nil
 	})
 }
 
@@ -6662,48 +7622,117 @@ func (e *Env) registerCryptoZip() {
 		}
 		return vm.IntVal(t), nil
 	})
+	v.RegisterHostClass("Ljava/security/InvalidAlgorithmParameterException;", "Ljava/security/GeneralSecurityException;")
+	v.RegisterHostClass("Ljavax/crypto/AEADBadTagException;", "Ljavax/crypto/BadPaddingException;")
+	var (
+		errCipherBadPadding       = errors.New("bad PKCS#7 padding")
+		errCipherIllegalBlockSize = errors.New("data not block size aligned")
+		errCipherAEADTag          = errors.New("GCM authentication tag mismatch")
+	)
 	type cipherState struct {
-		xform  string
-		mode   int32 // 1=encrypt, 2=decrypt
-		key    []byte
-		rsaKey *rsaKeyObj
-		iv     []byte
-		aad    []byte
-		buf    []byte
+		xform         string
+		mode          int32 // 1=encrypt, 2=decrypt
+		key           []byte
+		rsaKey        *rsaKeyObj
+		iv            []byte
+		hasExplicitIV bool
+		tagBits       int32
+		aad           []byte
+		buf           []byte
 	}
 	v.RegisterHostClass("Ljavax/crypto/Cipher;", "Ljava/lang/Object;")
 	v.RegisterNative("Ljavax/crypto/Cipher;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljavax/crypto/Cipher;", &cipherState{xform: v.GoString(args[0].Ref)})), nil
+		if len(args) == 0 || args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/NoSuchAlgorithmException;", "null transformation")
+		}
+		return vm.RefVal(v.NewObjectWithData("Ljavax/crypto/Cipher;", &cipherState{xform: v.GoString(args[0].Ref), tagBits: 128})), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Cipher;", "init", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs != nil && len(args) >= 2 {
-			cs.mode = args[0].Int()
-			cs.aad = nil
-			cs.buf = nil
-			cs.rsaKey = nil
-			cs.key = nil
-			if args[1].Ref != nil {
-				if rk, ok := args[1].Ref.Data.(*rsaKeyObj); ok && rk != nil {
-					cs.rsaKey = rk
-				} else {
-					cs.key, _ = args[1].Ref.Data.([]byte)
-				}
+		if cs == nil || len(args) < 2 {
+			return vm.NullVal(), nil
+		}
+		if args[1].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidKeyException;", "Key is null")
+		}
+		cs.mode = args[0].Int()
+		cs.aad = nil
+		cs.buf = nil
+		cs.rsaKey = nil
+		cs.key = nil
+		cs.iv = nil
+		cs.hasExplicitIV = false
+		cs.tagBits = 128
+
+		if rk, ok := args[1].Ref.Data.(*rsaKeyObj); ok && rk != nil {
+			cs.rsaKey = rk
+		} else if b, ok := args[1].Ref.Data.([]byte); ok {
+			cs.key = append([]byte(nil), b...)
+		} else if encVal, exc := v.CallVirtual(args[1].Ref, "getEncoded", "()[B"); exc == nil && encVal.Ref != nil {
+			cs.key = append([]byte(nil), encVal.Ref.Bytes()...)
+		}
+
+		up := strings.ToUpper(cs.xform)
+		isRSA := cs.rsaKey != nil || strings.HasPrefix(up, "RSA")
+		if !isRSA {
+			if len(cs.key) != 16 && len(cs.key) != 24 && len(cs.key) != 32 {
+				return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidKeyException;", fmt.Sprintf("Invalid AES key length: %d bytes", len(cs.key)))
 			}
-			cs.iv = nil
-			for idx := 2; idx < len(args); idx++ {
-				if args[idx].Ref != nil {
-					if b, ok := args[idx].Ref.Data.([]byte); ok && len(b) > 0 {
-						cs.iv = append([]byte(nil), b...)
-						break
+		}
+
+		for idx := 2; idx < len(args); idx++ {
+			spec := args[idx].Ref
+			if spec == nil || spec.Class == nil {
+				continue
+			}
+			if spec.Class.Descriptor == "Ljavax/crypto/spec/GCMParameterSpec;" {
+				tLen := spec.GetField("_tLen").Int()
+				if tLen < 96 || tLen > 128 || tLen%8 != 0 {
+					return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", fmt.Sprintf("Unsupported GCM tag length: %d bits", tLen))
+				}
+				ivBytes, _ := spec.Data.([]byte)
+				if len(ivBytes) == 0 {
+					return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", "GCM IV must not be empty")
+				}
+				cs.tagBits = tLen
+				cs.iv = append([]byte(nil), ivBytes...)
+				cs.hasExplicitIV = true
+				break
+			}
+			if b, ok := spec.Data.([]byte); ok && spec.Class.Descriptor == "Ljavax/crypto/spec/IvParameterSpec;" {
+				cs.iv = append([]byte(nil), b...)
+				cs.hasExplicitIV = true
+				break
+			}
+		}
+
+		if !isRSA {
+			isECB := strings.Contains(up, "ECB") || !strings.Contains(up, "/")
+			isGCM := strings.Contains(up, "GCM")
+			needs16IV := strings.Contains(up, "OFB") || strings.Contains(up, "CFB") || strings.Contains(up, "CBC") || strings.Contains(up, "CTR")
+			if isECB {
+				if cs.hasExplicitIV {
+					return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", "ECB mode does not use an IV")
+				}
+			} else if isGCM {
+				if !cs.hasExplicitIV {
+					if cs.mode == 2 {
+						return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", "GCMParameterSpec required for decryption")
 					}
+					cs.iv = make([]byte, 12)
+					_, _ = rand.Read(cs.iv)
 				}
-			}
-			if len(cs.iv) == 0 {
-				if strings.Contains(strings.ToUpper(cs.xform), "GCM") {
-					cs.iv = []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+			} else if needs16IV {
+				if cs.hasExplicitIV {
+					if len(cs.iv) != aes.BlockSize {
+						return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", fmt.Sprintf("Wrong IV length: expected %d bytes, got %d", aes.BlockSize, len(cs.iv)))
+					}
 				} else {
-					cs.iv = make([]byte, 16)
+					if cs.mode == 2 {
+						return vm.NullVal(), v.NewThrowable("Ljava/security/InvalidAlgorithmParameterException;", "IV required for decryption")
+					}
+					cs.iv = make([]byte, aes.BlockSize)
+					_, _ = rand.Read(cs.iv)
 				}
 			}
 		}
@@ -6748,145 +7777,292 @@ func (e *Env) registerCryptoZip() {
 		}
 		return vm.NullVal(), nil
 	})
+	pkcs7Pad := func(in []byte, blockSize int) []byte {
+		pad := blockSize - (len(in) % blockSize)
+		out := make([]byte, len(in)+pad)
+		copy(out, in)
+		for i := len(in); i < len(out); i++ {
+			out[i] = byte(pad)
+		}
+		return out
+	}
+	pkcs7Unpad := func(in []byte, blockSize int) ([]byte, error) {
+		if len(in) == 0 || len(in)%blockSize != 0 {
+			return nil, errCipherBadPadding
+		}
+		pad := int(in[len(in)-1])
+		if pad <= 0 || pad > blockSize || pad > len(in) {
+			return nil, errCipherBadPadding
+		}
+		var diff byte
+		for i := 0; i < pad; i++ {
+			diff |= in[len(in)-1-i] ^ byte(pad)
+		}
+		if diff != 0 {
+			return nil, errCipherBadPadding
+		}
+		return in[:len(in)-pad], nil
+	}
+	aesCFB8 := func(blk cipher.Block, iv []byte, in []byte, decrypt bool) []byte {
+		reg := append([]byte(nil), iv...)
+		var enc [aes.BlockSize]byte
+		out := make([]byte, len(in))
+		for i, b := range in {
+			blk.Encrypt(enc[:], reg)
+			out[i] = b ^ enc[0]
+			nextB := out[i]
+			if decrypt {
+				nextB = b
+			}
+			copy(reg[:15], reg[1:16])
+			reg[15] = nextB
+		}
+		return out
+	}
+	cipherErrToThrowable := func(v *vm.VM, err error) *vm.Object {
+		if errors.Is(err, errCipherIllegalBlockSize) {
+			return v.NewThrowable("Ljavax/crypto/IllegalBlockSizeException;", err.Error())
+		}
+		if errors.Is(err, errCipherAEADTag) {
+			return v.NewThrowable("Ljavax/crypto/AEADBadTagException;", err.Error())
+		}
+		if errors.Is(err, errCipherBadPadding) {
+			return v.NewThrowable("Ljavax/crypto/BadPaddingException;", err.Error())
+		}
+		return v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+	}
 	runCipher := func(cs *cipherState, in []byte) ([]byte, error) {
+		defer func() {
+			cs.aad = nil
+			cs.buf = nil
+		}()
 		if len(cs.buf) > 0 {
 			in = append(append([]byte(nil), cs.buf...), in...)
-			cs.buf = nil
 		}
-		if cs.rsaKey != nil || strings.HasPrefix(strings.ToUpper(cs.xform), "RSA") {
+		up := strings.ToUpper(cs.xform)
+		if cs.rsaKey != nil || strings.HasPrefix(up, "RSA") {
 			return rsaCipherTransform(cs.rsaKey, cs.xform, cs.mode, in)
 		}
 		blk, err := aes.NewCipher(cs.key)
 		if err != nil {
-			return in, nil
+			return nil, err
 		}
-		up := strings.ToUpper(cs.xform)
 		if strings.Contains(up, "GCM") {
-			gcm, err := cipher.NewGCM(blk)
-			if err != nil {
-				return in, err
-			}
 			iv := cs.iv
-			if len(iv) != gcm.NonceSize() {
-				iv = make([]byte, gcm.NonceSize())
+			if len(iv) == 0 {
+				return nil, fmt.Errorf("missing GCM IV")
+			}
+			tagBytes := int(cs.tagBits / 8)
+			if tagBytes < 12 || tagBytes > 16 {
+				tagBytes = 16
+			}
+			var gcm cipher.AEAD
+			if len(iv) == 12 {
+				gcm, err = cipher.NewGCMWithTagSize(blk, tagBytes)
+			} else {
+				gcm, err = cipher.NewGCMWithNonceSize(blk, len(iv))
+			}
+			if err != nil {
+				return nil, err
+			}
+			if len(iv) != 12 && tagBytes < 16 {
+				return nil, fmt.Errorf("custom GCM tag size requires 12-byte IV")
 			}
 			if cs.mode == 2 {
-				return gcm.Open(nil, iv, in, cs.aad)
+				pt, oerr := gcm.Open(nil, iv, in, cs.aad)
+				if oerr != nil {
+					return nil, errCipherAEADTag
+				}
+				return pt, nil
 			}
 			return gcm.Seal(nil, iv, in, cs.aad), nil
 		}
 		if strings.Contains(up, "CTR") {
-			iv := cs.iv
-			if len(iv) != aes.BlockSize {
-				iv = make([]byte, aes.BlockSize)
+			if len(cs.iv) != aes.BlockSize {
+				return nil, fmt.Errorf("CTR requires %d-byte IV", aes.BlockSize)
 			}
 			out := make([]byte, len(in))
-			cipher.NewCTR(blk, iv).XORKeyStream(out, in)
+			cipher.NewCTR(blk, cs.iv).XORKeyStream(out, in)
 			return out, nil
 		}
-		if strings.Contains(up, "ECB") {
-			if len(in)%aes.BlockSize != 0 {
-				pad := aes.BlockSize - (len(in) % aes.BlockSize)
-				in = append(append([]byte(nil), in...), bytes.Repeat([]byte{byte(pad)}, pad)...)
+		if strings.Contains(up, "OFB") {
+			if len(cs.iv) != aes.BlockSize {
+				return nil, fmt.Errorf("OFB requires %d-byte IV", aes.BlockSize)
 			}
 			out := make([]byte, len(in))
-			for off := 0; off < len(in); off += aes.BlockSize {
-				if cs.mode == 2 {
-					blk.Decrypt(out[off:off+aes.BlockSize], in[off:off+aes.BlockSize])
-				} else {
-					blk.Encrypt(out[off:off+aes.BlockSize], in[off:off+aes.BlockSize])
-				}
-			}
+			cipher.NewOFB(blk, cs.iv).XORKeyStream(out, in)
 			return out, nil
 		}
-		iv := cs.iv
-		if len(iv) != aes.BlockSize {
-			iv = make([]byte, aes.BlockSize)
+		if strings.Contains(up, "CFB") {
+			if len(cs.iv) != aes.BlockSize {
+				return nil, fmt.Errorf("CFB requires %d-byte IV", aes.BlockSize)
+			}
+			if strings.Contains(up, "CFB8") {
+				return aesCFB8(blk, cs.iv, in, cs.mode == 2), nil
+			}
+			out := make([]byte, len(in))
+			if cs.mode == 2 {
+				cipher.NewCFBDecrypter(blk, cs.iv).XORKeyStream(out, in)
+			} else {
+				cipher.NewCFBEncrypter(blk, cs.iv).XORKeyStream(out, in)
+			}
+			return out, nil
 		}
 		noPad := strings.Contains(up, "NOPADDING")
+		if strings.Contains(up, "ECB") || !strings.Contains(up, "/") {
+			if cs.mode == 2 {
+				if len(in)%aes.BlockSize != 0 {
+					return nil, errCipherIllegalBlockSize
+				}
+				if len(in) == 0 {
+					if noPad {
+						return []byte{}, nil
+					}
+					return nil, errCipherBadPadding
+				}
+				out := make([]byte, len(in))
+				for off := 0; off < len(in); off += aes.BlockSize {
+					blk.Decrypt(out[off:off+aes.BlockSize], in[off:off+aes.BlockSize])
+				}
+				if !noPad {
+					return pkcs7Unpad(out, aes.BlockSize)
+				}
+				return out, nil
+			}
+			src := in
+			if !noPad {
+				src = pkcs7Pad(in, aes.BlockSize)
+			} else if len(src)%aes.BlockSize != 0 {
+				return nil, errCipherIllegalBlockSize
+			}
+			out := make([]byte, len(src))
+			for off := 0; off < len(src); off += aes.BlockSize {
+				blk.Encrypt(out[off:off+aes.BlockSize], src[off:off+aes.BlockSize])
+			}
+			return out, nil
+		}
+		if len(cs.iv) != aes.BlockSize {
+			return nil, fmt.Errorf("CBC requires %d-byte IV", aes.BlockSize)
+		}
 		if cs.mode == 2 {
-			if len(in)%aes.BlockSize != 0 || len(in) == 0 {
-				return in, nil
+			if len(in)%aes.BlockSize != 0 {
+				return nil, errCipherIllegalBlockSize
+			}
+			if len(in) == 0 {
+				if noPad {
+					return []byte{}, nil
+				}
+				return nil, errCipherBadPadding
 			}
 			out := make([]byte, len(in))
-			cipher.NewCBCDecrypter(blk, iv).CryptBlocks(out, in)
+			cipher.NewCBCDecrypter(blk, cs.iv).CryptBlocks(out, in)
 			if !noPad {
-				pad := int(out[len(out)-1])
-				if pad > 0 && pad <= aes.BlockSize && pad <= len(out) {
-					out = out[:len(out)-pad]
-				}
+				return pkcs7Unpad(out, aes.BlockSize)
 			}
 			return out, nil
 		}
 		src := in
 		if !noPad {
-			pad := aes.BlockSize - (len(in) % aes.BlockSize)
-			src = append(append([]byte(nil), in...), bytes.Repeat([]byte{byte(pad)}, pad)...)
+			src = pkcs7Pad(in, aes.BlockSize)
+		} else if len(src)%aes.BlockSize != 0 {
+			return nil, errCipherIllegalBlockSize
+		}
+		if len(src) == 0 {
+			return []byte{}, nil
 		}
 		out := make([]byte, len(src))
-		cipher.NewCBCEncrypter(blk, iv).CryptBlocks(out, src)
+		cipher.NewCBCEncrypter(blk, cs.iv).CryptBlocks(out, src)
 		return out, nil
+	}
+	ensureCipherReady := func(v *vm.VM, cs *cipherState) *vm.Object {
+		if cs == nil || (len(cs.key) == 0 && cs.rsaKey == nil) {
+			return v.NewThrowable("Ljava/lang/IllegalStateException;", "Cipher not initialized")
+		}
+		return nil
 	}
 	v.RegisterNative("Ljavax/crypto/Cipher;", "doFinal", "()[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs == nil {
-			return vm.RefVal(v.NewByteArray(nil)), nil
+		if exc := ensureCipherReady(v, cs); exc != nil {
+			return vm.NullVal(), exc
 		}
 		out, err := runCipher(cs, nil)
 		if err != nil {
-			return vm.NullVal(), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+			return vm.NullVal(), cipherErrToThrowable(v, err)
 		}
 		return vm.RefVal(v.NewByteArray(out)), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Cipher;", "doFinal", "([B)[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs == nil || args[0].Ref == nil || (len(cs.key) == 0 && cs.rsaKey == nil) {
-			return args[0], nil
+		if exc := ensureCipherReady(v, cs); exc != nil {
+			return vm.NullVal(), exc
+		}
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Null input buffer")
 		}
 		out, err := runCipher(cs, args[0].Ref.Bytes())
 		if err != nil {
-			return vm.NullVal(), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+			return vm.NullVal(), cipherErrToThrowable(v, err)
 		}
 		return vm.RefVal(v.NewByteArray(out)), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Cipher;", "doFinal", "([BII)[B", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs == nil || args[0].Ref == nil || len(cs.key) == 0 {
-			return vm.RefVal(v.NewByteArray(nil)), nil
+		if exc := ensureCipherReady(v, cs); exc != nil {
+			return vm.NullVal(), exc
 		}
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Null input buffer")
+		}
+		raw := args[0].Ref.Bytes()
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		out, err := runCipher(cs, args[0].Ref.Bytes()[off:off+ln])
+		if off < 0 || ln < 0 || off+ln > len(raw) {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Bad input offset or length")
+		}
+		out, err := runCipher(cs, raw[off:off+ln])
 		if err != nil {
-			return vm.NullVal(), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+			return vm.NullVal(), cipherErrToThrowable(v, err)
 		}
 		return vm.RefVal(v.NewByteArray(out)), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Cipher;", "doFinal", "([BII[B)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs == nil || args[0].Ref == nil || args[3].Ref == nil {
-			return vm.IntVal(0), nil
+		if exc := ensureCipherReady(v, cs); exc != nil {
+			return vm.IntVal(0), exc
 		}
+		if args[0].Ref == nil || args[3].Ref == nil {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Null buffer")
+		}
+		raw := args[0].Ref.Bytes()
 		off, ln := int(args[1].Int()), int(args[2].Int())
-		in := args[0].Ref.Bytes()[off : off+ln]
-		out, err := runCipher(cs, in)
+		if off < 0 || ln < 0 || off+ln > len(raw) {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Bad input offset or length")
+		}
+		out, err := runCipher(cs, raw[off:off+ln])
 		if err != nil {
-			return vm.IntVal(0), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+			return vm.IntVal(0), cipherErrToThrowable(v, err)
 		}
 		n := copy(args[3].Ref.Bytes(), out)
 		return vm.IntVal(int32(n)), nil
 	})
 	v.RegisterNative("Ljavax/crypto/Cipher;", "doFinal", "([BII[BI)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cs, _ := self.Data.(*cipherState)
-		if cs == nil || args[0].Ref == nil || args[3].Ref == nil {
-			return vm.IntVal(0), nil
+		if exc := ensureCipherReady(v, cs); exc != nil {
+			return vm.IntVal(0), exc
 		}
+		if args[0].Ref == nil || args[3].Ref == nil {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Null buffer")
+		}
+		raw := args[0].Ref.Bytes()
+		dst := args[3].Ref.Bytes()
 		off, ln, outOff := int(args[1].Int()), int(args[2].Int()), int(args[4].Int())
-		in := args[0].Ref.Bytes()[off : off+ln]
-		out, err := runCipher(cs, in)
-		if err != nil {
-			return vm.IntVal(0), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
+		if off < 0 || ln < 0 || off+ln > len(raw) || outOff < 0 || outOff > len(dst) {
+			return vm.IntVal(0), v.NewThrowable("Ljava/lang/IllegalArgumentException;", "Bad buffer offset or length")
 		}
-		n := copy(args[3].Ref.Bytes()[outOff:], out)
+		out, err := runCipher(cs, raw[off:off+ln])
+		if err != nil {
+			return vm.IntVal(0), cipherErrToThrowable(v, err)
+		}
+		n := copy(dst[outOff:], out)
 		return vm.IntVal(int32(n)), nil
 	})
 
@@ -8378,4 +9554,72 @@ func (c *javaCondition) removeWaiter(target chan struct{}) {
 		}
 	}
 	c.mu.Unlock()
+}
+
+const maxRecCollectionDepth = 64
+
+type activeObjPair struct {
+	a, b *vm.Object
+}
+
+var (
+	recGuardMu       sync.Mutex
+	activeEqStacks   = make(map[int64][]activeObjPair)
+	activeHashStacks = make(map[int64][]*vm.Object)
+)
+
+func enterActiveEq(a, b *vm.Object) (seen bool, tooDeep bool, leave func()) {
+	gid := vm.CurrentGoroutineID()
+	recGuardMu.Lock()
+	st := activeEqStacks[gid]
+	for _, p := range st {
+		if (p.a == a && p.b == b) || (p.a == b && p.b == a) {
+			recGuardMu.Unlock()
+			return true, false, nil
+		}
+	}
+	if len(st) >= maxRecCollectionDepth {
+		recGuardMu.Unlock()
+		return false, true, nil
+	}
+	activeEqStacks[gid] = append(st, activeObjPair{a: a, b: b})
+	recGuardMu.Unlock()
+	return false, false, func() {
+		recGuardMu.Lock()
+		cur := activeEqStacks[gid]
+		if len(cur) <= 1 {
+			delete(activeEqStacks, gid)
+		} else {
+			activeEqStacks[gid] = cur[:len(cur)-1]
+		}
+		recGuardMu.Unlock()
+	}
+}
+
+func enterActiveHash(x *vm.Object) (seen bool, leave func()) {
+	gid := vm.CurrentGoroutineID()
+	recGuardMu.Lock()
+	st := activeHashStacks[gid]
+	for _, o := range st {
+		if o == x {
+			recGuardMu.Unlock()
+			return true, nil
+		}
+	}
+	if len(st) >= maxRecCollectionDepth {
+		recGuardMu.Unlock()
+		return true, nil
+	}
+	activeHashStacks[gid] = append(st, x)
+	recGuardMu.Unlock()
+	return false, func() {
+		recGuardMu.Lock()
+		cur := activeHashStacks[gid]
+		if len(cur) <= 1 {
+			delete(activeHashStacks, gid)
+		} else {
+			activeHashStacks[gid] = cur[:len(cur)-1]
+		}
+		recGuardMu.Unlock()
+	}
 }

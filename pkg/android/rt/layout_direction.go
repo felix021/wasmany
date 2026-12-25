@@ -37,6 +37,7 @@ func (e *Env) updateDirection(n *ViewNode) {
 	}
 	e.resolveLayoutParams(n)
 	n.layoutRequested = true
+	n.invalidateMeasureCache()
 	for _, child := range n.Children {
 		if child.direction == 0 {
 			e.updateDirection(child)

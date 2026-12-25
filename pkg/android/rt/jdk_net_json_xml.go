@@ -6,9 +6,11 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -313,6 +315,27 @@ func (e *Env) registerNetAndOkHttp() {
 			cs.headers[v.GoString(args[0].Ref)] = v.GoString(args[1].Ref)
 		}
 		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if cs, ok := self.Data.(*connState); ok && args[0].Ref != nil {
+			if val, exists := cs.headers[v.GoString(args[0].Ref)]; exists {
+				return vm.RefVal(v.NewString(val)), nil
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/net/URLConnection;", "getRequestProperties", "()Ljava/util/Map;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		m := v.NewObject("Ljava/util/LinkedHashMap;")
+		_, _ = v.CallVirtual(m, "<init>", "()V")
+		if cs, ok := self.Data.(*connState); ok {
+			for k, val := range cs.headers {
+				lst := v.NewObject("Ljava/util/ArrayList;")
+				_, _ = v.CallVirtual(lst, "<init>", "()V")
+				_, _ = v.CallVirtual(lst, "add", "(Ljava/lang/Object;)Z", vm.RefVal(v.NewString(val)))
+				_, _ = v.CallVirtual(m, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(v.NewString(k)), vm.RefVal(lst))
+			}
+		}
+		return vm.RefVal(m), nil
 	})
 	v.RegisterNative("Ljava/net/HttpURLConnection;", "setRequestMethod", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if cs, ok := self.Data.(*connState); ok {
@@ -900,11 +923,11 @@ func (e *Env) registerOrgJSON() {
 	goToJSONVal = func(x any) *vm.Object {
 		switch val := x.(type) {
 		case nil:
-			return nil
+			return nullObj
 		case bool:
 			return vm.BoxValue(v, "Z", vm.BoolVal(val))
 		case float64:
-			if val == float64(int64(val)) {
+			if !math.IsNaN(val) && !math.IsInf(val, 0) && val >= -9007199254740992 && val <= 9007199254740992 && val == float64(int64(val)) {
 				if val >= -2147483648 && val <= 2147483647 {
 					return vm.BoxValue(v, "I", vm.IntVal(int32(val)))
 				}
@@ -913,14 +936,23 @@ func (e *Env) registerOrgJSON() {
 			return vm.BoxValue(v, "D", vm.DoubleVal(val))
 		case int64:
 			return vm.BoxValue(v, "J", vm.LongVal(val))
+		case int32:
+			return vm.BoxValue(v, "I", vm.IntVal(val))
 		case int:
 			return vm.BoxValue(v, "I", vm.IntVal(int32(val)))
 		case string:
 			return v.NewString(val)
 		case map[string]any:
 			return v.NewObjectWithData("Lorg/json/JSONObject;", val)
+		case *[]any:
+			if val == nil {
+				s := make([]any, 0)
+				val = &s
+			}
+			return v.NewObjectWithData("Lorg/json/JSONArray;", val)
 		case []any:
-			return v.NewObjectWithData("Lorg/json/JSONArray;", &val)
+			s := val
+			return v.NewObjectWithData("Lorg/json/JSONArray;", &s)
 		default:
 			return v.NewString(fmt.Sprint(val))
 		}
@@ -939,23 +971,27 @@ func (e *Env) registerOrgJSON() {
 		case "Ljava/lang/Boolean;":
 			return vm.UnboxValue("Z", o).Bool()
 		case "Ljava/lang/Integer;", "Ljava/lang/Short;", "Ljava/lang/Byte;":
-			return float64(vm.UnboxValue("I", o).Int())
+			return int(vm.UnboxValue("I", o).Int())
 		case "Ljava/lang/Long;":
-			return float64(vm.UnboxValue("J", o).Long())
+			return vm.UnboxValue("J", o).Long()
 		case "Ljava/lang/Float;":
 			return float64(vm.UnboxValue("F", o).Float())
 		case "Ljava/lang/Double;":
 			return vm.UnboxValue("D", o).Double()
 		case "Lorg/json/JSONObject;":
-			if m, ok := o.Data.(map[string]any); ok {
+			if m, ok := o.Data.(map[string]any); ok && m != nil {
 				return m
 			}
-			return map[string]any{}
+			m := make(map[string]any)
+			o.Data = m
+			return m
 		case "Lorg/json/JSONArray;":
 			if sp, ok := o.Data.(*[]any); ok && sp != nil {
-				return *sp
+				return sp
 			}
-			return []any{}
+			s := make([]any, 0)
+			o.Data = &s
+			return &s
 		default:
 			return v.GoString(o)
 		}
@@ -978,34 +1014,78 @@ func (e *Env) registerOrgJSON() {
 		return &s
 	}
 
+	validJSONFloat := func(f float64) bool {
+		return !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
 	toNum := func(val any) (float64, bool) {
 		switch x := val.(type) {
 		case float64:
+			if !validJSONFloat(x) {
+				return 0, false
+			}
 			return x, true
 		case int64:
 			return float64(x), true
+		case int32:
+			return float64(x), true
 		case int:
 			return float64(x), true
-		case string:
-			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
+		case json.Number:
+			if f, err := x.Float64(); err == nil && validJSONFloat(f) {
 				return f, true
 			}
-		case bool:
-			if x {
-				return 1, true
+		case string:
+			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil && validJSONFloat(f) {
+				return f, true
 			}
-			return 0, true
+		}
+		return 0, false
+	}
+	toLong := func(val any) (int64, bool) {
+		switch x := val.(type) {
+		case int64:
+			return x, true
+		case int32:
+			return int64(x), true
+		case int:
+			return int64(x), true
+		case json.Number:
+			if iv, err := x.Int64(); err == nil {
+				return iv, true
+			}
+			if f, err := x.Float64(); err == nil && validJSONFloat(f) {
+				return int64(f), true
+			}
+		case float64:
+			if !validJSONFloat(x) {
+				return 0, false
+			}
+			return int64(x), true
+		case string:
+			s := strings.TrimSpace(x)
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return iv, true
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil && validJSONFloat(f) {
+				return int64(f), true
+			}
 		}
 		return 0, false
 	}
 	toStr := func(val any) string {
 		switch x := val.(type) {
 		case nil:
-			return ""
+			return "null"
 		case string:
 			return x
+		case int64:
+			return strconv.FormatInt(x, 10)
+		case int32:
+			return strconv.FormatInt(int64(x), 10)
+		case int:
+			return strconv.Itoa(x)
 		case float64:
-			if x == float64(int64(x)) {
+			if validJSONFloat(x) && x >= -9007199254740992 && x <= 9007199254740992 && x == float64(int64(x)) {
 				return strconv.FormatInt(int64(x), 10)
 			}
 			return strconv.FormatFloat(x, 'g', -1, 64)
@@ -1014,12 +1094,21 @@ func (e *Env) registerOrgJSON() {
 				return "true"
 			}
 			return "false"
-		case map[string]any, []any:
+		case map[string]any, []any, *[]any:
 			b, _ := json.Marshal(x)
 			return string(b)
 		default:
 			return fmt.Sprint(x)
 		}
+	}
+	decodeJSONStrict := func(raw string) (any, error) {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		return normalizeJSONNumbers(val), nil
 	}
 
 	// JSONObject constructors & methods
@@ -1028,9 +1117,13 @@ func (e *Env) registerOrgJSON() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "null JSON string")
+		}
 		raw := strings.TrimSpace(v.GoString(args[0].Ref))
-		var m map[string]any
-		if err := json.Unmarshal([]byte(raw), &m); err != nil || m == nil {
+		val, err := decodeJSONStrict(raw)
+		m, ok := val.(map[string]any)
+		if err != nil || !ok || m == nil {
 			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "invalid JSONObject: "+fmt.Sprint(err))
 		}
 		self.Data = m
@@ -1072,15 +1165,19 @@ func (e *Env) registerOrgJSON() {
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "put", "(Ljava/lang/String;I)Lorg/json/JSONObject;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		asMap(self)[v.GoString(args[0].Ref)] = float64(args[1].Int())
+		asMap(self)[v.GoString(args[0].Ref)] = int(args[1].Int())
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "put", "(Ljava/lang/String;J)Lorg/json/JSONObject;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		asMap(self)[v.GoString(args[0].Ref)] = float64(args[1].Long())
+		asMap(self)[v.GoString(args[0].Ref)] = args[1].Long()
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "put", "(Ljava/lang/String;D)Lorg/json/JSONObject;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		asMap(self)[v.GoString(args[0].Ref)] = args[1].Double()
+		d := args[1].Double()
+		if !validJSONFloat(d) {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "Forbidden numeric value")
+		}
+		asMap(self)[v.GoString(args[0].Ref)] = d
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "put", "(Ljava/lang/String;Z)Lorg/json/JSONObject;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1095,12 +1192,20 @@ func (e *Env) registerOrgJSON() {
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "remove", "(Ljava/lang/String;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		k := v.GoString(args[0].Ref)
-		old := asMap(self)[k]
-		delete(asMap(self), k)
+		m := asMap(self)
+		old, ok := m[k]
+		if !ok {
+			return vm.NullVal(), nil
+		}
+		delete(m, k)
 		return vm.RefVal(goToJSONVal(old)), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "opt", "(Ljava/lang/String;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(goToJSONVal(asMap(self)[v.GoString(args[0].Ref)])), nil
+		val, ok := asMap(self)[v.GoString(args[0].Ref)]
+		if !ok {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(goToJSONVal(val)), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "get", "(Ljava/lang/String;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		k := v.GoString(args[0].Ref)
@@ -1152,29 +1257,36 @@ func (e *Env) registerOrgJSON() {
 		return vm.IntVal(0), v.NewThrowable("Lorg/json/JSONException;", "No int for "+k)
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optLong", "(Ljava/lang/String;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if n, ok := toNum(asMap(self)[v.GoString(args[0].Ref)]); ok {
-			return vm.LongVal(int64(n)), nil
+		if n, ok := toLong(asMap(self)[v.GoString(args[0].Ref)]); ok {
+			return vm.LongVal(n), nil
 		}
 		return vm.LongVal(0), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optLong", "(Ljava/lang/String;J)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if n, ok := toNum(asMap(self)[v.GoString(args[0].Ref)]); ok {
-			return vm.LongVal(int64(n)), nil
+		if n, ok := toLong(asMap(self)[v.GoString(args[0].Ref)]); ok {
+			return vm.LongVal(n), nil
 		}
 		return args[1], nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "getLong", "(Ljava/lang/String;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		k := v.GoString(args[0].Ref)
-		if n, ok := toNum(asMap(self)[k]); ok {
-			return vm.LongVal(int64(n)), nil
+		if n, ok := toLong(asMap(self)[k]); ok {
+			return vm.LongVal(n), nil
 		}
 		return vm.LongVal(0), v.NewThrowable("Lorg/json/JSONException;", "No long for "+k)
+	})
+	v.RegisterNative("Lorg/json/JSONObject;", "getDouble", "(Ljava/lang/String;)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		k := v.GoString(args[0].Ref)
+		if n, ok := toNum(asMap(self)[k]); ok {
+			return vm.DoubleVal(n), nil
+		}
+		return vm.DoubleVal(0), v.NewThrowable("Lorg/json/JSONException;", "No double for "+k)
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optDouble", "(Ljava/lang/String;)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if n, ok := toNum(asMap(self)[v.GoString(args[0].Ref)]); ok {
 			return vm.DoubleVal(n), nil
 		}
-		return vm.DoubleVal(0), nil
+		return vm.DoubleVal(math.NaN()), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optDouble", "(Ljava/lang/String;D)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if n, ok := toNum(asMap(self)[v.GoString(args[0].Ref)]); ok {
@@ -1215,15 +1327,32 @@ func (e *Env) registerOrgJSON() {
 		return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "No JSONObject for "+k)
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "optJSONArray", "(Ljava/lang/String;)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if sub, ok := asMap(self)[v.GoString(args[0].Ref)].([]any); ok {
-			return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", &sub)), nil
+		k := v.GoString(args[0].Ref)
+		m := asMap(self)
+		switch sub := m[k].(type) {
+		case *[]any:
+			if sub != nil {
+				return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sub)), nil
+			}
+		case []any:
+			sp := &sub
+			m[k] = sp
+			return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sp)), nil
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/json/JSONObject;", "getJSONArray", "(Ljava/lang/String;)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		k := v.GoString(args[0].Ref)
-		if sub, ok := asMap(self)[k].([]any); ok {
-			return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", &sub)), nil
+		m := asMap(self)
+		switch sub := m[k].(type) {
+		case *[]any:
+			if sub != nil {
+				return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sub)), nil
+			}
+		case []any:
+			sp := &sub
+			m[k] = sp
+			return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sp)), nil
 		}
 		return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "No JSONArray for "+k)
 	})
@@ -1251,12 +1380,16 @@ func (e *Env) registerOrgJSON() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/json/JSONArray;", "<init>", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "null JSON string")
+		}
 		raw := strings.TrimSpace(v.GoString(args[0].Ref))
-		var s []any
-		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		val, err := decodeJSONStrict(raw)
+		sp, ok := val.(*[]any)
+		if err != nil || !ok || sp == nil {
 			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "invalid JSONArray")
 		}
-		self.Data = &s
+		self.Data = sp
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/json/JSONArray;", "length", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1269,7 +1402,26 @@ func (e *Env) registerOrgJSON() {
 	})
 	v.RegisterNative("Lorg/json/JSONArray;", "put", "(I)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		sp := asSlice(self)
-		*sp = append(*sp, float64(args[0].Int()))
+		*sp = append(*sp, int(args[0].Int()))
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "put", "(J)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		sp := asSlice(self)
+		*sp = append(*sp, args[0].Long())
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "put", "(D)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		d := args[0].Double()
+		if !validJSONFloat(d) {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "Forbidden numeric value")
+		}
+		sp := asSlice(self)
+		*sp = append(*sp, d)
+		return vm.RefVal(self), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "put", "(Z)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		sp := asSlice(self)
+		*sp = append(*sp, args[0].Bool())
 		return vm.RefVal(self), nil
 	})
 	v.RegisterNative("Lorg/json/JSONArray;", "opt", "(I)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1328,10 +1480,169 @@ func (e *Env) registerOrgJSON() {
 		b, _ := json.Marshal(*asSlice(self))
 		return vm.RefVal(v.NewString(string(b))), nil
 	})
+	jsonArrElem := func(self *vm.Object, idx int) (any, bool) {
+		s := *asSlice(self)
+		if idx < 0 || idx >= len(s) || s[idx] == nil {
+			return nil, false
+		}
+		return s[idx], true
+	}
+	jsonToFloat := func(val any) (float64, bool) {
+		return toNum(val)
+	}
+	jsonToBool := func(val any) (bool, bool) {
+		switch tv := val.(type) {
+		case bool:
+			return tv, true
+		case string:
+			if strings.EqualFold(tv, "true") {
+				return true, true
+			}
+			if strings.EqualFold(tv, "false") {
+				return false, true
+			}
+		}
+		return false, false
+	}
+	v.RegisterNative("Lorg/json/JSONArray;", "isNull", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		_, ok := jsonArrElem(self, int(args[0].Int()))
+		return vm.BoolVal(!ok), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "getInt", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.IntVal(int32(f)), nil
+			}
+		}
+		return vm.IntVal(0), v.NewThrowable("Lorg/json/JSONException;", "not an int")
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optInt", "(I)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.IntVal(int32(f)), nil
+			}
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optInt", "(II)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.IntVal(int32(f)), nil
+			}
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "getLong", "(I)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if n, ok2 := toLong(val); ok2 {
+				return vm.LongVal(n), nil
+			}
+		}
+		return vm.LongVal(0), v.NewThrowable("Lorg/json/JSONException;", "not a long")
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optLong", "(I)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if n, ok2 := toLong(val); ok2 {
+				return vm.LongVal(n), nil
+			}
+		}
+		return vm.LongVal(0), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optLong", "(IJ)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if n, ok2 := toLong(val); ok2 {
+				return vm.LongVal(n), nil
+			}
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "getDouble", "(I)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.DoubleVal(f), nil
+			}
+		}
+		return vm.DoubleVal(0), v.NewThrowable("Lorg/json/JSONException;", "not a double")
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optDouble", "(I)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.DoubleVal(f), nil
+			}
+		}
+		return vm.DoubleVal(math.NaN()), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optDouble", "(ID)D", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if f, ok2 := jsonToFloat(val); ok2 {
+				return vm.DoubleVal(f), nil
+			}
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "getBoolean", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if b, ok2 := jsonToBool(val); ok2 {
+				return vm.BoolVal(b), nil
+			}
+		}
+		return vm.BoolVal(false), v.NewThrowable("Lorg/json/JSONException;", "not a boolean")
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optBoolean", "(I)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if b, ok2 := jsonToBool(val); ok2 {
+				return vm.BoolVal(b), nil
+			}
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optBoolean", "(IZ)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if val, ok := jsonArrElem(self, int(args[0].Int())); ok {
+			if b, ok2 := jsonToBool(val); ok2 {
+				return vm.BoolVal(b), nil
+			}
+		}
+		return args[1], nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "optJSONArray", "(I)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		sp := asSlice(self)
+		if idx >= 0 && idx < len(*sp) && (*sp)[idx] != nil {
+			switch sub := (*sp)[idx].(type) {
+			case *[]any:
+				if sub != nil {
+					return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sub)), nil
+				}
+			case []any:
+				child := &sub
+				(*sp)[idx] = child
+				return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", child)), nil
+			}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lorg/json/JSONArray;", "getJSONArray", "(I)Lorg/json/JSONArray;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		sp := asSlice(self)
+		if idx >= 0 && idx < len(*sp) && (*sp)[idx] != nil {
+			switch sub := (*sp)[idx].(type) {
+			case *[]any:
+				if sub != nil {
+					return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", sub)), nil
+				}
+			case []any:
+				child := &sub
+				(*sp)[idx] = child
+				return vm.RefVal(v.NewObjectWithData("Lorg/json/JSONArray;", child)), nil
+			}
+		}
+		return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "not a JSONArray")
+	})
 
-	// org.json.JSONTokener (used by Flutter JSONMessageCodec / JSONMethodCodec)
+	// org.json.JSONTokener (UTF-16 code unit indexing + surrogate-pair decoding)
 	type jsonTokState struct {
 		src string
+		u16 []uint16
 		pos int
 	}
 	v.RegisterHostClass("Lorg/json/JSONTokener;", "Ljava/lang/Object;")
@@ -1340,7 +1651,7 @@ func (e *Env) registerOrgJSON() {
 		if args[0].Ref != nil {
 			s = v.GoString(args[0].Ref)
 		}
-		self.Data = &jsonTokState{src: s}
+		self.Data = &jsonTokState{src: s, u16: utf16.Encode([]rune(s))}
 		return vm.NullVal(), nil
 	})
 	getTok := func(self *vm.Object) *jsonTokState {
@@ -1351,34 +1662,136 @@ func (e *Env) registerOrgJSON() {
 		self.Data = st
 		return st
 	}
+	nextCleanChar := func(st *jsonTokState) (uint16, bool) {
+		for st.pos < len(st.u16) {
+			c := st.u16[st.pos]
+			st.pos++
+			switch c {
+			case '/':
+				if st.pos >= len(st.u16) {
+					return '/', true
+				}
+				switch st.u16[st.pos] {
+				case '*':
+					st.pos++
+					closed := false
+					for st.pos+1 < len(st.u16) {
+						if st.u16[st.pos] == '*' && st.u16[st.pos+1] == '/' {
+							st.pos += 2
+							closed = true
+							break
+						}
+						st.pos++
+					}
+					if !closed {
+						st.pos = len(st.u16)
+						return 0, false
+					}
+				case '/':
+					st.pos++
+					for st.pos < len(st.u16) && st.u16[st.pos] != '\n' && st.u16[st.pos] != '\r' {
+						st.pos++
+					}
+				default:
+					return '/', true
+				}
+			case '#':
+				for st.pos < len(st.u16) && st.u16[st.pos] != '\n' && st.u16[st.pos] != '\r' {
+					st.pos++
+				}
+			default:
+				if c > ' ' {
+					return c, true
+				}
+			}
+		}
+		return 0, true
+	}
+	readTokString := func(st *jsonTokState, quote uint16) (string, *vm.Object) {
+		outU16 := make([]uint16, 0, 32)
+		for st.pos < len(st.u16) {
+			c := st.u16[st.pos]
+			st.pos++
+			if c == quote {
+				return string(utf16.Decode(outU16)), nil
+			}
+			if c == '\n' || c == '\r' {
+				return "", v.NewThrowable("Lorg/json/JSONException;", "Unterminated string")
+			}
+			if c == '\\' {
+				if st.pos >= len(st.u16) {
+					return "", v.NewThrowable("Lorg/json/JSONException;", "Unterminated escape")
+				}
+				esc := st.u16[st.pos]
+				st.pos++
+				switch esc {
+				case 'b':
+					outU16 = append(outU16, '\b')
+				case 't':
+					outU16 = append(outU16, '\t')
+				case 'n':
+					outU16 = append(outU16, '\n')
+				case 'f':
+					outU16 = append(outU16, '\f')
+				case 'r':
+					outU16 = append(outU16, '\r')
+				case 'u':
+					if st.pos+4 > len(st.u16) {
+						return "", v.NewThrowable("Lorg/json/JSONException;", "Invalid unicode escape")
+					}
+					hexStr := string(utf16.Decode(st.u16[st.pos : st.pos+4]))
+					u, err := strconv.ParseUint(hexStr, 16, 16)
+					if err != nil {
+						return "", v.NewThrowable("Lorg/json/JSONException;", "Invalid unicode escape")
+					}
+					st.pos += 4
+					outU16 = append(outU16, uint16(u))
+				default:
+					outU16 = append(outU16, esc)
+				}
+				continue
+			}
+			outU16 = append(outU16, c)
+		}
+		return "", v.NewThrowable("Lorg/json/JSONException;", "Unterminated string")
+	}
 	v.RegisterNative("Lorg/json/JSONTokener;", "nextValue", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := getTok(self)
-		i := st.pos
-		for i < len(st.src) && (st.src[i] == ' ' || st.src[i] == '\t' || st.src[i] == '\r' || st.src[i] == '\n') {
-			i++
+		ch, ok := nextCleanChar(st)
+		if !ok {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "Unclosed comment")
 		}
-		if i >= len(st.src) {
-			st.pos = i
+		if ch == 0 {
 			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "End of input")
 		}
-		dec := json.NewDecoder(strings.NewReader(st.src[i:]))
+		if ch == '"' || ch == '\'' {
+			s, exc := readTokString(st, ch)
+			if exc != nil {
+				return vm.NullVal(), exc
+			}
+			return vm.RefVal(v.NewString(s)), nil
+		}
+		st.pos--
+		i := st.pos
+		tail := string(utf16.Decode(st.u16[i:]))
+		dec := json.NewDecoder(strings.NewReader(tail))
 		dec.UseNumber()
 		var val any
 		if err := dec.Decode(&val); err != nil {
 			st.pos = i
 			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", err.Error())
 		}
-		st.pos = i + int(dec.InputOffset())
+		consumedBytes := int(dec.InputOffset())
+		if consumedBytes > len(tail) {
+			consumedBytes = len(tail)
+		}
+		st.pos = i + len(utf16.Encode([]rune(tail[:consumedBytes])))
 		val = normalizeJSONNumbers(val)
 		return vm.RefVal(goToJSONVal(val)), nil
 	})
 	v.RegisterNative("Lorg/json/JSONTokener;", "more", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := getTok(self)
-		i := st.pos
-		for i < len(st.src) && (st.src[i] == ' ' || st.src[i] == '\t' || st.src[i] == '\r' || st.src[i] == '\n') {
-			i++
-		}
-		return vm.BoolVal(i < len(st.src)), nil
+		return vm.BoolVal(st.pos < len(st.u16)), nil
 	})
 	v.RegisterNative("Lorg/json/JSONTokener;", "back", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := getTok(self)
@@ -1387,12 +1800,132 @@ func (e *Env) registerOrgJSON() {
 		}
 		return vm.NullVal(), nil
 	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "nextClean", "()C", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		ch, ok := nextCleanChar(st)
+		if !ok {
+			return vm.IntVal(0), v.NewThrowable("Lorg/json/JSONException;", "Unclosed comment")
+		}
+		return vm.IntVal(int32(ch)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "next", "()C", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		if st.pos >= len(st.u16) {
+			return vm.IntVal(0), nil
+		}
+		c := st.u16[st.pos]
+		st.pos++
+		return vm.IntVal(int32(c)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "next", "(C)C", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		want := uint16(args[0].Int())
+		var got uint16
+		if st.pos < len(st.u16) {
+			got = st.u16[st.pos]
+			st.pos++
+		}
+		if got != want {
+			return vm.IntVal(0), v.NewThrowable("Lorg/json/JSONException;", "Expected char mismatch")
+		}
+		return vm.IntVal(int32(got)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "next", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		n := int(args[0].Int())
+		if n < 0 || st.pos+n > len(st.u16) {
+			return vm.NullVal(), v.NewThrowable("Lorg/json/JSONException;", "Out of bounds")
+		}
+		sub := string(utf16.Decode(st.u16[st.pos : st.pos+n]))
+		st.pos += n
+		return vm.RefVal(v.NewString(sub)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "nextString", "(C)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		s, exc := readTokString(st, uint16(args[0].Int()))
+		if exc != nil {
+			return vm.NullVal(), exc
+		}
+		return vm.RefVal(v.NewString(s)), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "nextTo", "(C)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		delim := uint16(args[0].Int())
+		start := st.pos
+		for st.pos < len(st.u16) {
+			c := st.u16[st.pos]
+			if c == delim || c == '\n' || c == '\r' {
+				break
+			}
+			st.pos++
+		}
+		return vm.RefVal(v.NewString(strings.TrimSpace(string(utf16.Decode(st.u16[start:st.pos]))))), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "nextTo", "(Ljava/lang/String;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref == nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/NullPointerException;", "excluded is null")
+		}
+		exclU16 := utf16.Encode([]rune(v.GoString(args[0].Ref)))
+		st := getTok(self)
+		start := st.pos
+		for st.pos < len(st.u16) {
+			c := st.u16[st.pos]
+			if c == '\n' || c == '\r' {
+				break
+			}
+			hit := false
+			for _, ex := range exclU16 {
+				if c == ex {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				break
+			}
+			st.pos++
+		}
+		return vm.RefVal(v.NewString(strings.TrimSpace(string(utf16.Decode(st.u16[start:st.pos]))))), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "skipPast", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		thruU16 := utf16.Encode([]rune(v.GoString(args[0].Ref)))
+		if len(thruU16) == 0 {
+			return vm.NullVal(), nil
+		}
+		for i := st.pos; i+len(thruU16) <= len(st.u16); i++ {
+			match := true
+			for j := range thruU16 {
+				if st.u16[i+j] != thruU16[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				st.pos = i + len(thruU16)
+				return vm.NullVal(), nil
+			}
+		}
+		st.pos = len(st.u16)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "syntaxError", "(Ljava/lang/String;)Lorg/json/JSONException;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		return vm.RefVal(v.NewThrowable("Lorg/json/JSONException;", fmt.Sprintf("%s at character %d", v.GoString(args[0].Ref), st.pos))), nil
+	})
+	v.RegisterNative("Lorg/json/JSONTokener;", "toString", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st := getTok(self)
+		return vm.RefVal(v.NewString(fmt.Sprintf(" at character %d of %s", st.pos, st.src))), nil
+	})
 }
 
 func normalizeJSONNumbers(val any) any {
 	switch x := val.(type) {
 	case json.Number:
 		if iv, err := x.Int64(); err == nil {
+			if iv >= math.MinInt32 && iv <= math.MaxInt32 {
+				return int(iv)
+			}
 			return iv
 		}
 		if fv, err := x.Float64(); err == nil {
@@ -1402,6 +1935,14 @@ func normalizeJSONNumbers(val any) any {
 	case []any:
 		for i := range x {
 			x[i] = normalizeJSONNumbers(x[i])
+		}
+		s := x
+		return &s
+	case *[]any:
+		if x != nil {
+			for i := range *x {
+				(*x)[i] = normalizeJSONNumbers((*x)[i])
+			}
 		}
 		return x
 	case map[string]any:
@@ -1416,12 +1957,15 @@ func normalizeJSONNumbers(val any) any {
 
 // org.xmlpull.v1.XmlPullParser + android.util.Xml
 type xmlEvent struct {
-	typed map[string]dex.XMLAttr
-	depth int32
-	kind  int32 // 0=START_DOC, 1=END_DOC, 2=START_TAG, 3=END_TAG, 4=TEXT
-	name  string
-	text  string
-	attrs map[string]string
+	typed     map[string]dex.XMLAttr
+	depth     int32
+	kind      int32 // 0=START_DOC, 1=END_DOC, 2=START_TAG, 3=END_TAG, 4=TEXT
+	ns        string
+	name      string
+	text      string
+	attrs     map[string]string
+	attrOrder [][2]string
+	attrNS    []string
 }
 
 type xmlPullState struct {
@@ -1432,7 +1976,8 @@ type xmlPullState struct {
 func tokenizeXML(r io.Reader) []xmlEvent {
 	dec := xml.NewDecoder(r)
 	dec.Strict = false
-	events := []xmlEvent{{kind: 0}}
+	events := []xmlEvent{{kind: 0, depth: 0}}
+	var depth int32
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -1440,21 +1985,35 @@ func tokenizeXML(r io.Reader) []xmlEvent {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			depth++
 			attrs := make(map[string]string, len(t.Attr))
+			order := make([][2]string, 0, len(t.Attr))
+			nsList := make([]string, 0, len(t.Attr))
 			for _, a := range t.Attr {
+				if a.Name.Local == "xmlns" || a.Name.Space == "xmlns" {
+					continue
+				}
 				attrs[a.Name.Local] = a.Value
+				if a.Name.Space != "" {
+					attrs[a.Name.Space+"|"+a.Name.Local] = a.Value
+				}
+				order = append(order, [2]string{a.Name.Local, a.Value})
+				nsList = append(nsList, a.Name.Space)
 			}
-			events = append(events, xmlEvent{kind: 2, name: t.Name.Local, attrs: attrs})
+			events = append(events, xmlEvent{kind: 2, depth: depth, ns: t.Name.Space, name: t.Name.Local, attrs: attrs, attrOrder: order, attrNS: nsList})
 		case xml.EndElement:
-			events = append(events, xmlEvent{kind: 3, name: t.Name.Local})
+			events = append(events, xmlEvent{kind: 3, depth: depth, ns: t.Name.Space, name: t.Name.Local})
+			if depth > 0 {
+				depth--
+			}
 		case xml.CharData:
 			s := string(t)
 			if len(s) > 0 {
-				events = append(events, xmlEvent{kind: 4, text: s})
+				events = append(events, xmlEvent{kind: 4, depth: depth, text: s})
 			}
 		}
 	}
-	events = append(events, xmlEvent{kind: 1})
+	events = append(events, xmlEvent{kind: 1, depth: 0})
 	return events
 }
 
@@ -1487,31 +2046,45 @@ func (e *Env) registerXMLPull() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "setInput", "(Ljava/io/Reader;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			if s, ok := args[0].Ref.Data.(interface{ Read([]byte) (int, error) }); ok {
-				self.Data = &xmlPullState{events: tokenizeXML(s), pos: 0}
+		rdr := args[0].Ref
+		if rdr != nil {
+			if rh, ok := rdr.Data.(io.Reader); ok {
+				self.Data = &xmlPullState{events: tokenizeXML(rh), pos: 0}
 				return vm.NullVal(), nil
 			}
-			// Check our inStream wrapper
-			type hasR interface{}
-			_ = hasR(nil)
-			// Use reflection-free check via type assertion on struct field not exported; read via InputStream
-		}
-		// Fallback: read via StringReader/InputStream
-		if args[0].Ref != nil {
-			// inStream is in same package rt!
-			type readerHolder interface{ Read([]byte) (int, error) }
-			if rh, ok := args[0].Ref.Data.(readerHolder); ok {
-				self.Data = &xmlPullState{events: tokenizeXML(rh), pos: 0}
+			cbuf := v.NewArray("[C", 4096)
+			var sb strings.Builder
+			for iter := 0; iter < 4096; iter++ {
+				n, exc := v.CallVirtual(rdr, "read", "([C)I", vm.RefVal(cbuf))
+				if exc != nil || n.Int() <= 0 {
+					break
+				}
+				chars := cbuf.Ints()[:n.Int()]
+				for _, ch := range chars {
+					sb.WriteRune(rune(uint16(ch)))
+				}
 			}
+			self.Data = &xmlPullState{events: tokenizeXML(strings.NewReader(sb.String())), pos: 0}
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "setInput", "(Ljava/io/InputStream;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if args[0].Ref != nil {
-			if rh, ok := args[0].Ref.Data.(io.Reader); ok {
+		is := args[0].Ref
+		if is != nil {
+			if rh, ok := is.Data.(io.Reader); ok {
 				self.Data = &xmlPullState{events: tokenizeXML(rh), pos: 0}
+				return vm.NullVal(), nil
 			}
+			bbuf := v.NewArray("[B", 4096)
+			var raw bytes.Buffer
+			for iter := 0; iter < 4096; iter++ {
+				n, exc := v.CallVirtual(is, "read", "([B)I", vm.RefVal(bbuf))
+				if exc != nil || n.Int() <= 0 {
+					break
+				}
+				raw.Write(bbuf.Bytes()[:n.Int()])
+			}
+			self.Data = &xmlPullState{events: tokenizeXML(&raw), pos: 0}
 		}
 		return vm.NullVal(), nil
 	})
@@ -1568,8 +2141,120 @@ func (e *Env) registerXMLPull() {
 		if st == nil || st.pos >= len(st.events) {
 			return vm.NullVal(), nil
 		}
-		if val, ok := st.events[st.pos].attrs[v.GoString(args[1].Ref)]; ok {
+		name := v.GoString(args[1].Ref)
+		if args[0].Ref != nil {
+			if ns := v.GoString(args[0].Ref); ns != "" {
+				if val, ok := st.events[st.pos].attrs[ns+"|"+name]; ok {
+					return vm.RefVal(v.NewString(val)), nil
+				}
+			}
+		}
+		if val, ok := st.events[st.pos].attrs[name]; ok {
 			return vm.RefVal(v.NewString(val)), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getDepth", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		if st == nil || st.pos >= len(st.events) {
+			return vm.IntVal(0), nil
+		}
+		return vm.IntVal(st.events[st.pos].depth), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getAttributeCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		if st == nil || st.pos >= len(st.events) || st.events[st.pos].kind != 2 {
+			return vm.IntVal(-1), nil
+		}
+		ev := st.events[st.pos]
+		if ev.attrOrder != nil {
+			return vm.IntVal(int32(len(ev.attrOrder))), nil
+		}
+		return vm.IntVal(int32(len(ev.typed))), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getAttributeName", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		idx := int(args[0].Int())
+		if st != nil && st.pos < len(st.events) && idx >= 0 && idx < len(st.events[st.pos].attrOrder) {
+			return vm.RefVal(v.NewString(st.events[st.pos].attrOrder[idx][0])), nil
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getAttributeValue", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		idx := int(args[0].Int())
+		if st != nil && st.pos < len(st.events) && idx >= 0 && idx < len(st.events[st.pos].attrOrder) {
+			return vm.RefVal(v.NewString(st.events[st.pos].attrOrder[idx][1])), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getAttributeNamespace", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		idx := int(args[0].Int())
+		if st != nil && st.pos < len(st.events) && idx >= 0 && idx < len(st.events[st.pos].attrNS) {
+			return vm.RefVal(v.NewString(st.events[st.pos].attrNS[idx])), nil
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "getNamespace", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		if st != nil && st.pos < len(st.events) {
+			return vm.RefVal(v.NewString(st.events[st.pos].ns)), nil
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "isEmptyElementTag", "()Z", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		if st != nil && st.pos+1 < len(st.events) && st.events[st.pos].kind == 2 {
+			next := st.events[st.pos+1]
+			return vm.BoolVal(next.kind == 3 && next.name == st.events[st.pos].name && next.depth == st.events[st.pos].depth), nil
+		}
+		return vm.BoolVal(false), nil
+	})
+	v.RegisterHostClass("Lorg/xmlpull/v1/XmlPullParserException;", "Ljava/lang/Exception;")
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "nextTag", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		if st == nil {
+			return vm.IntVal(1), v.NewThrowable("Lorg/xmlpull/v1/XmlPullParserException;", "parser not initialized")
+		}
+		if st.pos+1 < len(st.events) {
+			st.pos++
+		}
+		for st.pos < len(st.events) && st.events[st.pos].kind == 4 && strings.TrimSpace(st.events[st.pos].text) == "" {
+			if st.pos+1 >= len(st.events) {
+				break
+			}
+			st.pos++
+		}
+		k := st.events[st.pos].kind
+		if k != 2 && k != 3 {
+			return vm.IntVal(k), v.NewThrowable("Lorg/xmlpull/v1/XmlPullParserException;", fmt.Sprintf("expected START_TAG or END_TAG, got %d", k))
+		}
+		return vm.IntVal(k), nil
+	})
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "require", "(ILjava/lang/String;Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		st, _ := self.Data.(*xmlPullState)
+		var ev xmlEvent
+		if st != nil && st.pos < len(st.events) {
+			ev = st.events[st.pos]
+		} else {
+			ev = xmlEvent{kind: 1}
+		}
+		wantType := args[0].Int()
+		if ev.kind != wantType {
+			return vm.NullVal(), v.NewThrowable("Lorg/xmlpull/v1/XmlPullParserException;", fmt.Sprintf("expected event %d, got %d", wantType, ev.kind))
+		}
+		if args[1].Ref != nil {
+			wantNS := v.GoString(args[1].Ref)
+			if wantNS != ev.ns {
+				return vm.NullVal(), v.NewThrowable("Lorg/xmlpull/v1/XmlPullParserException;", fmt.Sprintf("expected namespace %q, got %q", wantNS, ev.ns))
+			}
+		}
+		if args[2].Ref != nil {
+			wantName := v.GoString(args[2].Ref)
+			if wantName != ev.name {
+				return vm.NullVal(), v.NewThrowable("Lorg/xmlpull/v1/XmlPullParserException;", fmt.Sprintf("expected name %q, got %q", wantName, ev.name))
+			}
 		}
 		return vm.NullVal(), nil
 	})

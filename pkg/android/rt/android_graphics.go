@@ -2057,12 +2057,120 @@ func (e *Env) registerCanvas2DAndViews() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Paint;", "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_typeface", a[0])
 		if a[0].Ref != nil {
 			if name, ok := a[0].Ref.Data.(string); ok && strings.Contains(name, "bold") {
 				getPaint(s).Bold = true
 			}
 		}
 		return a[0], nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getTypeface", "()Landroid/graphics/Typeface;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if tf := s.GetField("_typeface").Ref; tf != nil {
+			return vm.RefVal(tf), nil
+		}
+		return vm.RefVal(v.NewObjectWithData("Landroid/graphics/Typeface;", "sans")), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "isFakeBoldText", "()Z", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(getPaint(s).Bold), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "setLetterSpacing", "(F)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_letterSpacing", a[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getLetterSpacing", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return s.GetField("_letterSpacing"), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "setTextSkewX", "(F)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		s.SetField("_skewX", a[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getTextSkewX", "()F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return s.GetField("_skewX"), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "setShadowLayer", "(FFFI)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "clearShadowLayer", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Landroid/graphics/Paint$FontMetricsInt;", "Ljava/lang/Object;")
+	v.RegisterHostClass("Landroid/graphics/Paint$FontMetrics;", "Ljava/lang/Object;")
+	fillFontMetricsInt := func(s, fmi *vm.Object) int32 {
+		sz := getPaint(s).TextSize
+		if sz <= 0 {
+			sz = 38.0
+		}
+		ascent := -int32(math.Round(float64(sz) * 0.93))
+		descent := int32(math.Round(float64(sz) * 0.24))
+		top := -int32(math.Round(float64(sz) * 1.06))
+		bottom := int32(math.Round(float64(sz) * 0.28))
+		if fmi != nil {
+			fmi.SetField("top", vm.IntVal(top))
+			fmi.SetField("ascent", vm.IntVal(ascent))
+			fmi.SetField("descent", vm.IntVal(descent))
+			fmi.SetField("bottom", vm.IntVal(bottom))
+			fmi.SetField("leading", vm.IntVal(0))
+		}
+		return descent - ascent
+	}
+	v.RegisterNative("Landroid/graphics/Paint;", "getFontMetricsInt", "(Landroid/graphics/Paint$FontMetricsInt;)I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(fillFontMetricsInt(s, a[0].Ref)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getFontMetricsInt", "()Landroid/graphics/Paint$FontMetricsInt;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		fmi := v.NewObject("Landroid/graphics/Paint$FontMetricsInt;")
+		fillFontMetricsInt(s, fmi)
+		return vm.RefVal(fmi), nil
+	})
+	fillFontMetrics := func(s, fm *vm.Object) float32 {
+		sz := getPaint(s).TextSize
+		if sz <= 0 {
+			sz = 38.0
+		}
+		ascent := -sz * 0.93
+		descent := sz * 0.24
+		if fm != nil {
+			fm.SetField("top", vm.FloatVal(-sz*1.06))
+			fm.SetField("ascent", vm.FloatVal(ascent))
+			fm.SetField("descent", vm.FloatVal(descent))
+			fm.SetField("bottom", vm.FloatVal(sz*0.28))
+			fm.SetField("leading", vm.FloatVal(0))
+		}
+		return descent - ascent
+	}
+	v.RegisterNative("Landroid/graphics/Paint;", "getFontMetrics", "(Landroid/graphics/Paint$FontMetrics;)F", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		return vm.FloatVal(fillFontMetrics(s, a[0].Ref)), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "getFontMetrics", "()Landroid/graphics/Paint$FontMetrics;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		fm := v.NewObject("Landroid/graphics/Paint$FontMetrics;")
+		fillFontMetrics(s, fm)
+		return vm.RefVal(fm), nil
+	})
+	v.RegisterNative("Landroid/graphics/Paint;", "measureText", "", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		sz := getPaint(s).TextSize
+		if sz <= 0 {
+			sz = 38.0
+		}
+		if len(a) == 0 || a[0].Ref == nil {
+			return vm.FloatVal(0), nil
+		}
+		var n int
+		if len(a) >= 3 && a[0].Ref.Class != nil && a[0].Ref.Class.Descriptor == "[C" {
+			ln := int(a[2].Int())
+			if ln > 0 {
+				n = ln
+			}
+		} else {
+			runes := []rune(v.GoString(a[0].Ref))
+			if len(a) >= 3 {
+				st, en := int(a[1].Int()), int(a[2].Int())
+				if st >= 0 && en >= st && en <= len(runes) {
+					runes = runes[st:en]
+				}
+			}
+			n = len(runes)
+		}
+		return vm.FloatVal(float32(n) * sz * 0.55), nil
 	})
 
 	// RectF & Path

@@ -1263,6 +1263,8 @@ func (e *Env) RegisterJDKLang() {
 	v.RegisterHostClass("Ljava/lang/Thread;", "Ljava/lang/Object;", "Ljava/lang/Runnable;")
 	mainThread := v.NewObject("Ljava/lang/Thread;")
 	mainThread.SetField("name", vm.RefVal(v.NewString("main")))
+	mainThread.SetField("_alive", vm.BoolVal(true))
+	mainThread.SetField("_started", vm.BoolVal(true))
 	v.RegisterNative("Ljava/lang/Thread;", "<init>", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
@@ -1287,6 +1289,7 @@ func (e *Env) RegisterJDKLang() {
 	})
 	v.RegisterNative("Ljava/lang/Thread;", "start", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		th := self
+		th.SetField("_started", vm.BoolVal(true))
 		th.SetField("_alive", vm.BoolVal(true))
 		runThread := func() {
 			prev := e.ActiveThread

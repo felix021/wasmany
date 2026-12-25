@@ -7821,8 +7821,10 @@
           e.preventDefault();
           e.stopPropagation();
           dz.classList.remove('over');
+          document.body.classList.remove('drag-active');
           const files = await extractDroppedFiles(e.dataTransfer);
-          await handleIncomingPackageFiles(files);
+          const handler = (window.__wasmanyStudio && window.__wasmanyStudio.handleIncomingPackageFiles) || handleIncomingPackageFiles;
+          await handler(files);
         });
       }
       requestAnimationFrame(() => fitInstallWindowToContent());
@@ -7975,12 +7977,13 @@
             resolve();
           }, () => resolve());
         } else if (entry.isDirectory) {
+          const rootFolder = parentFolder || entry.name;
           const reader = entry.createReader();
           const all = [];
           const step = () => {
             reader.readEntries(async (batch) => {
               if (!batch || !batch.length) {
-                for (const ch of all) await readEntry(ch, entry.name);
+                for (const ch of all) await readEntry(ch, rootFolder);
                 return resolve();
               }
               all.push(...batch);
@@ -8669,18 +8672,30 @@
 
     const fileInput = document.getElementById('fileInput');
     fileInput.onchange = async () => {
-      await handleIncomingPackageFiles(Array.from(fileInput.files || []));
+      const picked = Array.from(fileInput.files || []);
       fileInput.value = '';
+      const handler = (window.__wasmanyStudio && window.__wasmanyStudio.handleIncomingPackageFiles) || handleIncomingPackageFiles;
+      await handler(picked);
     };
     const dirInput = document.getElementById('dirInput');
     if (dirInput) {
       dirInput.onchange = async () => {
-        await handleIncomingPackageFiles(Array.from(dirInput.files || []));
+        const picked = Array.from(dirInput.files || []);
         dirInput.value = '';
+        const handler = (window.__wasmanyStudio && window.__wasmanyStudio.handleIncomingPackageFiles) || handleIncomingPackageFiles;
+        await handler(picked);
       };
     }
 
     let dragDepth = 0;
+    window.addEventListener('drop', () => {
+      dragDepth = 0;
+      document.body.classList.remove('drag-active');
+    }, true);
+    window.addEventListener('dragend', () => {
+      dragDepth = 0;
+      document.body.classList.remove('drag-active');
+    }, true);
     window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('drag-active'); });
     window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) document.body.classList.remove('drag-active'); });
     window.addEventListener('dragover', (e) => e.preventDefault());
@@ -8688,8 +8703,11 @@
       e.preventDefault();
       dragDepth = 0;
       document.body.classList.remove('drag-active');
+      const dz = document.getElementById('osInstallDropzone');
+      if (dz) dz.classList.remove('over');
       const dropped = await extractDroppedFiles(e.dataTransfer);
-      await handleIncomingPackageFiles(dropped);
+      const handler = (window.__wasmanyStudio && window.__wasmanyStudio.handleIncomingPackageFiles) || handleIncomingPackageFiles;
+      await handler(dropped);
     });
 
     const btnCloseAuth = document.getElementById('btnCloseAuth');

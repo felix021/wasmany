@@ -3,7 +3,6 @@ package vm
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -234,10 +233,10 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 				return retVal, nil
 			}
 			if hitBudget {
-				if atomic.LoadInt32(&v.gilWaiters) > 0 {
-					v.YieldGIL(func() { runtime.Gosched() })
+				if v.Steps >= v.nextYieldStep || atomic.LoadInt32(&v.gilWaiters) > 0 {
+					v.maybeYieldInterpreter()
 				}
-				if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
+				if v.IsClosed() || (v.MaxSteps > 0 && v.Steps >= v.MaxSteps) {
 					if len(enteredMonitors) > 0 {
 						v.exitMonitors(enteredMonitors)
 					}
@@ -254,10 +253,10 @@ func (v *VM) execDexFrame(m *Method, regs []Val, traceArgs []Val, fa *frameArena
 			}
 		}
 		v.Steps++
-		if (v.Steps&0x3fff) == 0 && atomic.LoadInt32(&v.gilWaiters) > 0 {
-			v.YieldGIL(func() { runtime.Gosched() })
+		if v.Steps >= v.nextYieldStep {
+			v.maybeYieldInterpreter()
 		}
-		if v.MaxSteps > 0 && v.Steps > v.MaxSteps {
+		if v.IsClosed() || (v.MaxSteps > 0 && v.Steps > v.MaxSteps) {
 			if len(enteredMonitors) > 0 {
 				v.exitMonitors(enteredMonitors)
 			}

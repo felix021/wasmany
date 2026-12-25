@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"os"
@@ -53,6 +54,7 @@ type VFS struct {
 	Files     map[string][]byte
 	lazyFiles map[string]func() ([]byte, bool)
 	Dirs      map[string]bool
+	modTimes  map[string]int64
 	readOnly  map[string]vfsReadOnlyMode
 	syncers  map[string]func()
 	HW       *hwsim.State
@@ -102,6 +104,7 @@ func NewVFS(hostRoot string) *VFS {
 		DataDir:  dataDir,
 		Files:    make(map[string][]byte),
 		Dirs:     make(map[string]bool),
+		modTimes: make(map[string]int64),
 		readOnly: make(map[string]vfsReadOnlyMode),
 	}
 	v.EnsurePackageDirs("app.wasmany.sandbox")
@@ -184,6 +187,26 @@ func (v *VFS) MountReadOnly(p string, data []byte) {
 	v.setFileView(p, data, true)
 }
 
+func deterministicMountTimeMilli(name string, data []byte) int64 {
+	h := crc32.NewIEEE()
+	_, _ = h.Write([]byte(name))
+	if len(data) <= 131072 {
+		_, _ = h.Write(data)
+	} else {
+		_, _ = h.Write(data[:65536])
+		_, _ = h.Write(data[len(data)-65536:])
+	}
+	var sz [8]byte
+	n := uint64(len(data))
+	for i := 0; i < 8; i++ {
+		sz[i] = byte(n >> (i * 8))
+	}
+	_, _ = h.Write(sz[:])
+	// Anchor inside 2025-01-01 .. 2025-07-15 in whole seconds so File.lastModified()/1000 and stat st_mtime match.
+	sec := int64(1735689600) + int64(h.Sum32()&0x00ffffff)
+	return sec * 1000
+}
+
 // MountLazyReadOnly registers an on-demand read-only file loader without keeping decoded bytes in RAM.
 func (v *VFS) MountLazyReadOnly(p string, loader func() ([]byte, bool)) {
 	if loader == nil {
@@ -195,9 +218,13 @@ func (v *VFS) MountLazyReadOnly(p string, loader func() ([]byte, bool)) {
 	if v.lazyFiles == nil {
 		v.lazyFiles = make(map[string]func() ([]byte, bool))
 	}
+	if v.modTimes == nil {
+		v.modTimes = make(map[string]int64)
+	}
 	delete(v.Files, np)
 	v.lazyFiles[np] = loader
 	v.readOnly[np] = vfsReadOnlyMount
+	v.modTimes[np] = deterministicMountTimeMilli(np, nil)
 	v.mu.Unlock()
 }
 
@@ -208,10 +235,66 @@ func (v *VFS) setFileView(p string, data []byte, mountReadOnly bool) {
 	v.MkdirAllSilent(path.Dir(np))
 	v.mu.Lock()
 	v.Files[np] = data[:len(data):len(data)]
+	if v.modTimes == nil {
+		v.modTimes = make(map[string]int64)
+	}
 	if mountReadOnly {
 		v.readOnly[np] = vfsReadOnlyMount
+		v.modTimes[np] = deterministicMountTimeMilli(np, data)
+	} else if v.modTimes[np] == 0 {
+		v.modTimes[np] = time.Now().UnixMilli()
 	}
 	v.mu.Unlock()
+}
+
+// ModTimeMilli returns the last-modified timestamp in Unix milliseconds, or 0 if path does not exist.
+func (v *VFS) ModTimeMilli(p string) int64 {
+	np := v.Norm(p)
+	ex, _ := v.Exists(np)
+	if !ex {
+		return 0
+	}
+	v.mu.RLock()
+	ts, hasModTime := v.modTimes[np]
+	rootDir := v.RootDir
+	v.mu.RUnlock()
+	if hasModTime {
+		return ts
+	}
+	if rootDir != "" {
+		if info, err := os.Stat(v.HostPath(np)); err == nil {
+			return info.ModTime().UnixMilli()
+		}
+	}
+	return 1735689600_000
+}
+
+// SetModTimeMilli updates the last-modified timestamp of an existing non-mounted VFS path.
+func (v *VFS) SetModTimeMilli(p string, ts int64) bool {
+	if ts < 0 {
+		return false
+	}
+	np := v.Norm(p)
+	ex, _ := v.Exists(np)
+	if !ex {
+		return false
+	}
+	v.mu.Lock()
+	if v.readOnly[np] == vfsReadOnlyMount {
+		v.mu.Unlock()
+		return false
+	}
+	if v.modTimes == nil {
+		v.modTimes = make(map[string]int64)
+	}
+	v.modTimes[np] = ts
+	rootDir := v.RootDir
+	v.mu.Unlock()
+	if rootDir != "" {
+		tm := time.UnixMilli(ts)
+		_ = os.Chtimes(v.HostPath(np), tm, tm)
+	}
+	return true
 }
 
 // SetWritable changes guest write permission for an existing ordinary file.
@@ -247,14 +330,18 @@ func (v *VFS) IsReadOnly(p string) bool {
 }
 
 func (v *VFS) WriteFile(p string, data []byte) error {
-	return v.writeFileInternal(p, data, true)
+	return v.writeFileInternal(p, data, true, 0644)
+}
+
+func (v *VFS) WriteFileMode(p string, data []byte, perm os.FileMode) error {
+	return v.writeFileInternal(p, data, true, perm)
 }
 
 func (v *VFS) WriteFileSilent(p string, data []byte) error {
-	return v.writeFileInternal(p, data, false)
+	return v.writeFileInternal(p, data, false, 0644)
 }
 
-func (v *VFS) writeFileInternal(p string, data []byte, notify bool) error {
+func (v *VFS) writeFileInternal(p string, data []byte, notify bool, perm os.FileMode) error {
 	np := v.Norm(p)
 	v.MkdirAllSilent(path.Dir(np))
 	v.mu.Lock()
@@ -265,13 +352,24 @@ func (v *VFS) writeFileInternal(p string, data []byte, notify bool) error {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	v.Files[np] = cp
+	if v.modTimes == nil {
+		v.modTimes = make(map[string]int64)
+	}
+	v.modTimes[np] = time.Now().UnixMilli()
 	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
 		hp := v.HostPath(np)
-		_ = os.MkdirAll(filepath.Dir(hp), 0755)
-		if err := os.WriteFile(hp, cp, 0644); err != nil {
+		dirPerm := os.FileMode(0755)
+		if perm&0077 == 0 {
+			dirPerm = 0700
+		}
+		_ = os.MkdirAll(filepath.Dir(hp), dirPerm)
+		if err := os.WriteFile(hp, cp, perm); err != nil {
 			return err
+		}
+		if perm&0077 == 0 {
+			_ = os.Chmod(hp, perm)
 		}
 	}
 	if notify && cb != nil {
@@ -305,6 +403,10 @@ func (v *VFS) AppendFile(p string, data []byte) error {
 	}
 	full := append(prev[:len(prev):len(prev)], data...)
 	v.Files[np] = full
+	if v.modTimes == nil {
+		v.modTimes = make(map[string]int64)
+	}
+	v.modTimes[np] = time.Now().UnixMilli()
 	cb := v.OnChange
 	v.mu.Unlock()
 	if v.RootDir != "" {
@@ -459,6 +561,7 @@ func (v *VFS) removeInternal(p string, notify bool) bool {
 	}
 	delete(v.Files, np)
 	delete(v.readOnly, np)
+	delete(v.modTimes, np)
 	if isDir {
 		existed = true
 		delete(v.Dirs, np)
@@ -471,6 +574,11 @@ func (v *VFS) removeInternal(p string, notify bool) bool {
 		for k := range v.readOnly {
 			if strings.HasPrefix(k, prefix) {
 				delete(v.readOnly, k)
+			}
+		}
+		for k := range v.modTimes {
+			if strings.HasPrefix(k, prefix) {
+				delete(v.modTimes, k)
 			}
 		}
 		for k := range v.Dirs {
@@ -556,7 +664,24 @@ func (v *VFS) ListEntries(p string) []VFSEntry {
 			entries[name] = VFSEntry{Name: name, Path: prefix + name, IsDir: true}
 		}
 	}
+	rootDir := v.RootDir
 	v.mu.RUnlock()
+	if rootDir != "" {
+		if hostEnts, err := os.ReadDir(v.HostPath(np)); err == nil {
+			for _, he := range hostEnts {
+				name := he.Name()
+				if _, exists := entries[name]; !exists {
+					sz := 0
+					if !he.IsDir() {
+						if info, ierr := he.Info(); ierr == nil {
+							sz = int(info.Size())
+						}
+					}
+					entries[name] = VFSEntry{Name: name, Path: prefix + name, IsDir: he.IsDir(), Size: sz}
+				}
+			}
+		}
+	}
 	out := make([]VFSEntry, 0, len(entries))
 	for _, ent := range entries {
 		out = append(out, ent)
@@ -684,7 +809,11 @@ type Env struct {
 	prefListeners   map[string][]*vm.Object
 	SavePreferences preferences.Save
 	Clipboard       string
-	LastToast       string
+	LastToast            string
+	optionsMenuAct       *vm.Object
+	optionsMenuGen       uint64
+	optionsMenuChecked   uint64
+	optionsMenuAvailable bool
 
 	// UI & Ad Presentation state
 	RootView             *ViewNode
@@ -696,6 +825,7 @@ type Env struct {
 	NeedLayout           bool
 	LayoutBusy           bool
 	DidInitialLayout     bool
+	measurePass          uint64
 	PresentedActivity    *ActivityPresentation
 	LastOpenedVideoPath  string
 	ActiveWebHTML        string
@@ -828,8 +958,11 @@ func NewEnv(v *vm.VM, vfs *VFS) *Env {
 	e.RegisterAndroidGraphics()
 	e.registerHardwareAndDevicePrimitives()
 	e.registerRSACryptoAndBigInteger()
+	e.registerJavaMathDecimalAndExtras()
+	e.registerXMLSerializerAndShortcutExtras()
 	e.RegisterAndroidV06Compat()
 	e.RegisterAndroidV07Compat()
+	e.RegisterAndroidV0610Compat()
 	e.RegisterAndroidLayout()
 	e.registerVerticalScrollViews()
 	e.registerListView()

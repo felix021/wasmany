@@ -123,6 +123,11 @@ func (e *Env) startEmptyActivityTask(descriptor string) (*vm.Object, bool) {
 			return nil, false
 		}
 		e.backgroundTasks = append(e.backgroundTasks, e.captureForegroundTask())
+		if previous.GetField("_finishDeferredRoot").Bool() {
+			previous.SetField("_finishDeferredRoot", vm.BoolVal(false))
+			p := previous
+			e.VM.PostMain(0, func() { e.completeActivityFinish(p) })
+		}
 	}
 	e.foregroundTask = e.newActivityTask(descriptor, false)
 	e.activityStack = nil

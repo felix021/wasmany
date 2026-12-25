@@ -192,8 +192,11 @@ func (v *VM) runDalvikCpp(m *Method, insns []uint16, regs []Val, pc uint32) (nex
 	}
 	st.ArrCount = arrCnt
 
+	if v.IsClosed() {
+		return pc, NullVal(), false, true
+	}
 	budget := uint64(65536)
-	if atomic.LoadInt32(&v.gilWaiters) > 0 {
+	if runtime.GOOS == "js" || atomic.LoadInt32(&v.gilWaiters) > 0 {
 		budget = 16384
 	}
 	if v.MaxSteps > 0 {

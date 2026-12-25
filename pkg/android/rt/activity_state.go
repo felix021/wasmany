@@ -84,6 +84,7 @@ func (e *Env) SaveActivityState() ([]byte, error) {
 	defer func() { e.savingTask = false }()
 
 	e.ensureActivityTask()
+	e.finalizeCoveredFinishingActivities()
 	capture := e.captureActivityTasks()
 	serial := e.activityTaskSerial
 	positions := make(map[*vm.Object]int)
@@ -500,4 +501,35 @@ func (e *Env) captureActivityBundle(act *vm.Object) (vm.Val, *vm.Object) {
 	e.dispatchLifecycleCallbacks(act, "onActivitySaveInstanceState", saveCallback, vm.RefVal(act), state)
 	e.dispatchLifecycleCallbacks(act, "onActivityPostSaveInstanceState", saveCallback, vm.RefVal(act), state)
 	return state, nil
+}
+
+func (e *Env) finalizeCoveredFinishingActivities() {
+	var covered []*vm.Object
+	for _, sc := range e.activityStack {
+		if sc.activity == nil {
+			continue
+		}
+		if sc.activity.GetField("_recreatePending").Bool() {
+			sc.activity.SetField("_recreatePending", vm.BoolVal(false))
+		}
+		if sc.activity.GetField("_finishing").Bool() || sc.activity.GetField("_destroyed").Bool() {
+			covered = append(covered, sc.activity)
+		}
+	}
+	for _, task := range e.backgroundTasks {
+		for _, sc := range task.screens {
+			if sc.activity == nil {
+				continue
+			}
+			if sc.activity.GetField("_recreatePending").Bool() {
+				sc.activity.SetField("_recreatePending", vm.BoolVal(false))
+			}
+			if sc.activity.GetField("_finishing").Bool() || sc.activity.GetField("_destroyed").Bool() {
+				covered = append(covered, sc.activity)
+			}
+		}
+	}
+	for _, act := range covered {
+		e.completeActivityFinish(act)
+	}
 }

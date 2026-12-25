@@ -30,12 +30,21 @@ func curGoroutineID() int64 {
 	return id
 }
 
-// Close signals all sleeping/waiting Java threads to exit cleanly.
+// IsClosed reports whether VM.Close() has been invoked.
+func (v *VM) IsClosed() bool {
+	return v != nil && v.closed.Load()
+}
+
+// Close signals all sleeping/waiting/executing Java threads to exit cleanly
+// without acquiring gilMu (preventing deadlock if a worker holds the GIL).
 func (v *VM) Close() {
 	if v == nil || v.Done == nil {
 		return
 	}
 	v.doneOnce.Do(func() {
+		v.closed.Store(true)
+		// Force Tier-2 hot loops and C++ step budgets to break out on their very next back-edge.
+		atomic.AddInt32(&v.gilWaiters, 1<<20)
 		close(v.Done)
 	})
 }
@@ -148,8 +157,25 @@ func (v *VM) YieldGIL(fn func()) {
 
 // SpawnThread runs fn in a real background goroutine synchronized via the VM GIL.
 // Returns false if the active background thread cap has been reached (caller may fall back to PostBg).
+// ActiveBackgroundThreads returns the number of active Dalvik background goroutines.
+func (v *VM) ActiveBackgroundThreads() int32 {
+	if v == nil {
+		return 0
+	}
+	return atomic.LoadInt32(&v.activeBg)
+}
+
+// IsBackgroundGoroutine reports whether the current goroutine is a SpawnThread worker.
+func (v *VM) IsBackgroundGoroutine() bool {
+	if v == nil {
+		return false
+	}
+	_, ok := v.bgGids.Load(curGoroutineID())
+	return ok
+}
+
 func (v *VM) SpawnThread(fn func()) bool {
-	if v == nil || atomic.LoadInt32(&v.activeBg) >= 64 {
+	if v == nil || atomic.LoadInt32(&v.activeBg) >= 128 {
 		return false
 	}
 	select {
@@ -176,17 +202,82 @@ func (v *VM) SpawnThread(fn func()) bool {
 	return true
 }
 
+// YieldScheduler yields the VM GIL to runnable sibling goroutines, and on single-threaded
+// js/wasm periodically parks onto the host JavaScript event loop so in-flight fetch(),
+// WebSocket, and MessageChannel callbacks are never starved by multi-goroutine GIL ping-pong.
+// YieldScheduler yields the VM GIL to runnable sibling goroutines, and on single-threaded
+// js/wasm parks briefly every 50ms while still holding gilMu (keeping sibling Dalvik threads
+// parked on gilMu) so Go's wasm scheduler drains its run queue and returns to the host JS
+// event loop to deliver fetch(), WebSocket, MessageChannel, and Worker postMessage events.
+func (v *VM) YieldScheduler() {
+	if v == nil || !v.HasGIL() {
+		runtime.Gosched()
+		return
+	}
+	if v.closed.Load() {
+		return
+	}
+	if runtime.GOOS == "js" && (v.lastJSEventLoop.IsZero() || time.Since(v.lastJSEventLoop) >= 50*time.Millisecond) {
+		v.lastJSEventLoop = time.Now()
+		guesttime.Sleep(0, v.Done)
+		if v.closed.Load() {
+			return
+		}
+	}
+	v.YieldGIL(func() {
+		runtime.Gosched()
+	})
+	v.nextYieldStep = v.Steps + 16384
+}
+
+// maybeYieldInterpreter handles periodic cooperative scheduling from interpreter back-edges:
+//   - On js/wasm, flushes the host browser event loop every >=50ms even when gilWaiters == 0
+//     (skipping YieldGIL when no sibling Dalvik thread is waiting).
+//   - When sibling Dalvik threads are waiting on gilMu, yields the GIL.
+func (v *VM) maybeYieldInterpreter() {
+	if v == nil {
+		return
+	}
+	v.nextYieldStep = v.Steps + 16384
+	if v.closed.Load() || !v.HasGIL() {
+		return
+	}
+	if runtime.GOOS == "js" && (v.lastJSEventLoop.IsZero() || time.Since(v.lastJSEventLoop) >= 50*time.Millisecond) {
+		v.lastJSEventLoop = time.Now()
+		guesttime.Sleep(0, v.Done)
+		if v.closed.Load() {
+			return
+		}
+	}
+	if atomic.LoadInt32(&v.gilWaiters) > 0 && !v.closed.Load() {
+		v.YieldGIL(func() {
+			runtime.Gosched()
+		})
+		v.nextYieldStep = v.Steps + 16384
+	}
+}
+
 // SleepGIL sleeps for ms milliseconds while releasing the GIL. Returns true if VM closed.
 func (v *VM) SleepGIL(ms int64) bool {
+	if v.IsClosed() {
+		return true
+	}
 	if ms <= 0 {
-		v.YieldGIL(func() { runtime.Gosched() })
-		return false
+		v.YieldScheduler()
+		if v != nil && v.Done != nil {
+			select {
+			case <-v.Done:
+				return true
+			default:
+			}
+		}
+		return v.IsClosed()
 	}
 	closed := false
 	v.YieldGIL(func() {
 		closed = guesttime.Sleep(time.Duration(ms)*time.Millisecond, v.Done)
 	})
-	return closed
+	return closed || v.IsClosed()
 }
 
 func (v *VM) getMonitor(id uint64) *objMonitor {

@@ -3130,27 +3130,41 @@ func (r *Runtime) initBionic() {
 	})
 	r.regSym("__cxa_finalize", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
 	r.regSym("__register_atfork", func(cpu *arm64.CPU) error { cpu.X[0] = 0; return nil })
-	r.regSym("dlsym", func(cpu *arm64.CPU) error {
-		name := r.Mem.ReadCString(cpu.X[1])
-		switch name {
-		case "environ":
-			cpu.X[0] = r.environAddr
-			return nil
-		case "stderr":
-			cpu.X[0] = r.stderrAddr
-			return nil
-		case "__sF":
-			cpu.X[0] = r.sFAddr
-			return nil
+	resolveSymByName := func(name string) uint64 {
+		if va, ok := r.lookupDataSym(name); ok {
+			return va
 		}
 		r.mu.Lock()
 		va, ok := r.ExportSyms[name]
 		r.mu.Unlock()
-		if !ok {
+		if ok {
+			return va
+		}
+		r.trapMu.RLock()
+		va, ok = r.symTramp[name]
+		r.trapMu.RUnlock()
+		if ok {
+			return va
+		}
+		if base, hasVer := stripSymVersion(name); hasVer {
+			if va, ok := r.lookupDataSym(base); ok {
+				return va
+			}
+			r.mu.Lock()
+			va, ok = r.ExportSyms[base]
+			r.mu.Unlock()
+			if ok {
+				return va
+			}
 			r.trapMu.RLock()
-			va = r.symTramp[name]
+			va = r.symTramp[base]
 			r.trapMu.RUnlock()
 		}
+		return va
+	}
+	r.regSym("dlsym", func(cpu *arm64.CPU) error {
+		name := r.Mem.ReadCString(cpu.X[1])
+		va := resolveSymByName(name)
 		if va == 0 {
 			r.log("[dlsym-miss] %q (handle=0x%x LR=0x%x)", name, cpu.X[0], cpu.X[30])
 		} else if r.TraceSVC {
@@ -3159,25 +3173,6 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = va
 		return nil
 	})
-	resolveSymByName := func(name string) uint64 {
-		switch name {
-		case "environ":
-			return r.environAddr
-		case "stderr":
-			return r.stderrAddr
-		case "__sF":
-			return r.sFAddr
-		}
-		r.mu.Lock()
-		va, ok := r.ExportSyms[name]
-		r.mu.Unlock()
-		if !ok {
-			r.trapMu.RLock()
-			va = r.symTramp[name]
-			r.trapMu.RUnlock()
-		}
-		return va
-	}
 	r.regSym("__loader_dlsym", func(cpu *arm64.CPU) error {
 		name := r.Mem.ReadCString(cpu.X[1])
 		va := resolveSymByName(name)

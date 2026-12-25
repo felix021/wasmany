@@ -128,8 +128,12 @@ type Runtime struct {
 	initArgvAddr  uint64
 	initEnvpAddr  uint64
 	auxRandomAddr uint64
-	stderrAddr    uint64
-	sFAddr        uint64
+	stderrAddr     uint64
+	sFAddr         uint64
+	ctypePtrAddr   uint64
+	ctypeTabAddr   uint64
+	tolowerPtrAddr uint64
+	toupperPtrAddr uint64
 	fdMu        sync.Mutex
 	nextFD      int32
 	fds         map[int32]*VFSFile
@@ -170,8 +174,9 @@ type Runtime struct {
 	YieldLooper func()
 
 	// Shutdown channel
-	closedOnce sync.Once
-	closedCh   chan struct{}
+	closedOnce  sync.Once
+	closedCh    chan struct{}
+	cleanupZlib func()
 
 	// Network backend (TCP & UDP dialer; defaults to direct Go net in CLI, WebSocket relay in Wasm)
 	NetDialer NetDialer
@@ -374,6 +379,9 @@ func (r *Runtime) Close() {
 			if f.Sock != nil {
 				f.Sock.Close()
 			}
+		}
+		if r.cleanupZlib != nil {
+			r.cleanupZlib()
 		}
 	})
 }
@@ -819,4 +827,27 @@ func (r *Runtime) DumpThreads() string {
 	}
 	r.looperMu.Unlock()
 	return sb.String()
+}
+
+func (r *Runtime) lookupDataSym(name string) (uint64, bool) {
+	if idx := strings.IndexByte(name, '@'); idx >= 0 {
+		name = name[:idx]
+	}
+	switch name {
+	case "environ":
+		return r.environAddr, r.environAddr != 0
+	case "stderr":
+		return r.stderrAddr, r.stderrAddr != 0
+	case "__sF":
+		return r.sFAddr, r.sFAddr != 0
+	case "_ctype_":
+		return r.ctypePtrAddr, r.ctypePtrAddr != 0
+	case "_C_ctype_":
+		return r.ctypeTabAddr, r.ctypeTabAddr != 0
+	case "_tolower_tab_":
+		return r.tolowerPtrAddr, r.tolowerPtrAddr != 0
+	case "_toupper_tab_":
+		return r.toupperPtrAddr, r.toupperPtrAddr != 0
+	}
+	return 0, false
 }

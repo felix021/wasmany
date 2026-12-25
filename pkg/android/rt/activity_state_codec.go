@@ -88,6 +88,9 @@ func (c *activityStateCodec) save(val vm.Val, depth int) (out activityStateValue
 	case "Ljava/lang/String;":
 		out.Type, out.Text = "string", v.GoString(obj)
 		return out, c.visit(depth, len(out.Text))
+	case "Landroid/app/PendingIntent;":
+		out.Type, out.Text = "pending-intent", v.GoString(obj.GetField("_creatorPkg").Ref)
+		return out, c.visit(depth, len(out.Text))
 	case bundleClass, "Landroid/os/PersistableBundle;":
 		entries := bundleValues(obj)
 		if len(entries) > activityStateMaxItems-c.items {
@@ -246,6 +249,16 @@ func (c *activityStateCodec) restore(in activityStateValue, depth int) (vm.Val, 
 		return vm.LongVal(in.Number), nil
 	case "string":
 		return vm.RefVal(v.NewString(in.Text)), nil
+	case "pending-intent":
+		pi := v.NewObject("Landroid/app/PendingIntent;")
+		pkg := in.Text
+		if pkg == "" {
+			pkg = c.e.PkgName
+		}
+		if pkg != "" {
+			pi.SetField("_creatorPkg", vm.RefVal(v.NewString(pkg)))
+		}
+		return vm.RefVal(pi), nil
 	case "random":
 		// Legacy snapshots carried the class without its sequence state.
 		obj := v.NewObject(javaRandomClass)

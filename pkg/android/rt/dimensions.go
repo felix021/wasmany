@@ -216,7 +216,7 @@ func (e *Env) intrinsicViewHeight(n *ViewNode, width int32, depth int) int32 {
 		return 0
 	}
 	if lp := n.Obj.GetField("_lp").Ref; lp != nil {
-		if h := lp.GetField("height").Int(); h >= 0 {
+		if h := lp.GetField("height").Int(); h > 0 {
 			return h
 		}
 		if w := lp.GetField("width").Int(); w >= 0 {

@@ -454,8 +454,17 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 	v.RegisterNative("Ljava/security/KeyPairGenerator;", "initialize", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if len(args) > 0 {
 			if args[0].Ref != nil {
-				if alias, ok := args[0].Ref.Data.(string); ok && alias != "" {
+				alias := v.GoString(args[0].Ref.GetField("alias").Ref)
+				if alias == "" {
+					if s, ok := args[0].Ref.Data.(string); ok {
+						alias = s
+					}
+				}
+				if alias != "" {
 					self.SetField("_alias", vm.RefVal(v.NewString(alias)))
+				}
+				if ks := args[0].Ref.GetField("keySize").Int(); ks >= 512 && ks <= 4096 {
+					self.SetField("_bits", vm.IntVal(ks))
 				}
 			} else if bits := args[0].Int(); bits >= 512 && bits <= 4096 {
 				self.SetField("_bits", vm.IntVal(bits))
@@ -468,7 +477,11 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		if bits < 512 {
 			bits = 2048
 		}
-		privKey, err := rsa.GenerateKey(rand.Reader, bits)
+		var privKey *rsa.PrivateKey
+		var err error
+		v.YieldGIL(func() {
+			privKey, err = rsa.GenerateKey(rand.Reader, bits)
+		})
 		if err != nil {
 			return vm.NullVal(), v.NewThrowable("Ljava/security/GeneralSecurityException;", err.Error())
 		}
@@ -476,6 +489,11 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 		privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
 		pubObj := v.NewObjectWithData("Ljava/security/WasmAnyRSAPublicKey;", &rsaKeyObj{pub: &privKey.PublicKey, der: pubDER})
 		privObj := v.NewObjectWithData("Ljava/security/WasmAnyRSAPrivateKey;", &rsaKeyObj{pub: &privKey.PublicKey, priv: privKey, der: privDER})
+		if alias := v.GoString(self.GetField("_alias").Ref); alias != "" {
+			if ksVal, exc := v.CallStatic("Ljava/security/KeyStore;", "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;", vm.RefVal(v.NewString("AndroidKeyStore"))); exc == nil && ksVal.Ref != nil {
+				_, _ = v.CallVirtual(ksVal.Ref, "setKeyEntry", "(Ljava/lang/String;Ljava/security/Key;[C[Ljava/security/cert/Certificate;)V", vm.RefVal(v.NewString(alias)), vm.RefVal(privObj), vm.NullVal(), vm.NullVal())
+			}
+		}
 		kp := v.NewObject("Ljava/security/KeyPair;")
 		kp.SetField("_pub", vm.RefVal(pubObj))
 		kp.SetField("_priv", vm.RefVal(privObj))
@@ -488,6 +506,15 @@ func (e *Env) registerRSACryptoAndBigInteger() {
 func rsaCipherTransform(rk *rsaKeyObj, xform string, mode int32, in []byte) ([]byte, error) {
 	if rk == nil {
 		return in, nil
+	}
+	upperXform := strings.ToUpper(xform)
+	if strings.Contains(upperXform, "PKCS1PADDING") {
+		if mode == 1 && rk.pub != nil && rk.priv == nil {
+			return rsa.EncryptPKCS1v15(rand.Reader, rk.pub, in)
+		}
+		if mode == 2 && rk.priv != nil {
+			return rsa.DecryptPKCS1v15(rand.Reader, rk.priv, in)
+		}
 	}
 	var mod *big.Int
 	var exp *big.Int

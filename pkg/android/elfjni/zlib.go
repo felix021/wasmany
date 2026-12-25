@@ -127,6 +127,7 @@ func (r *Runtime) initZlibAndExtraBionic() {
 	_ = feedRead
 	_ = zFeedWrap{}
 
+	const maxInflateOutBuf = 512 * 1024 // 512 KiB streaming backpressure cap per z_stream
 	type zStreamState struct {
 		windowBits int
 		isDeflate  bool
@@ -137,7 +138,11 @@ func (r *Runtime) initZlibAndExtraBionic() {
 		outPos     int
 		done       bool
 		started    bool
+		pausedOut  bool
 		feed       *zFeedReader
+		outFullCh  chan struct{}
+		outSpaceCh chan struct{}
+		closeCh    chan struct{}
 		doneCh     chan struct{}
 		closeOnce  sync.Once
 	}
@@ -146,6 +151,9 @@ func (r *Runtime) initZlibAndExtraBionic() {
 			return
 		}
 		st.closeOnce.Do(func() {
+			if st.closeCh != nil {
+				close(st.closeCh)
+			}
 			if st.feed != nil {
 				st.feed.mu.Lock()
 				st.feed.closed = true
@@ -155,10 +163,28 @@ func (r *Runtime) initZlibAndExtraBionic() {
 				default:
 				}
 			}
+			if st.outSpaceCh != nil {
+				select {
+				case st.outSpaceCh <- struct{}{}:
+				default:
+				}
+			}
 		})
 	}
 	var zMu sync.Mutex
 	zStates := map[uint64]*zStreamState{}
+	r.cleanupZlib = func() {
+		zMu.Lock()
+		active := make([]*zStreamState, 0, len(zStates))
+		for k, st := range zStates {
+			active = append(active, st)
+			delete(zStates, k)
+		}
+		zMu.Unlock()
+		for _, st := range active {
+			closeStream(st)
+		}
+	}
 
 	initInflate := func(strmAddr uint64, wbits int) int32 {
 		if strmAddr == 0 {
@@ -174,7 +200,10 @@ func (r *Runtime) initZlibAndExtraBionic() {
 				needInCh: make(chan struct{}, 1),
 				hasInCh:  make(chan struct{}, 1),
 			},
-			doneCh: make(chan struct{}),
+			outFullCh:  make(chan struct{}, 1),
+			outSpaceCh: make(chan struct{}, 1),
+			closeCh:    make(chan struct{}),
+			doneCh:     make(chan struct{}),
 		}
 		zMu.Unlock()
 		r.Mem.Write64(strmAddr+0x10, 0)
@@ -206,17 +235,41 @@ func (r *Runtime) initZlibAndExtraBionic() {
 		availOut := uint64(r.Mem.Read32(strm + 0x20))
 		totalOut := r.Mem.Read64(strm + 0x28)
 
-		if !st.done && availIn > 0 && nextIn != 0 {
-			if chunk, ok := r.Mem.Slice(nextIn, availIn); ok {
+		if availIn > 0 {
+			if nextIn == 0 {
+				cpu.X[0] = ^uint64(1) // Z_STREAM_ERROR (-2)
+				return nil
+			}
+			if _, ok := r.Mem.Slice(nextIn, availIn); !ok {
+				cpu.X[0] = ^uint64(2) // Z_DATA_ERROR (-3)
+				return nil
+			}
+		}
+
+		st.outMu.Lock()
+		pendingOut := len(st.outBuf) - st.outPos
+		st.outMu.Unlock()
+
+		if !st.done && pendingOut < maxInflateOutBuf && (availIn > 0 || st.pausedOut) {
+			if availIn > 0 {
+				chunk, ok := r.Mem.Slice(nextIn, availIn)
+				if !ok {
+					cpu.X[0] = ^uint64(2) // Z_DATA_ERROR (-3)
+					return nil
+				}
 				cp := make([]byte, len(chunk))
 				copy(cp, chunk)
 				st.feed.mu.Lock()
 				st.feed.buf = append(st.feed.buf, cp...)
 				st.feed.mu.Unlock()
 			}
-			// Drain any stale needInCh signal before waking worker
+			// Drain stale signals before waking worker
 			select {
 			case <-st.feed.needInCh:
+			default:
+			}
+			select {
+			case <-st.outFullCh:
 			default:
 			}
 			if !st.started {
@@ -258,40 +311,70 @@ func (r *Runtime) initZlibAndExtraBionic() {
 					tmp := make([]byte, 32768)
 					for {
 						n, rerr := rd.Read(tmp)
+						var curPending int
 						if n > 0 {
 							st.outMu.Lock()
 							st.outBuf = append(st.outBuf, tmp[:n]...)
+							curPending = len(st.outBuf) - st.outPos
 							st.outMu.Unlock()
 						}
 						if rerr != nil {
 							return
 						}
+						if curPending >= maxInflateOutBuf {
+							select {
+							case st.outFullCh <- struct{}{}:
+							default:
+							}
+							select {
+							case <-st.outSpaceCh:
+							case <-st.closeCh:
+								return
+							}
+						}
 					}
 				}()
 			} else {
-				select {
-				case st.feed.hasInCh <- struct{}{}:
-				default:
+				if st.pausedOut {
+					st.pausedOut = false
+					select {
+					case st.outSpaceCh <- struct{}{}:
+					default:
+					}
+				}
+				if availIn > 0 {
+					select {
+					case st.feed.hasInCh <- struct{}{}:
+					default:
+					}
 				}
 			}
-			// Wait until streaming decompressor has produced all output from this chunk
+			// Wait until worker needs more input, hits output backpressure cap, or finishes stream
 			select {
 			case <-st.feed.needInCh:
+			case <-st.outFullCh:
+				st.pausedOut = true
 			case <-st.doneCh:
 				st.done = true
 			}
-			st.feed.mu.Lock()
-			leftover := uint64(len(st.feed.buf) - st.feed.pos)
-			st.feed.mu.Unlock()
-			consumed := availIn
-			if leftover < availIn {
-				consumed = availIn - leftover
-			} else if leftover > availIn {
-				consumed = 0
+			if availIn > 0 {
+				st.feed.mu.Lock()
+				leftover := uint64(len(st.feed.buf) - st.feed.pos)
+				// Reclaim unconsumed tail so the caller's preserved next_in..next_in+leftover
+				// is not duplicated on the next inflate() call.
+				st.feed.buf = st.feed.buf[:0]
+				st.feed.pos = 0
+				st.feed.mu.Unlock()
+				var consumed uint64
+				if leftover < availIn {
+					consumed = availIn - leftover
+				} else {
+					consumed = 0
+				}
+				r.Mem.Write64(strm+0x00, nextIn+consumed)
+				r.Mem.Write32(strm+0x08, uint32(availIn-consumed))
+				r.Mem.Write64(strm+0x10, totalIn+consumed)
 			}
-			r.Mem.Write64(strm+0x00, nextIn+consumed)
-			r.Mem.Write32(strm+0x08, uint32(availIn-consumed))
-			r.Mem.Write64(strm+0x10, totalIn+consumed)
 		}
 
 		st.outMu.Lock()
@@ -305,6 +388,10 @@ func (r *Runtime) initZlibAndExtraBionic() {
 			st.outPos += n
 			if st.outPos == len(st.outBuf) {
 				st.outBuf = st.outBuf[:0]
+				st.outPos = 0
+			} else if st.outPos >= maxInflateOutBuf {
+				nRem := copy(st.outBuf, st.outBuf[st.outPos:])
+				st.outBuf = st.outBuf[:nRem]
 				st.outPos = 0
 			}
 			r.Mem.Write64(strm+0x18, nextOut+uint64(n))
@@ -335,8 +422,10 @@ func (r *Runtime) initZlibAndExtraBionic() {
 			return -2
 		}
 		zMu.Lock()
+		old := zStates[strmAddr]
 		zStates[strmAddr] = &zStreamState{windowBits: wbits, isDeflate: true, level: level}
 		zMu.Unlock()
+		closeStream(old)
 		r.Mem.Write64(strmAddr+0x10, 0)
 		r.Mem.Write64(strmAddr+0x28, 0)
 		r.Mem.Write64(strmAddr+0x38, strmAddr)
@@ -420,10 +509,20 @@ func (r *Runtime) initZlibAndExtraBionic() {
 		return nil
 	})
 	r.regSym("uncompress", func(cpu *arm64.CPU) error {
+		const maxUncompressBytes = 64 << 20 // 64 MiB decompression bomb guard
 		dst, dstLenPtr, src, srcLen := cpu.X[0], cpu.X[1], cpu.X[2], cpu.X[3]
 		if src == 0 || dst == 0 || dstLenPtr == 0 {
 			cpu.X[0] = ^uint64(1)
 			return nil
+		}
+		if _, ok := r.Mem.Slice(dstLenPtr, 8); !ok {
+			cpu.X[0] = ^uint64(1)
+			return nil
+		}
+		maxDst := r.Mem.Read64(dstLenPtr)
+		limit := maxDst
+		if limit > maxUncompressBytes {
+			limit = maxUncompressBytes
 		}
 		in, ok := r.Mem.Slice(src, srcLen)
 		if !ok {
@@ -435,18 +534,21 @@ func (r *Runtime) initZlibAndExtraBionic() {
 			cpu.X[0] = ^uint64(2)
 			return nil
 		}
-		dec, err := io.ReadAll(zr)
-		_ = zr.Close()
-		if err != nil {
+		dec, rerr := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+		if uint64(len(dec)) > maxDst || uint64(len(dec)) > limit {
+			_ = zr.Close()
+			cpu.X[0] = ^uint64(4) // Z_BUF_ERROR (-5)
+			return nil
+		}
+		cerr := zr.Close()
+		if rerr != nil || cerr != nil {
 			cpu.X[0] = ^uint64(2)
 			return nil
 		}
-		maxDst := r.Mem.Read64(dstLenPtr)
-		if uint64(len(dec)) > maxDst {
-			cpu.X[0] = ^uint64(4) // Z_BUF_ERROR
+		if len(dec) > 0 && !r.Mem.WriteBytes(dst, dec) {
+			cpu.X[0] = ^uint64(1)
 			return nil
 		}
-		_ = r.Mem.WriteBytes(dst, dec)
 		r.Mem.Write64(dstLenPtr, uint64(len(dec)))
 		cpu.X[0] = 0
 		return nil
@@ -785,37 +887,62 @@ func (r *Runtime) initZlibAndExtraBionic() {
 		cpu.X[0] = n
 		return nil
 	})
+	const maxWideElems = 1 << 26 // 64M wchar_t elements (256 MiB) overflow & DoS guard
 	r.regSym("wmemcpy", func(cpu *arm64.CPU) error {
-		dst, src, n := cpu.X[0], cpu.X[1], cpu.X[2]*4
-		if s, ok := r.Mem.Slice(src, n); ok {
-			if d, ok2 := r.Mem.Slice(dst, n); ok2 {
-				copy(d, s)
+		dst, src, count := cpu.X[0], cpu.X[1], cpu.X[2]
+		if count > 0 && count <= maxWideElems {
+			byteLen := count * 4
+			if s, ok := r.Mem.Slice(src, byteLen); ok {
+				if d, ok2 := r.Mem.Slice(dst, byteLen); ok2 {
+					copy(d, s)
+				}
 			}
 		}
 		cpu.X[0] = dst
 		return nil
 	})
 	r.regSym("wmemmove", func(cpu *arm64.CPU) error {
-		dst, src, n := cpu.X[0], cpu.X[1], cpu.X[2]*4
-		if s, ok := r.Mem.Slice(src, n); ok {
-			tmp := append([]byte(nil), s...)
-			_ = r.Mem.WriteBytes(dst, tmp)
+		dst, src, count := cpu.X[0], cpu.X[1], cpu.X[2]
+		if count > 0 && count <= maxWideElems {
+			byteLen := count * 4
+			if s, ok := r.Mem.Slice(src, byteLen); ok {
+				if d, ok2 := r.Mem.Slice(dst, byteLen); ok2 {
+					copy(d, s)
+				}
+			}
 		}
 		cpu.X[0] = dst
 		return nil
 	})
 	r.regSym("wmemset", func(cpu *arm64.CPU) error {
-		dst, wc, n := cpu.X[0], uint32(cpu.X[1]), cpu.X[2]
-		for i := uint64(0); i < n; i++ {
-			r.Mem.Write32(dst+i*4, wc)
+		dst, wc, count := cpu.X[0], uint32(cpu.X[1]), cpu.X[2]
+		if count > 0 && count <= maxWideElems {
+			byteLen := count * 4
+			if d, ok := r.Mem.Slice(dst, byteLen); ok {
+				for i := uint64(0); i < count; i++ {
+					binary.LittleEndian.PutUint32(d[i*4:], wc)
+				}
+			}
 		}
 		cpu.X[0] = dst
 		return nil
 	})
 	r.regSym("wmemcmp", func(cpu *arm64.CPU) error {
-		a, b, n := cpu.X[0], cpu.X[1], cpu.X[2]
-		for i := uint64(0); i < n; i++ {
-			va, vb := r.Mem.Read32(a+i*4), r.Mem.Read32(b+i*4)
+		a, b, count := cpu.X[0], cpu.X[1], cpu.X[2]
+		if count == 0 || count > maxWideElems {
+			cpu.X[0] = 0
+			return nil
+		}
+		byteLen := count * 4
+		sa, okA := r.Mem.Slice(a, byteLen)
+		sb, okB := r.Mem.Slice(b, byteLen)
+		if !okA || !okB {
+			cpu.X[0] = 0
+			return nil
+		}
+		for i := uint64(0); i < count; i++ {
+			va := binary.LittleEndian.Uint32(sa[i*4:])
+			vb := binary.LittleEndian.Uint32(sb[i*4:])
 			if va < vb {
 				cpu.X[0] = ^uint64(0)
 				return nil
@@ -828,7 +955,74 @@ func (r *Runtime) initZlibAndExtraBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	// Bionic _ctype_ table (257 bytes: index -1..255, accessed as _ctype_ + 1)
-	ctypeAddr := r.Mem.Calloc(257, 1)
-	r.symTramp["_ctype_"] = ctypeAddr
+	// Bionic <ctype.h> tables: extern const char* _ctype_ = _C_ctype_ (257 entries: EOF at [0], 0..255 at [1..256]).
+	const (
+		ctypeU = 0x01
+		ctypeL = 0x02
+		ctypeN = 0x04
+		ctypeS = 0x08
+		ctypeP = 0x10
+		ctypeC = 0x20
+		ctypeX = 0x40
+		ctypeB = 0x80
+	)
+	var ctypeTab [257]byte
+	for c := 0; c < 256; c++ {
+		var f byte
+		switch {
+		case c == 0x20:
+			f = ctypeS | ctypeB
+		case c >= 0x09 && c <= 0x0d:
+			f = ctypeC | ctypeS
+		case c < 0x20 || c == 0x7f:
+			f = ctypeC
+		case c >= '0' && c <= '9':
+			f = ctypeN
+		case c >= 'A' && c <= 'F':
+			f = ctypeU | ctypeX
+		case c >= 'G' && c <= 'Z':
+			f = ctypeU
+		case c >= 'a' && c <= 'f':
+			f = ctypeL | ctypeX
+		case c >= 'g' && c <= 'z':
+			f = ctypeL
+		case (c >= 0x21 && c <= 0x2f) || (c >= 0x3a && c <= 0x40) || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e):
+			f = ctypeP
+		}
+		ctypeTab[1+c] = f
+	}
+	r.ctypeTabAddr = r.Mem.Calloc(257, 1)
+	_ = r.Mem.WriteBytes(r.ctypeTabAddr, ctypeTab[:])
+	r.ctypePtrAddr = r.Mem.Calloc(1, 8)
+	r.Mem.Write64(r.ctypePtrAddr, r.ctypeTabAddr)
+
+	tolowerTab := r.Mem.Calloc(257, 2)
+	toupperTab := r.Mem.Calloc(257, 2)
+	r.Mem.Write16(tolowerTab, 0xffff)
+	r.Mem.Write16(toupperTab, 0xffff)
+	for c := 0; c < 256; c++ {
+		lc, uc := uint16(c), uint16(c)
+		if c >= 'A' && c <= 'Z' {
+			lc = uint16(c + ('a' - 'A'))
+		} else if c >= 'a' && c <= 'z' {
+			uc = uint16(c - ('a' - 'A'))
+		}
+		r.Mem.Write16(tolowerTab+uint64(1+c)*2, lc)
+		r.Mem.Write16(toupperTab+uint64(1+c)*2, uc)
+	}
+	r.tolowerPtrAddr = r.Mem.Calloc(1, 8)
+	r.Mem.Write64(r.tolowerPtrAddr, tolowerTab)
+	r.toupperPtrAddr = r.Mem.Calloc(1, 8)
+	r.Mem.Write64(r.toupperPtrAddr, toupperTab)
+
+	r.trapMu.Lock()
+	r.symTramp["_ctype_"] = r.ctypePtrAddr
+	r.symTramp["_C_ctype_"] = r.ctypeTabAddr
+	r.symTramp["_tolower_tab_"] = r.tolowerPtrAddr
+	r.symTramp["_toupper_tab_"] = r.toupperPtrAddr
+	r.hostSyms["_ctype_"] = r.ctypePtrAddr
+	r.hostSyms["_C_ctype_"] = r.ctypeTabAddr
+	r.hostSyms["_tolower_tab_"] = r.tolowerPtrAddr
+	r.hostSyms["_toupper_tab_"] = r.toupperPtrAddr
+	r.trapMu.Unlock()
 }

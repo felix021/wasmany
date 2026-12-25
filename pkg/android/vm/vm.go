@@ -164,6 +164,8 @@ type VM struct {
 	Steps           uint64
 	CppSteps        uint64
 	MaxSteps        uint64
+	nextYieldStep   uint64
+	closed          atomic.Bool
 	DisableCpp      bool
 	ForceCpp        bool
 	TraceMethods    bool
@@ -193,6 +195,7 @@ type VM struct {
 	gilElapsed     time.Duration
 	gilWaiters     int32
 	runnableBg     int32
+	lastJSEventLoop  time.Time
 	activeBg       int32
 	bgGids         sync.Map
 	OnYieldSave    func() any
@@ -216,6 +219,7 @@ func New() *VM {
 		Overrides:     make(map[string]map[string]NativeFunc, 64),
 		MissingLogged: make(map[string]bool),
 		MaxSteps:      200_000_000,
+		nextYieldStep: 16384,
 		Done:          make(chan struct{}),
 		monitors:      make(map[uint64]*objMonitor),
 		dexCaches:     make(map[*dex.File]*dexCache, 4),

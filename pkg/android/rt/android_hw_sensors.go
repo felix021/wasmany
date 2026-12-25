@@ -3,6 +3,8 @@ package rt
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -729,6 +732,10 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 			return vm.RefVal(v.NewString("wifi")), nil
 		case "Landroid/telephony/TelephonyManager;":
 			return vm.RefVal(v.NewString("phone")), nil
+		case "Landroid/telephony/SubscriptionManager;":
+			return vm.RefVal(v.NewString("telephony_subscription_service")), nil
+		case "Landroid/app/AlarmManager;":
+			return vm.RefVal(v.NewString("alarm")), nil
 		case "Landroid/net/ConnectivityManager;":
 			return vm.RefVal(v.NewString("connectivity")), nil
 		case "Landroid/app/NotificationManager;":
@@ -1273,40 +1280,160 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 	v.RegisterHostClass("Landroid/security/keystore/KeyGenParameterSpec;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Landroid/security/keystore/KeyGenParameterSpec$Builder;", "Ljava/lang/Object;")
 
+	var ksMu sync.Mutex
 	keyStoreEntries := make(map[string]*vm.Object)
+	loadedKeyStorePath := ""
+	keystorePersistPath := func() string {
+		pkg := e.PkgName
+		if pkg == "" {
+			pkg = "app.wasmany.sandbox"
+		}
+		return "/data/misc/keystore/" + pkg + ".json"
+	}
+	legacyKeystorePersistPath := func() string {
+		pkg := e.PkgName
+		if pkg == "" {
+			pkg = "app.wasmany.sandbox"
+		}
+		return "/data/user/0/" + pkg + "/.wasmany_keystore.json"
+	}
+	certForKeystoreKey := func(k *vm.Object) *vm.Object {
+		if k != nil {
+			if rk, ok := k.Data.(*rsaKeyObj); ok && rk != nil && rk.pub != nil {
+				pubDER, _ := x509.MarshalPKIXPublicKey(rk.pub)
+				pubObj := v.NewObjectWithData("Ljava/security/WasmAnyRSAPublicKey;", &rsaKeyObj{pub: rk.pub, der: pubDER})
+				return v.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{
+					host:   e.PkgName,
+					raw:    pubDER,
+					pubKey: pubObj,
+				})
+			}
+		}
+		return v.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{host: e.PkgName})
+	}
+	saveKeyStoreLocked := func() {
+		if e.VFS == nil {
+			return
+		}
+		ser := map[string]string{}
+		for k, obj := range keyStoreEntries {
+			if obj == nil {
+				continue
+			}
+			if rk, ok := obj.Data.(*rsaKeyObj); ok && rk != nil && len(rk.der) > 0 {
+				ser[k] = "rsa:" + hex.EncodeToString(rk.der)
+			} else if raw, ok := obj.Data.([]byte); ok && len(raw) > 0 {
+				if obj.Class != nil && strings.Contains(obj.Class.Descriptor, "PrivateKey") {
+					ser[k] = "priv:" + hex.EncodeToString(raw)
+				} else {
+					ser[k] = hex.EncodeToString(raw)
+				}
+			}
+		}
+		if b, err := json.Marshal(ser); err == nil {
+			_ = e.VFS.WriteFileMode(keystorePersistPath(), b, 0600)
+		}
+	}
+	ensureKeyStoreLoadedLocked := func() {
+		if e.VFS == nil {
+			return
+		}
+		curPath := keystorePersistPath()
+		if loadedKeyStorePath == curPath {
+			return
+		}
+		clear(keyStoreEntries)
+		loadedKeyStorePath = curPath
+		b, ok := e.VFS.ReadFile(curPath)
+		if !ok || len(b) == 0 {
+			b, ok = e.VFS.ReadFile(legacyKeystorePersistPath())
+		}
+		if ok && len(b) > 0 {
+			var ser map[string]string
+			if json.Unmarshal(b, &ser) == nil {
+				for alias, enc := range ser {
+					if strings.HasPrefix(enc, "rsa:") {
+						if raw, derr := hex.DecodeString(strings.TrimPrefix(enc, "rsa:")); derr == nil && len(raw) > 0 {
+							if pk, perr := x509.ParsePKCS8PrivateKey(raw); perr == nil {
+								if rp, ok := pk.(*rsa.PrivateKey); ok {
+									keyStoreEntries[alias] = v.NewObjectWithData("Ljava/security/WasmAnyRSAPrivateKey;", &rsaKeyObj{pub: &rp.PublicKey, priv: rp, der: raw})
+									continue
+								}
+							}
+							keyStoreEntries[alias] = v.NewObjectWithData("Ljava/security/PrivateKey;", raw)
+						}
+						continue
+					}
+					isPriv := strings.HasPrefix(enc, "priv:")
+					hx := strings.TrimPrefix(enc, "priv:")
+					if raw, derr := hex.DecodeString(hx); derr == nil && len(raw) > 0 {
+						if isPriv {
+							keyStoreEntries[alias] = v.NewObjectWithData("Ljava/security/PrivateKey;", raw)
+						} else {
+							keyStoreEntries[alias] = v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
+						}
+					}
+				}
+			}
+		}
+	}
 	v.RegisterNative("Ljava/security/KeyStore;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljava/security/KeyStore;", keyStoreEntries)), nil
+		return vm.RefVal(v.NewObject("Ljava/security/KeyStore;")), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "load", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		ksMu.Unlock()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "containsAlias", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		_, ok := keyStoreEntries[v.GoString(args[0].Ref)]
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		_, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
 		return vm.BoolVal(ok), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "isKeyEntry", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		_, ok := keyStoreEntries[v.GoString(args[0].Ref)]
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		_, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
 		return vm.BoolVal(ok), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "isCertificateEntry", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		_, ok := keyStoreEntries[v.GoString(args[0].Ref)]
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		_, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
 		return vm.BoolVal(ok), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if k, ok := keyStoreEntries[v.GoString(args[0].Ref)]; ok {
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		k, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
+		if ok {
 			return vm.RefVal(k), nil
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "getEntry", "(Ljava/lang/String;Ljava/security/KeyStore$ProtectionParameter;)Ljava/security/KeyStore$Entry;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		k, ok := keyStoreEntries[v.GoString(args[0].Ref)]
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		k, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
 		if !ok || k == nil {
 			return vm.NullVal(), nil
 		}
 		if k.Class != nil && strings.Contains(k.Class.Descriptor, "PrivateKey") {
 			ent := v.NewObject("Ljava/security/KeyStore$PrivateKeyEntry;")
 			ent.SetField("_priv", vm.RefVal(k))
-			ent.SetField("_cert", vm.RefVal(v.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{host: e.PkgName})))
+			ent.SetField("_cert", vm.RefVal(certForKeystoreKey(k)))
 			return vm.RefVal(ent), nil
 		}
 		ent := v.NewObject("Ljava/security/KeyStore$SecretKeyEntry;")
@@ -1323,73 +1450,64 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return self.GetField("_cert"), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "setKeyEntry", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if len(args) >= 2 {
-			keyStoreEntries[v.GoString(args[0].Ref)] = args[1].Ref
+		if len(args) >= 2 && args[0].Ref != nil && args[1].Ref != nil {
+			alias := v.GoString(args[0].Ref)
+			entryObj := args[1].Ref
+			if entryObj.Class != nil && entryObj.Class.Descriptor == "[B" {
+				raw := append([]byte(nil), entryObj.Bytes()...)
+				if pk, perr := x509.ParsePKCS8PrivateKey(raw); perr == nil {
+					if rp, ok := pk.(*rsa.PrivateKey); ok {
+						entryObj = v.NewObjectWithData("Ljava/security/WasmAnyRSAPrivateKey;", &rsaKeyObj{pub: &rp.PublicKey, priv: rp, der: raw})
+					} else {
+						entryObj = v.NewObjectWithData("Ljava/security/PrivateKey;", raw)
+					}
+				} else {
+					entryObj = v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
+				}
+			}
+			ksMu.Lock()
+			ensureKeyStoreLoadedLocked()
+			keyStoreEntries[alias] = entryObj
+			saveKeyStoreLocked()
+			ksMu.Unlock()
 		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "deleteEntry", "(Ljava/lang/String;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		delete(keyStoreEntries, v.GoString(args[0].Ref))
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		delete(keyStoreEntries, alias)
+		saveKeyStoreLocked()
+		ksMu.Unlock()
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "getCertificate", "(Ljava/lang/String;)Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{host: e.PkgName})), nil
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		k, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
+		if !ok {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(certForKeystoreKey(k)), nil
 	})
 	v.RegisterNative("Ljava/security/KeyStore;", "getCertificateChain", "(Ljava/lang/String;)[Ljava/security/cert/Certificate;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if _, ok := keyStoreEntries[v.GoString(args[0].Ref)]; !ok {
+		alias := v.GoString(args[0].Ref)
+		ksMu.Lock()
+		ensureKeyStoreLoadedLocked()
+		k, ok := keyStoreEntries[alias]
+		ksMu.Unlock()
+		if !ok {
 			return vm.NullVal(), nil
 		}
 		arr := v.NewArray("[Ljava/security/cert/Certificate;", 1)
-		arr.Refs()[0] = v.NewObjectWithData("Ljava/security/cert/X509Certificate;", &x509CertData{host: e.PkgName})
+		arr.Refs()[0] = certForKeystoreKey(k)
 		return vm.RefVal(arr), nil
 	})
 	v.RegisterNative("Ljavax/crypto/KeyGenerator;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Ljavax/crypto/KeyGenerator;")), nil
-	})
-	keystorePersistPath := func() string {
-		pkg := e.PkgName
-		if pkg == "" {
-			pkg = "app.wasmany.sandbox"
-		}
-		return "/data/user/0/" + pkg + "/.wasmany_keystore.json"
-	}
-	saveKeyStore := func() {
-		if e.VFS == nil {
-			return
-		}
-		ser := map[string]string{}
-		for k, obj := range keyStoreEntries {
-			if obj == nil {
-				continue
-			}
-			if raw, ok := obj.Data.([]byte); ok && len(raw) > 0 {
-				ser[k] = hex.EncodeToString(raw)
-			}
-		}
-		if b, err := json.Marshal(ser); err == nil {
-			_ = e.VFS.WriteFile(keystorePersistPath(), b)
-		}
-	}
-	loadKeyStoreOnce := false
-	ensureKeyStoreLoaded := func() {
-		if loadKeyStoreOnce || e.VFS == nil {
-			return
-		}
-		loadKeyStoreOnce = true
-		if b, ok := e.VFS.ReadFile(keystorePersistPath()); ok && len(b) > 0 {
-			var ser map[string]string
-			if json.Unmarshal(b, &ser) == nil {
-				for alias, hx := range ser {
-					if raw, derr := hex.DecodeString(hx); derr == nil && len(raw) > 0 {
-						keyStoreEntries[alias] = v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
-					}
-				}
-			}
-		}
-	}
-	v.RegisterNative("Ljava/security/KeyStore;", "load", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ensureKeyStoreLoaded()
-		return vm.NullVal(), nil
 	})
 	extractSpecAliasAndBits := func(specObj *vm.Object) (string, int) {
 		if specObj == nil {
@@ -1422,7 +1540,6 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljavax/crypto/KeyGenerator;", "generateKey", "()Ljavax/crypto/SecretKey;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ensureKeyStoreLoaded()
 		bits := int(self.GetField("_keyBits").Int())
 		if bits <= 0 {
 			bits = 256
@@ -1435,8 +1552,11 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		_, _ = rand.Read(raw)
 		sk := v.NewObjectWithData("Ljavax/crypto/spec/SecretKeySpec;", raw)
 		if alias := v.GoString(self.GetField("_alias").Ref); alias != "" {
+			ksMu.Lock()
+			ensureKeyStoreLoadedLocked()
 			keyStoreEntries[alias] = sk
-			saveKeyStore()
+			saveKeyStoreLocked()
+			ksMu.Unlock()
 		}
 		return vm.RefVal(sk), nil
 	})
@@ -1464,12 +1584,14 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/security/KeyPairGenerator;", "generateKeyPair", "()Ljava/security/KeyPair;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		ensureKeyStoreLoaded()
 		pub := v.NewObjectWithData("Ljava/security/PublicKey;", []byte("wasmany-pub-key-spki"))
 		priv := v.NewObjectWithData("Ljava/security/PrivateKey;", []byte("wasmany-priv-key-pkcs8"))
 		if alias := v.GoString(self.GetField("_alias").Ref); alias != "" {
+			ksMu.Lock()
+			ensureKeyStoreLoadedLocked()
 			keyStoreEntries[alias] = priv
-			saveKeyStore()
+			saveKeyStoreLocked()
+			ksMu.Unlock()
 		}
 		kp := v.NewObject("Ljava/security/KeyPair;")
 		kp.SetField("_pub", vm.RefVal(pub))
@@ -2586,20 +2708,134 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		}
 		return vm.RefVal(v.NewString("")), nil
 	})
+	type numberFmtState struct {
+		kind    string // "number", "integer", "percent", "currency"
+		minFrac int
+		maxFrac int
+	}
+	newNumberFmt := func(kind string, minF, maxF int) *vm.Object {
+		return v.NewObjectWithData("Ljava/text/DecimalFormat;", &numberFmtState{kind: kind, minFrac: minF, maxFrac: maxF})
+	}
+	fmtNumVal := func(self *vm.Object, d float64, isInt bool, iv int64) string {
+		st, _ := self.Data.(*numberFmtState)
+		if st != nil {
+			switch st.kind {
+			case "percent":
+				p := d * 100.0
+				if isInt {
+					p = float64(iv) * 100.0
+				}
+				if st.maxFrac <= 0 {
+					return fmt.Sprintf("%.0f%%", math.Round(p))
+				}
+				return fmt.Sprintf("%.*f%%", st.maxFrac, p)
+			case "currency":
+				if isInt {
+					d = float64(iv)
+				}
+				prec := st.maxFrac
+				if prec < 0 {
+					prec = 2
+				}
+				return fmt.Sprintf("$%.*f", prec, d)
+			case "integer":
+				if isInt {
+					return strconv.FormatInt(iv, 10)
+				}
+				return strconv.FormatInt(int64(math.Round(d)), 10)
+			}
+		}
+		if isInt {
+			return strconv.FormatInt(iv, 10)
+		}
+		return formatFloat64(d)
+	}
+	v.RegisterHostClass("Ljava/text/Format;", "Ljava/lang/Object;")
 	v.RegisterHostClass("Ljava/text/NumberFormat;", "Ljava/text/Format;")
 	v.RegisterHostClass("Ljava/text/DecimalFormat;", "Ljava/text/NumberFormat;")
-	v.RegisterNative("Ljava/text/NumberFormat;", "getInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/text/DecimalFormat;")), nil
+	for _, mName := range []string{"getInstance", "getNumberInstance"} {
+		v.RegisterNative("Ljava/text/NumberFormat;", mName, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.RefVal(newNumberFmt("number", 0, 3)), nil
+		})
+	}
+	v.RegisterNative("Ljava/text/NumberFormat;", "getIntegerInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newNumberFmt("integer", 0, 0)), nil
 	})
-	v.RegisterNative("Ljava/text/NumberFormat;", "getNumberInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewObject("Ljava/text/DecimalFormat;")), nil
+	v.RegisterNative("Ljava/text/NumberFormat;", "getPercentInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newNumberFmt("percent", 0, 0)), nil
 	})
-	v.RegisterNative("Ljava/text/DecimalFormat;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
+	v.RegisterNative("Ljava/text/NumberFormat;", "getCurrencyInstance", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.RefVal(newNumberFmt("currency", 2, 2)), nil
+	})
+	v.RegisterNative("Ljava/text/NumberFormat;", "getAvailableLocales", "()[Ljava/util/Locale;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		arr := v.NewArray("[Ljava/util/Locale;", 1)
+		arr.Refs()[0] = v.NewObjectWithData("Ljava/util/Locale;", "en_US")
+		return vm.RefVal(arr), nil
+	})
+	v.RegisterNative("Ljava/text/DecimalFormat;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self != nil && self.Data == nil {
+			self.Data = &numberFmtState{kind: "number", minFrac: 0, maxFrac: 3}
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/NumberFormat;", "setMaximumFractionDigits", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*numberFmtState); ok && st != nil {
+			st.maxFrac = int(args[0].Int())
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative("Ljava/text/NumberFormat;", "setMinimumFractionDigits", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*numberFmtState); ok && st != nil {
+			st.minFrac = int(args[0].Int())
+		}
+		return vm.NullVal(), nil
+	})
+	for _, setter := range []string{"setMaximumIntegerDigits", "setMinimumIntegerDigits", "setGroupingUsed", "setParseIntegerOnly", "setRoundingMode", "setCurrency"} {
+		v.RegisterNative("Ljava/text/NumberFormat;", setter, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			return vm.NullVal(), nil
+		})
+	}
+	v.RegisterNative("Ljava/text/NumberFormat;", "clone", "()Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if st, ok := self.Data.(*numberFmtState); ok && st != nil {
+			cp := *st
+			return vm.RefVal(v.NewObjectWithData(self.Class.Descriptor, &cp)), nil
+		}
+		return vm.RefVal(v.CloneObject(self)), nil
+	})
 	v.RegisterNative("Ljava/text/NumberFormat;", "format", "(D)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString(formatFloat64(args[0].Double()))), nil
+		return vm.RefVal(v.NewString(fmtNumVal(self, args[0].Double(), false, 0))), nil
 	})
 	v.RegisterNative("Ljava/text/NumberFormat;", "format", "(J)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return vm.RefVal(v.NewString(strconv.FormatInt(args[0].Long(), 10))), nil
+		return vm.RefVal(v.NewString(fmtNumVal(self, 0, true, args[0].Long()))), nil
+	})
+	v.RegisterNative("Ljava/text/Format;", "format", "(Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if len(args) > 0 && args[0].Ref != nil {
+			if dv, exc := v.CallVirtual(args[0].Ref, "doubleValue", "()D"); exc == nil {
+				return vm.RefVal(v.NewString(fmtNumVal(self, dv.Double(), false, 0))), nil
+			}
+			return vm.RefVal(v.NewString(v.GoString(args[0].Ref))), nil
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
+	v.RegisterNative("Ljava/text/NumberFormat;", "parse", "(Ljava/lang/String;)Ljava/lang/Number;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		s := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(v.GoString(args[0].Ref), "$"), "%"))
+		s = strings.ReplaceAll(s, ",", "")
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			o := v.NewObject("Ljava/lang/Long;")
+			o.SetField("value", vm.LongVal(iv))
+			return vm.RefVal(o), nil
+		}
+		fv, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return vm.NullVal(), v.NewThrowable("Ljava/text/ParseException;", err.Error())
+		}
+		o := v.NewObject("Ljava/lang/Double;")
+		o.SetField("value", vm.DoubleVal(fv))
+		return vm.RefVal(o), nil
+	})
+	v.RegisterHostClass("Landroid/bluetooth/BluetoothAdapter;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroid/bluetooth/BluetoothAdapter;", "getDefaultAdapter", "()Landroid/bluetooth/BluetoothAdapter;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Ljava/util/Objects;", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		a, b := args[0].Ref, args[1].Ref
@@ -2831,6 +3067,18 @@ func (e *Env) registerHardwareAndDevicePrimitives() {
 		hs := v.NewObject("Ljava/util/HashSet;")
 		_, _ = v.CallVirtual(hs, "<init>", "()V")
 		return vm.RefVal(hs), nil
+	})
+	v.RegisterNative("Landroid/view/Window;", "setBackgroundDrawableResource", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		drw := e.resourceDrawable(uint32(args[0].Int()))
+		return v.CallVirtual(self, "setBackgroundDrawable", "(Landroid/graphics/drawable/Drawable;)V", vm.RefVal(drw))
+	})
+	v.RegisterHostClass("Landroidx/window/sidecar/SidecarProvider;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroidx/window/sidecar/SidecarProvider;", "getApiVersion", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterHostClass("Landroidx/window/extensions/WindowExtensionsProvider;", "Ljava/lang/Object;")
+	v.RegisterNative("Landroidx/window/extensions/WindowExtensionsProvider;", "getWindowExtensions", "()Landroidx/window/extensions/WindowExtensions;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "WindowExtensions unavailable")
 	})
 	v.RegisterNative("Landroid/view/Window;", "setBackgroundDrawable", "(Landroid/graphics/drawable/Drawable;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil

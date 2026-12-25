@@ -116,6 +116,11 @@ func (e *Env) launchActivityFrom(intent *vm.Object, descriptor string, source, r
 				return
 			}
 			e.activityStack = append(e.activityStack, e.captureActivityScreen())
+			if previous.GetField("_finishDeferredRoot").Bool() {
+				previous.SetField("_finishDeferredRoot", vm.BoolVal(false))
+				p := previous
+				e.VM.PostMain(0, func() { e.completeActivityFinish(p) })
+			}
 		}
 
 		if e.foregroundTask.ID == 0 {
@@ -399,6 +404,7 @@ func (e *Env) completeActivityFinish(act *vm.Object) {
 		if e.PresentedActivity != nil && e.PresentedActivity.ActivityObj == act {
 			e.PresentedActivity = nil
 		}
+		act.SetField("_finishDeferredRoot", vm.BoolVal(true))
 		return
 	}
 

@@ -1553,7 +1553,7 @@ func runTier2Hot(
 		case 0x28:
 			steps += uint64(in.regC)
 			t := int(in.imm)
-			if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+			if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 				copy(regIPtr[:nLocs], ri[:nLocs])
 				copy(regRPtr[:nLocs], rr[:nLocs])
 				return t, resI, resR, steps, 0
@@ -1570,7 +1570,7 @@ func runTier2Hot(
 			}
 			if eq {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1589,7 +1589,7 @@ func runTier2Hot(
 			}
 			if !eq {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1602,7 +1602,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) < int32(ri[in.regB&31]) {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1615,7 +1615,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) >= int32(ri[in.regB&31]) {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1628,7 +1628,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) > int32(ri[in.regB&31]) {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1641,7 +1641,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) <= int32(ri[in.regB&31]) {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1654,7 +1654,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if rr[in.regA&31] == nil && ri[in.regA&31] == 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1667,7 +1667,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if rr[in.regA&31] != nil || ri[in.regA&31] != 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1680,7 +1680,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) < 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1693,7 +1693,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) >= 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1706,7 +1706,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) > 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1719,7 +1719,7 @@ func runTier2Hot(
 			steps += uint64(in.regC)
 			if int32(ri[in.regA&31]) <= 0 {
 				t := int(in.imm)
-				if t <= ip && (steps >= safeLimit || *gilWaiters > 0) {
+				if t <= ip && (steps >= safeLimit || atomic.LoadInt32(gilWaiters) > 0) {
 					copy(regIPtr[:nLocs], ri[:nLocs])
 					copy(regRPtr[:nLocs], rr[:nLocs])
 					return t, resI, resR, steps, 0
@@ -1884,18 +1884,35 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 	var localSteps uint64
 	maxSteps := v.MaxSteps
 	stepLimit := uint64(math.MaxUint64)
-	if maxSteps > 0 {
-		if v.Steps > maxSteps {
+	recomputeStepLimit := func() {
+		if v.closed.Load() {
 			stepLimit = 1
+			return
+		}
+		maxSteps = v.MaxSteps
+		if maxSteps > 0 {
+			if v.Steps >= maxSteps {
+				stepLimit = 1
+			} else {
+				stepLimit = maxSteps - v.Steps + 1
+			}
 		} else {
-			stepLimit = maxSteps - v.Steps + 1
+			stepLimit = math.MaxUint64
 		}
 	}
+	recomputeStepLimit()
 
 	isTier2 := cm.ownerVM == v
 	for {
 		if isTier2 && cm.nRegs <= 32 && sp == 0 && len(enteredMonitors) == 0 && cm.maxLinearSteps > 0 && localSteps+uint64(cm.maxLinearSteps) < stepLimit {
-			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, &v.gilWaiters, ip, lastResI, lastResR, stepLimit-localSteps)
+			hotBudget := stepLimit - localSteps
+			if runtime.GOOS == "js" {
+				jsCap := uint64(65536) + uint64(cm.maxLinearSteps)
+				if hotBudget > jsCap {
+					hotBudget = jsCap
+				}
+			}
+			nextIP, rI, rR, hSteps, st := runTier2Hot(cm, dc, regI, regR, &v.gilWaiters, ip, lastResI, lastResR, hotBudget)
 			localSteps += hSteps
 			if st == 1 {
 				v.Steps += localSteps
@@ -1908,13 +1925,17 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			ip = nextIP
 			lastResI = rI
 			lastResR = rR
-			if atomic.LoadInt32(&v.gilWaiters) > 0 {
-				v.Steps += localSteps
-				localSteps = 0
-				if maxSteps > 0 {
-					stepLimit = maxSteps - v.Steps + 1
-				}
-				v.YieldGIL(func() { runtime.Gosched() })
+			v.Steps += localSteps
+			localSteps = 0
+			if v.closed.Load() {
+				in := *(*fastInsn)(unsafe.Add(insPtr, uintptr(ip)*16))
+				_ = in
+				stepLimit = 1
+			} else if v.Steps >= v.nextYieldStep || atomic.LoadInt32(&v.gilWaiters) > 0 {
+				v.maybeYieldInterpreter()
+				recomputeStepLimit()
+			} else {
+				recomputeStepLimit()
 			}
 		}
 		in := *(*fastInsn)(unsafe.Add(insPtr, uintptr(ip)*16))
@@ -2601,11 +2622,18 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			if targetIP <= ip {
 				v.Steps += localSteps
 				localSteps = 0
-				if maxSteps > 0 {
-					stepLimit = maxSteps - v.Steps + 1
+				if v.closed.Load() {
+					goto stepLimitExceeded
 				}
-				if (v.Steps&0x3fff) < 64 && atomic.LoadInt32(&v.gilWaiters) > 0 {
-					v.YieldGIL(func() { runtime.Gosched() })
+				if v.Steps >= v.nextYieldStep || atomic.LoadInt32(&v.gilWaiters) > 0 {
+					v.maybeYieldInterpreter()
+					if v.closed.Load() {
+						goto stepLimitExceeded
+					}
+				}
+				recomputeStepLimit()
+				if stepLimit <= 1 && maxSteps > 0 && v.Steps >= maxSteps {
+					goto stepLimitExceeded
 				}
 			}
 			ip = targetIP
@@ -3224,13 +3252,7 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 				res, exc = v.ExecMethod(target, receiver, callArgs)
 			}
 			fa.popRegs(callArgs, savedArgsTop, argsOnHeap)
-			if maxSteps > 0 {
-				if v.Steps > maxSteps {
-					stepLimit = 1
-				} else {
-					stepLimit = maxSteps - v.Steps + 1
-				}
-			}
+			recomputeStepLimit()
 			if exc != nil {
 				lastExc = exc
 				goto handleLastExc
@@ -3405,11 +3427,18 @@ func (v *VM) execDexFastTop(m *Method, cm *compiledMethod, self *Object, args []
 			if targetIP <= ip {
 				v.Steps += localSteps
 				localSteps = 0
-				if maxSteps > 0 {
-					stepLimit = maxSteps - v.Steps + 1
+				if v.closed.Load() {
+					goto stepLimitExceeded
 				}
-				if (v.Steps&0x3fff) < 64 && atomic.LoadInt32(&v.gilWaiters) > 0 {
-					v.YieldGIL(func() { runtime.Gosched() })
+				if v.Steps >= v.nextYieldStep || atomic.LoadInt32(&v.gilWaiters) > 0 {
+					v.maybeYieldInterpreter()
+					if v.closed.Load() {
+						goto stepLimitExceeded
+					}
+				}
+				recomputeStepLimit()
+				if stepLimit <= 1 && maxSteps > 0 && v.Steps >= maxSteps {
+					goto stepLimitExceeded
 				}
 			}
 			ip = targetIP

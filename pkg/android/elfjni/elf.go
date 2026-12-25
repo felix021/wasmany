@@ -631,6 +631,12 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 						foundVA = va
 						break
 					}
+					if base, hasVer := stripSymVersion(s.Name); hasVer {
+						if va, ok := depMod.Symbols[base]; ok {
+							foundVA = va
+							break
+						}
+					}
 					for _, sub := range depMod.Needed {
 						if !visited[sub] {
 							queue = append(queue, sub)
@@ -651,6 +657,11 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 		// 3. Global exports from previously loaded libraries
 		r.mu.Lock()
 		va, ok := r.ExportSyms[s.Name]
+		if !ok {
+			if base, hasVer := stripSymVersion(s.Name); hasVer {
+				va, ok = r.ExportSyms[base]
+			}
+		}
 		r.mu.Unlock()
 		if ok {
 			return va, s.Name
@@ -965,23 +976,29 @@ func (r *Runtime) loadLibraryLocked(name string, data []byte, cpu *arm64.CPU) er
 	return nil
 }
 
+func stripSymVersion(name string) (string, bool) {
+	if idx := strings.IndexByte(name, '@'); idx > 0 {
+		return name[:idx], true
+	}
+	return name, false
+}
+
 // lookupHostSym checks only explicitly registered host Bionic/libc/NDK runtime symbols
 // (not auto-generated unimplemented stubs).
 func (r *Runtime) lookupHostSym(name string) (uint64, bool) {
-	switch name {
-	case "environ":
-		return r.environAddr, true
-	case "stderr":
-		return r.stderrAddr, true
-	case "__sF":
-		return r.sFAddr, true
+	base, hasVer := stripSymVersion(name)
+	if va, ok := r.lookupDataSym(name); ok {
+		return va, true
+	}
+	if hasVer {
+		if va, ok := r.lookupDataSym(base); ok {
+			return va, true
+		}
 	}
 	r.trapMu.RLock()
 	addr, ok := r.hostSyms[name]
-	if !ok {
-		if idx := strings.IndexByte(name, '@'); idx >= 0 {
-			addr, ok = r.hostSyms[name[:idx]]
-		}
+	if !ok && hasVer {
+		addr, ok = r.hostSyms[base]
 	}
 	r.trapMu.RUnlock()
 	return addr, ok
@@ -989,31 +1006,26 @@ func (r *Runtime) lookupHostSym(name string) (uint64, bool) {
 
 // resolveImport returns a guest address (data VA or trampoline VA) for an external symbol.
 func (r *Runtime) resolveImport(name string) uint64 {
+	base, hasVer := stripSymVersion(name)
 	// Data symbols
-	switch name {
-	case "environ":
-		return r.environAddr
-	case "stderr":
-		return r.stderrAddr
-	case "__sF":
-		return r.sFAddr
+	if va, ok := r.lookupDataSym(name); ok {
+		return va
 	}
-	clean := name
+	if hasVer {
+		if va, ok := r.lookupDataSym(base); ok {
+			return va
+		}
+	}
 	r.trapMu.RLock()
 	addr, ok := r.symTramp[name]
-	if !ok {
-		if idx := strings.IndexByte(clean, '@'); idx >= 0 {
-			clean = clean[:idx]
-			addr, ok = r.symTramp[clean]
-		}
+	if !ok && hasVer {
+		addr, ok = r.symTramp[base]
 	}
 	r.trapMu.RUnlock()
 	if ok {
 		return addr
-	} else if idx := strings.IndexByte(clean, '@'); idx >= 0 {
-		clean = clean[:idx]
 	}
-	if strings.HasPrefix(clean, "_ZTH") {
+	if strings.HasPrefix(base, "_ZTH") {
 		// Itanium C++ ABI thread_local dynamic-init hook (weak symbol; no-op when uninitialized)
 		addr := r.allocTrap(name, func(cpu *arm64.CPU) error {
 			cpu.X[0] = 0

@@ -61,19 +61,34 @@ func (e *Env) RegisterAndroidLayout() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getMeasuredWidth", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
+		if w := intField(self, "_mw"); (w&0x00ffffff) > 0 || intField(self, "_measured") != 0 {
+			return vm.IntVal(w & 0x00ffffff), nil
+		}
+		return vm.IntVal(e.SurfaceWidth), nil
+	})
+	v.RegisterNative("Landroid/view/View;", "getMeasuredWidthAndState", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if w := intField(self, "_mw"); (w&0x00ffffff) > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getMeasuredHeight", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
+		if h := intField(self, "_mh"); (h&0x00ffffff) > 0 || intField(self, "_measured") != 0 {
+			return vm.IntVal(h & 0x00ffffff), nil
+		}
+		return vm.IntVal(e.SurfaceHeight), nil
+	})
+	v.RegisterNative("Landroid/view/View;", "getMeasuredHeightAndState", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if h := intField(self, "_mh"); (h&0x00ffffff) > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getMeasuredState", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		return self.GetField("_mstate"), nil
+		mw := uint32(intField(self, "_mw"))
+		mh := uint32(intField(self, "_mh"))
+		state := (mw & 0xff000000) | ((mh >> 16) & 0x0000ff00)
+		return vm.IntVal(int32(state)), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getSuggestedMinimumWidth", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.IntVal(0), nil
@@ -119,11 +134,24 @@ func (e *Env) RegisterAndroidLayout() {
 		if self == nil || measureDepth > 48 {
 			return vm.NullVal(), nil
 		}
+		ws, hs := args[0].Int(), args[1].Int()
+		node := e.getViewNode(self)
+		if e.LayoutBusy && e.measurePass != 0 && node.measuredPass == e.measurePass &&
+			node.lastMeasureWS == ws && node.lastMeasureHS == hs {
+			return vm.NullVal(), nil
+		}
 		measureDepth++
+		epochBefore := node.forceLayoutEpoch
 		self.SetField("_measured", vm.IntVal(1))
 		defer func() { measureDepth-- }()
 		if _, exc := v.CallVirtual(self, "onMeasure", "(II)V", args[0], args[1]); exc != nil {
 			v.Log("[layout] %s.onMeasure exc: %s", self.Class.Descriptor, v.FormatException(exc))
+			return vm.NullVal(), nil
+		}
+		if e.LayoutBusy && node.forceLayoutEpoch == epochBefore {
+			node.measuredPass = e.measurePass
+			node.lastMeasureWS = ws
+			node.lastMeasureHS = hs
 		}
 		return vm.NullVal(), nil
 	})
@@ -179,6 +207,16 @@ func (e *Env) RegisterAndroidLayout() {
 				v.Log("[layout] %s.onSizeChanged exc: %s", self.Class.Descriptor, v.FormatException(exc))
 			}
 		}
+		if len(node.layoutListeners) > 0 {
+			listeners := append([]*vm.Object(nil), node.layoutListeners...)
+			for _, ll := range listeners {
+				if ll != nil {
+					_, _ = v.CallVirtual(ll, "onLayoutChange", "(Landroid/view/View;IIIIIIII)V",
+						vm.RefVal(self), vm.IntVal(l), vm.IntVal(t), vm.IntVal(r), vm.IntVal(b),
+						vm.IntVal(oldL), vm.IntVal(oldT), vm.IntVal(oldR), vm.IntVal(oldB))
+				}
+			}
+		}
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "getLeft", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -191,7 +229,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if r := intField(self, "_r"); r != 0 {
 			return vm.IntVal(r), nil
 		}
-		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
+		if w := intField(self, "_mw") & 0x00ffffff; w > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(intField(self, "_l") + w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
@@ -200,7 +238,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if b := intField(self, "_b"); b != 0 {
 			return vm.IntVal(b), nil
 		}
-		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
+		if h := intField(self, "_mh") & 0x00ffffff; h > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(intField(self, "_t") + h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
@@ -209,7 +247,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if r, l := intField(self, "_r"), intField(self, "_l"); r > l {
 			return vm.IntVal(r - l), nil
 		}
-		if w := intField(self, "_mw"); w > 0 || intField(self, "_measured") != 0 {
+		if w := intField(self, "_mw") & 0x00ffffff; w > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(w), nil
 		}
 		return vm.IntVal(e.SurfaceWidth), nil
@@ -218,7 +256,7 @@ func (e *Env) RegisterAndroidLayout() {
 		if b, t := intField(self, "_b"), intField(self, "_t"); b > t {
 			return vm.IntVal(b - t), nil
 		}
-		if h := intField(self, "_mh"); h > 0 || intField(self, "_measured") != 0 {
+		if h := intField(self, "_mh") & 0x00ffffff; h > 0 || intField(self, "_measured") != 0 {
 			return vm.IntVal(h), nil
 		}
 		return vm.IntVal(e.SurfaceHeight), nil
@@ -240,7 +278,9 @@ func (e *Env) RegisterAndroidLayout() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/view/View;", "forceLayout", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		e.getViewNode(self).layoutRequested = true
+		n := e.getViewNode(self)
+		n.layoutRequested = true
+		n.invalidateMeasureCache()
 		e.NeedLayout = true
 		return vm.NullVal(), nil
 	})
@@ -331,6 +371,10 @@ func (e *Env) RegisterAndroidLayout() {
 	}
 	v.RegisterNative(group, "attachViewToParent", indexed, func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		e.insertChild(self, args[0].Ref, int(args[1].Int()), args[2].Ref)
+		if args[0].Ref != nil {
+			e.getViewNode(args[0].Ref).invalidateMeasureCache()
+		}
+		e.getViewNode(self).invalidateMeasureCache()
 		return vm.NullVal(), nil
 	})
 	for _, sig := range []string{"(I)V", "(Landroid/view/View;)V"} {
@@ -445,8 +489,16 @@ func (e *Env) layoutParamsForGroup(p *ViewNode) *vm.Object {
 	return lp
 }
 
+func (n *ViewNode) invalidateMeasureCache() {
+	for cur := n; cur != nil; cur = cur.Parent {
+		cur.measuredPass = 0
+		cur.forceLayoutEpoch++
+	}
+}
+
 func (e *Env) requestViewLayout(n *ViewNode) {
 	n.layoutRequested = true
+	n.invalidateMeasureCache()
 	if n == e.RootView {
 		e.NeedLayout = true
 		return
@@ -480,6 +532,8 @@ func (e *Env) resolveLayoutParams(child *ViewNode) {
 }
 
 func (e *Env) childChanged(p, ch *ViewNode, added bool) {
+	p.invalidateMeasureCache()
+	ch.invalidateMeasureCache()
 	if p.Obj == nil || ch.Obj == nil {
 		return
 	}
@@ -568,6 +622,7 @@ func (p *ViewNode) detach(start, count int) {
 	end := len(p.Children) - count
 	clear(p.Children[end:])
 	p.Children = p.Children[:end]
+	p.invalidateMeasureCache()
 }
 
 func (p *ViewNode) detachChild(ch *ViewNode) bool {
@@ -787,6 +842,7 @@ func (e *Env) LayoutIfNeeded() {
 	}
 	e.NeedLayout = false
 	e.DidInitialLayout = true
+	e.measurePass++
 	w := e.SurfaceWidth
 	h := e.SurfaceHeight
 	if w <= 0 {
@@ -854,6 +910,31 @@ func (e *Env) layoutHostChildren(n *ViewNode, mw, mh int32, depth int) {
 			continue
 		}
 		ch.measureBox(contentW, contentH, vertical, linear)
+		if linear && ch.box.share > 0 && ch.Weight == 0 && ch.Obj != nil && ch.Obj.Class != nil {
+			if lp := ch.Obj.GetField("_lp").Ref; lp != nil {
+				lpW, lpH := lp.GetField("width").Int(), lp.GetField("height").Int()
+				mainDim := lpW
+				if vertical {
+					mainDim = lpH
+				}
+				if mainDim == -2 {
+					if m := e.VM.LookupVirtual(ch.Obj.Class, "onMeasure", "(II)V"); m != nil && m.Code != nil {
+						marg := insets(lp, marginKeys)
+						cws := childMeasureSpec((contentW&measureSizeMask)|measureExactly, marg[0]+marg[2], lpW)
+						chs := childMeasureSpec((contentH&measureSizeMask)|measureExactly, marg[1]+marg[3], lpH)
+						_, _ = e.VM.CallVirtual(ch.Obj, "measure", "(II)V", vm.IntVal(cws), vm.IntVal(chs))
+						mMain := ch.Obj.GetField("_mw").Int() & 0xffffff
+						if vertical {
+							mMain = ch.Obj.GetField("_mh").Int() & 0xffffff
+						}
+						if mMain > 0 {
+							ch.box.main = mMain
+							ch.box.share = 0
+						}
+					}
+				}
+			}
+		}
 		if vertical && ch.box.main == 0 && ch.Weight == 0 && n.hasVerticalScrollParent() {
 			lp := ch.Obj.GetField("_lp").Ref
 			if lp != nil && lp.GetField("height").Int() == -2 {

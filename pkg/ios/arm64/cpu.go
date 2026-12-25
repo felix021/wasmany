@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
-	"time"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/cpu/arm64cpp"
 	"github.com/felix021/wasmany/pkg/ios/mem"
 )
@@ -281,7 +281,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 	const maxTrampBeforeYield uint64 = 1024
 	yieldNow := func() {
 		if runtime.GOOS == "js" {
-			time.Sleep(time.Millisecond)
+			guesttime.Sleep(0, nil)
 		} else {
 			runtime.Gosched()
 		}
@@ -392,7 +392,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			if trampSinceYield >= 1024 {
 				trampSinceYield = 0
 				if runtime.GOOS == "js" {
-					time.Sleep(time.Millisecond)
+					guesttime.Sleep(0, nil)
 				} else {
 					runtime.Gosched()
 				}
@@ -405,7 +405,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 		}
 		if (c.Steps & 0x3ffff) == 0 {
 			if runtime.GOOS == "js" && (c.Steps&0xfffff) == 0 {
-				time.Sleep(time.Millisecond)
+				guesttime.Sleep(0, nil)
 			} else {
 				runtime.Gosched()
 			}

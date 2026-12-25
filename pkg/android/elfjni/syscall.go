@@ -1169,6 +1169,14 @@ func (r *Runtime) statTimesForPath(p string) (aSec uint64, aNsec uint32, bSec ui
 	bNsec = 234567890
 	mNsec = 456789012
 	cNsec = 345678901
+	if r.Env != nil && r.Env.VFS != nil && p != "" {
+		if ms := r.Env.VFS.ModTimeMilli(p); ms > 0 {
+			mSec = uint64(ms / 1000)
+			mNsec = uint32((ms % 1000) * 1_000_000)
+			cSec = mSec
+			cNsec = mNsec
+		}
+	}
 	return
 }
 

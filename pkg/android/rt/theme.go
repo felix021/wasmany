@@ -1,7 +1,9 @@
 package rt
 
 import (
+	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/felix021/wasmany/pkg/android/dex"
 	"github.com/felix021/wasmany/pkg/android/vm"
@@ -65,19 +67,90 @@ func (e *Env) applyStyle(theme themeValues, id uint32, force, night bool) {
 	}
 }
 
+func (e *Env) activityThemeForObject(obj *vm.Object) (uint32, bool) {
+	if obj == nil || obj.Class == nil {
+		return 0, false
+	}
+	isAct := e.VM.IsAssignableFrom(obj.Class, e.VM.ResolveClass("Landroid/app/Activity;"))
+	for cur := obj.Class; cur != nil; cur = cur.Super {
+		if id, ok := e.activityThemes[cur.Descriptor]; ok && id != 0 {
+			return id, true
+		}
+	}
+	return 0, isAct
+}
+
+func contextResourcesChain(ctx *vm.Object) *vm.Object {
+	cur := ctx
+	for range 16 {
+		if cur == nil {
+			return nil
+		}
+		if res := cur.GetField("_resources").Ref; res != nil {
+			return res
+		}
+		if res := cur.GetField("_displayResources").Ref; res != nil {
+			return res
+		}
+		next := cur.GetField("mBase").Ref
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil
+}
+
 func (e *Env) contextTheme(ctx *vm.Object) *vm.Object {
+	return e.contextThemeDepth(ctx, 0)
+}
+
+func (e *Env) contextThemeDepth(ctx *vm.Object, depth int) *vm.Object {
+	if depth > 16 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = e.TopAct
+		if ctx == nil {
+			ctx = e.AppObj
+		}
+		if ctx == nil {
+			return nil
+		}
+	}
+	if ctx.Class != nil && ctx.Class.Descriptor == "Landroid/content/res/Resources$Theme;" {
+		return ctx
+	}
 	if t := ctx.GetField("_theme").Ref; t != nil {
 		return t
 	}
-	res := ctx.GetField("_resources").Ref
-	if res == nil {
-		res = ctx.GetField("_displayResources").Ref
+	resID := uint32(ctx.GetField("mThemeResource").Int())
+	actThemeID, isActivity := e.activityThemeForObject(ctx)
+	base := ctx.GetField("mBase").Ref
+	if base == ctx {
+		base = nil
 	}
+	// Plain ContextWrapper without its own theme resource, override resources, or Activity identity delegates to mBase.
+	if resID == 0 && !isActivity && base != nil && ctx.GetField("_resources").Ref == nil {
+		return e.contextThemeDepth(base, depth+1)
+	}
+	res := contextResourcesChain(ctx)
 	night := e.resourcesDark(res)
 	values := themeValues{}
-	e.applyStyle(values, e.applicationTheme, true, night)
-	if ctx.Class != nil {
-		e.applyStyle(values, e.activityThemes[ctx.Class.Descriptor], true, night)
+	if base != nil {
+		if bt := e.contextThemeDepth(base, depth+1); bt != nil {
+			maps.Copy(values, themeOf(bt))
+		} else {
+			e.applyStyle(values, e.applicationTheme, true, night)
+		}
+	} else {
+		e.applyStyle(values, e.applicationTheme, true, night)
+	}
+	if isActivity && actThemeID != 0 {
+		e.applyStyle(values, actThemeID, true, night)
+	}
+	if resID != 0 {
+		e.applyStyle(values, resID, true, night)
 	}
 	t := e.VM.NewObjectWithData("Landroid/content/res/Resources$Theme;", values)
 	t.SetField("_resources", vm.RefVal(res))
@@ -86,12 +159,127 @@ func (e *Env) contextTheme(ctx *vm.Object) *vm.Object {
 }
 
 func themeOf(obj *vm.Object) themeValues {
+	if obj == nil {
+		return nil
+	}
 	t, _ := obj.Data.(themeValues)
 	if t == nil {
 		t = themeValues{}
 		obj.Data = t
 	}
 	return t
+}
+
+func (e *Env) attrNameForID(attrID uint32) string {
+	if nm := dex.AndroidAttrName(attrID); nm != "" {
+		return nm
+	}
+	if e.ResTable != nil {
+		if ent, ok := e.ResTable.ByID[attrID]; ok && ent.Name != "" && ent.Name != "(name removed)" {
+			return ent.Name
+		}
+	}
+	return fmt.Sprintf("@0x%08x", attrID)
+}
+
+func resolveThemeAttrChain(th themeValues, dt uint8, data uint32, raw string) (uint8, uint32, string) {
+	if len(th) == 0 {
+		return dt, data, raw
+	}
+	for range 12 {
+		if dt != 2 {
+			break
+		}
+		it, ok := th[data]
+		if !ok || it.DataType == 0 {
+			break
+		}
+		dt = it.DataType
+		data = it.Data
+		if it.DataType == 3 {
+			raw = it.StrVal
+		} else {
+			raw = ""
+		}
+	}
+	return dt, data, raw
+}
+
+// expandStyledAttrs merges attributes from style="@style/..." (or style="?attr/...")
+// and resolves ?attr/... (DataType == 2) references against ctx's active theme.
+func (e *Env) expandStyledAttrs(ctx *vm.Object, raw map[string]dex.XMLAttr) map[string]dex.XMLAttr {
+	if len(raw) == 0 || e.ResTable == nil {
+		return raw
+	}
+	tObj := e.contextTheme(ctx)
+	th := themeOf(tObj)
+	night := e.displayDark()
+	if tObj != nil {
+		night = e.resourcesDark(tObj.GetField("_resources").Ref)
+	}
+
+	styleAttr, hasStyle := raw["style"]
+	needsThemeResolve := false
+	if !hasStyle {
+		for _, a := range raw {
+			if a.DataType == 2 {
+				needsThemeResolve = true
+				break
+			}
+		}
+		if !needsThemeResolve {
+			return raw
+		}
+	}
+
+	out := make(map[string]dex.XMLAttr, len(raw)+16)
+	presentIDs := make(map[uint32]bool, len(raw))
+	for k, a := range raw {
+		if a.DataType == 2 && k != "style" {
+			a.DataType, a.Data, a.RawValue = resolveThemeAttrChain(th, a.DataType, a.Data, a.RawValue)
+		}
+		out[k] = a
+		if a.ResID != 0 {
+			presentIDs[a.ResID] = true
+		}
+	}
+
+	if hasStyle && styleAttr.Data != 0 {
+		sDT, sID, _ := resolveThemeAttrChain(th, styleAttr.DataType, styleAttr.Data, styleAttr.RawValue)
+		if (sDT == 1 || sDT == 0) && sID != 0 {
+			vals := themeValues{}
+			e.applyStyle(vals, sID, true, night)
+			attrIDs := make([]uint32, 0, len(vals))
+			for attrID := range vals {
+				attrIDs = append(attrIDs, attrID)
+			}
+			slices.Sort(attrIDs)
+			for _, attrID := range attrIDs {
+				if presentIDs[attrID] {
+					continue
+				}
+				item := vals[attrID]
+				name := e.attrNameForID(attrID)
+				mapKey := name
+				if ex, exists := out[mapKey]; exists {
+					if ex.ResID == 0 || ex.ResID == attrID {
+						continue
+					}
+					mapKey = fmt.Sprintf("%s@0x%08x", name, attrID)
+				}
+				dt, d, rv := resolveThemeAttrChain(th, item.DataType, item.Data, item.StrVal)
+				out[mapKey] = dex.XMLAttr{
+					Name:     name,
+					ResID:    attrID,
+					RawValue: rv,
+					DataType: dt,
+					Data:     d,
+				}
+				presentIDs[attrID] = true
+			}
+		}
+	}
+	return out
 }
 
 // Attribute chains and resource references have separate namespaces.
@@ -152,8 +340,12 @@ func (e *Env) registerThemes() {
 		return vm.RefVal(e.contextTheme(self)), nil
 	})
 	v.RegisterNative("Landroid/content/Context;", "setTheme", "(I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		t := e.contextTheme(self)
-		e.applyStyle(themeOf(t), uint32(args[0].Int()), true, e.resourcesDark(t.GetField("_resources").Ref))
+		self.SetField("mThemeResource", args[0])
+		if t := self.GetField("_theme").Ref; t != nil {
+			e.applyStyle(themeOf(t), uint32(args[0].Int()), true, e.resourcesDark(t.GetField("_resources").Ref))
+		} else {
+			_ = e.contextTheme(self)
+		}
 		return vm.NullVal(), nil
 	})
 }

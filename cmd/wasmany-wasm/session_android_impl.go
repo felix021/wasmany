@@ -32,6 +32,9 @@ func (s *appSession) setAndroidAuthToken(tok string) {
 }
 
 func (s *appSession) closeAndroid() {
+	if s.android.vm != nil {
+		s.android.vm.Close()
+	}
 	if s.android.nat != nil {
 		s.android.nat.Close()
 	}
@@ -133,6 +136,9 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	}
 	v.Log("[wasmany/android] Mounted %s (dex=%d, classes=%d, launcher=%s)",
 		env.PkgName, len(v.DexFiles), len(v.Classes), env.MainActivityClass)
+	// Interactive browser sessions run with unlimited step budget so large multi-DEX
+	// boot sequences and concurrent background worker threads never abort UI lifecycle transitions.
+	v.MaxSteps = 0
 	boot := env.Boot
 	if bopts.activityState != nil {
 		boot = func() error { return env.BootWithActivityState(bopts.activityState) }

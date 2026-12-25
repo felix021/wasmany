@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -177,7 +178,14 @@ func (e *Env) RegisterAndroidV06Compat() {
 				var walk func(n *dex.XMLNode, depth int32)
 				walk = func(n *dex.XMLNode, depth int32) {
 					attrs := make(map[string]string, len(n.Attrs))
-					for k, a := range n.Attrs {
+					keys := make([]string, 0, len(n.Attrs))
+					for k := range n.Attrs {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					order := make([][2]string, 0, len(keys))
+					for _, k := range keys {
+						a := n.Attrs[k]
 						val := a.RawValue
 						if val == "" && a.DataType == 0x01 {
 							val = resStr(a.Data)
@@ -186,8 +194,9 @@ func (e *Env) RegisterAndroidV06Compat() {
 							val = fmt.Sprintf("%d", int32(a.Data))
 						}
 						attrs[k] = val
+						order = append(order, [2]string{k, val})
 					}
-					evs = append(evs, xmlEvent{kind: 2, name: n.Tag, attrs: attrs, typed: n.Attrs, depth: depth})
+					evs = append(evs, xmlEvent{kind: 2, name: n.Tag, attrs: attrs, attrOrder: order, typed: n.Attrs, depth: depth})
 					for _, ch := range n.Children {
 						walk(ch, depth+1)
 					}
@@ -532,7 +541,6 @@ func (e *Env) RegisterAndroidV06Compat() {
 		v.RegisterNative(cls, name, desc, fn)
 	}
 	zfn := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil }
-	registerViewAlias("Landroid/view/View;", "getFitsSystemWindows", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.BoolVal(false), nil })
 	v.RegisterHostClass("Landroid/view/ViewOutlineProvider;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/view/View;", "getOutlineProvider", "()Landroid/view/ViewOutlineProvider;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.RefVal(v.NewObject("Landroid/view/ViewOutlineProvider;")), nil
@@ -570,13 +578,9 @@ func (e *Env) RegisterAndroidV06Compat() {
 		return vm.RefVal(v.NewObject("Landroid/view/ViewGroup$LayoutParams;")), nil
 	})
 	// TextView / Button missing
-	for _, m := range []string{"setTextIsSelectable", "setAllCaps", "setMinWidth", "setMinHeight", "setMaxWidth", "setMaxHeight", "setLineSpacing", "setLetterSpacing", "setShadowLayer", "setIncludeFontPadding", "setBreakStrategy", "setHyphenationFrequency", "setJustificationMode", "setElegantTextHeight", "setFontFeatureSettings", "setAutoSizeTextTypeUniformWithConfiguration", "setAutoSizeTextTypeUniformWithPresetSizes"} {
+	for _, m := range []string{"setTextIsSelectable", "setLineSpacing", "setLetterSpacing", "setShadowLayer", "setIncludeFontPadding", "setBreakStrategy", "setHyphenationFrequency", "setJustificationMode", "setElegantTextHeight", "setFontFeatureSettings", "setAutoSizeTextTypeUniformWithConfiguration", "setAutoSizeTextTypeUniformWithPresetSizes"} {
 		v.RegisterNative("Landroid/widget/TextView;", m, "", zfn)
 	}
-	v.RegisterNative("Landroid/widget/TextView;", "setTextSize", "(IF)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-		e.getViewNode(self).TextSizeSp = float64(args[1].Float())
-		return vm.NullVal(), nil
-	})
 	v.RegisterNative("Landroid/widget/Button;", "setMinWidth", "(I)V", zfn)
 	// Activity / Context
 	v.RegisterNative("Landroid/app/Activity;", "getString", "(I[Ljava/lang/Object;)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -616,13 +620,36 @@ func (e *Env) RegisterAndroidV06Compat() {
 	})
 	registerViewAlias("Landroid/app/AlertDialog$Builder;", "setCancelable", "(Z)Landroid/app/AlertDialog$Builder;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.RefVal(self), nil })
 
-	// PendingIntent
-	v.RegisterHostClass("Landroid/app/PendingIntent;", "Ljava/lang/Object;")
+	// PendingIntent (implements Parcelable)
+	v.RegisterHostClass("Landroid/app/PendingIntent;", "Ljava/lang/Object;", "Landroid/os/Parcelable;")
 	for _, nm := range []string{"getBroadcast", "getActivity", "getService", "getForegroundService"} {
 		v.RegisterNative("Landroid/app/PendingIntent;", nm, "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			return vm.RefVal(v.NewObject("Landroid/app/PendingIntent;")), nil
+			pi := v.NewObject("Landroid/app/PendingIntent;")
+			if e.PkgName != "" {
+				pi.SetField("_creatorPkg", vm.RefVal(v.NewString(e.PkgName)))
+			}
+			return vm.RefVal(pi), nil
 		})
 	}
+	for _, pm := range []string{"getCreatorPackage", "getTargetPackage"} {
+		v.RegisterNative("Landroid/app/PendingIntent;", pm, "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if self != nil {
+				if s := self.GetField("_creatorPkg").Ref; s != nil {
+					return vm.RefVal(s), nil
+				}
+			}
+			return vm.RefVal(v.NewString(e.PkgName)), nil
+		})
+	}
+	v.RegisterNative("Landroid/app/PendingIntent;", "getCreatorUid", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(10000), nil
+	})
+	v.RegisterNative("Landroid/app/PendingIntent;", "describeContents", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative("Landroid/app/PendingIntent;", "writeToParcel", "(Landroid/os/Parcel;I)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
 	registerViewAlias("Landroid/app/PendingIntent;", "send", "", zfn)
 	registerViewAlias("Landroid/app/PendingIntent;", "cancel", "()V", zfn)
 	for _, f := range []struct {
@@ -683,7 +710,7 @@ func (e *Env) RegisterAndroidV06Compat() {
 	// NotificationChannel / MediaScannerConnection / ContentResolver observer
 	v.RegisterHostClass("Landroid/app/NotificationChannel;", "Ljava/lang/Object;")
 	v.RegisterNative("Landroid/app/NotificationChannel;", "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) { return vm.NullVal(), nil })
-	for _, m := range []string{"setDescription", "setLockscreenVisibility", "setShowBadge", "enableLights", "enableVibration"} {
+	for _, m := range []string{"setDescription", "setLockscreenVisibility", "setShowBadge"} {
 		registerViewAlias("Landroid/app/NotificationChannel;", m, "", zfn)
 	}
 	v.RegisterNative("Landroid/app/NotificationManager;", "getNotificationChannel", "(Ljava/lang/String;)Landroid/app/NotificationChannel;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {

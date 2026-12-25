@@ -172,11 +172,20 @@ func ParseAXML(data []byte) (*XMLNode, error) {
 				if anIdx >= 0 && int(anIdx) < len(resMap) {
 					rid = resMap[anIdx]
 				}
+				if aname == "" && rid != 0 {
+					aname = AndroidAttrName(rid)
+				}
 				rawVal := strAt(rawIdx)
 				if rawVal == "" && dtype == 0x03 { // TYPE_STRING
 					rawVal = strAt(int32(dval))
 				}
-				node.Attrs[aname] = XMLAttr{
+				attrKey := aname
+				if attrKey == "" && rid != 0 {
+					attrKey = fmt.Sprintf("@0x%08x", rid)
+				} else if attrKey == "" {
+					attrKey = fmt.Sprintf("@idx_%d", i)
+				}
+				node.Attrs[attrKey] = XMLAttr{
 					Namespace: strAt(nsIdx),
 					Name:      aname,
 					ResID:     rid,

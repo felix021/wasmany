@@ -37,6 +37,8 @@ type sqliteConnection struct {
 type sqliteTransaction struct {
 	successful bool
 	failed     bool
+	ending     bool
+	listener   *vm.Object
 }
 
 type sqliteDatabase struct {
@@ -358,16 +360,35 @@ func (e *Env) registerSQLiteDatabaseLifecycle() {
 			return vm.BoolVal(sqliteObjectDatabase(self).inTransaction()), nil
 		})
 	}
-	for _, tx := range [...]struct{ method, sql string }{
-		{"beginTransaction", "BEGIN EXCLUSIVE"},
-		{"beginTransactionNonExclusive", "BEGIN IMMEDIATE"},
+	v.RegisterHostInterface("Landroid/database/sqlite/SQLiteTransactionListener;")
+	for _, tx := range [...]struct{ method, listenerMethod, sql string }{
+		{"beginTransaction", "beginTransactionWithListener", "BEGIN EXCLUSIVE"},
+		{"beginTransactionNonExclusive", "beginTransactionWithListenerNonExclusive", "BEGIN IMMEDIATE"},
 	} {
-		v.RegisterNative(cls, tx.method, "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		txSpec := tx
+		v.RegisterNative(cls, txSpec.method, "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			db := sqliteObjectDatabase(self)
 			if db != nil && db.inTransaction() && db.tx[len(db.tx)-1].successful {
 				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalStateException;", "transaction already marked successful")
 			}
-			return vm.NullVal(), sqliteException(v, db.begin(tx.sql))
+			return vm.NullVal(), sqliteException(v, db.begin(txSpec.sql))
+		})
+		v.RegisterNative(cls, txSpec.listenerMethod, "(Landroid/database/sqlite/SQLiteTransactionListener;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			db := sqliteObjectDatabase(self)
+			if db != nil && db.inTransaction() && db.tx[len(db.tx)-1].successful {
+				return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalStateException;", "transaction already marked successful")
+			}
+			if err := db.begin(txSpec.sql); err != nil {
+				return vm.NullVal(), sqliteException(v, err)
+			}
+			if listener := args[0].Ref; listener != nil {
+				db.tx[len(db.tx)-1].listener = listener
+				if _, exc := v.CallVirtual(listener, "onBegin", "()V"); exc != nil {
+					_ = db.end()
+					return vm.NullVal(), exc
+				}
+			}
+			return vm.NullVal(), nil
 		})
 	}
 	v.RegisterNative(cls, "setTransactionSuccessful", "()V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -381,7 +402,52 @@ func (e *Env) registerSQLiteDatabaseLifecycle() {
 		if !db.inTransaction() {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalStateException;", "no active transaction on this thread")
 		}
-		return vm.NullVal(), sqliteException(v, db.end())
+		frameIdx := len(db.tx) - 1
+		if db.tx[frameIdx].ending {
+			return vm.NullVal(), v.NewThrowable("Ljava/lang/IllegalStateException;", "transaction is already ending")
+		}
+		db.tx[frameIdx].ending = true
+		successful := db.tx[frameIdx].successful && !db.tx[frameIdx].failed
+		listener := db.tx[frameIdx].listener
+		var listenerExc *vm.Object
+		if listener != nil {
+			if successful {
+				if _, exc := v.CallVirtual(listener, "onCommit", "()V"); exc != nil {
+					listenerExc = exc
+					successful = false
+				}
+			} else {
+				if _, exc := v.CallVirtual(listener, "onRollback", "()V"); exc != nil {
+					listenerExc = exc
+				}
+			}
+		}
+		if db == nil || db.conn == nil || len(db.tx) <= frameIdx {
+			return vm.NullVal(), listenerExc
+		}
+		if len(db.tx) > frameIdx+1 {
+			successful = false
+		}
+		db.tx = db.tx[:frameIdx]
+		if frameIdx != 0 {
+			if !successful {
+				db.tx[frameIdx-1].failed = true
+			}
+			return vm.NullVal(), listenerExc
+		}
+		command := "ROLLBACK"
+		if successful {
+			command = "COMMIT"
+		}
+		_, _, err := db.conn.backend.Exec(command, nil)
+		if err != nil && successful {
+			_, _, _ = db.conn.backend.Exec("ROLLBACK", nil)
+		}
+		db.releaseTransaction()
+		if listenerExc != nil {
+			return vm.NullVal(), listenerExc
+		}
+		return vm.NullVal(), sqliteException(v, err)
 	})
 	v.RegisterNative(cls, "setForeignKeyConstraintsEnabled", "(Z)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		db := sqliteObjectDatabase(self)

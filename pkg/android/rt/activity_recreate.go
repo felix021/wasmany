@@ -17,7 +17,7 @@ func (e *Env) registerActivityRecreation() {
 		return self.GetField("_lastNonConfigurationInstance"), nil
 	})
 	v.RegisterNative(activity, "recreate", "()V", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		if e.TopAct == self && !self.GetField("_recreatePending").Bool() && !self.GetField("_finishing").Bool() {
+		if e.TopAct == self && !self.GetField("_recreatePending").Bool() && !self.GetField("_finishing").Bool() && !self.GetField("_inRecreate").Bool() {
 			self.SetField("_recreatePending", vm.BoolVal(true))
 			v.PostMain(0, func() { e.recreateActivity(self) })
 		}
@@ -95,8 +95,10 @@ func (e *Env) recreateActivity(old *vm.Object) {
 	}
 	fresh.SetField("_lastNonConfigurationInstance", retained)
 	fresh.SetField("_pendingActivityState", state)
+	fresh.SetField("_inRecreate", vm.BoolVal(true))
 	e.initializeActivity(fresh, state)
 	e.resumeActivity(fresh)
+	fresh.SetField("_inRecreate", vm.BoolVal(false))
 	e.LayoutIfNeeded()
 	if e.OnUIUpdate != nil {
 		e.OnUIUpdate()

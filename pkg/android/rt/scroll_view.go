@@ -60,6 +60,7 @@ func (e *Env) registerVerticalScrollViews() {
 	})
 	v.RegisterNative(scrollViewClass, "setFillViewport", "(Z)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_fillViewport", args[0])
+		self.SetField("mFillViewport", args[0])
 		e.requestViewLayout(e.getViewNode(self))
 		return vm.NullVal(), nil
 	})
@@ -160,8 +161,18 @@ func (e *Env) layoutVerticalScrollView(n *ViewNode, width, height int32, depth i
 			}
 		}
 		if h < contentH {
-			fill, _ := e.VM.CallVirtual(n.Obj, "isFillViewport", "()Z")
-			if fill.Bool() || childH == -1 {
+			var fillViewport bool
+			if n.Obj.Class != nil {
+				if m := e.VM.LookupVirtual(n.Obj.Class, "isFillViewport", "()Z"); m != nil {
+					fill, _ := e.VM.ExecMethod(m, n.Obj, nil)
+					fillViewport = fill.Bool()
+				} else {
+					fillViewport = n.Obj.GetField("_fillViewport").Bool()
+				}
+			} else {
+				fillViewport = n.Obj.GetField("_fillViewport").Bool()
+			}
+			if fillViewport || childH == -1 {
 				h = contentH
 			}
 		}

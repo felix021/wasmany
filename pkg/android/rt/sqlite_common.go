@@ -581,6 +581,20 @@ func (e *Env) RegisterSQLite() {
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "replace", "(Ljava/lang/String;Ljava/lang/String;Landroid/content/ContentValues;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return doInsert(self, v.GoString(args[0].Ref), args[2].Ref, 5, false)
 	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "replaceOrThrow", "(Ljava/lang/String;Ljava/lang/String;Landroid/content/ContentValues;)J", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		return doInsert(self, v.GoString(args[0].Ref), args[2].Ref, 5, true)
+	})
+	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "getAttachedDbs", "()Ljava/util/List;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		lst := v.NewObject("Ljava/util/ArrayList;")
+		_, _ = v.CallVirtual(lst, "<init>", "()V")
+		if db := getDB(self); db != nil {
+			pair := v.NewObject("Landroid/util/Pair;")
+			pair.SetField("first", vm.RefVal(v.NewString("main")))
+			pair.SetField("second", vm.RefVal(v.NewString(db.path)))
+			_, _ = v.CallVirtual(lst, "add", "(Ljava/lang/Object;)Z", vm.RefVal(pair))
+		}
+		return vm.RefVal(lst), nil
+	})
 	v.RegisterNative("Landroid/database/sqlite/SQLiteDatabase;", "update", "(Ljava/lang/String;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		db := getDB(self)
 		if db == nil {

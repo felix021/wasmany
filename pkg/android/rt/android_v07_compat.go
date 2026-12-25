@@ -1502,6 +1502,72 @@ func (e *Env) RegisterAndroidV07Compat() {
 		}
 		return vm.RefVal(e.NewJavaList(items)), nil
 	})
+	v.RegisterNative("Landroid/util/ArrayMap;", "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		other := args[0].Ref
+		if other == self {
+			return vm.BoolVal(true), nil
+		}
+		if other == nil || (other.Class == nil || !v.IsAssignableFrom(other.Class, v.ResolveClass("Ljava/util/Map;"))) {
+			return vm.BoolVal(false), nil
+		}
+		seen, tooDeep, leave := enterActiveEq(self, other)
+		if seen {
+			return vm.BoolVal(true), nil
+		}
+		if tooDeep {
+			return vm.BoolVal(false), nil
+		}
+		defer leave()
+		st := ensureArrayMap(self)
+		cp := append([]arrayMapEntry(nil), st.entries...)
+		szVal, ex := v.CallVirtual(other, "size", "()I")
+		if ex != nil || int(szVal.Int()) != len(cp) {
+			return vm.BoolVal(false), nil
+		}
+		for _, ent := range cp {
+			ov, ex1 := v.CallVirtual(other, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", vm.RefVal(ent.k))
+			if ex1 != nil {
+				return vm.BoolVal(false), nil
+			}
+			if ent.v == nil {
+				if ov.Ref != nil {
+					return vm.BoolVal(false), nil
+				}
+				ck, ex2 := v.CallVirtual(other, "containsKey", "(Ljava/lang/Object;)Z", vm.RefVal(ent.k))
+				if ex2 != nil || !ck.Bool() {
+					return vm.BoolVal(false), nil
+				}
+			} else if !amEq(ent.v, ov.Ref) {
+				return vm.BoolVal(false), nil
+			}
+		}
+		return vm.BoolVal(true), nil
+	})
+	v.RegisterNative("Landroid/util/ArrayMap;", "hashCode", "()I", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		seen, leave := enterActiveHash(self)
+		if seen {
+			return vm.IntVal(0), nil
+		}
+		defer leave()
+		st := ensureArrayMap(self)
+		cp := append([]arrayMapEntry(nil), st.entries...)
+		var h int32
+		for _, ent := range cp {
+			var kh, vh int32
+			if ent.k != nil && ent.k != self {
+				if r, ex := v.CallVirtual(ent.k, "hashCode", "()I"); ex == nil {
+					kh = r.Int()
+				}
+			}
+			if ent.v != nil && ent.v != self {
+				if r, ex := v.CallVirtual(ent.v, "hashCode", "()I"); ex == nil {
+					vh = r.Int()
+				}
+			}
+			h += kh ^ vh
+		}
+		return vm.IntVal(h), nil
+	})
 	v.RegisterNative("Landroid/util/ArrayMap;", "entrySet", "()Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st := ensureArrayMap(self)
 		items := make([]*vm.Object, 0, len(st.entries))
@@ -1599,8 +1665,14 @@ func (e *Env) RegisterAndroidV07Compat() {
 		}
 		dLoc := delta.GetField("locale").Ref
 		dList := delta.GetField("_locales").Ref
+		aList := a.GetField("_locales").Ref
+		if aList == nil && dList != nil {
+			if al, ex := v.CallVirtual(a, "getLocales", "()Landroid/os/LocaleList;"); ex == nil {
+				aList = al.Ref
+			}
+		}
 		if (dLoc != nil && !configRefEq(a.GetField("locale").Ref, dLoc)) ||
-			(dList != nil && len(localeListOf(dList).locales) > 0 && !configRefEq(a.GetField("_locales").Ref, dList)) {
+			(dList != nil && len(localeListOf(dList).locales) > 0 && !configRefEq(aList, dList)) {
 			mask |= configLocale
 		}
 		return mask
@@ -1640,6 +1712,61 @@ func (e *Env) RegisterAndroidV07Compat() {
 			return vm.BoolVal(false), nil
 		}
 		return vm.BoolVal(configEquals(self, args[0].Ref)), nil
+	})
+	v.RegisterNative("Landroid/content/res/Configuration;", "updateFrom", "(Landroid/content/res/Configuration;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if self == nil || len(args) == 0 || args[0].Ref == nil {
+			return vm.IntVal(0), nil
+		}
+		delta := args[0].Ref
+		chg := configDiff(self, delta)
+		if df := delta.GetField("fontScale").Float(); df > 0 {
+			self.SetField("fontScale", vm.FloatVal(df))
+		}
+		if do := delta.GetField("orientation").Int(); do != 0 {
+			self.SetField("orientation", vm.IntVal(do))
+		}
+		if slD := delta.GetField("screenLayout").Int(); slD != 0 {
+			sl := self.GetField("screenLayout").Int()
+			for _, sub := range [...]int32{0x0f, 0x30, 0x300, 0x0c, 0xc0} {
+				if (slD & sub) != 0 {
+					sl = (sl & ^sub) | (slD & sub)
+				}
+			}
+			self.SetField("screenLayout", vm.IntVal(sl))
+		}
+		if ldD := delta.GetField("layoutDirection").Int(); ldD != 0 {
+			self.SetField("layoutDirection", vm.IntVal(ldD))
+		}
+		if uiD := delta.GetField("uiMode").Int(); uiD != 0 {
+			ui := self.GetField("uiMode").Int()
+			if (uiD & 0x0f) != 0 {
+				ui = (ui & ^int32(0x0f)) | (uiD & 0x0f)
+			}
+			if (uiD & 0x30) != 0 {
+				ui = (ui & ^int32(0x30)) | (uiD & 0x30)
+			}
+			self.SetField("uiMode", vm.IntVal(ui))
+		}
+		if wD := delta.GetField("screenWidthDp").Int(); wD != 0 {
+			self.SetField("screenWidthDp", vm.IntVal(wD))
+		}
+		if hD := delta.GetField("screenHeightDp").Int(); hD != 0 {
+			self.SetField("screenHeightDp", vm.IntVal(hD))
+		}
+		if swD := delta.GetField("smallestScreenWidthDp").Int(); swD != 0 {
+			self.SetField("smallestScreenWidthDp", vm.IntVal(swD))
+		}
+		if dpiD := delta.GetField("densityDpi").Int(); dpiD != 0 {
+			self.SetField("densityDpi", vm.IntVal(dpiD))
+		}
+		if dLoc := delta.GetField("locale").Ref; dLoc != nil {
+			self.SetField("locale", vm.RefVal(dLoc))
+		}
+		if dList := delta.GetField("_locales").Ref; dList != nil && len(localeListOf(dList).locales) > 0 {
+			self.SetField("_locales", vm.RefVal(dList))
+			self.SetField("locale", vm.RefVal(localeListOf(dList).locales[0]))
+		}
+		return vm.IntVal(chg), nil
 	})
 	v.RegisterNative("Landroid/content/res/Configuration;", "diff", "(Landroid/content/res/Configuration;)I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		if len(args) == 0 || args[0].Ref == nil {
