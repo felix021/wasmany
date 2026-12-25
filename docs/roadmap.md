@@ -65,6 +65,11 @@ See the [mobile compatibility review](mobile-compatibility-review.md) for curren
 ## Planned Milestones
 
 ### 1. Native Execution Extensions & Code Decoupling
+- [ ] ARM64 engine: host-call fast paths, inline caches for indirect calls, and asynchronous compilation (see [the plan](cpp-arm64-dbt-design.md#72-remaining-steps)).
+- [ ] ARM64 semantics: `FPCR`/`FPSR`, BF16, and faults on unmapped reads.
+- [ ] iOS: load frameworks embedded in the IPA (`LC_LOAD_DYLIB` entries are only recorded today).
+- [ ] Android: `invoke-polymorphic`, `invoke-custom` and `MethodHandle`.
+- [ ] HarmonyOS: ArkTS iterators, generators, spread, `for-in`, `delete`, regular expressions and exception tables.
 - [ ] Optional Android-only native direct `PROT_EXEC` execution path for iOS Mach-O / Android ELF binaries.
 - [ ] Extract `pkg/ios/arm64` and `pkg/ios/mem` into shared packages (`pkg/cpu/arm64`, `pkg/cpu/mem`) cleanly decoupled from iOS naming.
 
