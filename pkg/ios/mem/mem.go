@@ -65,6 +65,7 @@ type Memory struct {
 	freeList   map[uint64][]uint64 // aligned size -> reusable ptrs
 	tls        *Region
 	cstrPool   map[string]uint64
+	hostLeaves []byte
 	is32       bool
 	noReuse    bool
 	heapBase   uint64

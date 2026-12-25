@@ -118,6 +118,7 @@ type Runtime struct {
 	nextTrapAddr uint64
 	traps        map[uint64]TrapFunc
 	leafTraps    map[uint64]bool
+	coreLeaves   map[uint64]mem.HostLeaf // leaf traps the C++ core can run itself
 	trapNames    map[uint64]string
 	symTramp     map[string]uint64
 	hostSyms     map[string]uint64
@@ -495,7 +496,11 @@ func (r *Runtime) onTrap(cpu *arm64.CPU, pc uint64) (err error) {
 	r.trapMu.RLock()
 	fn, ok := r.traps[pc]
 	if ok && r.leafTraps[pc] && !r.TraceTraps {
+		kind := r.coreLeaves[pc]
 		r.trapMu.RUnlock()
+		if kind != mem.LeafNone {
+			r.Mem.SetHostLeaf(pc, kind)
+		}
 		return fn(cpu)
 	}
 	name := r.trapNames[pc]

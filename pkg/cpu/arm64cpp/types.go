@@ -77,7 +77,8 @@ type MemMap struct {
 	ExtraROEnd   [MaxExtraRegions]uint64
 	HeapSegments [mem.HeapSegmentCount - 1]MemRegion
 	SpaceID      uint32
-	_            uint32
+	HostLeafLen  uint32
+	HostLeaves   uint64
 }
 
 // ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
@@ -112,7 +113,7 @@ func init() {
 	var mm MemMap
 	if unsafe.Offsetof(mm.Heap) != 24 || unsafe.Offsetof(mm.Stack) != 48 ||
 		unsafe.Offsetof(mm.TrampBase) != 72 || unsafe.Offsetof(mm.ExtraCount) != 80 ||
-		unsafe.Offsetof(mm.Extra) != 88 || unsafe.Offsetof(mm.SpaceID) != 9032 {
+		unsafe.Offsetof(mm.Extra) != 88 || unsafe.Offsetof(mm.SpaceID) != 9032 || unsafe.Offsetof(mm.HostLeaves) != 9040 {
 		panic("arm64cpp.MemMap field offset mismatch with arm64_abi.h")
 	}
 	var ps ProfileSlot
@@ -183,6 +184,8 @@ func (ctx *ExecContext) syncMemMap(m *mem.Memory, gen uint32, regions []*mem.Reg
 	mm.ExtraCount = extraCnt
 	mm.MapGen++
 	mm.SpaceID = m.ID()
+	leaves := m.HostLeaves()
+	mm.HostLeaves, mm.HostLeafLen = slicePtr(leaves), uint32(len(leaves))
 	ctx.State.TLB = [4]uint64{}
 	ctx.lastRegionGen = gen
 	ctx.lastMemory = m

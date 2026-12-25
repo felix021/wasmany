@@ -73,7 +73,7 @@ func (e *Env) RegisterLibSystem() {
 	e.registerMallocZone()
 
 	// Memory copy/set/cmp
-	rt.RegisterSymbol("_memcpy", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_memcpy", mem.LeafMemmove, func(rt *objc.Runtime) {
 		dst, src, n := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
 		if n > 0 {
 			if b := rt.Mem.ReadBytes(src, n); b != nil {
@@ -82,7 +82,7 @@ func (e *Env) RegisterLibSystem() {
 		}
 		rt.CPU.X[0] = dst
 	})
-	rt.RegisterSymbol("_memmove", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_memmove", mem.LeafMemmove, func(rt *objc.Runtime) {
 		dst, src, n := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
 		if n > 0 {
 			if b := rt.Mem.ReadBytes(src, n); b != nil {
@@ -91,7 +91,7 @@ func (e *Env) RegisterLibSystem() {
 		}
 		rt.CPU.X[0] = dst
 	})
-	rt.RegisterSymbol("_memset", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_memset", mem.LeafMemset, func(rt *objc.Runtime) {
 		dst, ch, n := rt.CPU.X[0], byte(rt.CPU.X[1]), rt.CPU.X[2]
 		if sl, ok := rt.Mem.Slice(dst, n); ok {
 			for i := range sl {
@@ -100,13 +100,13 @@ func (e *Env) RegisterLibSystem() {
 		}
 		rt.CPU.X[0] = dst
 	})
-	rt.RegisterSymbol("_bzero", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_bzero", mem.LeafBzero, func(rt *objc.Runtime) {
 		dst, n := rt.CPU.X[0], rt.CPU.X[1]
 		if sl, ok := rt.Mem.Slice(dst, n); ok {
 			clear(sl)
 		}
 	})
-	rt.RegisterSymbol("_memcmp", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_memcmp", mem.LeafMemcmp, func(rt *objc.Runtime) {
 		a, b, n := rt.CPU.X[0], rt.CPU.X[1], rt.CPU.X[2]
 		ba := rt.Mem.ReadBytes(a, n)
 		bb := rt.Mem.ReadBytes(b, n)
@@ -1897,10 +1897,10 @@ func (e *Env) RegisterLibSystem() {
 		rt.CPU.X[0] = p
 	})
 	for _, sym := range []string{"_swift_retain", "_swift_bridgeObjectRetain", "_swift_retain_n", "_swift_bridgeObjectRetain_n"} {
-		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {}) // preserves X0
+		rt.RegisterLeaf(sym, mem.LeafReturn, func(rt *objc.Runtime) {}) // preserves X0
 	}
 	for _, sym := range []string{"_swift_release", "_swift_bridgeObjectRelease", "_swift_release_n", "_swift_bridgeObjectRelease_n", "_swift_deallocObject", "_swift_deallocClassInstance"} {
-		rt.RegisterSymbol(sym, func(rt *objc.Runtime) {})
+		rt.RegisterLeaf(sym, mem.LeafReturn, func(rt *objc.Runtime) {})
 	}
 	rt.RegisterSymbol("_swift_getObjCClassFromMetadata", func(rt *objc.Runtime) {
 		// On ARM64, ObjC-compatible Swift class metadata pointers act as Class pointers.

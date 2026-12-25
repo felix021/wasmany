@@ -16,6 +16,7 @@ import (
 
 	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
+	"github.com/felix021/wasmany/pkg/ios/mem"
 )
 
 const (
@@ -66,6 +67,17 @@ func (r *Runtime) regLeaf(name string, fn TrapFunc) {
 		r.leafTraps = make(map[uint64]bool)
 	}
 	r.leafTraps[r.symTramp[name]] = true
+	r.trapMu.Unlock()
+}
+
+// regCoreLeaf is regLeaf for a handler that does the same as kind.
+func (r *Runtime) regCoreLeaf(name string, kind mem.HostLeaf, fn TrapFunc) {
+	r.regLeaf(name, fn)
+	r.trapMu.Lock()
+	if r.coreLeaves == nil {
+		r.coreLeaves = make(map[uint64]mem.HostLeaf)
+	}
+	r.coreLeaves[r.symTramp[name]] = kind
 	r.trapMu.Unlock()
 }
 
@@ -295,9 +307,9 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	}
-	r.regLeaf("memcpy", memcpyFn)
-	r.regLeaf("memmove", memcpyFn)
-	r.regLeaf("memset", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("memcpy", mem.LeafMemmove, memcpyFn)
+	r.regCoreLeaf("memmove", mem.LeafMemmove, memcpyFn)
+	r.regCoreLeaf("memset", mem.LeafMemset, func(cpu *arm64.CPU) error {
 		dst, val, n := cpu.X[0], byte(cpu.X[1]), cpu.X[2]
 		if n > 0 {
 			if ds, ok := r.Mem.Slice(dst, n); ok {
@@ -309,7 +321,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = dst
 		return nil
 	})
-	r.regLeaf("memcmp", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("memcmp", mem.LeafMemcmp, func(cpu *arm64.CPU) error {
 		a, b, n := cpu.X[0], cpu.X[1], cpu.X[2]
 		as, ok1 := r.Mem.Slice(a, n)
 		bs, ok2 := r.Mem.Slice(b, n)
@@ -328,7 +340,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regLeaf("memchr", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("memchr", mem.LeafMemchr, func(cpu *arm64.CPU) error {
 		ptr, c, n := cpu.X[0], byte(cpu.X[1]), cpu.X[2]
 		if sl, ok := r.Mem.Slice(ptr, n); ok {
 			for i, b := range sl {
@@ -341,7 +353,7 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regLeaf("strlen", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("strlen", mem.LeafStrlen, func(cpu *arm64.CPU) error {
 		s := r.Mem.ReadCString(cpu.X[0])
 		cpu.X[0] = uint64(len(s))
 		return nil
@@ -1551,13 +1563,13 @@ func (r *Runtime) initBionic() {
 		cpu.X[0] = 0
 		return nil
 	})
-	r.regLeaf("strcmp", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("strcmp", mem.LeafStrcmp, func(cpu *arm64.CPU) error {
 		a := r.Mem.ReadCString(cpu.X[0])
 		b := r.Mem.ReadCString(cpu.X[1])
 		cpu.X[0] = uint64(int64(strings.Compare(a, b)))
 		return nil
 	})
-	r.regLeaf("strncmp", func(cpu *arm64.CPU) error {
+	r.regCoreLeaf("strncmp", mem.LeafStrncmp, func(cpu *arm64.CPU) error {
 		n := int(cpu.X[2])
 		a := r.Mem.ReadCString(cpu.X[0])
 		b := r.Mem.ReadCString(cpu.X[1])

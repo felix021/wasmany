@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -282,10 +281,8 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 		c.cppCtx = &arm64cpp.ExecContext{}
 	}
 	ctx := c.cppCtx
-	defaultQuantum := uint64(2_000_000)
-	if runtime.GOOS == "js" {
-		defaultQuantum = 500_000
-	}
+	// A few milliseconds: progressSteps moves once per quantum, and joining threads watch it.
+	const defaultQuantum uint64 = 500_000
 	const maxTrampBeforeYield uint64 = 1024
 	lastYieldSteps := c.Steps
 	trampSinceYield := uint64(0)

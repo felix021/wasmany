@@ -3,6 +3,7 @@
 package arm64cpp
 
 import (
+	"math"
 	"runtime"
 	"syscall/js"
 	"unsafe"
@@ -24,6 +25,7 @@ var (
 var (
 	jsEngine    js.Value
 	jsRunFn     js.Value
+	jsRunArgs   [6]uint32
 	jsDropFn    js.Value
 	jsInitDone  bool
 	jsAvailable bool
@@ -41,10 +43,10 @@ func ensureJSInit() bool {
 	if eng.Get("disabled").Truthy() {
 		return false
 	}
-	runFn := eng.Get("run")
-	if runFn.Type() != js.TypeFunction {
+	if eng.Get("bindRun").Type() != js.TypeFunction {
 		return false
 	}
+	runFn := eng.Call("bindRun", uint32(uintptr(unsafe.Pointer(&jsRunArgs[0]))))
 	// Configure arm64_core.wasm __stack_pointer to top of our Go-owned shadow stack.
 	setSP := eng.Get("setStackTop")
 	if setSP.Type() == js.TypeFunction {
@@ -81,7 +83,8 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable[0])))
 	arenaPtr := uint32(uintptr(unsafe.Pointer(&emitArena[0])))
 
-	res := jsRunFn.Invoke(cpuPtr, memPtr, profPtr, arenaPtr, uint32(ScratchArenaCap), float64(maxSteps))
+	jsRunArgs = [6]uint32{cpuPtr, memPtr, profPtr, arenaPtr, ScratchArenaCap, uint32(min(maxSteps, math.MaxUint32))}
+	res := jsRunFn.Invoke()
 	runtime.KeepAlive(m)
 	runtime.KeepAlive(ctx)
 	return uint32(res.Int())

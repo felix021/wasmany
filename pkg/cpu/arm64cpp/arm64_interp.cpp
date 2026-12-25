@@ -3886,6 +3886,88 @@ void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
     else write_split_heap(mem, addr, 8, val);
 }
 
+// Host pointer for guest address addr and the bytes up to the end of its region.
+static uint8_t* resolve_span(const WasmAnyMemMap* m, uint64_t addr, uint64_t& avail, bool write) {
+    const WasmAnyMemRegion* r = nullptr;
+    uint64_t ro_end = 0;
+    const uint64_t seg = (addr - m->heap.base) >> WASMANY_HEAP_SEGMENT_SHIFT;
+    if (addr - m->heap.base < m->heap.len) r = &m->heap;
+    else if (addr - m->stack.base < m->stack.len) r = &m->stack;
+    else if (seg - 1u < WASMANY_HEAP_EXTRA_SEGMENTS && addr - m->heap_segments[seg - 1u].base < m->heap_segments[seg - 1u].len) {
+        r = &m->heap_segments[seg - 1u];
+    } else if (addr - m->img.base < m->img.len) {
+        r = &m->img;
+        ro_end = m->img_ro_end;
+    } else {
+        const uint32_t n = m->extra_count < WASMANY_MAX_EXTRA_REGIONS ? m->extra_count : WASMANY_MAX_EXTRA_REGIONS;
+        for (uint32_t i = 0; i < n && !r; i++) {
+            if (addr - m->extra[i].base < m->extra[i].len) { r = &m->extra[i]; ro_end = m->extra_ro_end[i]; }
+        }
+    }
+    if (!r || (write && addr - r->base < ro_end)) return nullptr;
+    avail = r->len - (addr - r->base);
+    return ptr_from_u64(r->ptr) + (addr - r->base);
+}
+
+// Runs the host function behind trampoline pc if it is a WasmAnyHostLeaf and all the
+// memory involved lies in one region per operand. Returns its cost in steps, or 0
+// with nothing changed: then the Go handler does it. The results are the handlers'.
+static uint64_t run_host_leaf(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint64_t pc) {
+    const uint64_t index = (pc - m->tramp_base) >> 2;
+    if (index >= m->host_leaf_len || (pc & 3u)) return 0;
+    const uint32_t kind = ptr_from_u64(m->host_leaves)[index];
+    if (kind == WASMANY_LEAF_NONE) return 0;
+    uint64_t* x = cpu->x;
+    if (kind == WASMANY_LEAF_RETURN) return 1;
+
+    const uint64_t kMax = 1u << 20;
+    uint64_t a_avail = 0, b_avail = 0;
+    const bool write = kind == WASMANY_LEAF_MEMMOVE || kind == WASMANY_LEAF_MEMSET || kind == WASMANY_LEAF_BZERO;
+    uint8_t* a = resolve_span(m, x[0], a_avail, write);
+    if (!a) return 0;
+    uint64_t n = kind == WASMANY_LEAF_BZERO ? x[1] : kind == WASMANY_LEAF_STRLEN || kind == WASMANY_LEAF_STRCMP ? kMax : x[2];
+    const uint8_t* b = nullptr;
+    if (kind == WASMANY_LEAF_MEMMOVE || kind == WASMANY_LEAF_MEMCMP || kind == WASMANY_LEAF_STRCMP || kind == WASMANY_LEAF_STRNCMP) {
+        b = resolve_span(m, x[1], b_avail, false);
+        if (!b) return 0;
+    } else {
+        b_avail = a_avail;
+    }
+    const uint64_t avail = a_avail < b_avail ? a_avail : b_avail;
+    uint64_t i = 0;
+    if (kind >= WASMANY_LEAF_STRLEN) {
+        const uint64_t end = n < avail ? n : avail;
+        if (kind == WASMANY_LEAF_STRLEN) {
+            while (i < end && a[i]) i++;
+            if (i == end) return 0;
+            x[0] = i;
+        } else {
+            while (i < end && a[i] && a[i] == b[i]) i++;
+            if (i < end) x[0] = a[i] == b[i] ? 0 : a[i] < b[i] ? ~0ULL : 1;
+            else if (i == n && kind == WASMANY_LEAF_STRNCMP) x[0] = 0;
+            else return 0;
+        }
+        return 1 + (i >> 4);
+    }
+    if (n > avail || n > kMax) return 0;
+    switch (kind) {
+        case WASMANY_LEAF_MEMMOVE: __builtin_memmove(a, b, static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_MEMSET:  __builtin_memset(a, static_cast<int>(x[1] & 0xffu), static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_BZERO:   __builtin_memset(a, 0, static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_MEMCMP:
+            while (n - i >= 8u && ld64_le(a + i) == ld64_le(b + i)) i += 8;
+            while (i < n && a[i] == b[i]) i++;
+            x[0] = i == n ? 0 : a[i] < b[i] ? ~0ULL : 1;
+            break;
+        case WASMANY_LEAF_MEMCHR:
+            while (i < n && a[i] != static_cast<uint8_t>(x[1])) i++;
+            x[0] = i == n ? 0 : x[0] + i;
+            break;
+        default: return 0;
+    }
+    return 1 + (n >> 4);
+}
+
 static uint32_t run_tier1(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
@@ -3916,6 +3998,11 @@ static uint32_t run_tier1(
             break;
         }
         if (__builtin_expect(pc >= tramp, 0)) {
+            if (uint64_t cost = run_host_leaf(cpu, mem, pc)) {
+                executed += cost;
+                pc = cpu->x[30];
+                continue;
+            }
             exit_reason = WASMANY_EXIT_TRAMPOLINE;
             break;
         }
@@ -4231,7 +4318,13 @@ uint32_t wasmany_arm64_exec(
     for (;;) {
         uint64_t pc = cpu->pc;
         if (pc == cpu->sentinel_pc) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
-        if (pc >= tramp) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
+        if (pc >= tramp) {
+            uint64_t cost = run_host_leaf(cpu, mem, pc);
+            if (!cost) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
+            cpu->steps += cost;
+            cpu->pc = cpu->x[30];
+            continue;
+        }
         uint64_t steps = cpu->steps;
         if (steps >= end) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
 

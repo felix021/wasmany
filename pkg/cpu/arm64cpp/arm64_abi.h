@@ -29,6 +29,21 @@ enum WasmAnyProfileFlags {
     WASMANY_PROF_BLACKLISTED = 1u << 1,
 };
 
+// Host functions the core runs itself instead of returning WASMANY_EXIT_TRAMPOLINE.
+// Mirrored in pkg/ios/mem/leaf.go.
+enum WasmAnyHostLeaf {
+    WASMANY_LEAF_NONE    = 0,
+    WASMANY_LEAF_RETURN  = 1, // returns its first argument
+    WASMANY_LEAF_MEMMOVE = 2, // also memcpy
+    WASMANY_LEAF_MEMSET  = 3,
+    WASMANY_LEAF_BZERO   = 4,
+    WASMANY_LEAF_MEMCMP  = 5,
+    WASMANY_LEAF_MEMCHR  = 6,
+    WASMANY_LEAF_STRLEN  = 7,
+    WASMANY_LEAF_STRCMP  = 8,
+    WASMANY_LEAF_STRNCMP = 9,
+};
+
 // Flags of wasmany_dbt_compile.
 enum WasmAnyDBTFlags {
     WASMANY_DBT_RARE_FP_INLINE = 1u << 0, // handle rare FP cases in the region instead of leaving it
@@ -106,7 +121,8 @@ typedef struct WasmAnyMemMap {
     uint64_t extra_ro_end[WASMANY_MAX_EXTRA_REGIONS];  // Read-only prefix length in extra[i] (0 = writable)
     WasmAnyMemRegion heap_segments[WASMANY_HEAP_EXTRA_SEGMENTS]; // Segments after the first 4 MiB
     uint32_t space_id;                                 // Identifies the guest address space (compiled code is per space)
-    uint32_t pad1;
+    uint32_t host_leaf_len;                            // Entries in host_leaves
+    uint64_t host_leaves;                              // uint8_t WasmAnyHostLeaf per trampoline, index (pc - tramp_base) / 4
 } WasmAnyMemMap;
 
 // Two-way hotness profile and jump table (16 bytes * 8192 = 128 KB). A slot is

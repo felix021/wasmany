@@ -221,6 +221,15 @@
       stats() {
         return Object.assign({ cacheSize: regionCount }, stats);
       },
+      // Returns run() bound to six uint32 arguments at argsPtr in linear memory. Passing
+      // them through syscall/js would cost Go more than the rest of a short call.
+      bindRun(argsPtr) {
+        const i = argsPtr >>> 2;
+        return () => {
+          syncViews();
+          return engine.run(u32[i], u32[i + 1], u32[i + 2], u32[i + 3], u32[i + 4], u32[i + 5]);
+        };
+      },
       // Execute up to maxSteps across Tier-1 & Tier-2 without returning to Go on internal transitions.
       run(cpuPtr, memPtr, profilePtr, arenaPtr, arenaCap, maxSteps) {
         syncViews();
