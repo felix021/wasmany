@@ -2095,7 +2095,7 @@ func (e *Env) registerXMLPull() {
 		}
 		return vm.IntVal(st.events[st.pos].kind), nil
 	})
-	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "next", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+	next := func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st, _ := self.Data.(*xmlPullState)
 		if st == nil {
 			return vm.IntVal(1), nil
@@ -2104,7 +2104,11 @@ func (e *Env) registerXMLPull() {
 			st.pos++
 		}
 		return vm.IntVal(st.events[st.pos].kind), nil
-	})
+	}
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "next", "()I", next)
+	// The events hold no comments, processing instructions or DOCTYPE, and CDATA
+	// is plain text, so the token stream is the event stream.
+	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "nextToken", "()I", next)
 	v.RegisterNative("Lorg/xmlpull/v1/XmlPullParser;", "nextText", "()Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		st, _ := self.Data.(*xmlPullState)
 		if st == nil {

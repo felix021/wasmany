@@ -19,6 +19,7 @@ enum WasmAnyExitReason {
     WASMANY_EXIT_COMPILED_PC   = 8,  // Target PC is already compiled in Tier-2 cache
     WASMANY_EXIT_CONTINUE      = 9,  // Tier-2 left its region for another guest PC -> dispatcher looks it up
     WASMANY_EXIT_IC_IVAU       = 10, // IC IVAU executed (last_ins holds the word) -> host drops stale code
+    WASMANY_EXIT_RARE_FP       = 11, // Regions keep leaving for rare FP cases -> host recompiles with them inline
 };
 
 // Profile entry state (low two bits of WasmAnyProfileSlot::tag; the rest is the
@@ -27,6 +28,34 @@ enum WasmAnyProfileFlags {
     WASMANY_PROF_COMPILED    = 1u << 0,
     WASMANY_PROF_BLACKLISTED = 1u << 1,
 };
+
+// Host functions the core runs itself instead of returning WASMANY_EXIT_TRAMPOLINE.
+// Mirrored in pkg/ios/mem/leaf.go.
+enum WasmAnyHostLeaf {
+    WASMANY_LEAF_NONE    = 0,
+    WASMANY_LEAF_RETURN  = 1, // returns its first argument
+    WASMANY_LEAF_MEMMOVE = 2, // also memcpy
+    WASMANY_LEAF_MEMSET  = 3,
+    WASMANY_LEAF_BZERO   = 4,
+    WASMANY_LEAF_MEMCMP  = 5,
+    WASMANY_LEAF_MEMCHR  = 6,
+    WASMANY_LEAF_STRLEN  = 7,
+    WASMANY_LEAF_STRCMP  = 8,
+    WASMANY_LEAF_STRNCMP = 9,
+};
+
+// Flags of wasmany_dbt_compile.
+enum WasmAnyDBTFlags {
+    WASMANY_DBT_RARE_FP_INLINE = 1u << 0, // handle rare FP cases in the region instead of leaving it
+};
+
+// WasmAnyCPUState::fp_mode.
+enum WasmAnyFPMode {
+    WASMANY_FP_CONTROL = 1u << 0, // FPCR selects a rounding or flushing mode
+    WASMANY_FP_EXACT   = 1u << 1, // the guest reads FPSR, so every exception bit counts
+};
+#define WASMANY_FPCR_MASK 0x03c80000u // DN, FZ, RMode, FZ16
+#define WASMANY_FPSR_MASK 0x0800009fu // QC, IDC, IXC, UFC, OFC, DZC, IOC
 
 #define WASMANY_MAX_EXTRA_REGIONS 256
 #define WASMANY_HEAP_SEGMENT_SHIFT 22
@@ -63,6 +92,10 @@ typedef struct WasmAnyCPUState {
     uint64_t tlb_lim;        // offset 0x368: accesses of <= 16 bytes at offset < tlb_lim are readable
     uint64_t tlb_wlim;       // offset 0x370: same for writes (0 = read-only)
     uint64_t tlb_ptr;        // offset 0x378
+    uint32_t fpcr;           // offset 0x380: WASMANY_FPCR_MASK bits only
+    uint32_t fpsr;           // offset 0x384: complete only under WASMANY_FP_EXACT
+    uint32_t fp_mode;        // offset 0x388: WasmAnyFPMode; 0 allows the fast paths
+    uint32_t fp_rare;        // offset 0x38C: dispatcher count of rare floating-point exits
 } WasmAnyCPUState;
 
 // Flat memory region descriptor (24 bytes).
@@ -88,7 +121,8 @@ typedef struct WasmAnyMemMap {
     uint64_t extra_ro_end[WASMANY_MAX_EXTRA_REGIONS];  // Read-only prefix length in extra[i] (0 = writable)
     WasmAnyMemRegion heap_segments[WASMANY_HEAP_EXTRA_SEGMENTS]; // Segments after the first 4 MiB
     uint32_t space_id;                                 // Identifies the guest address space (compiled code is per space)
-    uint32_t pad1;
+    uint32_t host_leaf_len;                            // Entries in host_leaves
+    uint64_t host_leaves;                              // uint8_t WasmAnyHostLeaf per trampoline, index (pc - tramp_base) / 4
 } WasmAnyMemMap;
 
 // Two-way hotness profile and jump table (16 bytes * 8192 = 128 KB). A slot is
@@ -108,7 +142,8 @@ static_assert(offsetof(WasmAnyCPUState, v) == 0x130, "v offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, last_cntvct) == 0x348, "last_cntvct offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, t2_steps) == 0x350, "t2_steps offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, tlb_base) == 0x360, "tlb_base offset mismatch");
-static_assert(sizeof(WasmAnyCPUState) == 896, "WasmAnyCPUState size mismatch");
+static_assert(offsetof(WasmAnyCPUState, fp_mode) == 0x388, "fp_mode offset mismatch");
+static_assert(sizeof(WasmAnyCPUState) == 912, "WasmAnyCPUState size mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap) == 24, "heap offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, stack) == 48, "stack offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, tramp_base) == 72, "tramp_base offset mismatch");
@@ -172,7 +207,8 @@ uint32_t wasmany_dbt_compile(
     uint64_t start_pc,
     uint8_t* out_wasm,
     uint32_t out_cap,
-    uint32_t max_insns
+    uint32_t max_insns,
+    uint32_t flags           // WasmAnyDBTFlags
 );
 
 // Marks a PC as compiled (val = function table index) or blacklisted.

@@ -3,6 +3,7 @@ package frameworks
 import (
 	"fmt"
 	"math"
+	"path"
 	"sort"
 	"strings"
 
@@ -100,6 +101,9 @@ type UIVCData struct {
 	loadingView         bool
 	nibName             string
 	nibBundle           uint64
+	storyboard          uint64
+	segues              []uint64
+	viewExternals       uint64 // objects the view's nib refers to by name
 	Appeared            bool
 	navigationBar       uint64
 	navigationItem      uint64
@@ -650,9 +654,19 @@ func (e *Env) registerUIKitClasses() {
 		}
 		e.AppDelegate = del
 
+		info := e.plistFile("Info.plist", 0)
+		_, scenes := info["UIApplicationSceneManifest"]
+		var mainWindow uint64
+		if name, ok := info["UIMainStoryboardFile"].(string); ok && !scenes {
+			mainWindow = e.openMainStoryboard(name, del)
+		}
+
 		// Invoke -[AppDelegate application:didFinishLaunchingWithOptions:]
 		if del != 0 {
 			rt.CallObjC(del, "application:didFinishLaunchingWithOptions:", app, 0)
+		}
+		if mainWindow != 0 && e.KeyWindow == mainWindow {
+			rt.CallObjC(mainWindow, "makeKeyAndVisible")
 		}
 		// iOS 13+ UIScene lifecycle: if no KeyWindow was attached by AppDelegate,
 		// connect the default UIWindowScene to any guest SceneDelegate class.
@@ -714,7 +728,13 @@ func (e *Env) registerUIKitClasses() {
 				session := rt.AllocHostObj("UISceneSession", nil)
 				opts := rt.AllocHostObj("UISceneConnectionOptions", nil)
 				e.windowScene, e.sceneDelegate = winScene, sceneDel
+				if name := sceneStoryboard(info); name != "" {
+					mainWindow = e.openMainStoryboard(name, sceneDel)
+				}
 				rt.CallObjC(sceneDel, "scene:willConnectToSession:options:", winScene, session, opts)
+				if mainWindow != 0 && e.KeyWindow == mainWindow {
+					rt.CallObjC(mainWindow, "makeKeyAndVisible")
+				}
 				e.visibilityCallback("sceneWillEnterForeground:", "")
 				e.PostNotification("UISceneWillEnterForegroundNotification", winScene, 0)
 			}
@@ -1570,7 +1590,7 @@ func (e *Env) registerUIKitClasses() {
 	rt.AddMethod("UIViewController", "nibName", func(rt *objc.Runtime, self uint64, _ string) {
 		rt.CPU.X[0] = 0
 		if name := e.getVC(self).nibName; name != "" {
-			rt.CPU.X[0] = rt.MakeNSString(name)
+			rt.CPU.X[0] = rt.MakeNSString(path.Base(name)) // a storyboard's nibs carry its directory
 		}
 	})
 	rt.AddMethod("UIViewController", "nibBundle", func(rt *objc.Runtime, self uint64, _ string) {

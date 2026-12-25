@@ -540,6 +540,17 @@ func TestV0610JSONArrayXmlPullXmlSerializerAndKeyStorePersistence(t *testing.T) 
 			t.Fatalf("expected XmlPullParserException when nextTag() encounters non-whitespace TEXT")
 		}
 
+		// nextToken() must reach END_DOCUMENT, or token loops never finish.
+		tokens := v.NewObject("Ljava/io/StringReader;")
+		_, _ = v.CallVirtual(tokens, "<init>", "(Ljava/lang/String;)V", vm.RefVal(v.NewString(`<a>x</a>`)))
+		tp, _ := v.CallVirtual(fac.Ref, "newPullParser", "()Lorg/xmlpull/v1/XmlPullParser;")
+		_, _ = v.CallVirtual(tp.Ref, "setInput", "(Ljava/io/Reader;)V", vm.RefVal(tokens))
+		for i, want := range []int32{2, 4, 3, 1, 1} {
+			if got, exc := v.CallVirtual(tp.Ref, "nextToken", "()I"); exc != nil || got.Int() != want {
+				t.Fatalf("nextToken #%d = %d, want %d (exc=%v)", i, got.Int(), want, v.FormatException(exc))
+			}
+		}
+
 		// M3: XmlSerializer tagOpen check, \n/\r/\t attribute escaping, and standalone parameter
 		serVal, _ := v.CallStatic("Landroid/util/Xml;", "newSerializer", "()Lorg/xmlpull/v1/XmlSerializer;")
 		ser := serVal.Ref

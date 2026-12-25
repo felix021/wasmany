@@ -25,7 +25,7 @@ const (
 	pthreadQuantum    = 32 << 10
 	pthreadFrameSteps = 2 * pthreadQuantum
 	pthreadWaitSteps  = 8 * pthreadQuantum
-	pthreadMaxSteps   = 2_000_000
+	pthreadMaxSteps   = maxNativeSteps // over the thread's life; pthreadFrameSteps bounds each frame
 	pthreadCleanupMax = pthreadQuantum
 
 	pthreadEPERM   = 1
@@ -133,6 +133,7 @@ func (m *nativeModule) pthreadCall(name string, c *arm64.CPU) error {
 		default:
 			t.detached = true
 			if t.done {
+				m.reportPthreadError(t)
 				m.forgetPthread(t)
 			}
 		}
@@ -218,7 +219,7 @@ func (m *nativeModule) createPthread(c *arm64.CPU) uint64 {
 	worker := arm64.New(memory, m.trap)
 	worker.ThreadID, worker.TLSAddr, worker.SP = tls, tls, stack+size
 	worker.PC, worker.X[0], worker.X[30] = x[2], x[3], mem.SentinelRet
-	worker.OnSVC, worker.DisableCpp = c.OnSVC, c.DisableCpp
+	worker.OnSVC, worker.DisableCpp, worker.FPCR = c.OnSVC, c.DisableCpp, c.FPCR
 	t := &nativePthread{cpu: worker, id: tls, stack: stack, charge: charge, detached: detached}
 	state.threads[slices.Index(state.threads[:], nil)] = t
 	m.rt.nativeThreadCount++
@@ -391,6 +392,10 @@ func (m *nativeModule) waitForPthread(c *arm64.CPU, wait pthreadWait) (uint64, e
 			return pthreadEDEADLK, nil
 		}
 		c.Steps += m.runPthread(t, min(pthreadQuantum, limit-c.Steps-1))
+		// Nobody can join a detached thread to learn that it failed.
+		if t.done && t.detached {
+			m.reportPthreadError(t)
+		}
 	}
 	return 0, nil
 }
@@ -430,6 +435,12 @@ func (m *nativeModule) runPthread(t *nativePthread, budget uint64) uint64 {
 	}
 	m.pthreads.active = nil
 	return c.Steps - previous
+}
+
+func (m *nativeModule) reportPthreadError(t *nativePthread) {
+	if t.err != nil {
+		m.rt.actionDiagnostic = fmt.Sprintf("native pthread %s: %v", m.name, t.err)
+	}
 }
 
 func (m *nativeModule) finishPthread(t *nativePthread, err error) {
@@ -507,9 +518,7 @@ func (rt *Runtime) runReadyNativePthreads() bool {
 		steps += m.runPthread(t, min(pthreadQuantum, pthreadFrameSteps-steps))
 		if t.done {
 			changed = true
-			if t.err != nil {
-				rt.actionDiagnostic = fmt.Sprintf("native pthread %s: %v", m.name, t.err)
-			}
+			m.reportPthreadError(t)
 		}
 	}
 	for _, name := range names {

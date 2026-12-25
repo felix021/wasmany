@@ -424,6 +424,12 @@ func (r *Runtime) registerDLAndLibM() {
 			return nil
 		})
 	}, -math.MaxInt32, math.MaxInt32)
+	arm64math.RegisterFenv(func(name string, fn func(*arm64.CPU)) {
+		r.regLeaf(name, func(cpu *arm64.CPU) error {
+			fn(cpu)
+			return nil
+		})
+	}, arm64math.LinuxFenv)
 
 	r.regSym("sincosf", func(cpu *arm64.CPU) error {
 		x := float64(cpu.GetS(0))

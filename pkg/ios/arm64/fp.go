@@ -5,7 +5,14 @@ import "math"
 // Go may fuse a*b + c on some targets and never does on js/wasm, so FMADD and
 // FMLA spell out the single rounding, and other code converts to stop fusing.
 
-func fma64(a, b, c float64) float64 { return math.FMA(a, b, c) }
+func fma64(a, b, c float64) float64 {
+	// Without an FMA instruction math.FMA computes a*b + 0 here, which turns a
+	// negative product that underflows into +0.
+	if c == 0 && a != 0 && b != 0 {
+		return a * b
+	}
+	return math.FMA(a, b, c)
+}
 
 // fmaNarrow computes a*b + c for widened singles or halves. The product is exact;
 // an inexact sum moves to its odd neighbour, so narrowing rounds only once.
@@ -29,6 +36,22 @@ func fma32(a, b, c float32) float32 {
 	return float32(fmaNarrow(float64(a), float64(b), float64(c)))
 }
 
+// fpMax and fpMin implement FMAX and FMIN, where a NaN always wins. For math.Max
+// and math.Min an infinity beats it.
+func fpMax(a, b float64) float64 {
+	if a != a || b != b {
+		return a + b
+	}
+	return math.Max(a, b)
+}
+
+func fpMin(a, b float64) float64 {
+	if a != a || b != b {
+		return a + b
+	}
+	return math.Min(a, b)
+}
+
 // maxNum and minNum implement FMAXNM and FMINNM: a quiet NaN loses to a number.
 func maxNum(a, b float64) float64 {
 	switch {
@@ -37,7 +60,7 @@ func maxNum(a, b float64) float64 {
 	case math.IsNaN(b):
 		return a
 	}
-	return math.Max(a, b)
+	return fpMax(a, b)
 }
 
 func minNum(a, b float64) float64 {
@@ -47,7 +70,7 @@ func minNum(a, b float64) float64 {
 	case math.IsNaN(b):
 		return a
 	}
-	return math.Min(a, b)
+	return fpMin(a, b)
 }
 
 // getFP reads a scalar register as ftype 0 (single), 1 (double) or 3 (half), widened exactly.
@@ -100,6 +123,17 @@ func intToFP(raw uint64, signed, sf bool, ftype uint32) float64 {
 
 func infTimesZero(a, b float64) bool {
 	return math.IsInf(a, 0) && b == 0 || math.IsInf(b, 0) && a == 0
+}
+
+// mulx is FMULX: a*b, but 2 with the sign of the product for infinity times zero.
+func mulx(a, b float64) float64 {
+	if infTimesZero(a, b) {
+		if math.Signbit(a) != math.Signbit(b) {
+			return -2
+		}
+		return 2
+	}
+	return a * b
 }
 
 // recipStep is FRECPS, 2 - a*b, and rsqrtStep FRSQRTS, (3 - a*b) / 2, each with one

@@ -86,6 +86,8 @@ type Runtime struct {
 	WeakRefs  map[uint64]uint64
 
 	SymbolHandlers       map[string]func(rt *Runtime)
+	hostLeaves           map[string]mem.HostLeaf
+	importHandlers       []func(*Runtime) // SymbolHandlers by import ID, filled on first use
 	DefaultSwiftMetaFunc func(symName string) (uint64, bool)
 	OnAttachImage        func()
 	DataSymbols          map[string]uint64
@@ -328,6 +330,21 @@ func (rt *Runtime) HostFunction(fn func(*Runtime)) uint64 {
 
 func (rt *Runtime) RegisterSymbol(name string, fn func(rt *Runtime)) {
 	rt.SymbolHandlers[name] = fn
+	delete(rt.hostLeaves, name)
+	if rt.importHandlers != nil {
+		clear(rt.importHandlers)
+		rt.Mem.ClearHostLeaves()
+	}
+}
+
+// RegisterLeaf registers a handler that does the same as kind, so that the C++ core
+// can take its place.
+func (rt *Runtime) RegisterLeaf(name string, kind mem.HostLeaf, fn func(rt *Runtime)) {
+	rt.RegisterSymbol(name, fn)
+	if rt.hostLeaves == nil {
+		rt.hostLeaves = make(map[string]mem.HostLeaf)
+	}
+	rt.hostLeaves[name] = kind
 }
 
 func (rt *Runtime) RegisterSelector(name string) uint64 {
@@ -1089,11 +1106,24 @@ func (rt *Runtime) handleTrap(cpu *arm64.CPU, pc uint64) error {
 	// Host C/dyld import trampoline?
 	if pc >= mem.ImportBase && pc < mem.ObjCImpBase {
 		id := uint32((pc - mem.ImportBase) / 4)
+		if int(id) < len(rt.importHandlers) {
+			if fn := rt.importHandlers[id]; fn != nil {
+				fn(rt)
+				return nil
+			}
+		}
 		sym := rt.Img.ImportByID[id]
 		if sym == nil {
 			return fmt.Errorf("unknown import trap id=%d pc=0x%x", id, pc)
 		}
 		if fn, ok := rt.SymbolHandlers[sym.Name]; ok {
+			if int(id) >= len(rt.importHandlers) {
+				rt.importHandlers = append(rt.importHandlers, make([]func(*Runtime), int(id)+64-len(rt.importHandlers))...)
+			}
+			rt.importHandlers[id] = fn
+			if kind := rt.hostLeaves[sym.Name]; kind != mem.LeafNone {
+				rt.Mem.SetHostLeaf(pc, kind)
+			}
 			fn(rt)
 			return nil
 		}
@@ -1312,7 +1342,7 @@ func (rt *Runtime) registerCoreObjCSymbols() {
 		"_objc_retainAutoreleasedReturnValue", "_objc_claimAutoreleasedReturnValue", "_objc_unsafeClaimAutoreleasedReturnValue",
 		"_objc_opt_self",
 	} {
-		rt.RegisterSymbol(s, noopRetX0)
+		rt.RegisterLeaf(s, mem.LeafReturn, noopRetX0)
 	}
 	for _, s := range []string{
 		"_objc_autoreleasePoolPop",

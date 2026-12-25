@@ -42,6 +42,22 @@ int main(int argc, char **argv) {
 }
 `
 
+// x86LinuxGCC finds a compiler that targets x86-64 Linux: a cross compiler, or the
+// host gcc if that is its target. On ARM or macOS hosts plain gcc is something else.
+func x86LinuxGCC() string {
+	for _, name := range []string{"x86_64-linux-gnu-gcc", "gcc"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		target, err := exec.Command(path, "-dumpmachine").Output()
+		if t := string(target); err == nil && strings.HasPrefix(t, "x86_64") && strings.Contains(t, "linux") {
+			return path
+		}
+	}
+	return ""
+}
+
 func TestStaticMuslX86_64AndDynamicX86_64AndI386(t *testing.T) {
 	tmp := t.TempDir()
 	cFile := filepath.Join(tmp, "sample.c")
@@ -75,7 +91,7 @@ func TestStaticMuslX86_64AndDynamicX86_64AndI386(t *testing.T) {
 	}
 
 	// 2. Real dynamically-linked glibc x86_64 PIE ELF binary (gcc -O2)
-	if gcc, err := exec.LookPath("gcc"); err == nil {
+	if gcc := x86LinuxGCC(); gcc != "" {
 		binDyn64 := filepath.Join(tmp, "sample_dyn64")
 		if out, cerr := exec.Command(gcc, "-O2", cFile, "-o", binDyn64).CombinedOutput(); cerr != nil {
 			t.Fatalf("gcc -m64 compile failed: %v: %s", cerr, string(out))

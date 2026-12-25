@@ -44,6 +44,7 @@ func (e *Env) registerUINib() {
 	rt.AddMethod("NSObject", "awakeFromNib", func(rt *objc.Runtime, self uint64, _ string) {})
 	e.registerNibCoder()
 	e.registerNibViews()
+	e.registerStoryboards()
 }
 
 func (e *Env) nibArchive(ptr uint64) *nib.Archive {
@@ -132,6 +133,7 @@ type nibInstance struct {
 	owner       uint64
 	externals   uint64
 	constraints []*layoutConstraint
+	storyboard  uint64 // set while decoding a storyboard scene
 }
 
 func (e *Env) instantiateNib(ptr, owner, options uint64) []uint64 {
@@ -151,7 +153,9 @@ func (e *Env) loadControllerNib(owner uint64, vc *UIVCData) {
 	}
 	// The controller's view outlet supplies its root view. Other top-level
 	// views can be connected to separate outlets and must not replace it.
-	e.instantiateNibArchive(archive, owner, 0)
+	n := e.newNibInstance(archive, owner, vc.viewExternals)
+	n.storyboard = vc.storyboard
+	n.instantiate()
 	if vc.View == 0 {
 		e.RT.Log("[nib] UIViewController nib %q did not connect the view outlet", vc.nibName)
 	}
@@ -161,12 +165,20 @@ func (e *Env) instantiateNibArchive(archive *nib.Archive, owner, options uint64)
 	if archive == nil {
 		return nil
 	}
-	rt := e.RT
-	instance := &nibInstance{env: e, archive: archive, current: -1, owner: owner,
-		objects: make([]uint64, len(archive.Objects)), seen: make([]bool, len(archive.Objects))}
+	var externals uint64
 	if options != 0 {
-		instance.externals = rt.CallObjC(options, "objectForKey:", rt.MakeNSString("UINibExternalObjects"))
+		externals = e.RT.CallObjC(options, "objectForKey:", e.RT.MakeNSString("UINibExternalObjects"))
 	}
+	return e.newNibInstance(archive, owner, externals).instantiate()
+}
+
+func (e *Env) newNibInstance(archive *nib.Archive, owner, externals uint64) *nibInstance {
+	return &nibInstance{env: e, archive: archive, current: -1, owner: owner, externals: externals,
+		objects: make([]uint64, len(archive.Objects)), seen: make([]bool, len(archive.Objects))}
+}
+
+func (instance *nibInstance) instantiate() []uint64 {
+	e, archive, rt := instance.env, instance.archive, instance.env.RT
 	instance.coder = rt.AllocHostObj("NSCoder", instance)
 	// The coder is only valid during decoding. Do not keep the graph rooted
 	// through a stale NSCoder after the guest returns from initWithCoder:.
@@ -252,6 +264,8 @@ func (n *nibInstance) decode(i int) uint64 {
 		name := rt.GoString(id)
 		if name == "IBFilesOwner" {
 			ptr = n.owner
+		} else if name == "UIStoryboardPlaceholder" {
+			ptr = n.storyboard
 		} else if name != "IBFirstResponder" && n.externals != 0 {
 			ptr = rt.CallObjC(n.externals, "objectForKey:", id)
 		}

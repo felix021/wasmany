@@ -4210,6 +4210,13 @@ func (e *Env) buildViewFromXML(xn *dex.XMLNode) *ViewNode {
 	return e.buildXML(xn, e.inflater(nil), nil)
 }
 func (e *Env) buildXML(xn *dex.XMLNode, li, parent *vm.Object) *ViewNode {
+	if xn.Tag == "view" { // <view class="pkg.Name"> names its class in an attribute
+		if name := xn.Attrs["class"].RawValue; name != "" {
+			named := *xn // the parsed tree is shared between inflations
+			named.Tag = name
+			xn = &named
+		}
+	}
 	if xn.Tag == "include" {
 		incAttrs := e.expandStyledAttrs(li.GetField("mContext").Ref, xn.Attrs)
 		if la, ok := incAttrs["layout"]; ok && la.Data != 0 {
@@ -4320,6 +4327,13 @@ func (e *Env) buildXML(xn *dex.XMLNode, li, parent *vm.Object) *ViewNode {
 	default:
 		if strings.Contains(xn.Tag, ".") {
 			clsDesc = vm.ClassNameToDescriptor(xn.Tag)
+		} else if xn.Tag != "merge" {
+			for _, pkg := range []string{"widget", "webkit", "app", "view"} { // PhoneLayoutInflater's search order
+				if d := "Landroid/" + pkg + "/" + xn.Tag + ";"; !e.VM.ResolveClass(d).IsStub {
+					clsDesc = d
+					break
+				}
+			}
 		}
 	}
 	ctx := li.GetField("mContext").Ref

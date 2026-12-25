@@ -16,9 +16,11 @@ type hwVector struct {
 	hash       uint64
 }
 
-func loadHWVectors(t testing.TB) []hwVector {
+func loadHWVectors(t testing.TB) []hwVector { return readHWVectors(t, "testdata/hwvectors.bin") }
+
+func readHWVectors(t testing.TB, path string) []hwVector {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/hwvectors.bin")
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +169,7 @@ func TestHardwareVectors(t *testing.T) {
 			check(t, i, reason, ctx.State, page)
 		}
 	})
-	// The Go interpreter lacks some extensions, but what it runs has to be right.
+	// The Go interpreter lacks the extensions in goGaps, but what it runs has to be right.
 	t.Run("go", func(t *testing.T) {
 		m := mem.New()
 		page, ok := m.Slice(mem.HeapBase, testPageSize)
@@ -185,6 +187,9 @@ func TestHardwareVectors(t *testing.T) {
 			next := c.PC + 4
 			if err := c.exec(vectors[i].word, &next); err != nil {
 				unhandled++
+				if w := vectors[i].word; goGap(w) == "" {
+					t.Errorf("%08x: %v", w, err)
+				}
 				continue
 			}
 			c.syncToCpp(&st, mem.SentinelRet)
@@ -208,5 +213,196 @@ func TestHardwareVectors(t *testing.T) {
 				t.Errorf("not every vector was compiled: %v", res.Stats)
 			}
 		})
+	}
+}
+
+// TestHardwareFloatingPoint covers what TestHardwareVectors leaves out: the bits of
+// NaN results, the FPCR modes, the FPSR flags and BF16.
+func TestHardwareFloatingPoint(t *testing.T) {
+	vectors := readHWVectors(t, "testdata/fpvectors.bin")
+	if len(vectors) < 3000 {
+		t.Fatalf("only %d vectors", len(vectors))
+	}
+	var image []byte
+	runs := make([]engineRun, len(vectors))
+	for i, v := range vectors {
+		st := hwInputState(v.seed, false)
+		st.PC = mem.ImageBase + uint64(len(image))
+		st.SP, st.X[30], st.SentinelPC = testStackTop, mem.SentinelRet, mem.SentinelRet
+		// fpcr_of in testdata/hwvectors.c
+		s := uint64(v.seed) << 32
+		if r := splitmix(&s); r%3 != 0 {
+			st.FPCR = uint32(r>>8) & arm64cpp.FPCRMask
+			st.FPMode = arm64cpp.FPExact
+			if st.FPCR != 0 {
+				st.FPMode |= arm64cpp.FPControl
+			}
+		}
+		image = append(image, words(v.word, 0xd65f03c0)...)
+		runs[i] = engineRun{State: st, Space: 1, Repeat: 1}
+	}
+	check := func(t *testing.T, i int, reason uint32, st arm64cpp.CPUState) {
+		v := vectors[i]
+		if reason != arm64cpp.ExitRetSentinel {
+			t.Errorf("%08x: exit reason %d", v.word, reason)
+			return
+		}
+		h := hwHash(&st, nil)
+		if runs[i].State.FPMode != 0 {
+			h = (h ^ uint64(st.FPSR)) * 0x100000001b3
+			h ^= h >> 29
+		}
+		if h != v.hash {
+			t.Errorf("%08x (seed %d, FPCR %#x): differs from hardware", v.word, v.seed, st.FPCR)
+		}
+	}
+	t.Run("native", func(t *testing.T) {
+		if !arm64cpp.Available() {
+			t.Skip("arm64cpp cgo not available")
+		}
+		m := mem.New()
+		m.Map(mem.ImageBase, append([]byte(nil), image...), "vectors")
+		ctx := new(arm64cpp.ExecContext)
+		for i := range runs {
+			ctx.State = runs[i].State
+			reason := arm64cpp.Run(ctx, m, 16)
+			check(t, i, reason, ctx.State)
+		}
+	})
+	for _, mode := range []string{"tier1", "dbt"} {
+		t.Run(mode, func(t *testing.T) {
+			rs := append([]engineRun(nil), runs...)
+			if mode == "dbt" {
+				for i := range rs {
+					rs[i].Repeat = 130
+				}
+			}
+			res := runEngine(t, mode, image, rs)
+			for i := range rs {
+				check(t, i, res.Reasons[i], res.States[i])
+			}
+		})
+	}
+}
+
+// goGaps lists what only the C++ core implements. The runtimes advertise none
+// of these to guests, and Go interprets only where the core is missing.
+var goGaps = []struct {
+	name       string
+	mask, bits uint32
+}{
+	{"FP16 scalar", 0x5ec00000, 0x1ec00000},
+	{"FP16 vector", 0x9f60c400, 0x0e400400},
+	{"FP16 vector", 0x9f7e0c00, 0x0e780800},
+	{"FP16 vector", 0xdf60c400, 0x5e400400},
+	{"FP16 vector", 0xdf7e0c00, 0x5e780800},
+	{"FP16 across lanes", 0xbf3e0c00, 0x0e300800},
+	{"FP16 by element", 0x8fc00400, 0x0f000000},
+	{"FP16 fixed point", 0x8ff0e400, 0x0f10e400},
+	{"FP16 immediate", 0xbff8fc00, 0x0f00fc00},
+	{"FCMA", 0xbf20e400, 0x2e00c400},
+	{"FCMA", 0xbf20ec00, 0x2e00e400},
+	{"FCMA by element", 0xbf009400, 0x2f001000},
+	{"FP16FML", 0xbf20fc00, 0x0e20ec00},
+	{"FP16FML", 0xbf20fc00, 0x2e20cc00},
+	{"FP16FML by element", 0xbfc0b400, 0x0f800000},
+	{"FP16FML by element", 0xbfc0b400, 0x2f808000},
+	{"FRINTTS", 0xffbe7c00, 0x1e284000},
+	{"FRINTTS", 0x9fbeec00, 0x0e21e800},
+	{"I8MM", 0xbfe0fc00, 0x0e809c00},
+	{"I8MM", 0xbf40f400, 0x0f00f000},
+	{"I8MM", 0xdfe0f400, 0x4e80a400},
+}
+
+func goGap(ins uint32) string {
+	for _, g := range goGaps {
+		if ins&g.mask == g.bits {
+			return g.name
+		}
+	}
+	return ""
+}
+
+// isMinMaxNum matches FMAXNM and its relatives. Go computes on widened values, which
+// are quiet by then, so it lets a number win over a signaling NaN too.
+func isMinMaxNum(ins uint32) bool {
+	return ins&0xff20ec00 == 0x1e206800 || ins&0x9f20fc00 == 0x0e20c400 || ins&0x8f3efc00 == 0x0e30c800
+}
+
+func hasSignalingNaN(v uint64) bool {
+	s := func(x uint32) bool { return x<<1 > 0xff000000 && x&(1<<22) == 0 }
+	return v<<1 > 0xffe0000000000000 && v&(1<<51) == 0 || s(uint32(v)) || s(uint32(v>>32))
+}
+
+// sameButNaN reports whether a and b are equal, or hold NaNs in the same lanes.
+func sameButNaN(a, b uint64) bool {
+	if a == b || a<<1 > 0xffe0000000000000 && b<<1 > 0xffe0000000000000 {
+		return true
+	}
+	for s := 0; s < 64; s += 32 {
+		x, y := uint32(a>>s), uint32(b>>s)
+		if x != y && (x<<1 <= 0xff000000 || y<<1 <= 0xff000000) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestGoInterpreterMatchesCore runs each vector's instruction in Go and in the
+// C++ core, which are written independently, over many more inputs.
+func TestGoInterpreterMatchesCore(t *testing.T) {
+	if !arm64cpp.Available() {
+		t.Skip("arm64cpp cgo not available")
+	}
+	rounds := uint32(200)
+	if testing.Short() {
+		rounds = 4
+	}
+	m := mem.New()
+	vectors := loadHWVectors(t)
+	var image []byte
+	for _, v := range vectors {
+		image = append(image, words(v.word, 0xd65f03c0)...)
+	}
+	m.Map(mem.ImageBase, image, "vectors")
+	ctx := new(arm64cpp.ExecContext)
+	bad := 0
+	for i, v := range vectors {
+		if isLoadStore(v.word) || goGap(v.word) != "" {
+			continue
+		}
+		for k := range rounds {
+			st := hwInputState(v.seed*1000+k, false)
+			if n, m := st.V[v.word>>5&31], st.V[v.word>>16&31]; isMinMaxNum(v.word) &&
+				(hasSignalingNaN(n[0]) || hasSignalingNaN(n[1]) || hasSignalingNaN(m[0]) || hasSignalingNaN(m[1])) {
+				continue
+			}
+			st.PC, st.SP, st.X[30], st.SentinelPC = mem.ImageBase+uint64(8*i), testStackTop, mem.SentinelRet, mem.SentinelRet
+			c := New(m, nil)
+			c.syncFromCpp(&st)
+			next := c.PC + 4
+			if err := c.exec(v.word, &next); err != nil {
+				t.Fatalf("%08x: %v", v.word, err)
+			}
+			ctx.State = st
+			if reason := arm64cpp.Run(ctx, m, 16); reason != arm64cpp.ExitRetSentinel {
+				t.Fatalf("%08x: core exit reason %d", v.word, reason)
+			}
+			same := c.X == ctx.State.X
+			for r := range c.V {
+				same = same && sameButNaN(c.V[r][0], ctx.State.V[r][0]) && sameButNaN(c.V[r][1], ctx.State.V[r][1])
+			}
+			c.syncToCpp(&st, mem.SentinelRet)
+			if !same || st.NZCV != ctx.State.NZCV {
+				bad++
+				rd, rn, rm := v.word&31, v.word>>5&31, v.word>>16&31
+				in := hwInputState(v.seed*1000+k, false)
+				t.Errorf("%08x: Vn=%x Vm=%x Vd=%x: go %x, core %x", v.word, in.V[rn], in.V[rm], in.V[rd], c.V[rd], ctx.State.V[rd])
+				break
+			}
+		}
+	}
+	if bad > 0 {
+		t.Logf("%d instructions differ", bad)
 	}
 }

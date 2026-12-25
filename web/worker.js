@@ -718,7 +718,7 @@ self.onmessage = async (ev) => {
         break;
       }
       case 'setClipboard': {
-        WasmAny.setClipboard(msg.text || '');
+        await WasmAny.setClipboard(msg.text || '');
         self.postMessage({ type: 'resp', reqId, ok: true, data: null });
         break;
       }

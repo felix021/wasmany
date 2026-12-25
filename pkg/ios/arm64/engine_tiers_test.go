@@ -358,3 +358,83 @@ func TestPointerAuthentication(t *testing.T) {
 		check(t, c.X[:])
 	})
 }
+
+// TestEngineRareFloatingPoint runs a loop whose every multiply-add is a case compiled
+// code leaves to Tier-1. The engine has to notice and compile that case inline.
+func TestEngineRareFloatingPoint(t *testing.T) {
+	image := words(
+		0x1f020020, // loop: fmadd s0, s1, s2, s0
+		0x4e25cc83, // fmla v3.4s, v4.4s, v5.4s
+		0xf1000400, // subs x0, x0, #1
+		0x54ffffa1, // b.ne loop
+		0xd65f03c0,
+	)
+	const nan, one, half = 0xffc12345, 0x3f800000, 0x33800000 // half: 2^-24, a tie when added to 1
+	st := startState(0)
+	st.X[0] = 200_000
+	st.V[0][0], st.V[1][0], st.V[2][0] = one, nan, one
+	for i := range 2 {
+		st.V[3][i], st.V[4][i], st.V[5][i] = one<<32|one, one<<32|one, half<<32|half
+	}
+	for _, mode := range []string{"tier1", "dbt"} {
+		t.Run(mode, func(t *testing.T) {
+			res := runEngine(t, mode, image, []engineRun{{State: st, Space: 1, Repeat: 1}})
+			got := res.States[0]
+			if res.Reasons[0] != arm64cpp.ExitRetSentinel || got.Steps != 800_001 {
+				t.Fatalf("reason %d after %d steps", res.Reasons[0], got.Steps)
+			}
+			if got.V[0] != [2]uint64{nan} || got.V[3] != [2]uint64{one<<32 | one, one<<32 | one} {
+				t.Errorf("v0=%x v3=%x", got.V[0], got.V[3])
+			}
+			if t2 := res.Stats["tier2Steps"].(float64); mode == "dbt" && t2 < 700_000 {
+				t.Errorf("only %.0f steps in compiled code", t2)
+			}
+		})
+	}
+}
+
+// TestEngineFloatingPointControl changes FPCR and reads FPSR inside a hot loop.
+func TestEngineFloatingPointControl(t *testing.T) {
+	image := words(
+		0xd51b443f, // loop: msr fpsr, xzr
+		0xd51b4401, // msr fpcr, x1
+		0x1e222823, // fadd s3, s1, s2
+		0xd53b4422, // mrs x2, fpsr
+		0xd51b441f, // msr fpcr, xzr
+		0x1e222824, // fadd s4, s1, s2
+		0xd53b4403, // mrs x3, fpcr
+		0xf1000400, // subs x0, x0, #1
+		0x54ffff01, // b.ne loop
+		0xd65f03c0,
+	)
+	st := startState(0)
+	st.X[0], st.X[1] = 3000, 1<<22|0xff00 // towards plus infinity; the trap enables do not exist
+	st.V[1][0], st.V[2][0] = 0x3f800000, 0x30800000
+	check := func(t *testing.T, st *arm64cpp.CPUState) {
+		if st.V[3][0] != 0x3f800001 || st.V[4][0] != 0x3f800000 || st.X[2] != 0x10 || st.X[3] != 0 {
+			t.Errorf("s3=%x s4=%x fpsr=%x fpcr=%x", st.V[3][0], st.V[4][0], st.X[2], st.X[3])
+		}
+	}
+	for _, mode := range []string{"tier1", "dbt"} {
+		t.Run(mode, func(t *testing.T) {
+			res := runEngine(t, mode, image, []engineRun{{State: st, Space: 1, Repeat: 2}})
+			check(t, &res.States[0])
+		})
+	}
+	t.Run("native", func(t *testing.T) {
+		if !arm64cpp.Available() {
+			t.Skip("arm64cpp cgo not available")
+		}
+		m := mem.New()
+		m.Map(mem.ImageBase, image, "image")
+		c := New(m, nil)
+		start := st
+		c.syncFromCpp(&start)
+		if err := c.RunUntil(mem.SentinelRet); err != nil {
+			t.Fatal(err)
+		}
+		var end arm64cpp.CPUState
+		c.syncToCpp(&end, 0)
+		check(t, &end)
+	})
+}

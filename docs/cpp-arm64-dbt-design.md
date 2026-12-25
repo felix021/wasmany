@@ -171,7 +171,7 @@ While the C++ Tier-1 + ARM64→Wasm Tier-2 DBT works identically across **Browse
 
 Throughput in MIPS under Node 24 on an Apple M3, median of five interleaved runs. "Near" keeps the data in the first 4 MiB heap segment. "Far" puts it in a later one, as in any app with a larger heap. The kernels are small C programs, not apps.
 
-| Kernel | Near: v0.6.10 | Near: now | Far: v0.6.10 | Far: now |
+| Kernel | Near: v0.6.10 | Near: v0.6.11 | Far: v0.6.10 | Far: v0.6.11 |
 |---|---:|---:|---:|---:|
 | Tight integer loop | 4833 | 3976 | 1850 | 1985 |
 | Recursive Fibonacci | 101 | 1801 | 92 | 1942 |
@@ -185,31 +185,32 @@ Throughput in MIPS under Node 24 on an Apple M3, median of five interleaved runs
 | Float | 68 | 546 | 57 | 576 |
 | **Geometric mean of speedups** | | **6.5×** | | **9.7×** |
 
-Single runs vary by up to a factor of two or more on some kernels. The tight loop is about 18% slower than before when its data is in the first segment.
+Single runs vary by up to a factor of two or more on some kernels. For v0.6.12, measured with paired runs, see [the results](cpp-arm64-dbt-results-v0.6.12.md#8-性能). Those runs do not show the slower tight loop of this table: it is as fast as in v0.6.10 or faster.
 
 ### 7.2 Remaining steps
 
-The kernels do not measure calls into Go, which real apps make constantly. The proposed order is:
+The kernels do not measure calls into Go, which real apps make constantly (`BenchmarkHostCall` does). The proposed order is:
 
-1. **Host calls.** `objc_msgSend`, `objc_retain`/`release`, `malloc`/`free`, `memcpy` and `strlen` leave Wasm, enter Go, and look up handlers by name. Resolve handlers to integers at link time. Then run method-cache hits, reference counts, small allocations and memory functions inside the core.
+1. **Host calls.** Done for memory and string functions and for ARC functions without an effect: they run inside the core (`run_host_leaf`). Still open are `objc_msgSend`, `objc_retain`/`release` on real objects, and `malloc`/`free`; [the v0.6.12 results](cpp-arm64-dbt-results-v0.6.12.md#4-go-调用边界) say what each would need.
 2. **Indirect calls.** Give each `BLR`/`BR` site a one-entry inline cache of target and table index in place of the shared table lookup.
 3. **Compile cost.** Compile larger regions asynchronously while Tier-1 continues, and keep translated modules in IndexedDB keyed by code hash.
-4. **Tight loops.** Count steps once per loop entry when the trip count is known, to recover the regression above.
+4. **Tight loops.** Count steps once per loop entry when the trip count is known.
 5. **ArkTS.** Shrink the 72-byte values and 18 KB frames, then add inline caches for property access.
 
 Measure each step on real apps (cold start and frame time) as well as on the kernels.
 
 ### 7.3 Known gaps in the instruction set
 
-- `FPCR` and `FPSR` are ignored: rounding is always to nearest, and there are no sticky exception or saturation flags.
-- BF16 (`BFDOT`, `BFMMLA`, `BFMLAL`, `BFCVT`) is not implemented.
-- `FMAXNM`/`FMINNM` treat a signalling NaN as a quiet one.
+- `FPSR` flags raised before the guest first reads or writes `FPSR` (or calls a `<fenv.h>` flag function) are lost. From then on the C++ core tracks them.
 - Pointer authentication never signs, and a failed authentication is never reported.
 - Reads of unmapped memory return zero instead of raising a fault.
-- The Go interpreter lacks more extensions than the C++ core. `hwvectors_test.go` logs how many vectors it does not support.
+- The Go interpreter, which runs only where the C++ core is missing, ignores `FPCR`, does not reproduce NaN payloads, and lacks FP16, FCMA, FP16FML, FRINTTS, I8MM and BF16. The runtimes advertise none of these to guests. `goGaps` in `hwvectors_test.go` is the full list, and the test fails if anything else is missing.
 
 ### 7.4 Tests
 
 - `hwvectors_test.go` compares every engine with results recorded on an Apple M3 (`testdata/hwvectors.c` regenerates them).
+- `TestHardwareFloatingPoint` does the same for NaN bits, `FPCR` modes, `FPSR` flags and BF16 (`testdata/fpvectors.bin`). The bits are compared exactly.
+- `TestHostLeaves` compares the functions inside the core with the Go handlers on random operands.
+- `TestSampleAPK` and `TestSampleIPA` boot an app given by path, to compare engines on real programs.
 - `engine_tiers_test.go` compares Tier-1 with Tier-2 on compiled C and on random loops, and tests invalidation.
 - `web/tests/go_js_engine_exec.cjs` runs the Go tests as js/wasm with the C++ core attached, as the browser does.

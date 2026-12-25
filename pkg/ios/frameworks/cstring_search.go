@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 
+	"github.com/felix021/wasmany/pkg/ios/mem"
 	"github.com/felix021/wasmany/pkg/ios/objc"
 )
 
@@ -14,7 +15,11 @@ func (e *Env) registerCStringSearch() {
 		if bounded {
 			prefix += "n"
 		}
-		rt.RegisterSymbol(prefix+"len", func(rt *objc.Runtime) {
+		lenKind, cmpKind := mem.LeafStrlen, mem.LeafStrcmp
+		if bounded {
+			lenKind, cmpKind = mem.LeafNone, mem.LeafStrncmp
+		}
+		rt.RegisterLeaf(prefix+"len", lenKind, func(rt *objc.Runtime) {
 			limit := uint64(math.MaxUint64)
 			if bounded {
 				limit = rt.CPU.X[1]
@@ -22,7 +27,7 @@ func (e *Env) registerCStringSearch() {
 			b, _ := rt.Mem.CStringBytes(rt.CPU.X[0], limit)
 			rt.CPU.X[0] = uint64(len(b))
 		})
-		rt.RegisterSymbol(prefix+"cmp", func(rt *objc.Runtime) {
+		rt.RegisterLeaf(prefix+"cmp", cmpKind, func(rt *objc.Runtime) {
 			limit := uint64(math.MaxUint64)
 			if bounded {
 				limit = rt.CPU.X[2]
@@ -60,7 +65,7 @@ func (e *Env) registerCStringSearch() {
 			rt.CPU.X[0] = src + uint64(i)
 		}
 	})
-	rt.RegisterSymbol("_memchr", func(rt *objc.Runtime) {
+	rt.RegisterLeaf("_memchr", mem.LeafMemchr, func(rt *objc.Runtime) {
 		src, n := rt.CPU.X[0], rt.CPU.X[2]
 		b, ok := rt.Mem.Slice(src, n)
 		if !ok {

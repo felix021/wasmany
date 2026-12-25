@@ -954,7 +954,8 @@ func (s *State) SyntheticProcFile(p string) ([]byte, bool) {
 				"/dev/fuse /storage/emulated fuse rw,nosuid,nodev,noexec,noatime 0 0\n",
 		), true
 	case "/proc/cpuinfo":
-		return []byte("processor\t: 0\nBogoMIPS\t: 49.15\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: 0xd46\nCPU revision\t: 0\nHardware\t: " + d.Hardware + "\n"), true
+		// List only what every engine runs; the Go interpreter has no FP16.
+		return []byte("processor\t: 0\nBogoMIPS\t: 49.15\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm lrcpc dcpop asimddp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: 0xd46\nCPU revision\t: 0\nHardware\t: " + d.Hardware + "\n"), true
 	case "/proc/version":
 		return []byte("Linux version 6.1.75-android14-11-g2a8f4c1 (build-user@build-host) (Android (10087095, +pgo, +bolt, +lto, -mlgo) clang version 17.0.2) #1 SMP PREEMPT Thu Aug  1 12:00:00 UTC 2024\n"), true
 	case "/proc/meminfo":

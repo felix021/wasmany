@@ -68,6 +68,17 @@
         return v;
       };
       const str = () => TD.decode(bytesView());
+      const tracePath = (cnt) => {
+        ctx.beginPath();
+        for (let i = 0; i < cnt; i++) {
+          const v = u8();
+          if (v === 0) ctx.moveTo(f32(), f32());
+          else if (v === 1) ctx.lineTo(f32(), f32());
+          else if (v === 2) ctx.quadraticCurveTo(f32(), f32(), f32(), f32());
+          else if (v === 3) ctx.bezierCurveTo(f32(), f32(), f32(), f32(), f32(), f32());
+          else if (v === 4) ctx.closePath();
+        }
+      };
 
       while (off + 2 <= byteLength) {
         const op = u16();
@@ -198,15 +209,7 @@
           }
           case 18: { // C2DDrawPath
             const col = argbToCSS(u32()), stroke = u8() !== 0, sw = f32(), cnt = u32();
-            ctx.beginPath();
-            for (let i = 0; i < cnt; i++) {
-              const v = u8();
-              if (v === 0) ctx.moveTo(f32(), f32());
-              else if (v === 1) ctx.lineTo(f32(), f32());
-              else if (v === 2) ctx.quadraticCurveTo(f32(), f32(), f32(), f32());
-              else if (v === 3) ctx.bezierCurveTo(f32(), f32(), f32(), f32(), f32(), f32());
-              else if (v === 4) ctx.closePath();
-            }
+            tracePath(cnt);
             if (stroke) { ctx.strokeStyle = col; ctx.lineWidth = sw || 1; ctx.stroke(); }
             else { ctx.fillStyle = col; ctx.fill(); }
             break;
@@ -223,6 +226,19 @@
               this._fpsLastTs = now;
             }
             if (this.onFrame) this.onFrame(this.stats());
+            break;
+          }
+          case 20: ctx.transform(f32(), f32(), f32(), f32(), f32(), f32()); break;
+          case 21: { // C2DClipPath
+            const rule = u8() ? "evenodd" : "nonzero";
+            tracePath(u32());
+            ctx.clip(rule);
+            break;
+          }
+          case 22: { // C2DStroke
+            ctx.lineCap = ["butt", "round", "square"][u8()] || "butt";
+            ctx.lineJoin = ["miter", "round", "bevel"][u8()] || "miter";
+            ctx.miterLimit = f32();
             break;
           }
           default:

@@ -811,6 +811,7 @@ struct Interp {
     }
 
 #include "arm64_simd_ext.inc"
+#include "arm64_softfp.inc"
 
     inline bool cond(uint32_t cc) const {
         uint32_t n = (nzcv >> 31) & 1u;
@@ -985,7 +986,7 @@ struct Interp {
                 uint64_t immhi = (ins >> 5) & 0x7ffffu;
                 int64_t imm = sext((immhi << 2) | immlo, 21);
                 if (sf) {
-                    setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm << 12)));
+                    setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm * 4096)));
                 } else {
                     setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc) + imm));
                 }
@@ -1128,7 +1129,7 @@ struct Interp {
 
     uint32_t execBranchSys(uint32_t ins, uint64_t pc, uint64_t* nextPC) {
         if ((ins & 0x7c000000u) == 0x14000000u) { // B / BL
-            int64_t imm26 = sext(ins & 0x03ffffffu, 26) << 2;
+            int64_t imm26 = sext(ins & 0x03ffffffu, 26) * 4;
             if (ins >> 31) cpu->x[30] = pc + 4;
             *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm26);
             return 0;
@@ -1140,7 +1141,7 @@ struct Interp {
             uint64_t v = getX(cpu, rt);
             if (!sf) v = static_cast<uint32_t>(v);
             if ((v != 0) == isNZ) {
-                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             }
             return 0;
@@ -1151,14 +1152,14 @@ struct Interp {
             uint32_t rt = ins & 31u;
             uint64_t v = (getX(cpu, rt) >> bit) & 1ULL;
             if ((v != 0) == isNZ) {
-                int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) << 2;
+                int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm14);
             }
             return 0;
         }
         if ((ins & 0xff000010u) == 0x54000000u) { // B.cond
             if (cond(ins & 0xfu)) {
-                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             }
             return 0;
@@ -1210,6 +1211,11 @@ struct Interp {
                     setX(cpu, rt, 0x04ULL);
                 } else if (sysreg == 0x5801u) {
                     setX(cpu, rt, 0x9444c004ULL);
+                } else if (sysreg == 0x5a20u) {
+                    setX(cpu, rt, cpu->fpcr);
+                } else if (sysreg == 0x5a21u) {
+                    cpu->fp_mode |= WASMANY_FP_EXACT;
+                    setX(cpu, rt, cpu->fpsr);
                 } else {
                     setX(cpu, rt, 0);
                 }
@@ -1231,6 +1237,12 @@ struct Interp {
                     nzcv = static_cast<uint32_t>(val) & 0xf0000000u;
                 } else if (sysreg == 0x5e82u) {
                     cpu->tpidr = val;
+                } else if (sysreg == 0x5a20u) {
+                    cpu->fpcr = static_cast<uint32_t>(val) & WASMANY_FPCR_MASK;
+                    cpu->fp_mode = (cpu->fp_mode & ~static_cast<uint32_t>(WASMANY_FP_CONTROL)) | (cpu->fpcr ? static_cast<uint32_t>(WASMANY_FP_CONTROL) : 0u);
+                } else if (sysreg == 0x5a21u) {
+                    cpu->fp_mode |= WASMANY_FP_EXACT; // code that reads the flags clears them first
+                    cpu->fpsr = static_cast<uint32_t>(val) & WASMANY_FPSR_MASK;
                 }
                 return 0;
             }
@@ -1530,7 +1542,7 @@ struct Interp {
         if ((ins & 0x3b000000u) == 0x18000000u) {
             uint32_t opc = (ins >> 30) & 3u;
             uint32_t v = (ins >> 26) & 1u;
-            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
             uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             if (v == 1) {
                 switch (opc) {
@@ -1784,10 +1796,9 @@ struct Interp {
                         if (!sf) res = static_cast<uint32_t>(res);
                         break;
                     case 1: {
-                        int64_t p = static_cast<int64_t>(static_cast<int32_t>(a)) *
-                                    static_cast<int64_t>(static_cast<int32_t>(b));
-                        res = static_cast<uint64_t>((o0 == 0) ? (static_cast<int64_t>(acc) + p)
-                                                              : (static_cast<int64_t>(acc) - p));
+                        uint64_t p = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) *
+                                                           static_cast<int64_t>(static_cast<int32_t>(b)));
+                        res = (o0 == 0) ? acc + p : acc - p;
                         break;
                     }
                     case 2: {
@@ -1968,8 +1979,26 @@ struct Interp {
     }
 
     uint32_t execFPSIMD(uint32_t ins) {
-        uint32_t status = execFPSIMDCommon(ins);
-        return status == WASMANY_EXIT_UNHANDLED_INS ? execSimdExt(ins) : status;
+        const uint32_t rd = ins & 31u, old_nzcv = nzcv;
+        const uint64_t old_vd[2] = {cpu->v[rd][0], cpu->v[rd][1]};
+        if (cpu->fp_mode != 0u && softFP(ins, old_vd, old_nzcv)) return 0u;
+        // execSimdExt has every saturating instruction and records QC.
+        const bool exact = (cpu->fp_mode & WASMANY_FP_EXACT) != 0u;
+        uint32_t status = exact ? execSimdExt(ins) : execFPSIMDCommon(ins);
+        if (status == WASMANY_EXIT_UNHANDLED_INS) status = exact ? execFPSIMDCommon(ins) : execSimdExt(ins);
+        if (status == WASMANY_EXIT_UNHANDLED_INS) return softFP(ins, old_vd, old_nzcv) ? 0u : status; // BF16
+        if (cpu->fp_mode == 0u && (may_hold_nan(cpu->v[rd][0]) || may_hold_nan(cpu->v[rd][1]) || is_minmaxnm(ins)))
+            softFP(ins, old_vd, old_nzcv);
+        return status;
+    }
+    // Any 16-bit lane with five exponent bits set: true for a NaN of every size.
+    static inline bool may_hold_nan(uint64_t v) {
+        return (((v & 0x7c007c007c007c00ULL) + 0x0400040004000400ULL) & 0x8000800080008000ULL) != 0ULL;
+    }
+    // FMAXNM and FMINNM in all forms: a signalling NaN operand wins, but the fast path may return a number.
+    static inline bool is_minmaxnm(uint32_t ins) {
+        return (ins & 0xff20ec00u) == 0x1e206800u || (ins & 0x9f20fc00u) == 0x0e20c400u ||
+               (ins & 0x9f60fc00u) == 0x0e400400u || (ins & 0x8f3efc00u) == 0x0e30c800u;
     }
     uint32_t execFPSIMDCommon(uint32_t ins) {
         uint32_t rd = ins & 31u;
@@ -2778,8 +2807,8 @@ struct Interp {
                     else if (u == 0u && op == 0x09u) r = (a == 0) ? mask : 0;
                     else if (u == 1u && op == 0x09u) r = (sa <= 0) ? mask : 0;
                     else if (u == 0u && op == 0x0au) r = (sa < 0) ? mask : 0;
-                    else if (u == 0u && op == 0x0bu) r = (sa < 0) ? (static_cast<uint64_t>(-sa) & mask) : a;
-                    else if (u == 1u && op == 0x0bu) r = static_cast<uint64_t>(-sa) & mask;
+                    else if (u == 0u && op == 0x0bu) r = (sa < 0) ? ((0u - static_cast<uint64_t>(sa)) & mask) : a;
+                    else if (u == 1u && op == 0x0bu) r = (0u - static_cast<uint64_t>(sa)) & mask;
                     else if (u == 0u && op == 0x07u) {
                         if (sa < 0) r = (esize == 64u && static_cast<uint64_t>(sa) == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
                         else r = a;
@@ -3240,8 +3269,7 @@ struct Interp {
                         double f = fp_trunc(u64_to_f64(v));
                         outD[p] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
                     } else if (isAbsNeg) {
-                        double f = u64_to_f64(v);
-                        outD[p] = f64_to_u64(u == 0u ? (f < 0.0 ? -f : f) : -f);
+                        outD[p] = u == 0u ? v & 0x7fffffffffffffffULL : v ^ 0x8000000000000000ULL;
                     } else if (isSqrt) {
                         outD[p] = f64_to_u64(__builtin_sqrt(u64_to_f64(v)));
                     } else outD[p] = v;
@@ -3264,8 +3292,7 @@ struct Interp {
                             double f = fp_trunc(static_cast<double>(u32_to_f32(bits)));
                             ob = (u == 0u) ? static_cast<uint32_t>(fp_to_i32(f)) : fp_to_u32(f);
                         } else if (isAbsNeg) {
-                            float f = u32_to_f32(bits);
-                            ob = f32_to_u32(u == 0u ? (f < 0.0f ? -f : f) : -f);
+                            ob = u == 0u ? bits & 0x7fffffffu : bits ^ 0x80000000u;
                         } else if (isSqrt) {
                             ob = f32_to_u32(__builtin_sqrtf(u32_to_f32(bits)));
                         }
@@ -3456,7 +3483,7 @@ struct Interp {
             if (size == 3u && op == 0x08u) { cpu->v[rd][0] = ((u == 0u) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
             if (size == 3u && op == 0x09u) { cpu->v[rd][0] = ((u == 0u) ? (a == 0ULL) : (sa <= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
             if (size == 3u && u == 0u && op == 0x0au) { cpu->v[rd][0] = (sa < 0) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
-            if (size == 3u && op == 0x0bu) { cpu->v[rd][0] = (u == 0u) ? (sa < 0 ? static_cast<uint64_t>(-sa) : a) : static_cast<uint64_t>(-sa); cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && op == 0x0bu) { cpu->v[rd][0] = (u == 0u && sa >= 0) ? a : 0u - static_cast<uint64_t>(sa); cpu->v[rd][1] = 0; return 0; }
             if (op == 0x07u) {
                 if (u == 0u) cpu->v[rd][0] = (sa < 0) ? ((esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize)) : a;
                 else cpu->v[rd][0] = (esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
@@ -3859,6 +3886,89 @@ void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
     else write_split_heap(mem, addr, 8, val);
 }
 
+// Host pointer for guest address addr and the bytes up to the end of its region.
+static uint8_t* resolve_span(const WasmAnyMemMap* m, uint64_t addr, uint64_t& avail, bool write) {
+    const WasmAnyMemRegion* r = nullptr;
+    uint64_t ro_end = 0;
+    const uint64_t seg = (addr - m->heap.base) >> WASMANY_HEAP_SEGMENT_SHIFT;
+    if (addr - m->heap.base < m->heap.len) r = &m->heap;
+    else if (addr - m->stack.base < m->stack.len) r = &m->stack;
+    else if (seg - 1u < WASMANY_HEAP_EXTRA_SEGMENTS && addr - m->heap_segments[seg - 1u].base < m->heap_segments[seg - 1u].len) {
+        r = &m->heap_segments[seg - 1u];
+    } else if (addr - m->img.base < m->img.len) {
+        r = &m->img;
+        ro_end = m->img_ro_end;
+    } else {
+        const uint32_t n = m->extra_count < WASMANY_MAX_EXTRA_REGIONS ? m->extra_count : WASMANY_MAX_EXTRA_REGIONS;
+        for (uint32_t i = 0; i < n && !r; i++) {
+            if (addr - m->extra[i].base < m->extra[i].len) { r = &m->extra[i]; ro_end = m->extra_ro_end[i]; }
+        }
+    }
+    if (!r || (write && addr - r->base < ro_end)) return nullptr;
+    avail = r->len - (addr - r->base);
+    return ptr_from_u64(r->ptr) + (addr - r->base);
+}
+
+// Runs the host function behind trampoline pc if it is a WasmAnyHostLeaf and all the
+// memory involved lies in one region per operand. Returns its cost in steps, or 0
+// with nothing changed: then the Go handler does it. The results are the handlers'.
+static uint64_t run_host_leaf(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint64_t pc) {
+    const uint64_t index = (pc - m->tramp_base) >> 2;
+    if (index >= m->host_leaf_len || (pc & 3u)) return 0;
+    const uint32_t kind = __atomic_load_n(&ptr_from_u64(m->host_leaves)[index], __ATOMIC_RELAXED);
+    if (kind == WASMANY_LEAF_NONE) return 0;
+    uint64_t* x = cpu->x;
+    if (kind == WASMANY_LEAF_RETURN) return 1;
+
+    const uint64_t kMax = 1u << 20;
+    uint64_t a_avail = 0, b_avail = 0;
+    const bool write = kind == WASMANY_LEAF_MEMMOVE || kind == WASMANY_LEAF_MEMSET || kind == WASMANY_LEAF_BZERO;
+    uint8_t* a = resolve_span(m, x[0], a_avail, write);
+    if (!a) return 0;
+    uint64_t n = kind == WASMANY_LEAF_BZERO ? x[1] : kind == WASMANY_LEAF_STRLEN || kind == WASMANY_LEAF_STRCMP ? kMax : x[2];
+    const uint8_t* b = nullptr;
+    if (kind == WASMANY_LEAF_MEMMOVE || kind == WASMANY_LEAF_MEMCMP || kind == WASMANY_LEAF_STRCMP || kind == WASMANY_LEAF_STRNCMP) {
+        b = resolve_span(m, x[1], b_avail, false);
+        if (!b) return 0;
+    } else {
+        b_avail = a_avail;
+    }
+    const uint64_t avail = a_avail < b_avail ? a_avail : b_avail;
+    uint64_t i = 0;
+    if (kind >= WASMANY_LEAF_STRLEN) {
+        const uint64_t limit = avail < kMax ? avail : kMax;
+        const uint64_t end = n < limit ? n : limit;
+        if (kind == WASMANY_LEAF_STRLEN) {
+            while (i < end && a[i]) i++;
+            if (i == end) return 0;
+            x[0] = i;
+        } else {
+            while (i < end && a[i] && a[i] == b[i]) i++;
+            if (i < end) x[0] = a[i] == b[i] ? 0 : a[i] < b[i] ? ~0ULL : 1;
+            else if (i == n && kind == WASMANY_LEAF_STRNCMP) x[0] = 0;
+            else return 0;
+        }
+        return 1 + (i >> 4);
+    }
+    if (n > avail || n > kMax) return 0;
+    switch (kind) {
+        case WASMANY_LEAF_MEMMOVE: __builtin_memmove(a, b, static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_MEMSET:  __builtin_memset(a, static_cast<int>(x[1] & 0xffu), static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_BZERO:   __builtin_memset(a, 0, static_cast<size_t>(n)); break;
+        case WASMANY_LEAF_MEMCMP:
+            while (n - i >= 8u && ld64_le(a + i) == ld64_le(b + i)) i += 8;
+            while (i < n && a[i] == b[i]) i++;
+            x[0] = i == n ? 0 : a[i] < b[i] ? ~0ULL : 1;
+            break;
+        case WASMANY_LEAF_MEMCHR:
+            while (i < n && a[i] != static_cast<uint8_t>(x[1])) i++;
+            x[0] = i == n ? 0 : x[0] + i;
+            break;
+        default: return 0;
+    }
+    return 1 + (n >> 4);
+}
+
 static uint32_t run_tier1(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
@@ -3889,6 +3999,11 @@ static uint32_t run_tier1(
             break;
         }
         if (__builtin_expect(pc >= tramp, 0)) {
+            if (uint64_t cost = run_host_leaf(cpu, mem, pc)) {
+                executed += cost;
+                pc = cpu->x[30];
+                continue;
+            }
             exit_reason = WASMANY_EXIT_TRAMPOLINE;
             break;
         }
@@ -4181,6 +4296,15 @@ uint32_t wasmany_exec_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32
 double wasmany_fma64(double a, double b, double c) { return fp_fma64(a, b, c); }
 
 #if defined(__wasm__)
+// 64 exits within a window of 2^20 instructions. fp_rare: window number, 8-bit count.
+static bool rare_fp_is_frequent(WasmAnyCPUState* cpu) {
+    const uint32_t window = static_cast<uint32_t>(cpu->steps >> 20) << 8;
+    cpu->fp_rare = (cpu->fp_rare & ~0xffu) == window ? cpu->fp_rare + 1u : window + 1u;
+    if ((cpu->fp_rare & 0xffu) < 64u) return false;
+    cpu->fp_rare = window;
+    return true;
+}
+
 uint32_t wasmany_arm64_exec(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
@@ -4194,18 +4318,34 @@ uint32_t wasmany_arm64_exec(
     uint32_t reason;
     for (;;) {
         uint64_t pc = cpu->pc;
-        if (pc == cpu->sentinel_pc) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
-        if (pc >= tramp) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
+        if (__builtin_expect(pc == cpu->sentinel_pc, 0)) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
         uint64_t steps = cpu->steps;
-        if (steps >= end) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
+        if (__builtin_expect(steps >= end, 0)) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
+        if (__builtin_expect(pc >= tramp, 0)) {
+            uint64_t cost = run_host_leaf(cpu, mem, pc);
+            if (!cost) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
+            cpu->steps += cost;
+            cpu->pc = cpu->x[30];
+            continue;
+        }
 
         WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
-        if (slot && (slot->tag & WASMANY_PROF_COMPILED)) {
+        if (__builtin_expect(slot && (slot->tag & WASMANY_PROF_COMPILED), 1)) {
             Region fn = reinterpret_cast<Region>(static_cast<uintptr_t>(slot->val));
             reason = fn(cpu, mem, end - steps);
-            cpu->t2_steps += cpu->steps - steps;
-            cpu->t2_calls++;
-            if (reason == WASMANY_EXIT_CONTINUE) continue;
+            uint64_t delta = cpu->steps - steps;
+            cpu->t2_steps += delta;
+            if (__builtin_expect(reason == WASMANY_EXIT_CONTINUE, 1)) {
+                cpu->t2_calls++;
+                continue;
+            }
+            if (delta || reason != WASMANY_EXIT_COMPILED_PC) cpu->t2_calls++;
+            if (reason != WASMANY_EXIT_COMPILED_PC) break;
+            // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
+            // rare case it has no code for.
+            if (cpu->fp_mode == 0u && rare_fp_is_frequent(cpu)) { reason = WASMANY_EXIT_RARE_FP; break; }
+            reason = run_tier1(cpu, mem, profile, epoch, end - steps);
+            if (reason == WASMANY_EXIT_COMPILED_PC) continue;
             break;
         }
         // Tier-2 arrived somewhere that is not compiled: this is how return sites

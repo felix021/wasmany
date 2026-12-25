@@ -33,3 +33,19 @@ func TestYieldLetsHostRunWithoutTimerDelay(t *testing.T) {
 		t.Errorf("100 host turns took %v", d)
 	}
 }
+
+// A callback that JS is waiting on cannot also wait for the event loop.
+func TestYieldInsideSyncDoesNotWaitForHost(t *testing.T) {
+	lastHostTurn = time.Time{}
+	yielded := false
+	cb := js.FuncOf(func(js.Value, []js.Value) any {
+		Sync(Yield)
+		yielded = true
+		return nil
+	})
+	defer cb.Release()
+	cb.Invoke()
+	if !yielded || syncDepth != 0 {
+		t.Fatalf("callback finished: %v, depth %d", yielded, syncDepth)
+	}
+}

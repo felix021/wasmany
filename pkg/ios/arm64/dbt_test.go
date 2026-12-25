@@ -70,7 +70,7 @@ const { performance } = require('perf_hooks');
 
   // Layout inside linear memory:
   //   0x010000: C++ shadow stack (64 KB, top = 0x020000)
-  //   0x020000: WasmAnyCPUState (896 B)
+  //   0x020000: WasmAnyCPUState (912 B)
   //   0x021000: WasmAnyMemMap (9 KB)
   //   0x030000: ProfileTable (128 KB)
   //   0x050000: Scratch Arena (256 KB)

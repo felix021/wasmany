@@ -17,6 +17,7 @@ import (
 	"syscall/js"
 	"time"
 
+	"github.com/felix021/wasmany/internal/guesttime"
 	"github.com/felix021/wasmany/pkg/hwsim"
 	"github.com/felix021/wasmany/pkg/netbus"
 	"github.com/felix021/wasmany/pkg/preferences"
@@ -75,31 +76,31 @@ type sessionFiles struct {
 }
 
 type appSession struct {
-	files           sessionFiles
-	closeSQLite     func()
-	backgrounded    bool
-	bgMu            sync.Mutex
-	setBackgrounded func(bool)
-	dialogActions   chan func()
-	bootDone        chan struct{}
-	mu              sync.Mutex
-	platform        string // "ios" | "android"
-	appName         string
-	bundleID        string
-	proxyPrefix     string
-	origin          string
-	authMu          sync.RWMutex
-	authToken       string
-	rewrites        []urlRewrite
-	lastVideoSource string
+	files            sessionFiles
+	closeSQLite      func()
+	backgrounded     bool
+	bgMu             sync.Mutex
+	setBackgrounded  func(bool)
+	dialogActions    chan func()
+	bootDone         chan struct{}
+	mu               sync.Mutex
+	platform         string // "ios" | "android"
+	appName          string
+	bundleID         string
+	proxyPrefix      string
+	origin           string
+	authMu           sync.RWMutex
+	authToken        string
+	rewrites         []urlRewrite
+	lastVideoSource  string
 	onLog            js.Value
 	onUIUpdate       js.Value
 	onOpenURL        js.Value
 	onClipboardWrite js.Value
 	onEvalJS         js.Value
-	onNeedVSync     js.Value
-	onVFSChange     js.Value
-	stopCh          chan struct{}
+	onNeedVSync      js.Value
+	onVFSChange      js.Value
+	stopCh           chan struct{}
 
 	ios     iosSessionState
 	android androidSessionState
@@ -641,19 +642,19 @@ func main() {
 			}
 
 			s := &appSession{
-				platform:    platform,
-				proxyPrefix: bopts.proxyPrefix,
-				origin:      bopts.origin,
-				authToken:   bopts.authToken,
-				rewrites:    bopts.rewrites,
+				platform:         platform,
+				proxyPrefix:      bopts.proxyPrefix,
+				origin:           bopts.origin,
+				authToken:        bopts.authToken,
+				rewrites:         bopts.rewrites,
 				onLog:            onLog,
 				onUIUpdate:       onUI,
 				onOpenURL:        onOpenURL,
 				onClipboardWrite: onClipboardWrite,
 				onEvalJS:         onEvalJS,
-				onNeedVSync: onNeedVSync,
-				onVFSChange: onVFSChange,
-				stopCh:      make(chan struct{}),
+				onNeedVSync:      onNeedVSync,
+				onVFSChange:      onVFSChange,
+				stopCh:           make(chan struct{}),
 			}
 			defer func() {
 				if sess != s {
@@ -868,16 +869,25 @@ func main() {
 	}))
 
 	api.Set("setClipboard", js.FuncOf(func(this js.Value, args []js.Value) any {
-		if sess != nil && len(args) >= 1 {
-			sess.mu.Lock()
-			if sess.platform == "ios" {
-				sess.setClipboardIOS(args[0].String())
-			} else {
-				sess.setClipboardAndroid(args[0].String())
-			}
-			sess.mu.Unlock()
+		if len(args) < 1 {
+			return nil
 		}
-		return nil
+		s, text := sess, args[0].String()
+		// The lock's holder may be waiting for the event loop, which a
+		// synchronous Lock here would block for good.
+		return makePromise(func() (any, error) {
+			if s == nil {
+				return nil, nil
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.platform == "ios" {
+				s.setClipboardIOS(text)
+			} else {
+				s.setClipboardAndroid(text)
+			}
+			return nil, nil
+		})
 	}))
 
 	api.Set("videoEnded", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -1310,7 +1320,10 @@ func main() {
 			return "{}"
 		}
 		if s.platform == "harmony" {
-			return s.getHarmonyJSON()
+			// A dirty page renders here, inside the callback.
+			var wire string
+			guesttime.Sync(func() { wire = s.getHarmonyJSON() })
+			return wire
 		}
 		return s.snapshotJSON()
 	}))

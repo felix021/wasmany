@@ -42,6 +42,38 @@ func TestTemporaryDetachAndReattach(t *testing.T) {
 	}
 }
 
+// A view has a handler exactly while it is in a window, and it runs on the main looper.
+func TestViewHandlerFollowsWindow(t *testing.T) {
+	e := rowLayout()
+	v := e.VM
+	view := v.NewObject("Landroid/view/View;")
+	handler := func() *vm.Object {
+		t.Helper()
+		h, ex := v.CallVirtual(view, "getHandler", "()Landroid/os/Handler;")
+		if ex != nil {
+			t.Fatal(v.FormatException(ex))
+		}
+		return h.Ref
+	}
+	if handler() != nil {
+		t.Fatal("a detached view has a handler")
+	}
+	e.setViewWindow(e.getViewNode(view), true)
+	h := handler()
+	if h == nil || h != handler() {
+		t.Fatal("an attached view needs one stable handler")
+	}
+	got, ex := v.CallVirtual(h, "getLooper", "()Landroid/os/Looper;")
+	want, ex2 := v.CallStatic("Landroid/os/Looper;", "getMainLooper", "()Landroid/os/Looper;")
+	if ex != nil || ex2 != nil || got.Ref == nil || got.Ref != want.Ref {
+		t.Fatal("the handler does not use the main looper")
+	}
+	e.setViewWindow(e.getViewNode(view), false)
+	if handler() != nil {
+		t.Fatal("the handler outlived the window")
+	}
+}
+
 func TestViewAnimationFrames(t *testing.T) {
 	e := rowLayout()
 	v := e.VM

@@ -150,6 +150,7 @@ static constexpr uint8_t OP_F32_DIV   = 0x95;
 static constexpr uint8_t OP_F32_MIN   = 0x96;
 static constexpr uint8_t OP_F32_MAX   = 0x97;
 static constexpr uint8_t OP_F64_ABS   = 0x99;
+static constexpr uint8_t OP_F64_NE     = 0x62;
 static constexpr uint8_t OP_F64_NEG   = 0x9a;
 static constexpr uint8_t OP_F64_SQRT  = 0x9f;
 static constexpr uint8_t OP_F64_ADD   = 0xa0;

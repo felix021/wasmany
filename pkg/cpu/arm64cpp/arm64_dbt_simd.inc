@@ -11,7 +11,7 @@ void getQ(uint32_t r) {
 }
 void setQ(uint32_t r) {
     if (dry) { dry_vw |= 1u << r; return; }
-    w.local_set(loc_v[r]);
+    w.local_set(checking ? loc_vchk : loc_v[r]);
 }
 void getLo(uint32_t r) { getQ(r); w.simd_lane(wasm::V_I64X2_EXTRACT, 0); }
 void getHi(uint32_t r) { getQ(r); w.simd_lane(wasm::V_I64X2_EXTRACT, 1); }
@@ -82,42 +82,76 @@ bool mul_lanes(uint32_t size, A a, B b) {
     return true;
 }
 
-// Widened singles c, a, b on the stack -> a * b + c, ready to be
-// demoted. The product is exact, so demoting the rounded sum r is wrong only if r
-// lies on a tie between two singles, or is subnormal as a single; then r is first
-// moved to the odd neighbour of the exact sum. See fp_fused in Tier-1.
-void fused_f64x2() {
-    const uint32_t c = loc_vf[0], p = loc_vf[1], r = loc_vf[2], t = loc_vf[3];
-    const uint64_t kLow = 0x1fffffffULL, kTie = 0x10000000ULL, kMinNormal = 0x3810000000000000ULL;
-    w.simd(0xf2);
+// Fused multiply-add on singles, computed in double. The product is exact, so demoting
+// the rounded sum r is wrong only if r lies on a tie between two singles, or is
+// subnormal as a single; then r is first moved to the odd neighbour of the exact sum.
+// See fp_fused in Tier-1. emit_fp_run looks for those two cases and NaNs at the end of
+// a run, in what this gathers in loc_acc; with rare_fp_inline there is code for them here.
+// getC, getA and getB push the widened operands of half h.
+template <typename C, typename A, typename B>
+void fused_single(uint32_t halves, C getC, A getA, B getB) {
+    const uint32_t* r = &loc_vf[0];
+    const uint32_t p = loc_vf[2], t = loc_vf[3];
+    auto demote = [&]() {
+        w.local_get(r[0]); w.simd(0x5e);
+        if (halves == 2u) { w.local_get(r[1]); w.simd(0x5e); shuffle(3, [](uint32_t i) { return i * 2u; }); }
+    };
+    for (uint32_t h = 0; h < halves; h++) {
+        getA(h); getB(h); w.simd(0xf2); getC(h); w.simd(0xf0);
+        if (!dry) w.local_set(r[h]);
+    }
     if (dry) return;
-    w.local_set(p); w.local_set(c);
-    w.local_get(p); w.local_get(c); w.simd(0xf0); w.local_set(r);
-    w.local_get(r); w.v128_const(kLow, kLow); w.simd(wasm::V_AND); w.v128_const(kTie, kTie); w.simd(0xd6);
-    w.local_get(r); w.simd(0xec); w.v128_const(kMinNormal, kMinNormal); w.simd(0x49);
-    w.simd(wasm::V_OR); w.simd(0x53);
+    if (!rare_fp_inline) {
+        auto gather = [&](uint32_t acc, uint32_t op) {
+            if (acc_valid) { w.local_get(loc_acc[acc]); w.simd(op); }
+            w.local_set(loc_acc[acc]);
+        };
+        // 2|x| - 1 wraps for zero and is below 2^24 up to the least normal number.
+        demote(); w.local_tee(t); w.local_get(t); w.simd(0xae); w.v128_const(~0ULL, ~0ULL); w.simd(0xae);
+        gather(0, 0xb7); // min_u
+        w.local_get(t); gather(1, 0xe4); // f32x4.add keeps a NaN
+        // The bits demoting drops, moved to the top: a tie is the least integer.
+        w.local_get(r[0]); w.local_get(r[halves - 1u]); shuffle(2, [](uint32_t i) { return i * 2u; });
+        w.i32_const(3); w.simd(0xab);
+        gather(2, 0xb6); // min_s
+        acc_valid = true;
+        w.local_get(t);
+        return;
+    }
+    // Good: zero, or above the least normal number (false for NaN), and not on a tie.
+    // V8 can build these constants in one instruction.
+    auto splat = [&](uint32_t v) { uint64_t d = (uint64_t{v} << 32) | v; w.v128_const(d, d); };
+    demote(); w.local_tee(t); w.simd(0xe0); splat(0x00800000u); w.simd(0x44);
+    w.local_get(t); w.v128_const(0, 0); w.simd(0x41); w.simd(wasm::V_OR);
+    w.local_get(r[0]); w.local_get(r[halves - 1u]); shuffle(2, [](uint32_t i) { return i * 2u; });
+    w.i32_const(3); w.simd(0xab); splat(0x80000000u); w.simd(icmp(2, 0));
+    w.simd(wasm::V_ANDNOT);
+    w.simd(0xa3); w.u8(wasm::OP_I32_EQZ);
     w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
-        w.local_get(r); w.local_get(p); w.simd(0xf1); w.local_set(t);
-        w.local_get(p); w.local_get(r); w.local_get(t); w.simd(0xf1); w.simd(0xf1);
-        w.local_get(c); w.local_get(t); w.simd(0xf1);
-        w.simd(0xf0); w.local_set(t);                                       // rounding error of r
-        w.local_get(r);
-        w.local_get(t); w.local_get(r); w.simd(wasm::V_XOR); w.i32_const(63); w.simd(0xcc);
-        w.v128_const(1, 1); w.simd(wasm::V_OR);                             // +1 away from zero, -1 towards it
-        w.local_get(t); w.simd(0xec); w.v128_const(0, 0); w.simd(0x4a);     // if inexact
-        w.simd(wasm::V_AND);
-        w.local_get(r); w.v128_const(1, 1); w.simd(wasm::V_AND); w.v128_const(1, 1); w.simd(0xd1);
-        w.simd(wasm::V_AND);                                                // and even
-        w.simd(0xce);
-        w.local_set(r);
+        for (uint32_t h = 0; h < halves; h++) { any_nan(r[h], true); w.br_if(1); } // to nan_exit
+        for (uint32_t h = 0; h < halves; h++) {
+            getA(h); getB(h); w.simd(0xf2); w.local_set(p);
+            w.local_get(r[h]); w.local_get(p); w.simd(0xf1); w.local_set(t);
+            w.local_get(p); w.local_get(r[h]); w.local_get(t); w.simd(0xf1); w.simd(0xf1);
+            getC(h); w.local_get(t); w.simd(0xf1);
+            w.simd(0xf0); w.local_set(t);                                   // rounding error of r
+            w.local_get(r[h]);
+            w.local_get(t); w.local_get(r[h]); w.simd(wasm::V_XOR); w.i32_const(63); w.simd(0xcc);
+            w.v128_const(1, 1); w.simd(wasm::V_OR);                         // +1 away from zero, -1 towards it
+            w.local_get(t); w.simd(0xec); w.v128_const(0, 0); w.simd(0x4a); // if inexact
+            w.simd(wasm::V_AND);
+            w.local_get(r[h]); w.v128_const(1, 1); w.simd(wasm::V_AND); w.v128_const(1, 1); w.simd(0xd1);
+            w.simd(wasm::V_AND);                                            // and even
+            w.simd(0xce);
+            w.local_set(r[h]);
+        }
     w.u8(wasm::OP_END);
-    w.local_get(r);
+    demote();
 }
 
 // Lanewise fused multiply-add of pushed closures: d + n * m, or d - n * m.
 template <typename N, typename M>
-void fmla(bool d64, bool neg, uint32_t rd, uint32_t rn, N getN, M getM) {
-    (void)rn;
+void fmla(bool d64, bool q, bool neg, uint32_t rd, N getN, M getM) {
     if (d64) {
         for (uint32_t p = 0; p < 2u; p++) {
             getN(); w.simd_lane(wasm::V_F64X2_EXTRACT, p); if (neg) w.u8(wasm::OP_F64_NEG);
@@ -130,19 +164,15 @@ void fmla(bool d64, bool neg, uint32_t rd, uint32_t rn, N getN, M getM) {
         w.simd_lane(wasm::V_F64X2_REPLACE, 1);
         return;
     }
-    for (uint32_t p = 0; p < 2u; p++) {
-        auto widen = [&](auto get) {
-            get();
-            if (p) { w.v128_const(0, 0); shuffle(3, [](uint32_t) { return 1u; }); }
-            w.simd(0x5f);
-        };
-        widen([&]() { getQ(rd); });
-        widen(getN); if (neg) w.simd(0xed);
-        widen(getM);
-        fused_f64x2();
-        w.simd(0x5e);
-    }
-    shuffle(3, [](uint32_t i) { return i * 2u; });
+    auto widen = [&](auto get, uint32_t h) {
+        get();
+        if (h) { w.v128_const(0, 0); shuffle(3, [](uint32_t) { return 1u; }); }
+        w.simd(0x5f);
+    };
+    fused_single(q ? 2 : 1,
+                 [&](uint32_t h) { widen([&]() { getQ(rd); }, h); },
+                 [&](uint32_t h) { widen(getN, h); if (neg) w.simd(0xed); },
+                 [&](uint32_t h) { widen(getM, h); });
 }
 
 // FMAX/FMIN (nm = false) or the maxNum forms, which prefer a number over a quiet NaN.
@@ -154,6 +184,135 @@ void fminmax(bool d64, bool is_min, bool nm, A a, B b) {
     a(); b(); a(); a(); w.simd(eq); w.simd(wasm::V_BITSELECT);
     b(); a(); b(); b(); w.simd(eq); w.simd(wasm::V_BITSELECT);
     w.simd(op);
+}
+
+// Wasm leaves the bits of a NaN result open, so these instructions test for one and
+// hand the rare hit to Tier-1. Multiply-add and FMAXNM never map to a single host
+// instruction; the rest only need the test where the host's own NaN rules differ.
+bool wants_nan_check(uint32_t ins) const {
+    if ((ins & 0x7f000000u) == 0x1f000000u || is_minmaxnm(ins)) return true;
+    if ((ins & 0x9f20fc00u) == 0x0e20cc00u) return true;                             // FMLA, FMLS
+    const uint32_t op = (ins >> 12) & 15u;
+    const bool elem = (ins & 0x9f000400u) == 0x0f000000u && ((ins >> 22) & 3u) >= 2u;
+    if (elem && (op == 1u || op == 5u)) return !((ins >> 29) & 1u);
+    if (host_is_arm) return false;
+    if (elem && op == 9u) return true;
+    if ((ins & 0xff200000u) == 0x1e200000u) return (ins & 0xc00u) == 0x800u || ((ins & 0x7c00u) == 0x4000u && ((ins >> 15) & 63u) >= 3u);
+    if ((ins & 0x9f20c400u) == 0x0e20c400u) { uint32_t o = (ins >> 11) & 7u; return o != 4u && o != 5u; } // three same
+    if ((ins & 0x9f3e0c00u) == 0x0e200800u) { // sqrt, rounding, float conversion (exclude FCVTZS/U, SCVTF/UCVTF)
+        uint32_t o = (ins >> 12) & 31u;
+        return o >= 0x16u && o != 0x1bu && o != 0x1du;
+    }
+    return false;
+}
+static bool is_fp_data(uint32_t ins) { return (ins & 0x0e000000u) == 0x0e000000u; }
+// FMADD and relatives, FMLA and FMLS on single precision
+static bool is_fused_single(uint32_t ins) {
+    if ((ins & 0x7f000000u) == 0x1f000000u) return ((ins >> 22) & 3u) == 0u;
+    if ((ins & 0x9f60fc00u) == 0x0e20cc00u) return true;
+    return (ins & 0x9fc0b400u) == 0x0f801000u; // by element; bit 14 is FMLS
+}
+static bool is_minmaxnm(uint32_t ins) {
+    return (ins & 0xff20ec00u) == 0x1e206800u || (ins & 0x9f20fc00u) == 0x0e20c400u || (ins & 0x8f3efc00u) == 0x0e30c800u;
+}
+void any_nan(uint32_t local, bool d) {
+    w.local_get(local); w.local_get(local); w.simd(d ? 0x48u : 0x42u); // ne
+    w.simd(0x53);                                                      // v128.any_true
+}
+// Stop in front of an instruction; the dispatcher continues in Tier-1. That keeps calls
+// and register reloads out of loops.
+void leave_to_tier1(uint32_t bi, uint32_t index, uint64_t pc) {
+    w.local_get(loc_steps); w.i64_const(static_cast<int64_t>(blocks[bi].count - index)); w.u8(wasm::OP_I64_SUB);
+    w.local_set(loc_steps);
+    w.i64_const(static_cast<int64_t>(pc)); w.i32_const(WASMANY_EXIT_COMPILED_PC);
+    w.br(exit_depth(1));
+}
+void emit_rare_fp(uint32_t bi, uint32_t index, uint32_t ins, uint64_t pc) {
+    if (rare_fp_inline) emit_via_tier1(bi, index, ins, pc, 1);
+    else leave_to_tier1(bi, index, pc);
+}
+
+// A run of instructions that only write V registers, starting with a fused multiply-add
+// on singles, shares one test at its end. If that fails, the overwritten registers get
+// their old values back and Tier-1 repeats the run. Returns the length, 0 if none starts here.
+uint32_t emit_fp_run(uint32_t bi, uint32_t index) {
+    const BasicBlock& bb = blocks[bi];
+    const uint32_t* code = &insns[bb.insns_off];
+    if (rare_fp_inline || !is_fp_data(code[index]) || !is_fused_single(code[index])) return 0;
+    uint32_t n = 0, end = index, written = 0;
+    for (uint32_t i = index; i < bb.count && i - index < 32u; i++) {
+        if (!is_fp_data(code[i]) || is_via_tier1[bb.insns_off + i]) break;
+        const bool fused = is_fused_single(code[i]);
+        if (!fused && wants_nan_check(code[i])) break;
+        const InsInfo in = analyze(code[i], bb.start_pc + uint64_t{i} * 4u);
+        if (in.write_mask || in.writes_nzcv) break;
+        written |= in.v_write;
+        if (static_cast<uint32_t>(__builtin_popcount(written)) > MAX_FP_SAVE) break;
+        if (fused) end = i + 1u;
+    }
+    if (end == index) return 0;
+    uint32_t saved[MAX_FP_SAVE];
+    written = 0;
+    acc_valid = false;
+    w.u8(wasm::OP_BLOCK); w.u8(wasm::BLK_VOID);
+        w.u8(wasm::OP_BLOCK); w.u8(wasm::BLK_VOID);
+            for (uint32_t i = index; i < end; i++) {
+                uint32_t fresh = analyze(code[i], bb.start_pc + uint64_t{i} * 4u).v_write & ~written;
+                written |= fresh;
+                for (; fresh; fresh &= fresh - 1u) {
+                    saved[n] = static_cast<uint32_t>(__builtin_ctz(fresh));
+                    w.local_get(loc_v[saved[n]]); w.local_set(loc_save[n]);
+                    n++;
+                }
+                emit_fpsimd(code[i]);
+            }
+            w.local_get(loc_acc[0]); w.v128_const(0x00ffffff00ffffffULL, 0x00ffffff00ffffffULL); w.simd(icmp(2, 5));
+            w.local_get(loc_acc[1]); w.local_get(loc_acc[1]); w.simd(0x41); w.simd(wasm::V_AND);
+            w.local_get(loc_acc[2]); w.v128_const(0x8000000080000000ULL, 0x8000000080000000ULL); w.simd(icmp(2, 1)); w.simd(wasm::V_AND);
+            w.simd(0xa3); w.br_if(1);
+        w.u8(wasm::OP_END);
+        while (n--) { w.local_get(loc_save[n]); w.local_set(loc_v[saved[n]]); }
+        leave_to_tier1(bi, index, bb.start_pc + uint64_t{index} * 4u);
+    w.u8(wasm::OP_END);
+    return end - index;
+}
+void emit_fpsimd_checked(uint32_t bi, uint32_t index, uint32_t ins, uint64_t pc) {
+    const uint32_t rd = ins & 31u, rn = (ins >> 5) & 31u, rm = (ins >> 16) & 31u;
+    const bool d = (ins >> 22) & 1u;
+    if (is_fused_single(ins)) { // only with rare_fp_inline; fused_single tests for NaN itself
+        w.u8(wasm::OP_BLOCK); w.u8(wasm::BLK_VOID);
+            w.u8(wasm::OP_BLOCK); w.u8(wasm::BLK_VOID); // nan_exit
+                emit_fpsimd(ins);
+                w.br(1);
+            w.u8(wasm::OP_END);
+            emit_rare_fp(bi, index, ins, pc);
+        w.u8(wasm::OP_END);
+        return;
+    }
+    checking = true;
+    emit_fpsimd(ins);
+    checking = false;
+    if (is_minmaxnm(ins)) { // the wrong answer to a signalling NaN may be a number
+        any_nan(loc_v[rn], d);
+        if ((ins & 0x8f3efc00u) != 0x0e30c800u) { any_nan(loc_v[rm], d); w.u8(wasm::OP_I32_OR); }
+    } else {
+        bool d_out = d;
+        if ((ins & 0xff207c00u) == 0x1e204000u) { // scalar FCVT s,d / d,s
+            uint32_t opc = (ins >> 15) & 0x3fu;
+            if (opc == 4u) d_out = false;
+            else if (opc == 5u) d_out = true;
+        } else if ((ins & 0x9f3e0c00u) == 0x0e200800u) { // vector FCVTN(2) / FCVTL(2)
+            uint32_t op2 = (ins >> 12) & 31u;
+            if (op2 == 0x16u) d_out = false;
+            else if (op2 == 0x17u) d_out = true;
+        }
+        any_nan(loc_vchk, d_out);
+    }
+    w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+        emit_rare_fp(bi, index, ins, pc);
+    w.u8(wasm::OP_ELSE);
+        w.local_get(loc_vchk); w.local_set(loc_v[rd]);
+    w.u8(wasm::OP_END);
 }
 
 bool emit_fpsimd(uint32_t ins) {
@@ -170,11 +329,10 @@ bool emit_fpsimd(uint32_t ins) {
             getFD(ra); if (o1) w.u8(wasm::OP_F64_NEG);
             w.call(FN_FMA64);
         } else {
-            getQ(ra); w.simd(0x5f); if (o1) w.simd(0xed);
-            getQ(rn); w.simd(0x5f); if (o0 != o1) w.simd(0xed);
-            getQ(rm); w.simd(0x5f);
-            fused_f64x2();
-            w.simd(0x5e);
+            fused_single(1,
+                         [&](uint32_t) { getQ(ra); w.simd(0x5f); if (o1) w.simd(0xed); },
+                         [&](uint32_t) { getQ(rn); w.simd(0x5f); if (o0 != o1) w.simd(0xed); },
+                         [&](uint32_t) { getQ(rm); w.simd(0x5f); });
             w.v128_const(0xffffffffULL, 0); w.simd(wasm::V_AND);
             setQ(rd);
             return true;
@@ -511,7 +669,7 @@ bool emit_3same(uint32_t rd, uint32_t rn, uint32_t rm, bool q, bool u, uint32_t 
     if (!u) {
         switch (op) {
             case 0x18: fminmax(d, alt, true, n, m); break;
-            case 0x19: fmla(d, alt, rd, rn, n, m); break;
+            case 0x19: fmla(d, q, alt, rd, n, m); break;
             case 0x1a: n(); m(); w.simd(base + (alt ? 1u : 0u)); break;
             case 0x1c: if (alt) return false; n(); m(); w.simd(cmp); break;
             case 0x1e: fminmax(d, alt, false, n, m); break;
@@ -651,19 +809,35 @@ bool emit_across(uint32_t rd, uint32_t rn, bool q, bool u, uint32_t size, uint32
     return true;
 }
 
+// Widening multiply of the low or high halves.
+template <typename A, typename B>
+void mul_wide(A a, B b, uint32_t size, bool high, bool u, bool square = false) {
+    const uint32_t form = (high ? 1u : 0u) + (u ? 2u : 0u);
+    if ((high || square) && !host_is_arm) {
+        // V8's baseline compiler on x64 miscompiles extmul_high when the result
+        // takes the register of an operand, and extmul_low of a value by itself.
+        a(); w.simd(by_size(0x87, size) + form);
+        b(); w.simd(by_size(0x87, size) + form);
+        w.simd(by_size(0x75, size + 1u));
+        return;
+    }
+    a(); b(); w.simd(by_size(0x9c, size) + form);
+}
+
 bool emit_3diff(uint32_t rd, uint32_t rn, uint32_t rm, bool q, bool u, uint32_t size, uint32_t op) {
     if (size == 3u) return false;
     uint32_t half = (q ? 1u : 0u) + (u ? 2u : 0u);
     auto wide = [&](uint32_t r) { getQ(r); w.simd(by_size(0x87, size) + half); };
+    auto mull = [&]() { mul_wide([&]() { getQ(rn); }, [&]() { getQ(rm); }, size, q, u, rn == rm); };
     uint32_t add = by_size(0x6e, size + 1u), sub = by_size(0x71, size + 1u);
     switch (op) {
         case 0x0: wide(rn); wide(rm); w.simd(add); break;      // ADDL
         case 0x1: getQ(rn); wide(rm); w.simd(add); break;      // ADDW
         case 0x2: wide(rn); wide(rm); w.simd(sub); break;      // SUBL
         case 0x3: getQ(rn); wide(rm); w.simd(sub); break;      // SUBW
-        case 0x8: getQ(rd); getQ(rn); getQ(rm); w.simd(by_size(0x9c, size) + half); w.simd(add); break; // MLAL
-        case 0xa: getQ(rd); getQ(rn); getQ(rm); w.simd(by_size(0x9c, size) + half); w.simd(sub); break; // MLSL
-        case 0xc: getQ(rn); getQ(rm); w.simd(by_size(0x9c, size) + half); break;                        // MULL
+        case 0x8: getQ(rd); mull(); w.simd(add); break; // MLAL
+        case 0xa: getQ(rd); mull(); w.simd(sub); break; // MLSL
+        case 0xc: mull(); break;                        // MULL
         default: return false;
     }
     setQ(rd);
@@ -679,7 +853,7 @@ bool emit_indexed(uint32_t ins, uint32_t rd, uint32_t rn, bool q, bool u, uint32
         if (d && (!q || l)) return false;
         auto e = [&]() { dup_elem(rm, d ? 3 : 2, d ? h : (h << 1) | l); };
         if (op == 9u) { n(); e(); w.simd(d ? 0xf2 : 0xe6); }
-        else fmla(d, op == 5u, rd, rn, n, e);
+        else fmla(d, q, op == 5u, rd, n, e);
         finishQ(rd, q);
         return true;
     }
@@ -696,7 +870,7 @@ bool emit_indexed(uint32_t ins, uint32_t rd, uint32_t rn, bool q, bool u, uint32
     }
     if (op == 2u || op == 6u || op == 0xau) { // MLAL / MLSL / MULL
         if (op != 0xau) getQ(rd);
-        n(); e(); w.simd(by_size(0x9c, size) + (q ? 1u : 0u) + (u ? 2u : 0u));
+        mul_wide(n, e, size, q, u);
         if (op != 0xau) w.simd(by_size(op == 2u ? 0x6e : 0x71, size + 1u));
         setQ(rd);
         return true;

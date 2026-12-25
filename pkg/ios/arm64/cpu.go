@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -25,6 +24,9 @@ type CPU struct {
 	PC            uint64
 	V             [32][2]uint64 // V0..V31 (low 64, high 64)
 	N, Z, C, O    bool          // NZCV flags (O = V overflow)
+	FPCR          uint32        // rounding and flushing modes; the C++ core obeys them, the Go interpreter does not
+	FPSR          uint32        // cumulative exception and saturation bits
+	FPExact       bool          // the guest looks at FPSR, so the core keeps every bit of it
 	Mem           *mem.Memory
 	TLSAddr       uint64
 	ThreadID      uint64
@@ -208,6 +210,15 @@ func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
 		nzcv |= 1 << 28
 	}
 	st.NZCV = nzcv
+	st.FPCR = c.FPCR & arm64cpp.FPCRMask
+	st.FPSR = c.FPSR & arm64cpp.FPSRMask
+	st.FPMode = 0
+	if st.FPCR != 0 {
+		st.FPMode = arm64cpp.FPControl
+	}
+	if c.FPExact {
+		st.FPMode |= arm64cpp.FPExact
+	}
 	if c.exclValid {
 		st.ExclValid = 1
 	} else {
@@ -230,6 +241,8 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 	c.Z = (st.NZCV & (1 << 30)) != 0
 	c.C = (st.NZCV & (1 << 29)) != 0
 	c.O = (st.NZCV & (1 << 28)) != 0
+	c.FPCR, c.FPSR = st.FPCR, st.FPSR
+	c.FPExact = st.FPMode&arm64cpp.FPExact != 0
 	c.exclValid = st.ExclValid != 0
 	if st.Steps != c.Steps {
 		atomic.AddUint64(&c.progressSteps, 1)
@@ -268,10 +281,8 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 		c.cppCtx = &arm64cpp.ExecContext{}
 	}
 	ctx := c.cppCtx
-	defaultQuantum := uint64(2_000_000)
-	if runtime.GOOS == "js" {
-		defaultQuantum = 500_000
-	}
+	// A few milliseconds: progressSteps moves once per quantum, and joining threads watch it.
+	const defaultQuantum uint64 = 500_000
 	const maxTrampBeforeYield uint64 = 1024
 	lastYieldSteps := c.Steps
 	trampSinceYield := uint64(0)
@@ -1196,6 +1207,13 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				}
 				c.setX(rt, nzcv)
 				return nil
+			case 0x5a20:
+				c.setX(rt, uint64(c.FPCR))
+				return nil
+			case 0x5a21:
+				c.FPExact = true
+				c.setX(rt, uint64(c.FPSR))
+				return nil
 			case 0x5f00: // CNTFRQ_EL0 (1 GHz -> 1 tick = 1 ns)
 				c.setX(rt, 1_000_000_000)
 				return nil
@@ -1230,6 +1248,11 @@ func (c *CPU) execBranchSys(ins uint32, nextPC *uint64) error {
 				c.Z = (val & (1 << 30)) != 0
 				c.C = (val & (1 << 29)) != 0
 				c.O = (val & (1 << 28)) != 0
+			} else if sysreg == 0x5a20 {
+				c.FPCR = uint32(val) & arm64cpp.FPCRMask
+			} else if sysreg == 0x5a21 {
+				c.FPExact = true
+				c.FPSR = uint32(val) & arm64cpp.FPSRMask
 			} else if sysreg == 0x5e82 { // TPIDR_EL0
 				c.TLSAddr = val
 			}
@@ -2534,9 +2557,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			case 3:
 				r = a - b
 			case 4:
-				r = math.Max(a, b)
+				r = fpMax(a, b)
 			case 5:
-				r = math.Min(a, b)
+				r = fpMin(a, b)
 			case 6:
 				r = maxNum(a, b)
 			case 7:
@@ -3835,9 +3858,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 							r = maxNum(a, b)
 						default:
 							if hi {
-								r = math.Min(a, b)
+								r = fpMin(a, b)
 							} else {
-								r = math.Max(a, b)
+								r = fpMax(a, b)
 							}
 						}
 						out[p] = math.Float64bits(r)
@@ -3878,9 +3901,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 								r = float32(maxNum(float64(a), float64(b)))
 							default:
 								if hi {
-									r = float32(math.Min(float64(a), float64(b)))
+									r = float32(fpMin(float64(a), float64(b)))
 								} else {
-									r = float32(math.Max(float64(a), float64(b)))
+									r = float32(fpMax(float64(a), float64(b)))
 								}
 							}
 							res |= uint64(math.Float32bits(r)) << (l * 32)
@@ -3909,14 +3932,14 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 							return a
 						}
 						if hi {
-							return math.Min(a, b)
+							return fpMin(a, b)
 						}
-						return math.Max(a, b)
+						return fpMax(a, b)
 					default: // FMAXP / FMINP
 						if hi {
-							return math.Min(a, b)
+							return fpMin(a, b)
 						}
-						return math.Max(a, b)
+						return fpMax(a, b)
 					}
 				}
 				if isF64 {
@@ -3984,10 +4007,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					case opcode == 0x1a && u == 1 && hi: // FABD
 						return 0, false, math.Abs(a - b)
 					case opcode == 0x1b && u == 0 && !hi: // FMULX
-						if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
-							return 0, false, 2.0
-						}
-						return 0, false, a * b
+						return 0, false, mulx(a, b)
 					case opcode == 0x1f && u == 0 && !hi: // FRECPS
 						return 0, false, recipStep(a, b, isF64)
 					default: // FRSQRTS (opcode==0x1f && u==0 && hi)
@@ -4605,14 +4625,14 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					return a
 				}
 				if b23 != 0 {
-					return math.Min(a, b)
+					return fpMin(a, b)
 				}
-				return math.Max(a, b)
+				return fpMax(a, b)
 			default: // FMAXP / FMINP
 				if b23 != 0 {
-					return math.Min(a, b)
+					return fpMin(a, b)
 				}
-				return math.Max(a, b)
+				return fpMax(a, b)
 			}
 		}
 		if sz == 1 {
@@ -4976,11 +4996,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				sh := 64 - esize
 				return int64(v<<sh) >> sh
 			}
-			minS := -(int64(1) << (esize - 1))
-			maxS := (int64(1) << (esize - 1)) - 1
 			sb := signExt(b)
-			// Long variants: SMLAL/UMLAL (op=2), SMLSL/UMLSL (op=6), SMULL/UMULL (op=a), SQDMLAL/SQDMLSL/SQDMULL (u=0, op=3/7/b)
-			if opcode == 0x2 || opcode == 0x6 || opcode == 0xa || (u == 0 && (opcode == 0x3 || opcode == 0x7 || opcode == 0xb)) {
+			// Long variants: SMLAL/UMLAL (op=2), SMLSL/UMLSL (op=6), SMULL/UMULL (op=a). execSIMDSat has the saturating ones.
+			if opcode == 0x2 || opcode == 0x6 || opcode == 0xa {
 				dsize := esize * 2
 				var dmask uint64 = ^uint64(0)
 				if dsize < 64 {
@@ -5014,31 +5032,6 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 						} else {
 							r = a * b
 						}
-					case 0x3, 0x7, 0xb: // SQDMLAL / SQDMLSL / SQDMULL
-						sa := signExt(a)
-						dmin := -(int64(1) << (dsize - 1))
-						dmax := (int64(1) << (dsize - 1)) - 1
-						prod := 2 * sa * sb
-						if sa == minS && sb == minS {
-							prod = dmax
-						}
-						var acc int64
-						if opcode == 0xb {
-							acc = prod
-						} else {
-							sd := int64(d<<(64-dsize)) >> (64 - dsize)
-							if opcode == 0x3 {
-								acc = sd + prod
-							} else {
-								acc = sd - prod
-							}
-						}
-						if acc > dmax {
-							acc = dmax
-						} else if acc < dmin {
-							acc = dmin
-						}
-						r = uint64(acc)
 					}
 					out[dw] |= (r & dmask) << dsh
 				}
@@ -5066,23 +5059,6 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 						r = (d - a*b) & mask
 					case u == 0 && opcode == 0x8: // MUL
 						r = (a * b) & mask
-					case u == 0 && (opcode == 0xc || opcode == 0xd): // SQDMULH / SQRDMULH
-						sa := signExt(a)
-						if sa == minS && sb == minS {
-							r = uint64(maxS) & mask
-						} else {
-							prod := 2 * sa * sb
-							if opcode == 0xd {
-								prod += int64(1) << (esize - 1)
-							}
-							qval := prod >> esize
-							if qval > maxS {
-								qval = maxS
-							} else if qval < minS {
-								qval = minS
-							}
-							r = uint64(qval) & mask
-						}
 					default:
 						ok = false
 					}
@@ -5117,11 +5093,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			case u == 1 && b23 == 1 && op == 0x1a: // FABD (S)
 				out = math.Float32bits(float32(math.Abs(a - b)))
 			case u == 0 && b23 == 0 && op == 0x1b: // FMULX (S)
-				if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
-					out = math.Float32bits(2.0)
-				} else {
-					out = math.Float32bits(float32(a * b))
-				}
+				out = math.Float32bits(float32(mulx(float64(a), float64(b))))
 			case u == 0 && b23 == 0 && op == 0x1c: // FCMEQ (S)
 				if a == b {
 					out = 0xffffffff
@@ -5163,11 +5135,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			case u == 1 && b23 == 1 && op == 0x1a: // FABD (D)
 				out = math.Float64bits(math.Abs(a - b))
 			case u == 0 && b23 == 0 && op == 0x1b: // FMULX (D)
-				if (a == 0 && math.IsInf(b, 0)) || (math.IsInf(a, 0) && b == 0) {
-					out = math.Float64bits(2.0)
-				} else {
-					out = math.Float64bits(a * b)
-				}
+				out = math.Float64bits(mulx(a, b))
 			case u == 0 && b23 == 0 && op == 0x1c: // FCMEQ (D)
 				if a == b {
 					out = ^uint64(0)
@@ -5206,7 +5174,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 	if c.execScalarAndExtSIMD(ins) {
 		return nil
 	}
-	if c.execCrypto(ins) {
+	if c.execCrypto(ins) || c.execSIMDSat(ins) {
 		return nil
 	}
 

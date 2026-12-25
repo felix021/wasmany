@@ -13,6 +13,8 @@
   const EXIT_STEP_BUDGET = 0;
   const EXIT_HOT_PC      = 6;
   const EXIT_IC_IVAU     = 10;
+  const EXIT_RARE_FP = 11;
+  const DBT_RARE_FP_INLINE = 1;
 
   const PROF_COMPILED    = 1;
   const PROF_BLACKLISTED = 2;
@@ -86,7 +88,7 @@
     // Compiled code belongs to one guest address space: HarmonyOS native modules
     // each map their own image at the same address. An epoch names one generation
     // of one space's code; profile slots of any other epoch are ignored.
-    const spaces = new Map(); // space id -> { epoch, entries: Map(pc -> table index), regions, lo, hi }
+    const spaces = new Map(); // space id -> { epoch, entries: Map(pc -> table index), regions, lo, hi, flags for the compiler }
     const freeSlots = [];
     let nextEpoch = 1;
     let regionCount = 0;
@@ -129,7 +131,7 @@
           flushSpace(spaces.get(oldest));
           spaces.delete(oldest);
         }
-        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0 };
+        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0, flags: 0 };
         spaces.set(id, space);
       }
       return space;
@@ -167,7 +169,7 @@
         for (const s of spaces.values()) flushSpace(s);
         stats.cacheEvictions++;
       }
-      const wasmLen = coreCompile(memPtr, BigInt(pc), arenaPtr, arenaCap, 512) >>> 0;
+      const wasmLen = coreCompile(memPtr, BigInt(pc), arenaPtr, arenaCap, 512, space.flags) >>> 0;
       if (wasmLen === 0) {
         coreMark(profilePtr, space.epoch, BigInt(pc), PROF_BLACKLISTED, 0);
         stats.blacklistedBlocks++;
@@ -219,6 +221,15 @@
       stats() {
         return Object.assign({ cacheSize: regionCount }, stats);
       },
+      // Returns run() bound to six uint32 arguments at argsPtr in linear memory. Passing
+      // them through syscall/js would cost Go more than the rest of a short call.
+      bindRun(argsPtr) {
+        const i = argsPtr >>> 2;
+        return () => {
+          syncViews();
+          return engine.run(u32[i], u32[i + 1], u32[i + 2], u32[i + 3], u32[i + 4], u32[i + 5]);
+        };
+      },
       // Execute up to maxSteps across Tier-1 & Tier-2 without returning to Go on internal transitions.
       run(cpuPtr, memPtr, profilePtr, arenaPtr, arenaCap, maxSteps) {
         syncViews();
@@ -242,6 +253,11 @@
             const rt = u32[(cpuPtr + OFF_LAST_INS) >>> 2] & 31;
             const line = rt === 31 ? 0 : readU64(cpuPtr + rt * 8) - (u32[(cpuPtr + rt * 8) >>> 2] & 63);
             invalidateRange(space, line, line + 64);
+          } else if (reason === EXIT_RARE_FP) {
+            if (space.flags !== DBT_RARE_FP_INLINE) {
+              space.flags = DBT_RARE_FP_INLINE;
+              flushSpace(space);
+            }
           } else {
             break;
           }

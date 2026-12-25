@@ -1463,21 +1463,6 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 		}
 		rt.CPU.X[0] = dst
 	})
-	rt.RegisterSymbol("_strncmp", func(rt *objc.Runtime) {
-		p1, p2, n := rt.CPU.X[0], rt.CPU.X[1], int(rt.CPU.X[2])
-		for i := 0; i < n; i++ {
-			c1 := rt.Mem.Read8(p1 + uint64(i))
-			c2 := rt.Mem.Read8(p2 + uint64(i))
-			if c1 != c2 {
-				rt.CPU.X[0] = uint64(int64(int(c1) - int(c2)))
-				return
-			}
-			if c1 == 0 {
-				break
-			}
-		}
-		rt.CPU.X[0] = 0
-	})
 	rt.RegisterSymbol("_bsearch", func(rt *objc.Runtime) {
 		key, base, nel, width, cmpFn := rt.CPU.X[0], rt.CPU.X[1], int(rt.CPU.X[2]), rt.CPU.X[3], rt.CPU.X[4]
 		if nel <= 0 || width == 0 || cmpFn == 0 {
