@@ -90,7 +90,60 @@ fuzzer 比较什么（读 `fuzz.js`/`native.c` 确认）：
 
 ## 4. Go 调用边界（EXIT_TRAMPOLINE -> Go -> handler）
 
-未完成
+### 4.1 现状（读码确认，未测耗时）
+
+公共路径（iOS 与 Android 共用 `pkg/ios/arm64/cpu.go:266-353` 的 `runUntilCpp`）：
+
+1. Tier-1 每条指令前检查 `pc >= tramp`（`arm64_interp.cpp:3891`），分发器 `wasmany_arm64_exec` 在 `4198` 检查。Tier-2 没有自己的 trampoline 出口：跳出区域时以 `EXIT_CONTINUE` 回到分发器（`arm64_dbt.cpp:1563`、`2040`），由分发器返回 2。
+2. `arm64-engine.js:245-246` 对 HOT_PC/IC_IVAU 之外的原因直接返回 Go。
+3. Go 侧 `syncFromCpp`（`cpu.go:225-245`）**整份复制** X[31]、SP、PC、V[32][2]、NZCV、独占监视器、步数；调用 `c.OnTrap`（`280-285`）；handler 未改 PC 则 `PC = X30`（`288`）；每 1024 次 trap 或一个步数量子调一次 `guesttime.Yield`；然后 `syncToCpp`（`188-223`）再整份复制一次，`bridge_wasm.go:66-88` 做一次 6 参数的 `jsRunFn.Invoke`。
+4. 每次「返回 guest」的宿主调用固定成本：2 次全量状态复制（X+V 即 760 字节）、1 次 Go→JS `Invoke`、1 次 JS→core 调用、JS 侧 1 次 Map 查找与 6 次 `readU64`。
+
+iOS（`pkg/ios/objc/runtime.go`）：
+
+- C 导入：`id = (pc - ImportBase)/4` → `rt.Img.ImportByID[id]`（map）→ `rt.SymbolHandlers[sym.Name]`（**按名字字符串查 map**）→ `fn(rt)`（`1089-1097`）。ID 从 0 起稠密，已有平行切片 `img.Imports`（`pkg/ios/macho/loader.go:342-363`）。分发器内无锁、无 defer、无分配、无 watchdog。
+- `objc_msgSend`（`dispatchMsgSend`，`1121-1203`）：选择子经 `SelByAddr[selPtr]` 缓存；类按「`ClassByAddr` → `HostObjs[ptr].Class` → guest isa」的顺序取，**Go 表优先于 guest 内存里的 isa**（`750-779`）；`LookupMethod` 沿 `Super` 逐级查 `Methods[sel]`（字符串键）。没有方法缓存。guest IMP 是尾跳（`PC = m.GuestIMP`，`1199`），宿主方法是直接 Go 调用。
+- 会改变分发结果的点：`class_addMethod`/`class_replaceMethod`（`1625`/`1641`）、`method_setImplementation`/`method_exchangeImplementations`（`1874`/`1887`，原地改 `*MethodEntry`）、`objc_allocateClassPair`/`registerClassPair`/`disposeClassPair`（`1581`/`1609`/`1620`）、`AddMethod`/`AddClassMethod`（`290`/`303`）、`EnsureClassForMetadata`（`716`）、`HostObjs` 的增删（含地址复用，`navigation_memory.go:193`）、`+initialize` 状态。未实现 `object_setClass` 与 KVO isa-swizzling。
+- 分配器与引用计数都是 Go 状态：`mem.Memory` 的 `allocs map[ptr]size`、`freeList map[size][]ptr`、bump 指针，受 `mu` 保护（`pkg/ios/mem/mem.go:44-76`、`292-371`、`423`）；`retain`/`release` 只改 `HostObj.Retains`（`runtime.go:2490-2500`）；`objc_autorelease*`、`objc_retainAutoreleased*`、`objc_opt_self`、`swift_retain/release` 是只保留 X0 的空操作。
+- `memcpy`/`memmove` 走 `ReadBytes`（**克隆 n 字节**）+ `WriteBytes`；`memcmp` 克隆两次；`memset`/`bzero` 跨堆段时静默不做；`strncmp` 逐字节 `Read8`（`frameworks/libsystem.go:76-109`、`cstring_search.go:17-25`、`bsd_net.go:1466`）。
+
+Android（`pkg/android/elfjni`）：
+
+- 按地址分发：`onTrap`（`runtime.go:489-577`）先 `isClosed()`、`threadActivity.Add(1)`、`trapMu.RLock`、`traps[pc]`。叶子路径（`leafTraps[pc]`，含 malloc/calloc/realloc/memcpy/memmove/memset/memcmp/memchr/strlen/strcmp/strncmp）直接调用；非叶子路径（含 **`free`**、`operator new/delete`、`pthread_mutex_*`）每次做一次 `runtime.Stack` 文本解析取 goroutine ID、两对互斥锁和一个 defer；JNI 函数再加 GIL，共三次 `runtime.Stack`。
+- trap 地址不是单一稠密区间：合成 `libc.so` 在 `0x7f80000000` 另有一组（`syself.go:320-357`）。应用自带的 libc 符号可以胜过宿主实现（`elf.go:588-670`）。
+- `TraceTraps` 打开时叶子路径关闭。
+
+### 4.2 本轮增量：核内叶子例程 + 整数 handler 表
+
+选这一项的理由：它不触碰任何 Go 拥有的状态，却能把最频繁的一类宿主调用（内存/字符串例程和空操作）的整个往返（两次全量复制、两次跨语言边界）消掉。另两个候选本轮不做，原因见 4.5。
+
+设计：
+
+1. **种类表。** `WasmAnyMemMap` 增加 `tramp_kind_ptr`/`tramp_kind_len`：Go 分配的字节数组，下标 `(pc - tramp_base) / 4`，值为例程编号，0 表示「回 Go」。Android 只覆盖主 trampoline 区间，合成 libc 区间保持 0。
+2. **核内执行。** `run_tier1` 与 `wasmany_arm64_exec` 在 `pc >= tramp` 处先查表。非 0 时在 C++ 内执行并令 `pc = x30`，不退出。首批例程：`memcpy`/`memmove`（一律按 memmove 语义）、`memset`/`bzero`、`memcmp`、`memchr`、`strlen`、`strcmp`/`strncmp`，以及「保留 X0 直接返回」的空操作类（iOS 的 `objc_autorelease*`、`objc_retainAutoreleased*`、`objc_opt_self`、`swift_retain`/`swift_release`）。Tier-2 不用改：它本来就经分发器出区域。
+3. **回退规则。** 例程开始前用 `MemMap` 把源、目的整段解析成宿主指针；任何一段不在同一区域内、未映射、落在只读前缀内、或长度超过上限（建议 1 MiB），就不做任何修改，照旧返回 `EXIT_TRAMPOLINE` 由 Go handler 处理。这样跨段 `memset` 的静默行为、Android `memcpy` 不查只读的行为都由原 handler 保持。
+4. **步数。** 每次例程计 `1 + n/16` 步并计入预算，长拷贝不会饿死 `guesttime.Yield`。
+5. **整数 handler 表（Go 侧）。** iOS 在 `AttachImage` 后建 `handlersByID []func(*Runtime)`，`handleTrap` 用下标取代两次 map 查找；`SymbolHandlers` 的写入统一经一个 setter，同时更新切片和种类表。
+
+### 4.3 失效与正确性规则
+
+- 种类表项只在「该符号当前绑定的 Go handler 就是内置的那一个」时为非 0。任何对 `SymbolHandlers[name]`/`traps[addr]` 的后续注册（例如 `bsd_net.go` 后注册的 `strncmp` 覆盖前一个）都必须清零或重设对应项。实现上以函数身份比较为准，不以名字为准。
+- Android 上若符号解析到应用自带的实现，本来就不经过 trampoline，表不受影响。
+- 跟踪与钩子：`TraceTraps`、`-trace-filter`、`TraceObjC` 任一打开时整表清零。`progressSteps`（`cpu.go:283`）与 Android 的 `threadActivity`、`isClosed()` 由核内例程跳过：存活检测改为同时看步数增量；关闭检查推迟到下一次真实退出（步数预算保证有上限）。这两点要在实现时加测试。
+- 方法调配、类变更与本增量无关（不缓存分发）。分配器状态不动：`malloc`/`free`/`calloc`/`realloc` 仍回 Go。
+- 空操作类只收录 Go handler 体确实为空的符号；`objc_retain`/`objc_release` 会改 `HostObj.Retains`，不收录。
+
+### 4.4 微基准与目标
+
+- guest 侧：一个 C 文件（放 `pkg/ios/arm64/testdata`），每个循环调用一个导入符号 N 次：`strlen`（16 字节串）、`memcpy`（64 字节）、`memset`（256 字节）、`memcmp`（32 字节）、一个空操作符号、以及一个保持回 Go 的对照符号；另有一个不调用的空循环用于扣除循环开销。
+- 宿主侧：Go benchmark，经 `web/tests/go_js_engine_exec.cjs` 以 js/wasm 运行（真实的 Go↔JS↔core 往返），报告「每次宿主调用纳秒数 =（有调用循环 − 空循环）/ N」。dbt 与 tier1 两种模式都跑，中位数取 7 次。
+- 目标：核内命中的例程每次调用 ≤ 对照符号的 1/10，且 `strlen(16)` 绝对值 ≤ 100 ns；对照符号（回 Go 路径）因整数表不慢于基线。
+- **基线未测量**：当前每次往返的纳秒数本计划没有实测值，上述 1/10 是按「两次 760 字节复制 + 一次 `Invoke`」估计的假设，第一步先把基线测出来再确认目标。
+
+### 4.5 本轮不做的两个候选及其前提
+
+- **核内 `objc_msgSend` 方法缓存。** 命中判断需要「接收者 → 类」，而现在 Go 表优先于 guest isa，核内看不到 `HostObjs`。要做必须先满足：缓存键用 guest 内存里的 isa 字与选择子指针；只在 Go 侧这次分发走的是「读 guest isa」分支、方法是 guest IMP、类已 `Initialized` 时填充；4.1 列出的每个变更点、以及任何「登记进 `HostObjs` 且其 `Class` 与内存 isa 不一致」的对象出现时，递增一个全局代数使整表失效。本轮只在 Go 侧加这个代数计数器并统计「若有缓存可命中的比例」，为下一轮提供数据。
+- **核内 `malloc`/`free`。** 分配器状态是 Go map，要么搬进线性内存，要么双写；两者都改变 `mem.Memory` 的并发模型（`mu`、`heapMapMu`、`regionGen`）。不在本轮范围。
 
 ## 5. 真实 .ipa / .apk / .hap 测试
 
