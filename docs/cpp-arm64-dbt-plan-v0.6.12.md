@@ -147,15 +147,129 @@ Android（`pkg/android/elfjni`）：
 
 ## 5. 真实 .ipa / .apk / .hap 测试
 
-未完成
+### 5.1 入口选择
+
+| 入口 | 覆盖的引擎 | 用途 |
+|---|---|---|
+| `wasmany-cli -app <pkg> -ui -wait <ms>` | cgo Tier-1（默认）或 Go 解释器（`WASMANY_ENGINE=go`）。**从不执行 Tier-2**（`bridge_cgo.go:53` 的 `CompileDBT` 只产出字节） | 功能回归的主入口：快、无浏览器、日志可计数 |
+| 浏览器 Worker + Playwright（`mobile/tests/offline-screen.cjs`、`android-screen.cjs`） | 真实的 Tier-1 + Tier-2（`web/worker.js:456` 默认 `dbt`） | Tier-2 在真实应用上的唯一入口；每个样本跑一次 `dbt`、一次 `tier1` |
+| `go test`（`engine_tiers_test.go` 等） | 引擎本身 | 不加载应用，不能替代上面两项 |
+
+每个样本三次运行：CLI + Go 解释器、CLI + cgo Tier-1、浏览器 `dbt`。前两者的 UI 树与步数应一致；浏览器结果与 CLI 的 UI 树比较首屏文本。
+
+CLI 现状的限制（读码确认）：
+
+- `.hap` 只做 `NewRuntime` + `ExportUI`，没有事件循环，`-wait` 与点击参数被忽略（`cmd/wasmany-cli/main.go:243-257`）。
+- 退出码不反映 guest 异常、缺失 API 或点击未命中。没有整体超时，需外部 `timeout` 包裹。
+- iOS 的 `[UNIMPL-SYM]`/`[UNIMPL-SEL]` 在 CLI 下**不输出**：`rt.LogFunc` 只在 `cmd/wasmany-wasm` 里设置。计数用的 `MissingSymLogged`/`MissingSelLogged` 已存在。
+
+建议的最小改动（`cmd/wasmany-cli/main.go`）：设置 iOS 的 `LogFunc`；增加 `-summary-json <file>`，写出下面 5.2 的字段；增加 `-fail-on-guest-error`，guest 异常或步数超限时退出码非 0。
+
+### 5.2 每次运行记录
+
+- 样本：文件名、SHA-256、版本、许可证、来源 URL（来源清单放仓库外）。
+- 引擎与模式、提交号、退出码、墙钟时间、是否超时。
+- ARM64 步数、Dalvik 步数；浏览器下另记 `arm64Stats` 的 `tier1Steps`、`tier2Steps`、`compiledBlocks`、`blacklistedBlocks`、`compileErrors`、`invalidations`（证明 Tier-2 确实运行）。
+- 去重后的缺失项计数与列表：`[UNIMPL]`、`[UNIMPL-SYM]`、`[UNIMPL-SEL]`、`[elf-unimpl]`、`[jni-unimpl]`、`[svc-unimpl]`、`[arm64-unimpl]`。
+- 第一个 guest 异常或 fault（类型、PC、最近的导入符号）。
+- UI 树：节点数、首屏可见文本的哈希；浏览器下加一张截图。
+- 按 `docs/mobile-compatibility-review.md:17-25` 的五级标准给出到达的级别。
+
+### 5.3 好样本的标准
+
+- 许可证允许再分发（GPL/MIT/BSD/Apache），发布页提供预编译包并可固定到具体版本与哈希。
+- 含 arm64 原生代码（`.ipa` 必然；`.apk` 要有 `lib/arm64-v8a/*.so`），启动路径不依赖登录、网络、Google 服务或 DRM。
+- 首屏在几秒内出现且内容确定（可用文本断言），最好还有一个确定的交互（点一下得到可验证的变化）。
+- 至少一个计算密集的原生路径（模拟器内核、象棋引擎、解谜生成器），这样 Tier-2 有东西可编译。
+- 体积小（< 50 MB），UI 技术栈各不相同（UIKit、SwiftUI、View、Compose、NDK 自绘）。
+- `.hap`：目前没有样本；需要一个带 `libs/arm64-v8a` 的开源 ArkTS 应用的预编译包，否则只能用 `mobile/tests` 里自建的包。
+
+### 5.4 已有样本的基线（用户提供的观察，原因均未证实）
+
+| 样本 | CLI 下的现象 |
+|---|---|
+| Mini vMac 2.6 `.ipa` | 日志报缺失 `+[UIStoryboard storyboardWithName:bundle:]`，之后 guest 执行 `BRK`；两者是否有因果关系未证实 |
+| iSH build 813 `.ipa` | UI 根为空；原因未证实 |
+| DroidFish 1.90 `.apk` | `initUI` 中 `ClassCastException`（`android.view.View` → `MoveListView`）；原因未证实 |
+| Simon Tatham's Puzzles 149 `.apk` | `View.getHandler` 未实现导致 NPE；Compose 测量失败 |
+
+这四项都是框架层缺口，不是引擎问题；本轮引擎工作不以修复它们为目标，只要求三种引擎模式下现象一致（同一缺失项、同一异常点）。任何只在某个模式下出现的差异按引擎缺陷处理。
 
 ## 6. pkg/harmony 遗留问题
 
-未完成
+### 6.1 步数上限
+
+- 已验证：`native_test.go:111` 已改用 `maxNativeSteps`（`native.go:57`，50,000,000）；`maxArkSteps` 为 2,000,000（`abc_vm.go:269`）。
+- **仍有遗留**：`native_pthread.go:28` 的 `pthreadMaxSteps = 2_000_000`。它是线程整个生命周期的累计上限（`c.Steps` 在时间片之间不清零，`411-432`），是主调用预算的 1/25。命中后线程被终止并报 `pthread exceeded 2000000 instructions`（`425`）；若在 `waitForPthread`（`393`）里命中且线程已分离，则没有任何诊断。它还限制 TLS 析构（`native_pthread_tls.go:164`）。
+- 改动：`pthreadMaxSteps = maxNativeSteps`（或显式写成其分数并注释原因）；`waitForPthread` 路径补上诊断；`native_pthread_test.go:190` 的循环改成读常量。`pthreadQuantum`/`pthreadFrameSteps`/`pthreadWaitSteps` 是调度片，保持独立。是否故意保留 2M 没有找到说明，需维护者确认。
+- 验收：`grep -n "2_000_000" pkg/harmony` 只剩 `maxArkSteps` 的定义；新增测试让一个 pthread 跑过 2M 步并正常结束。
+
+### 6.2 池化的 ArkTS 帧
+
+已验证：
+
+- `pandaVal` 72 字节，`arkRegisterFrame` 为 `regs [256]` + `argv [3]`，共 18,648 字节（`abc_vm.go:41-51`、`102-105`）。帧按调用深度取槽，最外层退出时才还给 `sync.Pool`（`284-288`、`308-313`）。
+- e9cab62 把 `clear(frame.regs[:used])` 改成全清是**正确的修复**：寄存器写指令的操作数是未检查的字节（`0x45` 在 `972`、`0x61` 在 `976`），可以写 0–255 任意寄存器，旧的 `NumVRegs+3+len(args)` 上界不成立。
+- 没有发现任何在调用返回后仍指向 `frame.regs` 的切片：await 整份复制（`saved := *regs`，`383-384`），闭包和 promise 存的是 `pandaVal` 副本，词法环境自己分配槽（`499`），参数切片只在调用者存活期间别名调用者的帧。
+- 代价：每次调用固定清 18,648 字节；改动前 10 个寄存器、2 个参数的方法只清约 1,296 字节，即约 14 倍。实际耗时未测。
+- 次要的引用滞留：`drainJobs` 用 `append` 删除后尾部留有旧指针（`abc_async.go:28`），`popContainer` 截断 `ctx.stack` 不清零；两者寿命等于 ctx，ctx 不入池。每个挂起的 await 持有一份 18 KB 的寄存器副本，256 个作业上限下最多约 4.7 MB。
+
+改动（`abc_vm.go`）：按帧记录寄存器写入的高水位（在 `0x44`/`0x45`/`0x61` 及其它写寄存器的路径上更新一个 `maxReg`），返回时 `clear(frame.regs[:maxReg+1])`；或者在方法加载时一次性校验所有寄存器操作数并算出每个方法的上界。前者改动小。`drainJobs`/`popContainer` 顺手清零尾部。
+
+验收：新增 benchmark（深度 1 的小方法调用 10^6 次）显示每次调用清零字节数回到与寄存器数成正比；新增测试用一个写高位寄存器（> `NumVRegs+3+argc`）的方法验证下一次复用该槽的调用读到的是 undefined；现有 `pkg/harmony` 测试全过。
+
+### 6.3 4096 步一次的 `guesttime.Yield`
+
+已验证：
+
+- `ctx.steps++` 只有一处（`abc_vm.go:334`），紧跟 `&4095` 判断，不会跳过。计数器按 ctx，每个动作或渲染新建 ctx；小于 4096 步的工作永不让出（无害）。
+- js 上 `Yield` 距上次宿主回合不足 12 ms 时只是 `Gosched`，否则 `hostTurn()`：投递一个事件循环任务并阻塞在 `<-ready`（`internal/guesttime/yield_js.go`）。e9cab62 之后只保留一个待处理投递，回调一次唤醒所有等待者。
+- 让出时持有的锁：`Runtime.mu`（`runtime.go:817`、`825`、`950`，`abc_snapshot.go:27`，`native_vsync.go:158`，`abc_ability.go:141`）与 `appSession.mu`（`cmd/wasmany-wasm/main.go:957`、`1342`、`1583`）。
+- 重入：会执行 guest 代码的 Harmony RPC 都经 `makePromise` 起 goroutine 再等 `s.mu`（`main.go:114-129`），JS 处理函数立即返回，事件循环不被阻塞，让出的 goroutine 能恢复。第二个 goroutine 因此到不了同一个 ctx。保护来自这把互斥锁，ctx 自身没有重入检查。
+
+风险（推断，未在浏览器复现）：在 `js.FuncOf` 处理函数里**同步**等锁或执行 VM 会卡死 Worker，因为让出的 goroutine 在等一个事件循环回调，而事件循环被这个处理函数占着。
+
+1. `setClipboard` 在处理函数内直接 `sess.mu.Lock()`（`main.go:870-872`）。它若在某次 `hostTurn` 期间到达即死锁。Harmony 应用是否走得到这条路径未确定。
+2. `getUI` 用 `TryLock`（`session_extra_impl.go:200-208`），动作进行中是安全的；但锁空闲且 `harmonyDirty` 为真时，它在处理函数内同步渲染 ArkTS，其中的让出会阻塞在 `<-ready`。`setBackgrounded(true)` 会留下这种状态（`main.go:965-968`）。`web/app.js` 里没有找到 `getUI` 的调用者。
+
+e9cab62 之前纯 ArkTS 从不让出，所以这次提交把两个风险都放大了。
+
+改动：
+
+- `cmd/wasmany-wasm/main.go`：`setClipboard` 改走 `makePromise`（或 `TryLock` 失败时排队）；`getUI` 在需要渲染时也走异步路径。
+- `internal/guesttime`：增加「同步处理函数深度」计数，`js.FuncOf` 的同步入口进入时加一；`hostTurn` 发现深度 > 0 时退化为 `Gosched` 并不阻塞。这是兜底，防止以后新增的同步处理函数再踩同一个坑。
+- `pkg/harmony`：`pandaExecCtx` 加一个 `running` 标志，重入时直接报错，把现在隐含的互斥假设变成显式检查。
+
+验收：新增 js/wasm 测试（经 `go_js_engine_exec.cjs`）：一个超过 12 ms 的 ArkTS 循环运行期间，从 JS 同步调用 `setClipboard` 与 `getUI`，测试在超时内完成且 UI 结果正确；`-race` 下 `pkg/harmony`、`internal/guesttime` 通过。
+
+原生路径补充：`pthread` 时间片是 32K 步，C++ 引擎 50 万步的让出量子在其中永不触发；`waitForPthread` 可连续跑约 26 万步不让出。量级在毫秒内，本轮不改，只记录。
 
 ## 7. GCC 与 Linux
 
-未完成
+### 7.1 已知状态
+
+- 用户提供：arm64 Ubuntu 24.04 上 GCC 13.3 基线通过 `pkg/ios/...`、`pkg/android/elfjni`、`pkg/harmony`（含需要 `aarch64-linux-gnu-gcc` 的测试）；Clang 18 通过 `ios/arm64`、`elfjni`、`harmony`。**x86-64 GCC 与 UBSan 尚未测试。**`pkg/linux` 的 `TestStaticMuslX86_64AndDynamicX86_64AndI386` 在 arm64 主机上失败，因为它假定宿主 `gcc` 产出 x86 代码。
+- CI（`.github/workflows/ci.yml`）在 `ubuntu-latest`（x86-64）上跑，没有指定编译器，也没有 UBSan/ASan；cgo 核心因此是用 runner 默认的 g++ 构建的，需要交叉编译器的测试大概率被跳过（推断）。
+
+### 7.2 可能的问题（读码确认位置；后果为推断，除非注明）
+
+1. **浮点收缩。** cgo 标志是 `-std=c++17 -O3 -fno-exceptions -fno-rtti`（`bridge_cgo.go:6`），没有 `-ffp-contract=off`。防线只有 `arm64_interp.cpp:15-17` 的 `#pragma GCC optimize("fp-contract=off")`。GCC 对 C++ 默认 `fp-contract=fast`，而 `fp_fused`（`249-257`）的 `p = a*b; r = p + c` 一旦被收缩就算错。arm64 Linux 有硬件 FMA，是暴露面；x86-64 基线没有 FMA 指令，除非加 `-march=x86-64-v3`。改动：CXXFLAGS 显式加 `-ffp-contract=off`，pragma 保留。
+2. **x86-64 的 NaN。** SSE 产生的默认 NaN 符号位为 1（ARM 为 0）；两个 NaN 操作数时 SSE 传播第一个操作数，ARM 优先 signalling NaN；GCC 还可能交换可交换运算的操作数。核心在这些位置直接用宿主算术且不规范化：标量 `2126-2134`，sqrt `2020`/`2038`/`3246`/`3270`，向量 `2851-2853`/`2873-2875`，按元素 `3300`/`3318`，FMA `187-188`/`250-251`，以及 `arm64_simd_ext.inc` 的 `55`、`178-185`、`253`、`387`、`510`、`569-570`。`hwvectors` 的向量刻意避开 NaN 结果，**抓不到**这一类。修复与第 2 节的 NaN 规范化是同一件事：做完 2.4 之后宿主差异自然消失。
+3. **有符号 UB（e9cab62 同类的遗留）。** 负数左移：`arm64_interp.cpp:988`、`1131`、`1143`、`1154`、`1161`、`1533`，`arm64_dbt.cpp:263`、`276`、`286`、`296`、`1748`、`2143`、`2170`（GCC 有定义，UBSan 会报）。真正的 UB：`SMADDL`/`SMSUBL` 的有符号溢出（`1789-1790`），对 `INT64_MIN` 取负（`2781`、`2782`、`3459`）。全部改成先转无符号再运算。
+4. **libm 回退。** x86-64 基线没有 SSE4.1 的舍入指令，`__builtin_ceil/floor/trunc/rint` 可能变成 libm 调用；结果应一致，只是慢。bridge 没有 LDFLAGS，若链接失败需加 `-lm`。
+5. **非 GCC 特有的疑似缺陷（未运行验证）：** 向量 `FABS` 用 `f < 0.0 ? -f : f`（`arm64_interp.cpp:3244`、`3268`），-0.0 与负 NaN 不会被清符号位；应改为按位清除。放进 hwvectors 的补充向量里验证。
+6. 未发现的问题：没有 `__attribute__`、向量扩展、`musttail`、计算 goto；内存访问与类型双关都走 `__builtin_memcpy`；没有对普通 `char` 的算术；只假定小端。`__int128` 在 `198` 与 `arm64_simd_ext.inc:9`/`140` 使用，GCC 的 64 位目标都支持。
+
+### 7.3 验证步骤（在用户提供的 Linux VM 上）
+
+1. x86-64 + GCC：`CC=gcc CXX=g++ go test -count=1 ./pkg/ios/... ./pkg/android/elfjni ./pkg/harmony ./pkg/cpu/...`，重点 `cpp_diff_test.go`、`hwvectors_test.go` 的 `native` 模式、`v066_isa_parity_test.go` 的 lockstep 用例。
+2. UBSan：`CGO_CXXFLAGS="-fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" CGO_LDFLAGS="-fsanitize=undefined"` 重跑第 1 步，GCC 与 Clang 各一次；期望 0 报告。
+3. 收缩探测：`CGO_CXXFLAGS="-O3 -march=native"`（arm64 Linux）与 `-march=x86-64-v3`（x86-64）各跑一次 `hwvectors` 的 FMA 向量，结果必须与默认标志逐位相同。
+4. NaN 专项：新增一组「结果为 NaN」的硬件向量（由 `testdata/hwvectors.c` 在 M3 上生成：Inf−Inf、0×Inf、0/0、sqrt(−1)、双 NaN 操作数、sNaN 操作数，标量与向量各一份），x86-64 上 `native` 模式必须逐位匹配。第 2 节完成前此项预期失败，作为第 2 节的验收之一。
+5. `pkg/linux` 的那个测试：改成探测 `gcc -dumpmachine`，宿主不是 x86 时改用 `x86_64-linux-gnu-gcc`，找不到则 `t.Skip`。
+6. CI：增加一个 `ubuntu-24.04-arm` 任务和一个 x86-64 UBSan 任务，把 `make build-arm64-core` 后的 `.wasm.gz` 与提交的文件比较（或至少在 C++ 改动时强制重建），因为 Node 侧测试加载的是已提交的核心。
+
+验收：第 1–3 步在 x86-64 GCC、arm64 GCC、arm64 Clang 三种组合下全部通过且 UBSan 0 报告；第 4 步在第 2 节合入后通过。
 
 ## 8. 性能目标与测量方法
 
