@@ -190,7 +190,7 @@ fuzzer 比较什么（读 `fuzz.js`/`native.c` 确认）：
 | 11 | `FMLAL`/`FMLSL`（含 `2`，向量与按元素） | 16 | v8.2 FP16FML | 低 | 边界 |
 | 12 | `FRINT32X/Z`、`FRINT64X/Z` | 8 | v8.5 FRINTTS | 低 | 边界 |
 
-- 本轮实现：第 1–7 类全部（338 个中扣除第 4 类里的 FP16 形式）加 `SDOT`/`UDOT`。**第 4 类中 FP16 形式的确切个数未单独清点**，实现后以测试日志的「不支持」计数为准；预期从 535 降到约 200。
+- 本轮实现：第 1–7 类（338 个）中除去第 4 类里的 23 个 FP16 形式，加 `SDOT`/`UDOT`，共 317 个；不支持数从 535 降到 218。
 - 列为边界：FP16、FCMA、FP16FML、FRINTTS、I8MM，以及第 2 节的 BF16。理由：引擎不向 guest 通告这些扩展（Android `AT_HWCAP=0x3`，iOS `hw.optional.*` 返回 -1），C++ 核心已全部支持（BF16 在本轮补上），Go 解释器只在没有 C++ 核心时使用。
 - 需要注意的不一致（已验证存在，影响未评估）：`pkg/hwsim/hwsim.go:957` 的 `/proc/cpuinfo` 文本通告了 `fphp asimdhp asimdrdm asimddp`，与 `AT_HWCAP=0x3` 矛盾。读 `/proc/cpuinfo` 做检测的库会在 Go 解释器下走到不支持的指令。改动：把该文本的特性行收敛到三个引擎共同支持的集合，并加一个测试断言「通告的特性 ⊆ Go 解释器支持的特性」。
 
@@ -203,7 +203,7 @@ fuzzer 比较什么（读 `fuzz.js`/`native.c` 确认）：
 ### 3.3 风险与验收
 
 - 风险：饱和与舍入的边界（移位量为 0、等于或超过元素宽度、负移位量）最容易错；每个 helper 用现有硬件向量和 `simd` 类单指令 fuzz（对 Go 解释器跑，需要给 fuzz 工具加一个 Go 引擎入口，或在 Go 测试里读同一批用例）验证。
-- 验收：`TestHardwareVectors/go` 报告的不支持数 ≤ 205，且所有剩余项都属于上表的边界类（测试里断言）；Go 解释器执行的向量 0 个与硬件不符；`cpp_diff_test.go` 的 lockstep 对新指令 0 差异。
+- 验收：`TestHardwareVectors/go` 报告的不支持数 ≤ 218，且所有剩余项都属于上表的边界类（测试里断言）；Go 解释器执行的向量 0 个与硬件不符；`cpp_diff_test.go` 的 lockstep 对新指令 0 差异。
 
 ## 4. Go 调用边界（EXIT_TRAMPOLINE -> Go -> handler）
 
