@@ -5,7 +5,14 @@ import "math"
 // Go may fuse a*b + c on some targets and never does on js/wasm, so FMADD and
 // FMLA spell out the single rounding, and other code converts to stop fusing.
 
-func fma64(a, b, c float64) float64 { return math.FMA(a, b, c) }
+func fma64(a, b, c float64) float64 {
+	// Without an FMA instruction math.FMA computes a*b + 0 here, which turns a
+	// negative product that underflows into +0.
+	if c == 0 && a != 0 && b != 0 {
+		return a * b
+	}
+	return math.FMA(a, b, c)
+}
 
 // fmaNarrow computes a*b + c for widened singles or halves. The product is exact;
 // an inexact sum moves to its odd neighbour, so narrowing rounds only once.

@@ -277,20 +277,21 @@ func TestGoInterpreterMatchesCore(t *testing.T) {
 		rounds = 4
 	}
 	m := mem.New()
-	image := make([]byte, 8)
-	binary.LittleEndian.PutUint32(image[4:], 0xd65f03c0)
-	m.Map(mem.ImageBase, image, "code")
-	code, _ := m.Slice(mem.ImageBase, 8)
+	vectors := loadHWVectors(t)
+	var image []byte
+	for _, v := range vectors {
+		image = append(image, words(v.word, 0xd65f03c0)...)
+	}
+	m.Map(mem.ImageBase, image, "vectors")
 	ctx := new(arm64cpp.ExecContext)
 	bad := 0
-	for _, v := range loadHWVectors(t) {
+	for i, v := range vectors {
 		if isLoadStore(v.word) || goGap(v.word) != "" {
 			continue
 		}
-		binary.LittleEndian.PutUint32(code, v.word)
 		for k := range rounds {
 			st := hwInputState(v.seed*1000+k, false)
-			st.PC, st.SP, st.X[30], st.SentinelPC = mem.ImageBase, testStackTop, mem.SentinelRet, mem.SentinelRet
+			st.PC, st.SP, st.X[30], st.SentinelPC = mem.ImageBase+uint64(8*i), testStackTop, mem.SentinelRet, mem.SentinelRet
 			c := New(m, nil)
 			c.syncFromCpp(&st)
 			next := c.PC + 4
@@ -302,8 +303,8 @@ func TestGoInterpreterMatchesCore(t *testing.T) {
 				t.Fatalf("%08x: core exit reason %d", v.word, reason)
 			}
 			same := c.X == ctx.State.X
-			for i := range c.V {
-				same = same && sameButNaN(c.V[i][0], ctx.State.V[i][0]) && sameButNaN(c.V[i][1], ctx.State.V[i][1])
+			for r := range c.V {
+				same = same && sameButNaN(c.V[r][0], ctx.State.V[r][0]) && sameButNaN(c.V[r][1], ctx.State.V[r][1])
 			}
 			c.syncToCpp(&st, mem.SentinelRet)
 			if !same || st.NZCV != ctx.State.NZCV {
