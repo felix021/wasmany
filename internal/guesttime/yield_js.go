@@ -13,13 +13,22 @@ var (
 	postTurn     func() // asks the host to call endTurn from a new event-loop task
 	turnWaiters  []chan struct{}
 	turnPending  bool
+	syncDepth    int
 )
+
+// Sync runs fn inside a synchronous JS callback. The event loop is stuck behind
+// that callback, so Yield must not wait for a host turn until fn returns.
+func Sync(fn func()) {
+	syncDepth++
+	defer func() { syncDepth-- }()
+	fn()
+}
 
 // Yield gives other goroutines a turn and, once per hostSlice, lets the Worker
 // handle input, timers and RPCs. Guest interpreters call it after every quantum;
 // how many instructions a quantum takes says little about the time it took.
 func Yield() {
-	if time.Since(lastHostTurn) < hostSlice {
+	if syncDepth > 0 || time.Since(lastHostTurn) < hostSlice {
 		yieldGoroutine()
 		return
 	}
