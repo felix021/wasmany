@@ -35,6 +35,16 @@ func (e *Env) setViewWindow(n *ViewNode, attached bool) {
 func (e *Env) registerViewWindow() {
 	v := e.VM
 	const view = "Landroid/view/View;"
+	var windowHandler *vm.Object // all windows run on the main looper, so they share one
+	v.RegisterNative(view, "getHandler", "()Landroid/os/Handler;", func(v *vm.VM, self *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
+		if !e.getViewNode(self).attached {
+			return vm.NullVal(), nil
+		}
+		if windowHandler == nil {
+			windowHandler = v.NewObject("Landroid/os/Handler;")
+		}
+		return vm.RefVal(windowHandler), nil
+	})
 	v.RegisterNative(view, "isAttachedToWindow", "()Z", func(v *vm.VM, self *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(e.getViewNode(self).attached), nil
 	})
