@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,8 +312,12 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 	}
 	frame := ctx.registers[slot]
 	ctx.activeCalls++
+	// Registers at and above used are still zero: every write below raises it,
+	// so returning clears what the call wrote and not all 256 registers.
+	// Operands are unchecked guest bytes and may name any register.
+	used := min(pm.NumVRegs+3+len(args), len(frame.regs))
 	defer func() {
-		clear(frame.regs[:])
+		clear(frame.regs[:used])
 		clear(frame.argv[:])
 		ctx.activeCalls--
 	}()
@@ -325,7 +330,8 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 	var acc, awaited pandaVal
 	start := 0
 	if resume != nil {
-		*regs, env, awaited, start = *resume.regs, resume.env, resume.awaited, resume.pc
+		env, awaited, start = resume.env, resume.awaited, resume.pc
+		used = max(used, copy(regs[:], resume.regs))
 	}
 	for pc := start; pc >= 0 && pc < len(pm.Code) && ctx.unsupported == ""; {
 		ins := pm.Code[pc:]
@@ -380,8 +386,7 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 				fail()
 				break
 			}
-			saved := *regs
-			ctx.jobs = append(ctx.jobs, &arkContinuation{method: pm, pc: next, moduleDepth: ctx.moduleDepth, regs: &saved, env: env, args: append([]pandaVal(nil), args...), receiver: self, awaited: awaited})
+			ctx.jobs = append(ctx.jobs, &arkContinuation{method: pm, pc: next, moduleDepth: ctx.moduleDepth, regs: slices.Clone(regs[:used]), env: env, args: append([]pandaVal(nil), args...), receiver: self, awaited: awaited})
 			return promise
 		case 0xbf, 0xc0:
 			if resume == nil || acc.kind != pvPromise {
@@ -968,12 +973,15 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			}
 		case 0x44:
 			regs[ins[1]&15] = regs[ins[1]>>4]
+			used = max(used, int(ins[1]&15)+1)
 		case 0x45:
 			regs[ins[1]] = regs[ins[2]]
+			used = max(used, int(ins[1])+1)
 		case 0x60:
 			acc = regs[ins[1]]
 		case 0x61:
 			regs[ins[1]] = acc
+			used = max(used, int(ins[1])+1)
 		case 0x62:
 			acc = pandaVal{kind: pvInt, i: int64(int32(binary.LittleEndian.Uint32(ins[1:])))}
 		case 0x63:

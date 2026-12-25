@@ -1,11 +1,13 @@
 package harmony
 
+import "slices"
+
 // An await retains registers only when execution actually suspends. Jobs
 // run after the current call stack, sharing its instruction budget.
 type arkContinuation struct {
 	method                   *PandaMethod
 	pc, moduleDepth          int
-	regs                     *[256]pandaVal
+	regs                     []pandaVal
 	env                      *lexicalEnv
 	args                     []pandaVal
 	receiver, awaited        pandaVal
@@ -26,7 +28,7 @@ func (ctx *pandaExecCtx) drainJobs() {
 			break
 		}
 		job := ctx.jobs[runnable]
-		ctx.jobs = append(ctx.jobs[:runnable], ctx.jobs[runnable+1:]...)
+		ctx.jobs = slices.Delete(ctx.jobs, runnable, runnable+1)
 		prev, depth := ctx.thisProps, ctx.moduleDepth
 		ctx.thisProps, ctx.moduleDepth = job.receiver.props, job.moduleDepth
 		if job.target.kind == pvPromise {
