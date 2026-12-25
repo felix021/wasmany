@@ -167,7 +167,7 @@ func TestHardwareVectors(t *testing.T) {
 			check(t, i, reason, ctx.State, page)
 		}
 	})
-	// The Go interpreter lacks some extensions, but what it runs has to be right.
+	// The Go interpreter lacks the extensions in goGaps, but what it runs has to be right.
 	t.Run("go", func(t *testing.T) {
 		m := mem.New()
 		page, ok := m.Slice(mem.HeapBase, testPageSize)
@@ -185,6 +185,9 @@ func TestHardwareVectors(t *testing.T) {
 			next := c.PC + 4
 			if err := c.exec(vectors[i].word, &next); err != nil {
 				unhandled++
+				if w := vectors[i].word; goGap(w) == "" {
+					t.Errorf("%08x: %v", w, err)
+				}
 				continue
 			}
 			c.syncToCpp(&st, mem.SentinelRet)
@@ -208,5 +211,111 @@ func TestHardwareVectors(t *testing.T) {
 				t.Errorf("not every vector was compiled: %v", res.Stats)
 			}
 		})
+	}
+}
+
+// goGaps lists what only the C++ core implements. The runtimes advertise none
+// of these to guests, and Go interprets only where the core is missing.
+var goGaps = []struct {
+	name       string
+	mask, bits uint32
+}{
+	{"FP16 scalar", 0x5ec00000, 0x1ec00000},
+	{"FP16 vector", 0x9f60c400, 0x0e400400},
+	{"FP16 vector", 0x9f7e0c00, 0x0e780800},
+	{"FP16 vector", 0xdf60c400, 0x5e400400},
+	{"FP16 vector", 0xdf7e0c00, 0x5e780800},
+	{"FP16 across lanes", 0xbf3e0c00, 0x0e300800},
+	{"FP16 by element", 0x8fc00400, 0x0f000000},
+	{"FP16 fixed point", 0x8ff0e400, 0x0f10e400},
+	{"FP16 immediate", 0xbff8fc00, 0x0f00fc00},
+	{"FCMA", 0xbf20e400, 0x2e00c400},
+	{"FCMA", 0xbf20ec00, 0x2e00e400},
+	{"FCMA by element", 0xbf009400, 0x2f001000},
+	{"FP16FML", 0xbf20fc00, 0x0e20ec00},
+	{"FP16FML", 0xbf20fc00, 0x2e20cc00},
+	{"FP16FML by element", 0xbfc0b400, 0x0f800000},
+	{"FP16FML by element", 0xbfc0b400, 0x2f808000},
+	{"FRINTTS", 0xffbe7c00, 0x1e284000},
+	{"FRINTTS", 0x9fbeec00, 0x0e21e800},
+	{"I8MM", 0xbfe0fc00, 0x0e809c00},
+	{"I8MM", 0xbf40f400, 0x0f00f000},
+	{"I8MM", 0xdfe0f400, 0x4e80a400},
+}
+
+func goGap(ins uint32) string {
+	for _, g := range goGaps {
+		if ins&g.mask == g.bits {
+			return g.name
+		}
+	}
+	return ""
+}
+
+// sameButNaN reports whether a and b are equal, or hold NaNs in the same lanes.
+func sameButNaN(a, b uint64) bool {
+	if a == b || a<<1 > 0xffe0000000000000 && b<<1 > 0xffe0000000000000 {
+		return true
+	}
+	for s := 0; s < 64; s += 32 {
+		x, y := uint32(a>>s), uint32(b>>s)
+		if x != y && (x<<1 <= 0xff000000 || y<<1 <= 0xff000000) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestGoInterpreterMatchesCore runs each vector's instruction in Go and in the
+// C++ core, which are written independently, over many more inputs.
+func TestGoInterpreterMatchesCore(t *testing.T) {
+	if !arm64cpp.Available() {
+		t.Skip("arm64cpp cgo not available")
+	}
+	rounds := uint32(200)
+	if testing.Short() {
+		rounds = 4
+	}
+	m := mem.New()
+	image := make([]byte, 8)
+	binary.LittleEndian.PutUint32(image[4:], 0xd65f03c0)
+	m.Map(mem.ImageBase, image, "code")
+	code, _ := m.Slice(mem.ImageBase, 8)
+	ctx := new(arm64cpp.ExecContext)
+	bad := 0
+	for _, v := range loadHWVectors(t) {
+		if isLoadStore(v.word) || goGap(v.word) != "" {
+			continue
+		}
+		binary.LittleEndian.PutUint32(code, v.word)
+		for k := range rounds {
+			st := hwInputState(v.seed*1000+k, false)
+			st.PC, st.SP, st.X[30], st.SentinelPC = mem.ImageBase, testStackTop, mem.SentinelRet, mem.SentinelRet
+			c := New(m, nil)
+			c.syncFromCpp(&st)
+			next := c.PC + 4
+			if err := c.exec(v.word, &next); err != nil {
+				t.Fatalf("%08x: %v", v.word, err)
+			}
+			ctx.State = st
+			if reason := arm64cpp.Run(ctx, m, 16); reason != arm64cpp.ExitRetSentinel {
+				t.Fatalf("%08x: core exit reason %d", v.word, reason)
+			}
+			same := c.X == ctx.State.X
+			for i := range c.V {
+				same = same && sameButNaN(c.V[i][0], ctx.State.V[i][0]) && sameButNaN(c.V[i][1], ctx.State.V[i][1])
+			}
+			c.syncToCpp(&st, mem.SentinelRet)
+			if !same || st.NZCV != ctx.State.NZCV {
+				bad++
+				rd, rn, rm := v.word&31, v.word>>5&31, v.word>>16&31
+				in := hwInputState(v.seed*1000+k, false)
+				t.Errorf("%08x: Vn=%x Vm=%x Vd=%x: go %x, core %x", v.word, in.V[rn], in.V[rm], in.V[rd], c.V[rd], ctx.State.V[rd])
+				break
+			}
+		}
+	}
+	if bad > 0 {
+		t.Logf("%d instructions differ", bad)
 	}
 }
