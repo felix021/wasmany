@@ -55,6 +55,7 @@ static constexpr uint32_t TY_RUN = 4;
 static constexpr uint32_t TY_REFILL = 5;
 static constexpr uint32_t TY_EXEC   = 6;
 static constexpr uint32_t TY_FMA    = 7;
+static constexpr uint32_t TY_EXIT   = 8;
 
 // CPUState field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_PC          = 0x100;
@@ -595,7 +596,6 @@ struct DBTCompiler {
     uint32_t loc_pc;      // i64: guest PC at exit
     uint32_t loc_v[32];   // v128 locals for used V registers
     uint32_t loc_vt, loc_vt2, loc_vf[4]; // v128 scratch
-    uint32_t loc_reason;  // i32: exit reason
 
     // Emission position
     uint32_t cur_bi;
@@ -1063,7 +1063,6 @@ struct DBTCompiler {
         loc_nzcv = (uses_nzcv || writes_nzcv) ? next++ : 0xffffffffu;
         loc_i32_0 = next++;
         loc_i32_1 = next++;
-        loc_reason = next++;
         num_i32_locals = next - i32_start;
 
         // Group 3: v128 locals (omitted completely when no SIMD/FP register is used)
@@ -1104,8 +1103,9 @@ struct DBTCompiler {
     }
 
     // ---- Exits ----
-    // Every exit sets loc_pc (and loc_reason unless it is CONTINUE) and branches to
-    // the end of the outermost block, where the epilogue writes the state back once.
+    // Every exit sets loc_pc and branches to the end of the outermost block, where the
+    // epilogue writes the state back once. PC and reason travel as the block's results:
+    // locals read after the loop would occupy registers in it under older V8 versions.
 
     // Branch depth of the exit label with `extra` scopes open inside the current block.
     uint32_t exit_depth(uint32_t extra) const {
@@ -1113,10 +1113,8 @@ struct DBTCompiler {
     }
 
     void emit_exit(uint32_t reason, uint32_t extra) {
-        if (reason != WASMANY_EXIT_CONTINUE) {
-            w.i32_const(static_cast<int32_t>(reason));
-            w.local_set(loc_reason);
-        }
+        w.local_get(loc_pc);
+        w.i32_const(static_cast<int32_t>(reason));
         w.br(exit_depth(extra));
     }
 
@@ -1139,7 +1137,10 @@ struct DBTCompiler {
         w.u8(wasm::OP_END);
     }
 
+    // Takes the PC and the reason from the stack and leaves the reason.
     void emit_epilogue() {
+        w.local_set(loc_i32_0);
+        w.local_set(loc_pc);
         for (uint32_t r = 0; r < 32u; r++) {
             if (write_mask & (1u << r)) store_x(r);
         }
@@ -1156,7 +1157,7 @@ struct DBTCompiler {
         w.local_get(L_CPU);
         w.local_get(loc_pc);
         w.mem_op(wasm::OP_I64_STORE, 3, OFF_PC);
-        w.local_get(loc_reason);
+        w.local_get(loc_i32_0);
     }
 
     // CPUState offset of X0..X30 (r < 31) or SP (r == 31): SP follows X30.
@@ -1187,8 +1188,7 @@ struct DBTCompiler {
             // Not executed: stop in front of it and let the host deal with it.
             w.local_get(loc_steps); w.i64_const(static_cast<int64_t>(blocks[bi].count - index)); w.u8(wasm::OP_I64_SUB);
             w.local_set(loc_steps);
-            w.i64_const(static_cast<int64_t>(pc)); w.local_set(loc_pc);
-            w.local_get(loc_i32_0); w.local_set(loc_reason);
+            w.i64_const(static_cast<int64_t>(pc)); w.local_get(loc_i32_0);
             w.br(exit_depth(1));
         w.u8(wasm::OP_END);
         for (uint32_t r = 0; r < 32u; r++) if ((x & used_mask) >> r & 1u) load_x(r);
@@ -2728,7 +2728,7 @@ struct DBTCompiler {
         // 1. TYPE SECTION (8 types)
         w.u8(wasm::SEC_TYPE);
         uint32_t sz_type = w.begin_sized();
-        w.u32(8);
+        w.u32(9);
         // ty 0: (i32, i64) -> i32
         w.u8(0x60); w.u32(2); w.u8(wasm::VAL_I32); w.u8(wasm::VAL_I64); w.u32(1); w.u8(wasm::VAL_I32);
         // ty 1: (i32, i64) -> i64
@@ -2745,6 +2745,8 @@ struct DBTCompiler {
         w.u8(0x60); w.u32(4); w.u8(wasm::VAL_I32); w.u8(wasm::VAL_I32); w.u8(wasm::VAL_I32); w.u8(wasm::VAL_I64); w.u32(1); w.u8(wasm::VAL_I32);
         // ty 7: (f64, f64, f64) -> f64
         w.u8(0x60); w.u32(3); w.u8(wasm::VAL_F64); w.u8(wasm::VAL_F64); w.u8(wasm::VAL_F64); w.u32(1); w.u8(wasm::VAL_F64);
+        // ty 8: () -> (i64, i32), the type of the exit block
+        w.u8(0x60); w.u32(0); w.u32(2); w.u8(wasm::VAL_I64); w.u8(wasm::VAL_I32);
         w.patch_size(sz_type);
 
         // 2. IMPORT SECTION (1 memory + 11 core helpers)
@@ -2800,8 +2802,6 @@ struct DBTCompiler {
         for (uint32_t r = 0; r < 32u; r++) if (used_mask & (1u << r)) load_x(r);
         for (uint32_t r = 0; r < 32u; r++) if (v_used & (1u << r)) load_v(r);
         if (loc_nzcv != 0xffffffffu) load_nzcv();
-        w.i32_const(WASMANY_EXIT_CONTINUE);
-        w.local_set(loc_reason);
 
         // Prologue: load pinned memory region descriptors if any load/store exists
         if (uses_mem) {
@@ -2822,7 +2822,7 @@ struct DBTCompiler {
         }
 
         self_wrap = 0;
-        w.u8(wasm::OP_BLOCK); w.u8(wasm::BLK_VOID); // exit label
+        w.u8(wasm::OP_BLOCK); w.u8(TY_EXIT); // exit label
         if (!multi) {
             emit_block_body(0);
         } else {
@@ -2852,6 +2852,7 @@ struct DBTCompiler {
                 }
             w.u8(wasm::OP_END);
         }
+        w.u8(wasm::OP_UNREACHABLE); // every path above has branched
         w.u8(wasm::OP_END);
         emit_epilogue();
         w.u8(wasm::OP_END); // end of function
