@@ -89,6 +89,9 @@ type paintState struct {
 	Bold        bool
 	Alpha       uint8
 	Filter      *vm.Object
+	Flags       int32
+	Cap, Join   uint8
+	Miter       float32 // 0 = the platform default
 }
 
 type bitmapData struct {
@@ -2333,8 +2336,10 @@ func (e *Env) registerCanvas2DAndViews() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "save", "()I", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
-		getC2D(s).Save()
-		return vm.IntVal(1), nil
+		c := getC2D(s)
+		n := c.SaveCount()
+		c.Save()
+		return vm.IntVal(n), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "restore", "()V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		getC2D(s).Restore()
@@ -2355,7 +2360,7 @@ func (e *Env) registerCanvas2DAndViews() {
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawRect", "(FFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[4].Ref)
 		l, top, r, bot := a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float()
-		getC2D(s).DrawRect(l, top, r-l, bot-top, p.drawColor(), p.Style == 1, p.StrokeWidth)
+		strokeCanvas(getC2D(s), p).DrawRect(l, top, r-l, bot-top, p.drawColor(), p.Style == 1, p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -2383,7 +2388,7 @@ func (e *Env) registerCanvas2DAndViews() {
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawLine", "(FFFFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
 		p := getPaint(a[4].Ref)
-		getC2D(s).DrawLine(a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float(), p.drawColor(), p.StrokeWidth)
+		strokeCanvas(getC2D(s), p).DrawLine(a[0].Float(), a[1].Float(), a[2].Float(), a[3].Float(), p.drawColor(), p.StrokeWidth)
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative("Landroid/graphics/Canvas;", "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -2403,7 +2408,7 @@ func (e *Env) registerCanvas2DAndViews() {
 					return vm.NullVal(), v.NewThrowable("Ljava/lang/UnsupportedOperationException;", "Canvas path fill exceeds supported complexity or uses inverse fill")
 				}
 			}
-			getC2D(s).DrawPath(verbs, p.drawColor(), p.Style == 1, p.StrokeWidth)
+			strokeCanvas(getC2D(s), p).DrawPath(verbs, p.drawColor(), p.Style == 1, p.StrokeWidth)
 		}
 		return vm.NullVal(), nil
 	})
@@ -2419,6 +2424,8 @@ func (e *Env) registerCanvas2DAndViews() {
 		}
 		return vm.NullVal(), nil
 	})
+
+	registerCanvasExtras(v, getC2D, getPaint, getPath)
 
 	// SurfaceHolder.lockCanvas / unlockCanvasAndPost -> Canvas2D
 	v.RegisterNative("Landroid/view/SurfaceHolder;", "lockCanvas", "()Landroid/graphics/Canvas;", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
