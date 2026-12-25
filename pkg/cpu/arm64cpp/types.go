@@ -20,7 +20,7 @@ const (
 	ExitContinue     uint32 = 9
 
 	MaxExtraRegions = 256
-	ProfileSlots    = 2048
+	ProfileSlots    = 8192
 	ScratchArenaCap = 256 * 1024 // 256 KB scratch arena for DBT Wasm emission
 )
 
@@ -37,12 +37,14 @@ type CPUState struct {
 	ExclValid  uint32
 	Steps      uint64
 	SentinelPC uint64
-	VLo        [32]uint64
-	VHi        [32]uint64
+	V          [32][2]uint64
 	ExclAddr   uint64
 	ExclVal    uint64
 	ExclVal2   uint64
 	LastCntvct uint64
+	T2Steps    uint64
+	T2Calls    uint64
+	TLB        [4]uint64 // base, readable limit, writable limit, host pointer
 }
 
 // MemRegion mirrors WasmAnyMemRegion in arm64_abi.h.
@@ -64,42 +66,42 @@ type MemMap struct {
 	ImgROEnd     uint64
 	ExtraROEnd   [MaxExtraRegions]uint64
 	HeapSegments [mem.HeapSegmentCount - 1]MemRegion
+	SpaceID      uint32
+	_            uint32
 }
 
 // ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
 type ProfileSlot struct {
-	PC    uint64
-	Count uint32
-	Flags uint32
+	PC  uint64
+	Val uint32
+	Tag uint32
 }
 
-// ProfileTable is a fixed-size 32 KB open-addressed hotness hash table.
+// ProfileTable is a fixed-size 128 KB hotness profile and jump table.
 type ProfileTable [ProfileSlots]ProfileSlot
 
 // ExecContext holds reusable pinned scratch buffers for a CPU instance.
 type ExecContext struct {
 	State         CPUState
 	Mem           MemMap
-	Profile       ProfileTable
-	Arena         [ScratchArenaCap]byte
 	lastRegionGen uint32
 	lastMemory    *mem.Memory
 }
 
 func init() {
 	var st CPUState
-	if unsafe.Sizeof(st) != 848 {
-		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 848", unsafe.Sizeof(st)))
+	if unsafe.Sizeof(st) != 896 {
+		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 896", unsafe.Sizeof(st)))
 	}
 	if unsafe.Offsetof(st.SP) != 0x0F8 || unsafe.Offsetof(st.PC) != 0x100 ||
 		unsafe.Offsetof(st.NZCV) != 0x110 || unsafe.Offsetof(st.Steps) != 0x120 ||
-		unsafe.Offsetof(st.VLo) != 0x130 || unsafe.Offsetof(st.VHi) != 0x230 {
+		unsafe.Offsetof(st.V) != 0x130 || unsafe.Offsetof(st.TLB) != 0x360 {
 		panic("arm64cpp.CPUState field offset mismatch with arm64_abi.h")
 	}
 	var mm MemMap
 	if unsafe.Offsetof(mm.Heap) != 24 || unsafe.Offsetof(mm.Stack) != 48 ||
 		unsafe.Offsetof(mm.TrampBase) != 72 || unsafe.Offsetof(mm.ExtraCount) != 80 ||
-		unsafe.Offsetof(mm.Extra) != 88 {
+		unsafe.Offsetof(mm.Extra) != 88 || unsafe.Offsetof(mm.SpaceID) != 9032 {
 		panic("arm64cpp.MemMap field offset mismatch with arm64_abi.h")
 	}
 	var ps ProfileSlot
@@ -169,6 +171,8 @@ func (ctx *ExecContext) syncMemMap(m *mem.Memory, gen uint32, regions []*mem.Reg
 	}
 	mm.ExtraCount = extraCnt
 	mm.MapGen++
+	mm.SpaceID = m.ID()
+	ctx.State.TLB = [4]uint64{}
 	ctx.lastRegionGen = gen
 	ctx.lastMemory = m
 }

@@ -70,20 +70,20 @@ const { performance } = require('perf_hooks');
 
   // Layout inside linear memory:
   //   0x010000: C++ shadow stack (64 KB, top = 0x020000)
-  //   0x020000: WasmAnyCPUState (848 B)
-  //   0x021000: WasmAnyMemMap (856 B)
-  //   0x030000: ProfileTable (32 KB)
-  //   0x040000: Scratch Arena (256 KB)
-  //   0x080000: Guest Stack (256 KB)
+  //   0x020000: WasmAnyCPUState (896 B)
+  //   0x021000: WasmAnyMemMap (9 KB)
+  //   0x030000: ProfileTable (128 KB)
+  //   0x050000: Scratch Arena (256 KB)
+  //   0x0a0000: Guest Stack (256 KB)
   //   0x100000: Guest Image
   //   0x400000: Guest Heap (4 MB)
   const spTop    = 0x020000;
   const cpuPtr   = 0x020000;
   const memPtr   = 0x021000;
   const profPtr  = 0x030000;
-  const arenaPtr = 0x040000;
+  const arenaPtr = 0x050000;
   const arenaCap = 256 * 1024;
-  const stkPtr   = 0x080000;
+  const stkPtr   = 0x0a0000;
   const stkLen   = 256 * 1024;
   const imgPtr   = 0x100000;
   const heapPtr  = 0x400000;
@@ -123,6 +123,7 @@ const { performance } = require('perf_hooks');
   dv.setBigUint64(memPtr + 72, 0x700000000n, true); // tramp_base
   dv.setUint32(memPtr + 80, 0, true);
   dv.setUint32(memPtr + 84, 1, true);
+  dv.setUint32(memPtr + 9032, 1, true); // space_id
 
   const t0 = performance.now();
   const reason = eng.run(cpuPtr, memPtr, profPtr, arenaPtr, arenaCap, payload.maxSteps);
@@ -138,8 +139,8 @@ const { performance } = require('perf_hooks');
     nzcv: dv.getUint32(cpuPtr + 0x110, true),
     steps: dv.getBigUint64(cpuPtr + 0x120, true),
     x: Array.from({ length: 31 }, (_, i) => dv.getBigUint64(cpuPtr + i * 8, true)),
-    vlo: Array.from({ length: 32 }, (_, i) => dv.getBigUint64(cpuPtr + 0x130 + i * 8, true)),
-    vhi: Array.from({ length: 32 }, (_, i) => dv.getBigUint64(cpuPtr + 0x230 + i * 8, true)),
+    vlo: Array.from({ length: 32 }, (_, i) => dv.getBigUint64(cpuPtr + 0x130 + i * 16, true)),
+    vhi: Array.from({ length: 32 }, (_, i) => dv.getBigUint64(cpuPtr + 0x138 + i * 16, true)),
     heapB64: Buffer.from(mem.buffer, heapPtr + payload.checkHeapOff, payload.checkHeapLen).toString('base64'),
     ms,
     stats: eng.stats(),
@@ -160,11 +161,8 @@ func runInNodeWasm(t *testing.T, mode string, code []byte, heapSlice []byte, ini
 	if err != nil {
 		t.Fatal(err)
 	}
-	coreWasm := filepath.Join(repoRoot, "web", "runtime", "arm64_core.wasm")
+	coreWasm := coreWasmPath(t, repoRoot)
 	engineJS := filepath.Join(repoRoot, "web", "runtime", "arm64-engine.js")
-	if _, err := os.Stat(coreWasm); err != nil {
-		t.Skipf("arm64_core.wasm not built yet: %v", err)
-	}
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed")

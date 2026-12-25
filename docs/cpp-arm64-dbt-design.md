@@ -11,12 +11,14 @@ WasmAny currently executes guest ARM64 binaries (iOS Mach-O `.ipa` and Android `
   3. Lack of native JIT compilation of hot guest loops (e.g., `flate2`/`zlib` inflate, `sha2`, `chacha20`, `aes-gcm`, `memcpy`, `html5ever`, `serde_json`).
 - **Design goals**:
   1. **Cross-platform extreme performance** across **Desktop Browser + unjailbroken iOS (`WKWebView`) + Android (`WebView`) + Native CLI**, targeting **5×–20× speedup** on compute-heavy workloads (e.g., heavy native cold-start workloads from ~20s down to **1.5–4s**).
-  2. **Zero external runtime bloat**: keep the C++ Wasm core freestanding (`-nostdlib`, ~25–40 KB gzipped) with zero Emscripten glue and zero memory copying between Go and C++.
+  2. **Zero external runtime bloat**: keep the C++ Wasm core freestanding (`-nostdlib`, ~72 KB gzipped) with zero Emscripten glue and zero memory copying between Go and C++.
   3. **Compliance on unjailbroken iOS**: iOS forbids `PROT_EXEC` on runtime-loaded native code pages (`CS_KILL`), while Apple's `WKWebView` provides a legitimate hardware WebAssembly JIT (WebKit BBQ/OMG). Translating hot ARM64 code into WebAssembly modules lets unjailbroken iPhones execute translated guest loops as real hardware ARM64 machine code.
 
 ---
 
 ## 2. Two-Tier C++ Execution Architecture
+
+Sections 3, 4 and 7 describe the engine as implemented. The diagram gives the original outline.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -67,124 +69,56 @@ In Go's `wasm_exec.js`, the Go Wasm module exports its linear memory as `result.
 
 ---
 
-## 3. C ABI Data Contract (`pkg/cpu/arm64cpp/arm64_abi.h`)
+## 3. C ABI Data Contract
 
-```c
-#pragma once
-#include <stdint.h>
+`pkg/cpu/arm64cpp/arm64_abi.h` is the only definition of the shared structures. `types.go` mirrors it, `dbt_test.go` checks the offsets, and `arm64-engine.js` repeats the few offsets it reads.
 
-enum WasmAnyExitReason : uint32_t {
-    EXIT_STEP_BUDGET    = 0,  // Cooperative yield (allows Worker event loop / timer pump)
-    EXIT_RET_SENTINEL   = 1,  // PC == sentinel return address
-    EXIT_TRAMPOLINE     = 2,  // PC in host trampoline range (>= 0x90000000)
-    EXIT_SVC            = 3,  // SVC #imm (Linux / Darwin syscall)
-    EXIT_UNHANDLED_INS  = 4,  // Rare / unimplemented SIMD or system instruction -> Go fallback
-    EXIT_MEM_MISS       = 5,  // Address outside 3 fast regions (e.g. dynamic mmap) -> Go fallback
-    EXIT_HOT_PC         = 6,  // PC hit threshold reached -> request Tier-2 DBT compile
-    EXIT_FAULT          = 7,  // Invalid PC or unmapped fault
-};
+- `WasmAnyCPUState`: X0–X30, SP, PC, TPIDR, NZCV, the exclusive monitor, the step count, and a one-entry software TLB. V0–V31 are stored as 32 contiguous 128-bit values, so that one `v128.load` reads a register.
+- `WasmAnyMemMap`: image, first heap segment, stack, further heap segments, up to 256 other regions, and `space_id`, which identifies the guest address space.
+- `WasmAnyProfileSlot`: a two-way table that counts arrivals at a PC and, once the PC is compiled, holds its function table index. A slot is valid only while its epoch matches.
 
-// Aligned 16-byte C struct mapped directly in Go linear memory (no copy).
-struct alignas(16) WasmAnyCPUState {
-    uint64_t x[31];          // X0..X30
-    uint64_t sp;             // Stack pointer
-    uint64_t pc;             // Program counter
-    uint64_t tpidr;          // TPIDR_EL0 (TLS base)
-    uint32_t nzcv;           // Bits 31..28: N, Z, C, V
-    uint32_t exit_reason;    // WasmAnyExitReason
-    uint32_t last_ins;       // Faulting / unhandled 32-bit instruction word
-    uint32_t pad0;
-    uint64_t steps;          // Total guest instructions executed
-    uint64_t sentinel_pc;    // Stop when PC == sentinel_pc
-    uint64_t v_lo[32];       // SIMD V0..V31 low 64 bits
-    uint64_t v_hi[32];       // SIMD V0..V31 high 64 bits
-    uint64_t excl_addr;      // LL/SC exclusive monitor address (LDAXR/STLXR)
-    uint64_t excl_val;       // LL/SC exclusive monitor value
-};
-
-// Flat 3-region memory descriptor passed on every Tier-1 / Tier-2 entry.
-// Covers >99.5% of guest loads/stores with 3 unsigned range checks.
-struct WasmAnyMemMap {
-    uint64_t img_base;       // Guest virtual base of mapped binary image
-    uint32_t img_ptr;        // Offset in linear memory (Go &image[0])
-    uint32_t img_len;
-
-    uint64_t heap_base;      // Guest virtual base of heap
-    uint32_t heap_ptr;       // Offset in linear memory (Go &heapData[0])
-    uint32_t heap_len;
-
-    uint64_t stack_base;     // Guest virtual base of current thread stack
-    uint32_t stack_ptr;      // Offset in linear memory (Go &stackData[0])
-    uint32_t stack_len;
-
-    uint64_t tramp_base;     // Host trampoline threshold (e.g. 0x90000000)
-};
-```
-
-### Exported C++ Functions
-
-```c
-// Tier 1: run up to max_steps instructions; returns WasmAnyExitReason.
-uint32_t wasmany_arm64_run(
-    uint32_t cpu_ptr,
-    uint32_t mem_ptr,
-    uint32_t profile_ptr,    // Hotness hash table in Go scratch arena
-    uint64_t max_steps
-);
-
-// Tier 2: translate hot ARM64 CFG starting at start_pc into a WebAssembly 1.0 module
-// written into [out_wasm_ptr .. out_wasm_ptr + out_cap).
-// Returns emitted byte length (0 if block is not translatable).
-uint32_t wasmany_dbt_compile(
-    uint32_t mem_ptr,
-    uint64_t start_pc,
-    uint32_t out_wasm_ptr,
-    uint32_t out_cap,
-    uint32_t max_insns       // e.g. 256 instructions / up to 32 basic blocks
-);
-```
+| Export | Purpose |
+|---|---|
+| `wasmany_arm64_exec` | Runs both tiers until the host has work to do |
+| `wasmany_arm64_run` | Tier-1 only |
+| `wasmany_exec_one` | Runs one instruction in Tier-1 on behalf of a compiled region |
+| `wasmany_dbt_compile` | Translates the region at a PC into a Wasm module |
+| `wasmany_profile_mark` | Records a compiled or rejected PC |
+| `wasmany_tlb_refill` | Points the software TLB at the region holding an address |
 
 ---
 
-## 4. Tier-2 ARM64 → WebAssembly DBT Design (`dbt_wasm.cpp`)
+## 4. Tier-2 ARM64 → WebAssembly DBT
 
-### 4.1 Hot-Block & Intra-Function Loop Discovery (CFG Builder)
+### 4.1 Dispatch
 
-Straight-line basic-block JITs lose most of their speedup to Go↔JS↔Wasm call overhead on tight loops (e.g. 6-instruction `memcpy` or 30-instruction `inflate` loops). Tier-2 MUST translate **whole hot loops / intra-function CFGs**:
+Compiled regions live in the core module's function table. `wasmany_arm64_exec` looks up the PC and calls the region with `call_indirect`, so moving between regions, or between a region and Tier-1, never passes through JavaScript. The driver returns to JavaScript only to compile a hot PC or handle `IC IVAU`, and to Go only for traps, `SVC`, unsupported instructions, faults and the step budget.
 
-1. Starting from `start_pc`, perform bounded BFS/DFS over ARM64 instructions inside the same executable image (`img_base <= pc < img_base + img_len`) up to `MAX_BLOCKS = 32` / `MAX_INSNS = 256`:
-   - Follow direct intra-region targets of `B`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`.
-   - Treat `BL`, `BLR`, `BR`, `RET`, `SVC`, trampoline targets, and unsupported instructions as **CFG exits** (writing updated PC + dirty registers back to `WasmAnyCPUState` and returning `EXIT_*`).
-2. Assign each discovered block a dense index `0 .. N-1` (with block `0` = `start_pc`).
-3. Emit a structured Wasm irreducible-CFG loop dispatcher using a `$block_idx` `i32` local + `loop` + nested `block`s + `br_table`:
-   - When a loop back-edge jumps from block `k` back to block `j` inside the same CFG, it executes **zero host calls**—just sets `$block_idx = j`, increments `$steps`, checks `$steps < $budget`, and branches to the Wasm `loop` header!
-   - When a branch exits the CFG, it stores dirty locals back to `cpu_ptr`, writes `cpu->pc = target_pc`, updates `cpu->steps += $steps`, and returns!
+### 4.2 Regions
 
-### 4.2 Register & Flag Allocation
+- A region holds up to 512 instructions in 64 blocks. Blocks are found by following direct branches from the hot PC.
+- Direct calls to small functions (up to 96 instructions, 12 per region) are translated into the caller's region. `RET` compares the guest return address with the expected one, so a guest that changes X30 still goes to the right place.
+- A region has up to 13 entry points, including the return addresses of calls it does not inline.
+- An instruction the translator does not know is run by `wasmany_exec_one`. Only the registers its operand fields can name are written back and reloaded. One such instruction no longer keeps a whole loop out of Tier-2.
 
-- **Wasm locals**:
-  - Scan the CFG once to compute `live_in` / `dirty` bitmasks over `X0..X30` and `SP`.
-  - Only load registers actually read/written in the CFG into Wasm `i64` locals on entry, and only store `dirty` registers back on exit! (Huge win for small 10–40 instruction loops that only touch 5–8 registers.)
-  - Keep `WasmAnyMemMap` base/ptr/len constants as Wasm `i64`/`i32` locals (or immediate constants when compiling a region whose slices are pinned, with a fast generation check).
-- **Flags (`NZCV`)**:
-  - Maintain a 32-bit Wasm local `$nzcv` (only materialized when an instruction in the CFG actually sets flags `ADDS`/`SUBS`/`ANDS`/`CMP`/`CMN`/`TST`/`CCMP` and another instruction reads flags `B.cond`/`CSEL`/`CSINC`/`CSINV`/`CSNEG`/`ADC`/`SBC`).
-  - Optimize the ultra-common fused `CMP + B.cond` and `SUBS + B.cond` patterns directly into native Wasm `i64.eq` / `i64.lt_u` / `i64.lt_s` / `i64.ge_u` / `i64.ge_s` without even computing `NZCV` bits when flags are dead after the branch!
+### 4.3 Registers and flags
 
-### 4.3 Instruction Translation Coverage (Priority Order)
+- General registers used by the region are `i64` locals. V registers are `v128` locals, and NEON maps to Wasm SIMD where the semantics match.
+- NZCV is computed only where it is live. Compare-and-branch pairs become one Wasm comparison.
+- Fused multiply-add on singles computes the product in double and corrects the rounding on a rarely taken branch. Doubles use an exact helper.
 
-| Group | Instructions | Wasm Mapping |
-|---|---|---|
-| **Integer ALU (64 & 32-bit)** | `ADD`/`SUB`/`ADDS`/`SUBS` (imm, shifted reg, extended reg), `AND`/`ORR`/`EOR`/`BIC`/`ORN`/`EON`/`ANDS`, `MOVZ`/`MOVN`/`MOVK`, `ADRP`/`ADR` | Direct `i64.add`/`sub`/`and`/`or`/`xor`/`shl`/`shr_u`/`shr_s` (+ `0xffffffff` mask for 32-bit W-ops) |
-| **Shifts, Bitfields & Multiply/Div** | `LSLV`/`LSRV`/`ASRV`/`RORV`, `UBFM`/`SBFM`/`BFM`, `EXTR`, `MADD`/`MSUB`/`MUL`/`SMULL`/`UMULL`/`UDIV`/`SDIV`, `CLZ`/`RBIT`/`REV`/`REV16`/`REV32` | Native `i64.rotr`/`clz`/`mul`/`div_u`/`div_s` + inline bitfield helpers |
-| **Branches & Conditionals** | `B`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`, `CCMP`/`CCMN` | Structured `br_table` / `if` / `select` |
-| **Memory Load/Store** | `LDR`/`STR`, `LDRB`/`STRB`, `LDRH`/`STRH`, `LDRW`/`STRW`, `LDRSW`/`LDRSB`/`LDRSH` (unsigned imm, pre/post-index, reg offset), `LDP`/`STP` | Inline 3-region range check (`heap` -> `stack` -> `image`) + direct `i64.load`/`i64.store`/`i32.load8_u`/etc. on imported `env.memory`; miss bails out cleanly with `EXIT_MEM_MISS` |
-| **Cooperative Yield** | Loop back-edge step counter | `if ($steps >= $budget) { flush; return EXIT_STEP_BUDGET; }` — guarantees Worker `onmessage`/`WebSocket` never starves |
+### 4.4 Memory
 
-### 4.4 Code Cache & Invalidation
+Each access checks the first heap segment, then the stack (stack first for SP-relative code), then the software TLB, and only then calls a helper. The TLB covers globals, later heap segments and mapped files. Limits leave 16 readable bytes, so one comparison covers every access size.
 
-- Host JS maintains `jitCache: Map<BigInt, { fn, gen }>` (bounded to e.g. 2048 compiled CFGs with FIFO/LRU eviction).
-- On guest `munmap` / dynamic code reload / `mprotect`, increment a `codeGen` counter and clear affected PCs (or flush `jitCache`).
-- Compilation threshold: `HOT_THRESHOLD = 64` hits (avoids wasting compile time on cold one-shot init code, immediately JIT-compiles every real loop).
+### 4.5 Invalidation
+
+Compiled code belongs to an address space (`mem.Memory.ID`). It is dropped when:
+
+- the guest unmaps or replaces memory it was translated from (`mem.Memory.TakeUnmapped`), or
+- the guest executes `IC IVAU` on a line it was translated from.
+
+Dropping code gives the space a new epoch, which empties its part of the profile table at once. A guest that rewrites code without `IC IVAU` is not detected. Real hardware does not guarantee that case either.
 
 ---
 
@@ -206,7 +140,7 @@ While the C++ Tier-1 + ARM64→Wasm Tier-2 DBT works identically across **Browse
 - `pkg/cpu/arm64cpp/arm64_dbt.cpp` — Tier-2 CFG builder + ARM64 → Wasm DBT compiler
 - `pkg/cpu/arm64cpp/bridge_wasm.go` (`//go:build js && wasm`) — Zero-copy Go ↔ `arm64_core.wasm` + JS `WebAssembly.Module` DBT cache bridge
 - `pkg/cpu/arm64cpp/bridge_cgo.go` (`//go:build !js && cgo`) — Native C++ Tier-1 bridge for CLI & differential tests
-- `web/runtime/arm64_core.wasm` (+ `.gz`) — Prebuilt freestanding C++ Wasm module (~30 KB gzipped)
+- `web/runtime/arm64_core.wasm` (+ `.gz`) — Prebuilt freestanding C++ Wasm module (~72 KB gzipped)
 
 ### Phased Rollout & Acceptance Criteria
 
@@ -228,3 +162,54 @@ While the C++ Tier-1 + ARM64→Wasm Tier-2 DBT works identically across **Browse
 4. **Phase 4 — Cross-Platform Packaging**
    - Update `Makefile`, `mobile/android/build.sh`, and `mobile/ios/build.sh` to bundle `arm64_core.wasm.gz` alongside `wasmany.wasm.gz`.
    - Verify `make all`, `make test`, `make build-android`, and `make build-ios` all pass cleanly.
+
+---
+
+## 7. Performance and the Path to 10×
+
+### 7.1 Results
+
+Throughput in MIPS under Node 24 on an Apple M3, median of five interleaved runs. "Near" keeps the data in the first 4 MiB heap segment. "Far" puts it in a later one, as in any app with a larger heap. The kernels are small C programs, not apps.
+
+| Kernel | Near: v0.6.10 | Near: now | Far: v0.6.10 | Far: now |
+|---|---:|---:|---:|---:|
+| Tight integer loop | 4833 | 3976 | 1850 | 1985 |
+| Recursive Fibonacci | 101 | 1801 | 92 | 1942 |
+| Leaf calls | 48 | 1962 | 48 | 3884 |
+| Virtual calls | 59 | 482 | 46 | 548 |
+| Hash | 4889 | 4546 | 1567 | 4431 |
+| Globals | 423 | 1487 | 417 | 2151 |
+| Quicksort | 361 | 1711 | 265 | 1628 |
+| Bytecode interpreter | 1990 | 3983 | 1491 | 4033 |
+| NEON | 36 | 4163 | 34 | 4737 |
+| Float | 68 | 546 | 57 | 576 |
+| **Geometric mean of speedups** | | **6.5×** | | **9.7×** |
+
+Single runs vary by up to a factor of two or more on some kernels. The tight loop is about 18% slower than before when its data is in the first segment.
+
+### 7.2 Remaining steps
+
+The kernels do not measure calls into Go, which real apps make constantly. The proposed order is:
+
+1. **Host calls.** `objc_msgSend`, `objc_retain`/`release`, `malloc`/`free`, `memcpy` and `strlen` leave Wasm, enter Go, and look up handlers by name. Resolve handlers to integers at link time. Then run method-cache hits, reference counts, small allocations and memory functions inside the core.
+2. **Indirect calls.** Give each `BLR`/`BR` site a one-entry inline cache of target and table index in place of the shared table lookup.
+3. **Compile cost.** Compile larger regions asynchronously while Tier-1 continues, and keep translated modules in IndexedDB keyed by code hash.
+4. **Tight loops.** Count steps once per loop entry when the trip count is known, to recover the regression above.
+5. **ArkTS.** Shrink the 72-byte values and 18 KB frames, then add inline caches for property access.
+
+Measure each step on real apps (cold start and frame time) as well as on the kernels.
+
+### 7.3 Known gaps in the instruction set
+
+- `FPCR` and `FPSR` are ignored: rounding is always to nearest, and there are no sticky exception or saturation flags.
+- BF16 (`BFDOT`, `BFMMLA`, `BFMLAL`, `BFCVT`) is not implemented.
+- `FMAXNM`/`FMINNM` treat a signalling NaN as a quiet one.
+- Pointer authentication never signs, and a failed authentication is never reported.
+- Reads of unmapped memory return zero instead of raising a fault.
+- The Go interpreter lacks more extensions than the C++ core. `hwvectors_test.go` logs how many vectors it does not support.
+
+### 7.4 Tests
+
+- `hwvectors_test.go` compares every engine with results recorded on an Apple M3 (`testdata/hwvectors.c` regenerates them).
+- `engine_tiers_test.go` compares Tier-1 with Tier-2 on compiled C and on random loops, and tests invalidation.
+- `web/tests/go_js_engine_exec.cjs` runs the Go tests as js/wasm with the C++ core attached, as the browser does.

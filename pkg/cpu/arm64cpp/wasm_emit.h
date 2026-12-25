@@ -12,6 +12,7 @@ static constexpr uint8_t VAL_I32 = 0x7f;
 static constexpr uint8_t VAL_I64 = 0x7e;
 static constexpr uint8_t VAL_F32 = 0x7d;
 static constexpr uint8_t VAL_F64 = 0x7c;
+static constexpr uint8_t VAL_V128 = 0x7b;
 static constexpr uint8_t BLK_VOID = 0x40;
 
 // Section IDs
@@ -38,6 +39,7 @@ static constexpr uint8_t OP_CALL        = 0x10;
 // Parametric / variable opcodes
 static constexpr uint8_t OP_DROP       = 0x1a;
 static constexpr uint8_t OP_SELECT     = 0x1b;
+static constexpr uint8_t OP_SELECT_T   = 0x1c;
 static constexpr uint8_t OP_LOCAL_GET  = 0x20;
 static constexpr uint8_t OP_LOCAL_SET  = 0x21;
 static constexpr uint8_t OP_LOCAL_TEE  = 0x22;
@@ -187,6 +189,28 @@ static constexpr uint8_t OP_I64_REINTERPRET_F64  = 0xbd;
 static constexpr uint8_t OP_F32_REINTERPRET_I32  = 0xbe;
 static constexpr uint8_t OP_F64_REINTERPRET_I64  = 0xbf;
 
+// SIMD opcodes (0xfd prefix). Regular lanewise families are computed from these by element size.
+static constexpr uint8_t  OP_SIMD_PREFIX  = 0xfd;
+static constexpr uint32_t V_LOAD          = 0x00;
+static constexpr uint32_t V_STORE         = 0x0b;
+static constexpr uint32_t V_CONST         = 0x0c;
+static constexpr uint32_t V_SHUFFLE       = 0x0d;
+static constexpr uint32_t V_SWIZZLE       = 0x0e;
+static constexpr uint32_t V_I64X2_EXTRACT = 0x1d;
+static constexpr uint32_t V_I64X2_REPLACE = 0x1e;
+static constexpr uint32_t V_F32X4_EXTRACT = 0x1f;
+static constexpr uint32_t V_F32X4_REPLACE = 0x20;
+static constexpr uint32_t V_F64X2_EXTRACT = 0x21;
+static constexpr uint32_t V_F64X2_REPLACE = 0x22;
+static constexpr uint32_t V_NOT           = 0x4d;
+static constexpr uint32_t V_AND           = 0x4e;
+static constexpr uint32_t V_ANDNOT        = 0x4f;
+static constexpr uint32_t V_OR            = 0x50;
+static constexpr uint32_t V_XOR           = 0x51;
+static constexpr uint32_t V_BITSELECT     = 0x52;
+static constexpr uint32_t V_LOAD32_ZERO   = 0x5c;
+static constexpr uint32_t V_LOAD64_ZERO   = 0x5d;
+
 struct Buf {
     uint8_t* data;
     uint32_t len;
@@ -263,6 +287,16 @@ struct Buf {
         u8(op);
         u32(align_log2);
         u32(offset);
+    }
+
+    inline void simd(uint32_t op) { u8(OP_SIMD_PREFIX); u32(op); }
+    inline void simd_lane(uint32_t op, uint32_t lane) { simd(op); u8(static_cast<uint8_t>(lane)); }
+    inline void simd_mem(uint32_t op, uint32_t align_log2, uint32_t offset) { simd(op); u32(align_log2); u32(offset); }
+    inline void simd_tee(uint32_t idx) { local_tee(idx); }
+    inline void v128_const(uint64_t lo, uint64_t hi) {
+        simd(V_CONST);
+        for (int i = 0; i < 8; i++) u8(static_cast<uint8_t>(lo >> (8 * i)));
+        for (int i = 0; i < 8; i++) u8(static_cast<uint8_t>(hi >> (8 * i)));
     }
 
     inline void str_lit(const char* s) {

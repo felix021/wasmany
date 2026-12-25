@@ -14,9 +14,17 @@ import (
 // Pinned at package scope so Go GC never collects it while arm64_core.wasm is live.
 var cppShadowStack [65536]byte
 
+// The profile and jump table and the DBT emit buffer are shared by all guest
+// threads: js/wasm runs one at a time, and threads then share each other's warm-up.
+var (
+	profileTable ProfileTable
+	emitArena    [ScratchArenaCap]byte
+)
+
 var (
 	jsEngine    js.Value
 	jsRunFn     js.Value
+	jsDropFn    js.Value
 	jsInitDone  bool
 	jsAvailable bool
 )
@@ -45,6 +53,7 @@ func ensureJSInit() bool {
 	}
 	jsEngine = eng
 	jsRunFn = runFn
+	jsDropFn = eng.Get("invalidate")
 	jsAvailable = true
 	return true
 }
@@ -60,12 +69,17 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	if !ensureJSInit() {
 		return ExitUnhandledIns
 	}
+	for _, r := range m.TakeUnmapped() {
+		if jsDropFn.Type() == js.TypeFunction {
+			jsDropFn.Invoke(m.ID(), float64(r.Start), float64(r.End))
+		}
+	}
 	ctx.SyncMemMap(m)
 
 	cpuPtr := uint32(uintptr(unsafe.Pointer(&ctx.State)))
 	memPtr := uint32(uintptr(unsafe.Pointer(&ctx.Mem)))
-	profPtr := uint32(uintptr(unsafe.Pointer(&ctx.Profile[0])))
-	arenaPtr := uint32(uintptr(unsafe.Pointer(&ctx.Arena[0])))
+	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable[0])))
+	arenaPtr := uint32(uintptr(unsafe.Pointer(&emitArena[0])))
 
 	res := jsRunFn.Invoke(cpuPtr, memPtr, profPtr, arenaPtr, uint32(ScratchArenaCap), float64(maxSteps))
 	runtime.KeepAlive(m)

@@ -53,10 +53,11 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 func CompileDBT(ctx *ExecContext, m *mem.Memory, startPC uint64, maxInsns uint32) []byte {
 	gen, regions := m.SnapshotRegions()
 	ctx.syncMemMap(m, gen, regions)
+	arena := make([]byte, ScratchArenaCap)
 	n := C.wasmany_dbt_compile(
 		(*C.WasmAnyMemMap)(unsafe.Pointer(&ctx.Mem)),
 		C.uint64_t(startPC),
-		(*C.uint8_t)(unsafe.Pointer(&ctx.Arena[0])),
+		(*C.uint8_t)(unsafe.Pointer(&arena[0])),
 		C.uint32_t(ScratchArenaCap),
 		C.uint32_t(maxInsns),
 	)
@@ -66,7 +67,5 @@ func CompileDBT(ctx *ExecContext, m *mem.Memory, startPC uint64, maxInsns uint32
 	if n == 0 {
 		return nil
 	}
-	out := make([]byte, int(n))
-	copy(out, ctx.Arena[:n])
-	return out
+	return arena[:n:n]
 }

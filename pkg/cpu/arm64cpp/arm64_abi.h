@@ -17,10 +17,12 @@ enum WasmAnyExitReason {
     WASMANY_EXIT_HOT_PC        = 6,  // Hot PC reached threshold -> compile Tier-2 DBT
     WASMANY_EXIT_FAULT         = 7,  // Zero instruction or unmapped PC
     WASMANY_EXIT_COMPILED_PC   = 8,  // Target PC is already compiled in Tier-2 cache
-    WASMANY_EXIT_CONTINUE      = 9,  // Tier-2 exited CFG to another guest PC -> continue in JS driver
+    WASMANY_EXIT_CONTINUE      = 9,  // Tier-2 left its region for another guest PC -> dispatcher looks it up
+    WASMANY_EXIT_IC_IVAU       = 10, // IC IVAU executed (last_ins holds the word) -> host drops stale code
 };
 
-// Profile entry flags (stored in WasmAnyProfileSlot::flags).
+// Profile entry state (low two bits of WasmAnyProfileSlot::tag; the rest is the
+// epoch of the address space the entry belongs to).
 enum WasmAnyProfileFlags {
     WASMANY_PROF_COMPILED    = 1u << 0,
     WASMANY_PROF_BLACKLISTED = 1u << 1,
@@ -29,9 +31,11 @@ enum WasmAnyProfileFlags {
 #define WASMANY_MAX_EXTRA_REGIONS 256
 #define WASMANY_HEAP_SEGMENT_SHIFT 22
 #define WASMANY_HEAP_EXTRA_SEGMENTS 31
-#define WASMANY_PROFILE_SLOTS     2048
+#define WASMANY_PROFILE_SLOTS     8192
 #define WASMANY_PROFILE_MASK      (WASMANY_PROFILE_SLOTS - 1)
-#define WASMANY_HOT_THRESHOLD     32u
+#define WASMANY_HOT_THRESHOLD     256u // sum of the edge weights below
+#define WASMANY_WEIGHT_BACKEDGE   8u   // loop headers: 32 iterations
+#define WASMANY_WEIGHT_CALL       2u   // call / return targets: 128 arrivals
 
 // Shared 16-byte aligned CPU state mapped directly in Go linear memory (wasm32)
 // or pinned Go memory (cgo). Every field has fixed width and explicit alignment.
@@ -46,12 +50,19 @@ typedef struct WasmAnyCPUState {
     uint32_t excl_valid;     // offset 0x11C (4 bytes): LL/SC monitor valid flag
     uint64_t steps;          // offset 0x120 (8 bytes): cumulative instructions executed
     uint64_t sentinel_pc;    // offset 0x128 (8 bytes): stop execution when PC == sentinel_pc
-    uint64_t v_lo[32];       // offset 0x130 (256 bytes): SIMD V0..V31 low 64 bits
-    uint64_t v_hi[32];       // offset 0x230 (256 bytes): SIMD V0..V31 high 64 bits
+    uint64_t v[32][2];       // offset 0x130 (512 bytes): SIMD V0..V31 as {low, high}, 16-byte aligned
     uint64_t excl_addr;      // offset 0x330 (8 bytes): LL/SC monitor address
     uint64_t excl_val;       // offset 0x338 (8 bytes): LL/SC monitor value 1
     uint64_t excl_val2;      // offset 0x340 (8 bytes): LL/SC monitor value 2 (LDXP/STXP)
     uint64_t last_cntvct;    // offset 0x348 (8 bytes): monotonic virtual counter state (CNTVCT_EL0)
+    uint64_t t2_steps;       // offset 0x350 (8 bytes): instructions retired in Tier-2 (statistics)
+    uint64_t t2_calls;       // offset 0x358 (8 bytes): Tier-2 region entries (statistics)
+    // One-entry software TLB for regions outside the first heap segment and the
+    // stack (globals, later heap segments, mmap). Must be zeroed when the map changes.
+    uint64_t tlb_base;       // offset 0x360
+    uint64_t tlb_lim;        // offset 0x368: accesses of <= 16 bytes at offset < tlb_lim are readable
+    uint64_t tlb_wlim;       // offset 0x370: same for writes (0 = read-only)
+    uint64_t tlb_ptr;        // offset 0x378
 } WasmAnyCPUState;
 
 // Flat memory region descriptor (24 bytes).
@@ -76,13 +87,16 @@ typedef struct WasmAnyMemMap {
     uint64_t img_ro_end;                               // Read-only prefix length in img (0 = writable)
     uint64_t extra_ro_end[WASMANY_MAX_EXTRA_REGIONS];  // Read-only prefix length in extra[i] (0 = writable)
     WasmAnyMemRegion heap_segments[WASMANY_HEAP_EXTRA_SEGMENTS]; // Segments after the first 4 MiB
+    uint32_t space_id;                                 // Identifies the guest address space (compiled code is per space)
+    uint32_t pad1;
 } WasmAnyMemMap;
 
-// Open-addressed hotness profile table slot (16 bytes * 2048 = 32 KB).
+// Two-way hotness profile and jump table (16 bytes * 8192 = 128 KB). A slot is
+// valid only while its epoch matches, so changing the epoch empties the table.
 typedef struct WasmAnyProfileSlot {
     uint64_t pc;
-    uint32_t count;
-    uint32_t flags;
+    uint32_t val;            // arrivals while counting, function table index once compiled
+    uint32_t tag;            // epoch << 2 | WasmAnyProfileFlags
 } WasmAnyProfileSlot;
 
 #ifdef __cplusplus
@@ -90,20 +104,22 @@ static_assert(offsetof(WasmAnyCPUState, sp) == 0x0F8, "sp offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, pc) == 0x100, "pc offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, nzcv) == 0x110, "nzcv offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, steps) == 0x120, "steps offset mismatch");
-static_assert(offsetof(WasmAnyCPUState, v_lo) == 0x130, "v_lo offset mismatch");
-static_assert(offsetof(WasmAnyCPUState, v_hi) == 0x230, "v_hi offset mismatch");
+static_assert(offsetof(WasmAnyCPUState, v) == 0x130, "v offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, last_cntvct) == 0x348, "last_cntvct offset mismatch");
-static_assert(sizeof(WasmAnyCPUState) == 848, "WasmAnyCPUState size mismatch");
+static_assert(offsetof(WasmAnyCPUState, t2_steps) == 0x350, "t2_steps offset mismatch");
+static_assert(offsetof(WasmAnyCPUState, tlb_base) == 0x360, "tlb_base offset mismatch");
+static_assert(sizeof(WasmAnyCPUState) == 896, "WasmAnyCPUState size mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap) == 24, "heap offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, stack) == 48, "stack offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, tramp_base) == 72, "tramp_base offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, extra_count) == 80, "extra_count offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, extra) == 88, "extra offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap_segments) == 8288, "heap_segments offset mismatch");
+static_assert(offsetof(WasmAnyMemMap, space_id) == 9032, "space_id offset mismatch");
 static_assert(sizeof(WasmAnyProfileSlot) == 16, "WasmAnyProfileSlot size mismatch");
 #endif
 
-// Tier-1 interpreter entry point.
+// Tier-1 interpreter entry point (no profiling, never enters Tier-2).
 // On wasm32, pointers are uint32_t linear-memory offsets; on native 64-bit, uintptr_t.
 uint32_t wasmany_arm64_run(
     WasmAnyCPUState* cpu,
@@ -122,7 +138,35 @@ void wasmany_mem_w16(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val);
 void wasmany_mem_w32(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val);
 void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val);
 
-// Tier-2 DBT compiler entry point: translates hot CFG starting at start_pc into Wasm 1.0 binary.
+// Executes one non-branch instruction on behalf of Tier-2, which has flushed the
+// registers it names. Returns 0, or the exit reason if Tier-1 cannot run it.
+uint32_t wasmany_exec_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc);
+
+// Points cpu->tlb_* at the region holding addr. Leaves it alone if there is none.
+void wasmany_tlb_refill(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint64_t addr);
+
+// Correctly rounded a * b + c.
+double wasmany_fma64(double a, double b, double c);
+
+#if defined(__wasm__)
+// Tier-1 + Tier-2 dispatcher. Compiled regions are called through the function
+// table, so moving between regions never leaves WebAssembly. Returns to the host
+// only for work it has to do: HOT_PC, IC_IVAU, traps, SVC, and the step budget.
+uint32_t wasmany_arm64_exec(
+    WasmAnyCPUState* cpu,
+    const WasmAnyMemMap* mem,
+    WasmAnyProfileSlot* profile,
+    uint32_t epoch,
+    uint64_t max_steps
+);
+#endif
+
+// Tier-2 DBT compiler entry point: translates the hot region starting at start_pc into a Wasm module.
+// The last WASMANY_META_BYTES (8 * (WASMANY_MAX_ENTRIES + 3)) bytes of out_wasm receive a uint64 entry
+// count followed by the guest PCs at which the module can be entered, then the
+// lowest and one-past-highest guest PC it was translated from.
+#define WASMANY_MAX_ENTRIES 13
+#define WASMANY_META_BYTES  (8 * (WASMANY_MAX_ENTRIES + 3))
 uint32_t wasmany_dbt_compile(
     const WasmAnyMemMap* mem,
     uint64_t start_pc,
@@ -131,8 +175,8 @@ uint32_t wasmany_dbt_compile(
     uint32_t max_insns
 );
 
-// Helper to mark a PC in the profile table (compiled / blacklisted).
-void wasmany_profile_mark(WasmAnyProfileSlot* profile, uint64_t pc, uint32_t flag);
+// Marks a PC as compiled (val = function table index) or blacklisted.
+void wasmany_profile_mark(WasmAnyProfileSlot* profile, uint32_t epoch, uint64_t pc, uint32_t flag, uint32_t val);
 
 #ifdef __cplusplus
 }

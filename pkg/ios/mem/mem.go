@@ -46,6 +46,9 @@ type Memory struct {
 	AtomicMu   sync.Mutex
 	Regions    []*Region
 	regionGen  atomic.Uint32
+	id         uint32
+	staleSet   atomic.Bool
+	stale      []Range
 	heap       *Region
 	heapData   []byte
 	segments   *heapSegments
@@ -83,6 +86,7 @@ func NewModule() *Memory { return new64(2<<20, 2<<20) }
 
 func new64(heapSize, stackSize uint64) *Memory {
 	m := &Memory{
+		id:        nextID.Add(1),
 		allocs:    make(map[uint64]uint64),
 		freeList:  make(map[uint64][]uint64),
 		cstrPool:  make(map[string]uint64),
@@ -113,6 +117,7 @@ func new64(heapSize, stackSize uint64) *Memory {
 // New32 allocates a 32-bit guest virtual address space (< 2 GiB) for i386 Linux and Win32 PE32 execution.
 func New32() *Memory {
 	m := &Memory{
+		id:        nextID.Add(1),
 		allocs:    make(map[uint64]uint64),
 		freeList:  make(map[uint64][]uint64),
 		cstrPool:  make(map[string]uint64),
@@ -155,6 +160,14 @@ func (m *Memory) addRegionLocked(r *Region) {
 func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	end := start + uint64(len(data))
+	for _, existing := range m.Regions {
+		eEnd := existing.Start + uint64(len(existing.Data))
+		if start < eEnd && end > existing.Start {
+			m.noteUnmappedLocked(start, end)
+			break
+		}
+	}
 	r := &Region{Start: start, Data: data, Name: name}
 	m.addRegionLocked(r)
 	if (start == ImageBase || start == 0x400000 || start == 0x08048000 || start == 0x140000000) && m.image.Load() == nil {
@@ -162,6 +175,52 @@ func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	}
 	m.regionGen.Add(1)
 	return r
+}
+
+// InvalidateCode marks [start, end) as replaced so any cached compiled code
+// translated from that range is dropped before next execution.
+func (m *Memory) InvalidateCode(start, end uint64) {
+	if end <= start {
+		return
+	}
+	m.mu.Lock()
+	m.noteUnmappedLocked(start, end)
+	m.mu.Unlock()
+}
+
+var nextID atomic.Uint32
+
+// ID identifies this address space for the life of the process. Different
+// memories map different code at the same guest addresses.
+func (m *Memory) ID() uint32 { return m.id }
+
+// Range is the half-open guest address range [Start, End).
+type Range struct{ Start, End uint64 }
+
+// noteUnmappedLocked records that whatever was mapped at [start, end) is gone,
+// so code translated from it must not run again.
+func (m *Memory) noteUnmappedLocked(start, end uint64) {
+	const limit = 32
+	if n := len(m.stale); n >= limit {
+		m.stale[n-1].Start = min(m.stale[n-1].Start, start)
+		m.stale[n-1].End = max(m.stale[n-1].End, end)
+	} else {
+		m.stale = append(m.stale, Range{start, end})
+	}
+	m.staleSet.Store(true)
+}
+
+// TakeUnmapped returns and clears the ranges unmapped or replaced since the last call.
+func (m *Memory) TakeUnmapped() []Range {
+	if !m.staleSet.Load() {
+		return nil
+	}
+	m.mu.Lock()
+	out := m.stale
+	m.stale = nil
+	m.staleSet.Store(false)
+	m.mu.Unlock()
+	return out
 }
 
 // RegionGen returns a monotonically increasing generation counter bumped whenever
@@ -375,6 +434,7 @@ func (m *Memory) Free(ptr uint64) {
 					next = append(next, m.Regions[:i]...)
 					next = append(next, m.Regions[i+1:]...)
 					m.Regions = next
+					m.noteUnmappedLocked(r.Start, r.Start+uint64(len(r.Data)))
 					m.regionGen.Add(1)
 					break
 				}
@@ -536,6 +596,7 @@ func (m *Memory) MapExact(start uint64, data []byte, name string) *Region {
 	heapStart, heapStop := max(start, m.heapBase), min(end, heapEnd)
 	m.commitHeapRange(heapStart, heapStop)
 	m.copyHeap(heapStart, data[heapStart-start:heapStop-start], true)
+	m.noteUnmappedLocked(heapStart, heapStop)
 	if start < heapStart {
 		m.mapExactLocked(start, data[:heapStart-start], name)
 	}
@@ -560,6 +621,7 @@ func (m *Memory) mapExactLocked(start uint64, data []byte, name string) *Region 
 			out = append(out, ex)
 			continue
 		}
+		m.noteUnmappedLocked(max(ex.Start, start), min(exEnd, end))
 		if ex.Start < start {
 			out = append(out, &Region{Start: ex.Start, Data: ex.Data[:start-ex.Start], Name: ex.Name, ROEnd: minU64(ex.ROEnd, start-ex.Start)})
 		}
@@ -597,6 +659,7 @@ func (m *Memory) Unmap(ptr uint64) {
 			next = append(next, m.Regions[:i]...)
 			next = append(next, m.Regions[i+1:]...)
 			m.Regions = next
+			m.noteUnmappedLocked(r.Start, r.Start+uint64(len(r.Data)))
 			m.regionGen.Add(1)
 			break
 		}

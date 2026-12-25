@@ -46,6 +46,12 @@ jobs:
         run: |
           GOOS=js GOARCH=wasm go test -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasmany-wasm ./internal/guesttime ./pkg/netbus
 
+      - name: ARM64 engine tests (js/wasm with the C++ core attached)
+        run: |
+          for mode in dbt tier1; do
+            WASMANY_ARM64_MODE=$mode GOOS=js GOARCH=wasm go test -count=1 -exec="node $PWD/web/tests/go_js_engine_exec.cjs" ./pkg/ios/arm64 ./pkg/ios/mem ./pkg/android/elfjni ./pkg/harmony
+          done
+
       - name: Frontend JS syntax, SQLite WAL bridge, WebView sandbox & shell checks
         run: |
           for f in web/*.js web/runtime/*.js; do node --check "$f"; done

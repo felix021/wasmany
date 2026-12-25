@@ -10,6 +10,58 @@
 #include <atomic>
 #endif
 
+// Fused and separate operations are chosen explicitly.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+#if defined(__wasm__)
+// 128-bit helpers clang calls on wasm32; -nostdlib leaves out compiler-rt.
+extern "C" {
+typedef unsigned __int128 wa_u128;
+wa_u128 __ashlti3(wa_u128 v, int n) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &v, 16);
+    if (n >= 64) { w[1] = w[0] << (n & 63); w[0] = 0; }
+    else if (n != 0) { w[1] = (w[1] << n) | (w[0] >> (64 - n)); w[0] <<= n; }
+    __builtin_memcpy(&v, w, 16);
+    return v;
+}
+wa_u128 __lshrti3(wa_u128 v, int n) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &v, 16);
+    if (n >= 64) { w[0] = w[1] >> (n & 63); w[1] = 0; }
+    else if (n != 0) { w[0] = (w[0] >> n) | (w[1] << (64 - n)); w[1] >>= n; }
+    __builtin_memcpy(&v, w, 16);
+    return v;
+}
+wa_u128 __ashrti3(wa_u128 v, int n) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &v, 16);
+    int64_t hi = static_cast<int64_t>(w[1]);
+    if (n >= 64) { w[0] = static_cast<uint64_t>(hi >> (n & 63)); w[1] = static_cast<uint64_t>(hi >> 63); }
+    else if (n != 0) { w[0] = (w[0] >> n) | (w[1] << (64 - n)); w[1] = static_cast<uint64_t>(hi >> n); }
+    __builtin_memcpy(&v, w, 16);
+    return v;
+}
+wa_u128 __multi3(wa_u128 x, wa_u128 y) {
+    uint64_t a[2], b[2], r[2];
+    __builtin_memcpy(a, &x, 16);
+    __builtin_memcpy(b, &y, 16);
+    uint64_t a0 = a[0] & 0xffffffffULL, a1 = a[0] >> 32, b0 = b[0] & 0xffffffffULL, b1 = b[0] >> 32;
+    uint64_t t = a0 * b0, k = t >> 32;
+    uint64_t m = a1 * b0 + k, l = a0 * b1 + (m & 0xffffffffULL);
+    r[0] = (l << 32) | (t & 0xffffffffULL);
+    r[1] = a1 * b1 + (m >> 32) + (l >> 32) + a[0] * b[1] + a[1] * b[0];
+    wa_u128 v;
+    __builtin_memcpy(&v, r, 16);
+    return v;
+}
+}
+#endif
+
 namespace {
 
 static inline uint8_t* ptr_from_u64(uint64_t p) {
@@ -80,12 +132,27 @@ static inline double fp_round_away(double d) {
     uint64_t exp = (bits >> 52) & 0x7ffu;
     if (exp >= 1023 + 52) return d; // already integer or inf
     double a = fp_abs(d);
-    double r = fp_floor(a + 0.5);
+    double r = fp_floor(a);
+    if (a - r >= 0.5) r += 1.0; // a + 0.5 would round up just below one half
     return (bits >> 63) ? -r : r;
 }
 
+static inline double fp_quiet_nan_f64(double x) {
+    return bits_to_f64(f64_to_bits(x) | 0x0008000000000000ULL);
+}
+static inline bool is_snan_f64(double x) {
+    uint64_t b = f64_to_bits(x);
+    return ((b >> 52) & 0x7ffULL) == 0x7ffULL && (b & 0x000fffffffffffffULL) != 0ULL && (b & 0x0008000000000000ULL) == 0ULL;
+}
+static inline double fp_nan2_f64(double a, double b) {
+    if (is_snan_f64(a)) return fp_quiet_nan_f64(a);
+    if (is_snan_f64(b)) return fp_quiet_nan_f64(b);
+    if (is_nan_f64(a)) return a;
+    return b;
+}
+
 static inline double fp_max(double a, double b) {
-    if (is_nan_f64(a) || is_nan_f64(b)) return a + b;
+    if (is_nan_f64(a) || is_nan_f64(b)) return fp_nan2_f64(a, b);
     if (a == 0.0 && b == 0.0) {
         return ((f64_to_bits(a) & f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
     }
@@ -93,12 +160,102 @@ static inline double fp_max(double a, double b) {
 }
 
 static inline double fp_min(double a, double b) {
-    if (is_nan_f64(a) || is_nan_f64(b)) return a + b;
+    if (is_nan_f64(a) || is_nan_f64(b)) return fp_nan2_f64(a, b);
     if (a == 0.0 && b == 0.0) {
         return ((f64_to_bits(a) | f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
     }
     return a < b ? a : b;
 }
+
+// maxNum/minNum (FMAXNM/FMINNM): a quiet NaN loses against a number.
+static inline double fp_maxnm(double a, double b) {
+    if (is_nan_f64(a)) return is_nan_f64(b) ? fp_nan2_f64(a, b) : b;
+    if (is_nan_f64(b)) return a;
+    return fp_max(a, b);
+}
+static inline double fp_minnm(double a, double b) {
+    if (is_nan_f64(a)) return is_nan_f64(b) ? fp_nan2_f64(a, b) : b;
+    if (is_nan_f64(b)) return a;
+    return fp_min(a, b);
+}
+
+// Correctly rounded a * b + c without libm: the exact 106-bit product and the
+// addend are aligned in 128-bit integers and rounded once, to nearest even.
+static double fp_fma64(double a, double b, double c) {
+    uint64_t ua = f64_to_bits(a), ub = f64_to_bits(b), uc = f64_to_bits(c);
+    uint32_t ea = (ua >> 52) & 0x7ffu, eb = (ub >> 52) & 0x7ffu, ec = (uc >> 52) & 0x7ffu;
+    if (ea == 0x7ffu || eb == 0x7ffu || a == 0.0 || b == 0.0) return a * b + c; // exact, or NaN/Inf rules
+    if (ec == 0x7ffu) return c + 0.0;
+    const uint64_t kFrac = (1ULL << 52) - 1ULL;
+    uint64_t ma = ua & kFrac, mb = ub & kFrac, mc = uc & kFrac;
+    int32_t xa = static_cast<int32_t>(ea), xb = static_cast<int32_t>(eb), xc = static_cast<int32_t>(ec);
+    if (ea) ma |= 1ULL << 52; else { int32_t s = __builtin_clzll(ma) - 11; ma <<= s; xa = 1 - s; }
+    if (eb) mb |= 1ULL << 52; else { int32_t s = __builtin_clzll(mb) - 11; mb <<= s; xb = 1 - s; }
+    if (ec) mc |= 1ULL << 52;
+    else if (mc) { int32_t s = __builtin_clzll(mc) - 11; mc <<= s; xc = 1 - s; }
+    bool sp = ((ua ^ ub) >> 63) != 0, sc = (uc >> 63) != 0;
+
+    typedef unsigned __int128 u128;
+    // Leading bit of the product is at 124 or 125; value = p * 2^(xp - 1075 - 72).
+    u128 p = (static_cast<u128>(ma) * mb) << 20;
+    int32_t xp = xa + xb - 1023;       // exponent of bit 124
+    if (mc == 0) {
+        // keep p
+    } else {
+        u128 q = static_cast<u128>(mc) << 72; // leading bit at 124
+        int32_t d = xp - xc;
+        u128* small = &q;
+        if (d < 0) { small = &p; d = -d; xp = xc; }
+        if (d > 0) {
+            if (d > 126) *small = 1;
+            else {
+                u128 lost = *small & ((static_cast<u128>(1) << d) - 1);
+                *small = (*small >> d) | (lost != 0 ? 1 : 0);
+            }
+        }
+        if (sp == sc) p += q;
+        else if (p >= q) p -= q;
+        else { p = q - p; sp = sc; }
+        if (p == 0) return 0.0; // exact cancellation is +0 in round-to-nearest
+    }
+    uint64_t hi = static_cast<uint64_t>(p >> 64);
+    int32_t lz = hi ? __builtin_clzll(hi) : 64 + __builtin_clzll(static_cast<uint64_t>(p));
+    p <<= lz;                          // leading bit at 127
+    int32_t e = xp + 3 - lz;           // biased exponent of the leading bit
+    int32_t shift = 75;                // 128 - 53
+    if (e <= 0) { shift += 1 - e; e = 0; }
+    uint64_t sign = sp ? (1ULL << 63) : 0ULL;
+    if (e >= 0x7ff) return bits_to_f64(sign | (0x7ffULL << 52));
+    if (shift > 129) return bits_to_f64(sign);
+    uint64_t m;
+    bool half, sticky;
+    if (shift >= 128) {
+        m = 0;
+        half = shift == 128 && (p >> 127) != 0;
+        sticky = shift == 128 ? (p << 1) != 0 : true;
+    } else {
+        m = static_cast<uint64_t>(p >> shift);
+        half = ((p >> (shift - 1)) & 1) != 0;
+        sticky = (p & ((static_cast<u128>(1) << (shift - 1)) - 1)) != 0;
+    }
+    if (half && (sticky || (m & 1u))) m++;
+    uint64_t bits = e == 0 ? m : ((static_cast<uint64_t>(e) - 1ULL) << 52) + m; // carries propagate
+    return bits_to_f64(sign | bits);
+}
+
+// a * b + c for widened singles and halves, to be narrowed by the caller. The
+// product is exact in double. An inexact sum is moved to the odd neighbour (round
+// to odd), so narrowing it gives the result of one rounding.
+static inline double fp_fused(double a, double b, double c) {
+    double p = a * b;
+    double r = p + c;
+    double t = r - p;
+    double err = (p - (r - t)) + (c - t);
+    uint64_t bits = f64_to_bits(r);
+    if (fp_abs(err) > 0.0 && !(bits & 1ULL)) bits += ((f64_to_bits(err) ^ bits) >> 63) ? ~0ULL : 1ULL;
+    return bits_to_f64(bits);
+}
+static inline float fp_mla32(float a, float b, float c) { return static_cast<float>(fp_fused(a, b, c)); }
 
 // Multiply by 2^exp (exp in [-64, 64]) without libm.
 static inline double fp_ldexp_small(double x, int exp) {
@@ -581,9 +738,7 @@ static inline uint8_t* resolve_mem_write_slow(const WasmAnyMemMap* m, uint64_t a
 
 static inline uint32_t hash_pc(uint64_t pc) {
     uint64_t h = pc >> 2;
-    h ^= h >> 17;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 31;
+    h ^= h >> 13;
     return static_cast<uint32_t>(h) & WASMANY_PROFILE_MASK;
 }
 
@@ -599,6 +754,21 @@ struct Interp {
     uint8_t* img_ptr;
     uint32_t nzcv;
 
+    inline void init(WasmAnyCPUState* c, const WasmAnyMemMap* m) {
+        cpu = c;
+        mem = m;
+        heap_base = m->heap.base;
+        heap_len = m->heap.len;
+        heap_ptr = ptr_from_u64(m->heap.ptr);
+        stack_base = m->stack.base;
+        stack_len = m->stack.len;
+        stack_ptr = ptr_from_u64(m->stack.ptr);
+        img_base = m->img.base;
+        img_len = m->img.len;
+        img_ptr = ptr_from_u64(m->img.ptr);
+        nzcv = c->nzcv;
+    }
+
     static inline uint64_t getX(const WasmAnyCPUState* c, uint32_t r) {
         return r == 31u ? 0ULL : c->x[r];
     }
@@ -613,16 +783,34 @@ struct Interp {
         else c->x[r] = v;
     }
 
-    inline double getD(uint32_t r) const { return bits_to_f64(cpu->v_lo[r]); }
+    inline double getD(uint32_t r) const { return bits_to_f64(cpu->v[r][0]); }
     inline void setD(uint32_t r, double d) {
-        cpu->v_lo[r] = f64_to_bits(d);
-        cpu->v_hi[r] = 0;
+        cpu->v[r][0] = f64_to_bits(d);
+        cpu->v[r][1] = 0;
     }
-    inline float getS(uint32_t r) const { return bits_to_f32(static_cast<uint32_t>(cpu->v_lo[r])); }
+    inline float getS(uint32_t r) const { return bits_to_f32(static_cast<uint32_t>(cpu->v[r][0])); }
     inline void setS(uint32_t r, float f) {
-        cpu->v_lo[r] = static_cast<uint64_t>(f32_to_bits(f));
-        cpu->v_hi[r] = 0;
+        cpu->v[r][0] = static_cast<uint64_t>(f32_to_bits(f));
+        cpu->v[r][1] = 0;
     }
+
+    // ftype: 0 = single, 1 = double, 3 = half. Single and half are widened exactly;
+    // one +, -, *, / or sqrt in double followed by one rounding is correctly rounded.
+    inline double getF(uint32_t r, uint32_t ftype) const {
+        if (ftype == 1u) return getD(r);
+        if (ftype == 0u) return static_cast<double>(getS(r));
+        return u64_to_f64(fp16_to_fp64_bits(static_cast<uint16_t>(cpu->v[r][0])));
+    }
+    inline void setF(uint32_t r, uint32_t ftype, double v) {
+        if (ftype == 1u) setD(r, v);
+        else if (ftype == 0u) setS(r, static_cast<float>(v));
+        else {
+            cpu->v[r][0] = fp64_to_fp16_bits(f64_to_u64(v));
+            cpu->v[r][1] = 0;
+        }
+    }
+
+#include "arm64_simd_ext.inc"
 
     inline bool cond(uint32_t cc) const {
         uint32_t n = (nzcv >> 31) & 1u;
@@ -690,6 +878,9 @@ struct Interp {
         if (off <= img_len && sz <= img_len - off) {
             return img_ptr + off;
         }
+        off = addr - cpu->tlb_base;
+        if (off < cpu->tlb_lim) return ptr_from_u64(cpu->tlb_ptr) + off;
+        wasmany_tlb_refill(cpu, mem, addr);
         return resolve_mem_slow(mem, addr, sz);
     }
 
@@ -702,6 +893,9 @@ struct Interp {
         if (__builtin_expect(off <= stack_len && sz <= stack_len - off, 1)) {
             return stack_ptr + off;
         }
+        off = addr - cpu->tlb_base;
+        if (off < cpu->tlb_wlim) return ptr_from_u64(cpu->tlb_ptr) + off;
+        wasmany_tlb_refill(cpu, mem, addr);
         return resolve_mem_write_slow(mem, addr, sz);
     }
 
@@ -760,20 +954,20 @@ struct Interp {
 
     inline void loadFP(uint32_t rt, uint64_t addr, uint32_t scale) {
         switch (scale) {
-            case 0: cpu->v_lo[rt] = read8(addr); cpu->v_hi[rt] = 0; break;
-            case 1: cpu->v_lo[rt] = read16(addr); cpu->v_hi[rt] = 0; break;
-            case 2: cpu->v_lo[rt] = read32(addr); cpu->v_hi[rt] = 0; break;
-            case 3: cpu->v_lo[rt] = read64(addr); cpu->v_hi[rt] = 0; break;
-            case 4: cpu->v_lo[rt] = read64(addr); cpu->v_hi[rt] = read64(addr + 8); break;
+            case 0: cpu->v[rt][0] = read8(addr); cpu->v[rt][1] = 0; break;
+            case 1: cpu->v[rt][0] = read16(addr); cpu->v[rt][1] = 0; break;
+            case 2: cpu->v[rt][0] = read32(addr); cpu->v[rt][1] = 0; break;
+            case 3: cpu->v[rt][0] = read64(addr); cpu->v[rt][1] = 0; break;
+            case 4: cpu->v[rt][0] = read64(addr); cpu->v[rt][1] = read64(addr + 8); break;
         }
     }
     inline void storeFP(uint32_t rt, uint64_t addr, uint32_t scale) const {
         switch (scale) {
-            case 0: write8(addr, static_cast<uint8_t>(cpu->v_lo[rt])); break;
-            case 1: write16(addr, static_cast<uint16_t>(cpu->v_lo[rt])); break;
-            case 2: write32(addr, static_cast<uint32_t>(cpu->v_lo[rt])); break;
-            case 3: write64(addr, cpu->v_lo[rt]); break;
-            case 4: write64(addr, cpu->v_lo[rt]); write64(addr + 8, cpu->v_hi[rt]); break;
+            case 0: write8(addr, static_cast<uint8_t>(cpu->v[rt][0])); break;
+            case 1: write16(addr, static_cast<uint16_t>(cpu->v[rt][0])); break;
+            case 2: write32(addr, static_cast<uint32_t>(cpu->v[rt][0])); break;
+            case 3: write64(addr, cpu->v[rt][0]); break;
+            case 4: write64(addr, cpu->v[rt][0]); write64(addr + 8, cpu->v[rt][1]); break;
         }
     }
 
@@ -1021,6 +1215,7 @@ struct Interp {
                 }
                 return 0;
             }
+            if ((ins & 0xffffffe0u) == 0xd50b7520u) return WASMANY_EXIT_IC_IVAU;
             if ((ins & 0xffffffe0u) == 0xd50b7420u) { // DC ZVA, Xt
                 uint64_t base = getX(cpu, ins & 31u) & ~63ULL;
                 for (uint64_t off = 0; off < 64ULL; off += 8ULL) {
@@ -1206,11 +1401,11 @@ struct Interp {
                 for (int i = 0; i < rpt; i++) {
                     uint32_t r = (rt + static_cast<uint32_t>(i)) & 31u;
                     if (isLoad) {
-                        cpu->v_lo[r] = read64(cur);
-                        cpu->v_hi[r] = q ? read64(cur + 8) : 0;
+                        cpu->v[r][0] = read64(cur);
+                        cpu->v[r][1] = q ? read64(cur + 8) : 0;
                     } else {
-                        write64(cur, cpu->v_lo[r]);
-                        if (q) write64(cur + 8, cpu->v_hi[r]);
+                        write64(cur, cpu->v[r][0]);
+                        if (q) write64(cur + 8, cpu->v[r][1]);
                     }
                     cur += bytes;
                 }
@@ -1233,8 +1428,8 @@ struct Interp {
                     }
                     for (int s = 0; s < selem; s++) {
                         uint32_t r = (rt + static_cast<uint32_t>(s)) & 31u;
-                        cpu->v_lo[r] = out_lo[s];
-                        cpu->v_hi[r] = out_hi[s];
+                        cpu->v[r][0] = out_lo[s];
+                        cpu->v[r][1] = out_hi[s];
                     }
                 } else {
                     for (uint32_t e = 0; e < elems; e++) {
@@ -1242,8 +1437,8 @@ struct Interp {
                         for (int s = 0; s < selem; s++) {
                             uint32_t r = (rt + static_cast<uint32_t>(s)) & 31u;
                             uint64_t val = (bitOff < 64u)
-                                ? ((cpu->v_lo[r] >> bitOff) & mask)
-                                : ((cpu->v_hi[r] >> (bitOff - 64u)) & mask);
+                                ? ((cpu->v[r][0] >> bitOff) & mask)
+                                : ((cpu->v[r][1] >> (bitOff - 64u)) & mask);
                             writeSized(cur, size, val);
                             cur += ebytes;
                         }
@@ -1273,8 +1468,8 @@ struct Interp {
                     uint64_t elem = readSized(cur, scale);
                     uint64_t rep = 0;
                     for (uint32_t o = 0; o < 64u; o += esize) rep |= elem << o;
-                    cpu->v_lo[reg] = rep;
-                    cpu->v_hi[reg] = q ? rep : 0;
+                    cpu->v[reg][0] = rep;
+                    cpu->v[reg][1] = q ? rep : 0;
                     cur += 1ULL << scale;
                 }
                 if ((ins >> 23) & 1u) {
@@ -1303,14 +1498,14 @@ struct Interp {
                 if (isLoad) {
                     uint64_t val = readSized(cur, scale) & mask;
                     if (bitOff < 64u) {
-                        cpu->v_lo[reg] = (cpu->v_lo[reg] & ~(mask << bitOff)) | (val << bitOff);
+                        cpu->v[reg][0] = (cpu->v[reg][0] & ~(mask << bitOff)) | (val << bitOff);
                     } else {
                         uint32_t bo = bitOff - 64u;
-                        cpu->v_hi[reg] = (cpu->v_hi[reg] & ~(mask << bo)) | (val << bo);
+                        cpu->v[reg][1] = (cpu->v[reg][1] & ~(mask << bo)) | (val << bo);
                     }
                 } else {
-                    uint64_t val = (bitOff < 64u) ? ((cpu->v_lo[reg] >> bitOff) & mask)
-                                                  : ((cpu->v_hi[reg] >> (bitOff - 64u)) & mask);
+                    uint64_t val = (bitOff < 64u) ? ((cpu->v[reg][0] >> bitOff) & mask)
+                                                  : ((cpu->v[reg][1] >> (bitOff - 64u)) & mask);
                     writeSized(cur, scale, val);
                 }
                 cur += 1ULL << scale;
@@ -1339,9 +1534,9 @@ struct Interp {
             uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             if (v == 1) {
                 switch (opc) {
-                    case 0: cpu->v_lo[rt] = read32(addr); cpu->v_hi[rt] = 0; break;
-                    case 1: cpu->v_lo[rt] = read64(addr); cpu->v_hi[rt] = 0; break;
-                    case 2: cpu->v_lo[rt] = read64(addr); cpu->v_hi[rt] = read64(addr + 8); break;
+                    case 0: cpu->v[rt][0] = read32(addr); cpu->v[rt][1] = 0; break;
+                    case 1: cpu->v[rt][0] = read64(addr); cpu->v[rt][1] = 0; break;
+                    case 2: cpu->v[rt][0] = read64(addr); cpu->v[rt][1] = read64(addr + 8); break;
                 }
                 return 0;
             }
@@ -1364,7 +1559,7 @@ struct Interp {
             uint32_t rt2 = (ins >> 10) & 31u;
             uint64_t base = getXSP(cpu, rn);
             uint32_t scale = isV ? (2u + opc) : (opc == 2u ? 3u : 2u);
-            int64_t off = imm7 << scale;
+            int64_t off = static_cast<int64_t>(static_cast<uint64_t>(imm7) << scale);
             uint64_t addr = (mode != 1u) ? static_cast<uint64_t>(static_cast<int64_t>(base) + off) : base;
             uint64_t sz = 1ULL << scale;
 
@@ -1415,6 +1610,13 @@ struct Interp {
 
             if (isV == 0 && ((ins >> 24) & 1u) == 0 && ((ins >> 21) & 1u) == 1 && ((ins >> 10) & 3u) == 0) {
                 return execAtomic(ins);
+            }
+            if ((ins & 0xff200400u) == 0xf8200400u) { // LDRAA / LDRAB: the base is never signed here
+                uint64_t imm10 = ((ins >> 12) & 0x1ffu) | ((ins >> 13) & 0x200u);
+                uint64_t at = base + static_cast<uint64_t>(sext(imm10, 10) * 8);
+                setX(cpu, rt, read64(at));
+                if ((ins >> 11) & 1u) setXSP(cpu, rn, at);
+                return 0;
             }
 
             uint64_t addr = 0;
@@ -1646,6 +1848,20 @@ struct Interp {
                 return 0;
             }
 
+            if (op2 == 0u && ((ins >> 10) & 0x3fu) != 0u) {
+                uint32_t mask, val;
+                if ((ins & 0xffe07c10u) == 0xba000400u) { // RMIF
+                    mask = ins & 15u;
+                    val = static_cast<uint32_t>(ror64(getX(cpu, rn), (ins >> 15) & 0x3fu)) & 15u;
+                } else if ((ins & 0xffffbc1fu) == 0x3a00080du) { // SETF8 / SETF16
+                    uint32_t x = static_cast<uint32_t>(getX(cpu, rn)), n = ((ins >> 14) & 1u) ? 16u : 8u;
+                    uint32_t s = (x >> (n - 1u)) & 1u;
+                    mask = 13u;
+                    val = (s << 3) | ((x & ((1u << n) - 1u)) == 0u ? 4u : 0u) | (((x >> n) & 1u) ^ s);
+                } else return WASMANY_EXIT_UNHANDLED_INS;
+                nzcv = (nzcv & ~(mask << 28)) | ((val & mask) << 28);
+                return 0;
+            }
             // ADC / SBC
             if (op2 == 0u) {
                 bool isSub = ((ins >> 30) & 1u) != 0;
@@ -1666,6 +1882,9 @@ struct Interp {
                 uint32_t s = (ins >> 29) & 1u;
                 uint32_t opc = (ins >> 10) & 0x3fu;
                 if (((ins >> 30) & 1u) == 1u && s == 0u) { // 1-source
+                    if (rm != 0u) { // PAC*, AUT*, XPAC*: guest pointers are never signed
+                        return (rm == 1u && sf && opc <= 0x11u) ? 0u : static_cast<uint32_t>(WASMANY_EXIT_UNHANDLED_INS);
+                    }
                     uint64_t a = getX(cpu, rn);
                     if (!sf) a = static_cast<uint32_t>(a);
                     uint64_t res = 0;
@@ -1749,6 +1968,10 @@ struct Interp {
     }
 
     uint32_t execFPSIMD(uint32_t ins) {
+        uint32_t status = execFPSIMDCommon(ins);
+        return status == WASMANY_EXIT_UNHANDLED_INS ? execSimdExt(ins) : status;
+    }
+    uint32_t execFPSIMDCommon(uint32_t ins) {
         uint32_t rd = ins & 31u;
         uint32_t rn = (ins >> 5) & 31u;
         uint32_t rm = (ins >> 16) & 31u;
@@ -1759,24 +1982,15 @@ struct Interp {
             uint32_t ftype = (ins >> 22) & 3u;
             uint32_t opcode = (ins >> 16) & 7u;
             int scale = 64 - static_cast<int>((ins >> 10) & 0x3fu);
+            if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
             if (opcode == 2u || opcode == 3u) {
                 uint64_t raw = getX(cpu, rn);
-                double f;
-                if (opcode == 2u) {
-                    f = sf ? static_cast<double>(static_cast<int64_t>(raw))
-                           : static_cast<double>(static_cast<int32_t>(raw));
-                } else {
-                    f = sf ? static_cast<double>(raw)
-                           : static_cast<double>(static_cast<uint32_t>(raw));
-                }
-                f = fp_ldexp_small(f, -scale);
-                if (ftype == 1u) setD(rd, f);
-                else setS(rd, static_cast<float>(f));
+                if (!sf) raw = opcode == 2u ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw))) : static_cast<uint32_t>(raw);
+                setF(rd, ftype, fp_ldexp_small(int_to_f64(raw, opcode == 3u, ftype != 1u), -scale));
                 return 0;
             }
             if (opcode == 0u || opcode == 1u) {
-                double f = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
-                f = fp_trunc(fp_ldexp_small(f, scale));
+                double f = fp_trunc(fp_ldexp_small(getF(rn, ftype), scale));
                 if (opcode == 0u) {
                     setX(cpu, rd, sf ? static_cast<uint64_t>(fp_to_i64(f))
                                      : static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f))));
@@ -1805,7 +2019,7 @@ struct Interp {
                         case 2: setD(rd, -v); return 0;
                         case 3: setD(rd, fp_sqrt(v)); return 0;
                         case 4: setS(rd, static_cast<float>(v)); return 0;
-                        case 7: cpu->v_lo[rd] = fp64_to_fp16_bits(cpu->v_lo[rn]); cpu->v_hi[rd] = 0; return 0;
+                        case 7: cpu->v[rd][0] = fp64_to_fp16_bits(cpu->v[rn][0]); cpu->v[rd][1] = 0; return 0;
                         case 8: setD(rd, fp_rint(v)); return 0;
                         case 9: setD(rd, fp_ceil(v)); return 0;
                         case 10: setD(rd, fp_floor(v)); return 0;
@@ -1823,7 +2037,7 @@ struct Interp {
                         case 2: setS(rd, static_cast<float>(-v)); return 0;
                         case 3: setS(rd, static_cast<float>(fp_sqrt(v))); return 0;
                         case 5: setD(rd, v); return 0;
-                        case 7: cpu->v_lo[rd] = fp32_to_fp16_bits(static_cast<uint32_t>(cpu->v_lo[rn])); cpu->v_hi[rd] = 0; return 0;
+                        case 7: cpu->v[rd][0] = fp32_to_fp16_bits(static_cast<uint32_t>(cpu->v[rn][0])); cpu->v[rd][1] = 0; return 0;
                         case 8: setS(rd, static_cast<float>(fp_rint(v))); return 0;
                         case 9: setS(rd, static_cast<float>(fp_ceil(v))); return 0;
                         case 10: setS(rd, static_cast<float>(fp_floor(v))); return 0;
@@ -1834,20 +2048,20 @@ struct Interp {
                     }
                 }
                 if (ftype == 3u) {
-                    uint16_t h = static_cast<uint16_t>(cpu->v_lo[rn]);
+                    uint16_t h = static_cast<uint16_t>(cpu->v[rn][0]);
                     switch (opc) {
-                        case 0: cpu->v_lo[rd] = h; cpu->v_hi[rd] = 0; return 0;
-                        case 1: cpu->v_lo[rd] = h & 0x7fffu; cpu->v_hi[rd] = 0; return 0;
-                        case 2: cpu->v_lo[rd] = h ^ 0x8000u; cpu->v_hi[rd] = 0; return 0;
-                        case 4: cpu->v_lo[rd] = fp16_to_fp32_bits(h); cpu->v_hi[rd] = 0; return 0;
-                        case 5: cpu->v_lo[rd] = fp16_to_fp64_bits(h); cpu->v_hi[rd] = 0; return 0;
+                        case 0: cpu->v[rd][0] = h; cpu->v[rd][1] = 0; return 0;
+                        case 1: cpu->v[rd][0] = h & 0x7fffu; cpu->v[rd][1] = 0; return 0;
+                        case 2: cpu->v[rd][0] = h ^ 0x8000u; cpu->v[rd][1] = 0; return 0;
+                        case 4: cpu->v[rd][0] = fp16_to_fp32_bits(h); cpu->v[rd][1] = 0; return 0;
+                        case 5: cpu->v[rd][0] = fp16_to_fp64_bits(h); cpu->v[rd][1] = 0; return 0;
                         default: return WASMANY_EXIT_UNHANDLED_INS;
                     }
                 }
             }
             if ((ins & 0xfffffc00u) == 0x1e7e0000u) { // FJCVTZS Wd, Dn
                 bool exact = false;
-                uint32_t val = fjcvtzs_eval(cpu->v_lo[rn], &exact);
+                uint32_t val = fjcvtzs_eval(cpu->v[rn][0], &exact);
                 setX(cpu, rd, val);
                 nzcv = exact ? 0x40000000u : 0u;
                 return 0;
@@ -1856,14 +2070,9 @@ struct Interp {
             // FP Compare
             if ((ins & 0x7f20fc07u) == 0x1e202000u) {
                 uint32_t opc2 = (ins >> 3) & 3u;
-                double a, b = 0.0;
-                if (ftype == 1u) {
-                    a = getD(rn);
-                    if ((opc2 & 1u) == 0) b = getD(rm);
-                } else {
-                    a = static_cast<double>(getS(rn));
-                    if ((opc2 & 1u) == 0) b = static_cast<double>(getS(rm));
-                }
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
+                double a = getF(rn, ftype);
+                double b = (opc2 & 1u) ? 0.0 : getF(rm, ftype);
                 if (is_nan_f64(a) || is_nan_f64(b)) nzcv = 0x30000000u; // C=1, V=1
                 else if (a == b) nzcv = 0x60000000u;                     // Z=1, C=1
                 else if (a < b) nzcv = 0x80000000u;                      // N=1
@@ -1874,18 +2083,18 @@ struct Interp {
             // FMOV imm8
             if ((ins & 0x7f201fe0u) == 0x1e201000u) {
                 double v = decode_fp_imm8((ins >> 13) & 0xffu);
-                if (ftype == 1u) setD(rd, v);
-                else setS(rd, static_cast<float>(v));
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
+                setF(rd, ftype, v);
                 return 0;
             }
 
             // FCCMP / FCCMPE
             if ((ins & 0x7f200c00u) == 0x1e200400u) {
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
                 uint32_t cc = (ins >> 12) & 0xfu;
                 uint32_t imm_nzcv = ins & 0xfu;
                 if (cond(cc)) {
-                    double a = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
-                    double b = (ftype == 1u) ? getD(rm) : static_cast<double>(getS(rm));
+                    double a = getF(rn, ftype), b = getF(rm, ftype);
                     if (is_nan_f64(a) || is_nan_f64(b)) nzcv = 0x30000000u;
                     else if (a == b) nzcv = 0x60000000u;
                     else if (a < b) nzcv = 0x80000000u;
@@ -1900,31 +2109,32 @@ struct Interp {
             if ((ins & 0x7f200c00u) == 0x1e200c00u) {
                 uint32_t cc = (ins >> 12) & 0xfu;
                 uint32_t src = cond(cc) ? rn : rm;
-                if (ftype == 1u) setD(rd, getD(src));
-                else setS(rd, getS(src));
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
+                uint64_t keep = ftype == 1u ? ~0ULL : (ftype == 0u ? 0xffffffffULL : 0xffffULL);
+                cpu->v[rd][0] = cpu->v[src][0] & keep;
+                cpu->v[rd][1] = 0;
                 return 0;
             }
 
             // FP 2-source
             if ((ins & 0x7f200c00u) == 0x1e200800u) {
                 uint32_t opc = (ins >> 12) & 0xfu;
-                double a = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
-                double b = (ftype == 1u) ? getD(rm) : static_cast<double>(getS(rm));
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
+                double a = getF(rn, ftype), b = getF(rm, ftype);
                 double r = 0.0;
                 switch (opc) {
                     case 0: r = a * b; break;
                     case 1: r = a / b; break;
                     case 2: r = a + b; break;
                     case 3: r = a - b; break;
-                    case 4:
-                    case 6: r = fp_max(a, b); break;
-                    case 5:
-                    case 7: r = fp_min(a, b); break;
+                    case 4: r = fp_max(a, b); break;
+                    case 5: r = fp_min(a, b); break;
+                    case 6: r = fp_maxnm(a, b); break;
+                    case 7: r = fp_minnm(a, b); break;
                     case 8: r = -(a * b); break;
                     default: return WASMANY_EXIT_UNHANDLED_INS;
                 }
-                if (ftype == 1u) setD(rd, r);
-                else setS(rd, static_cast<float>(r));
+                setF(rd, ftype, r);
                 return 0;
             }
 
@@ -1932,11 +2142,11 @@ struct Interp {
             if ((ins & 0x5f20fc00u) == 0x1e200000u) {
                 if (ftype == 2u) {
                     if (sf && rmode == 1u && opcode == 6u) {
-                        setX(cpu, rd, cpu->v_hi[rn]);
+                        setX(cpu, rd, cpu->v[rn][1]);
                         return 0;
                     }
                     if (sf && rmode == 1u && opcode == 7u) {
-                        cpu->v_hi[rd] = getX(cpu, rn);
+                        cpu->v[rd][1] = getX(cpu, rn);
                         return 0;
                     }
                     return WASMANY_EXIT_UNHANDLED_INS;
@@ -1946,7 +2156,7 @@ struct Interp {
                     case 1: {
                         double f = (ftype == 1u) ? getD(rn)
                                  : ((ftype == 0u) ? static_cast<double>(getS(rn))
-                                                  : u64_to_f64(fp16_to_fp64_bits(static_cast<uint16_t>(cpu->v_lo[rn]))));
+                                                  : u64_to_f64(fp16_to_fp64_bits(static_cast<uint16_t>(cpu->v[rn][0]))));
                         switch (rmode) {
                             case 0: f = fp_rint(f); break;
                             case 1: f = fp_ceil(f); break;
@@ -1964,8 +2174,7 @@ struct Interp {
                     case 4:
                     case 5: {
                         if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
-                        double f = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
-                        f = fp_round_away(f);
+                        double f = fp_round_away(getF(rn, ftype));
                         if (opcode == 4u) {
                             setX(cpu, rd, sf ? static_cast<uint64_t>(fp_to_i64(f))
                                              : static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f))));
@@ -1977,30 +2186,22 @@ struct Interp {
                     case 2:
                     case 3: {
                         uint64_t raw = getX(cpu, rn);
-                        double f;
-                        if (opcode == 2u) {
-                            f = sf ? static_cast<double>(static_cast<int64_t>(raw))
-                                   : static_cast<double>(static_cast<int32_t>(raw));
-                        } else {
-                            f = sf ? static_cast<double>(raw)
-                                   : static_cast<double>(static_cast<uint32_t>(raw));
-                        }
-                        if (ftype == 1u) setD(rd, f);
-                        else setS(rd, static_cast<float>(f));
+                        if (!sf) raw = opcode == 2u ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw))) : static_cast<uint32_t>(raw);
+                        setF(rd, ftype, int_to_f64(raw, opcode == 3u, ftype != 1u));
                         return 0;
                     }
                     case 6: // FMOV GPR <- FP
                         if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
-                        setX(cpu, rd, (ftype == 1u) ? cpu->v_lo[rn]
-                                    : ((ftype == 0u) ? static_cast<uint32_t>(cpu->v_lo[rn])
-                                                     : static_cast<uint16_t>(cpu->v_lo[rn])));
+                        setX(cpu, rd, (ftype == 1u) ? cpu->v[rn][0]
+                                    : ((ftype == 0u) ? static_cast<uint32_t>(cpu->v[rn][0])
+                                                     : static_cast<uint16_t>(cpu->v[rn][0])));
                         return 0;
                     case 7: // FMOV FP <- GPR
                         if (rmode != 0u) return WASMANY_EXIT_UNHANDLED_INS;
-                        cpu->v_lo[rd] = (ftype == 1u) ? getX(cpu, rn)
+                        cpu->v[rd][0] = (ftype == 1u) ? getX(cpu, rn)
                                       : ((ftype == 0u) ? static_cast<uint32_t>(getX(cpu, rn))
                                                        : static_cast<uint16_t>(getX(cpu, rn)));
-                        cpu->v_hi[rd] = 0;
+                        cpu->v[rd][1] = 0;
                         return 0;
                 }
             }
@@ -2012,13 +2213,11 @@ struct Interp {
             uint32_t o1 = (ins >> 21) & 1u;
             uint32_t o0 = (ins >> 15) & 1u;
             uint32_t ra = (ins >> 10) & 31u;
-            double a = (ftype == 1u) ? getD(rn) : static_cast<double>(getS(rn));
-            double b = (ftype == 1u) ? getD(rm) : static_cast<double>(getS(rm));
-            double acc = (ftype == 1u) ? getD(ra) : static_cast<double>(getS(ra));
-            double r = (o0 == 0u) ? (acc + a * b) : (acc - a * b);
-            if (o1 == 1u) r = -r;
-            if (ftype == 1u) setD(rd, r);
-            else setS(rd, static_cast<float>(r));
+            if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
+            double a = getF(rn, ftype), b = getF(rm, ftype), acc = getF(ra, ftype);
+            if (o0 != o1) a = -a;   // FMSUB, FNMADD
+            if (o1 == 1u) acc = -acc; // FNMADD, FNMSUB
+            setF(rd, ftype, ftype == 1u ? fp_fma64(a, b, acc) : fp_fused(a, b, acc));
             return 0;
         }
 
@@ -2035,12 +2234,12 @@ struct Interp {
             else if (op == 0x1bu && hi == 1u) f = fp_trunc(f);
             else if (op == 0x1cu && hi == 0u) f = fp_round_away(f);
             if (sz == 1u) {
-                cpu->v_lo[rd] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
+                cpu->v[rd][0] = (u == 0u) ? static_cast<uint64_t>(fp_to_i64(f)) : fp_to_u64(f);
             } else {
-                cpu->v_lo[rd] = (u == 0u) ? static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f)))
+                cpu->v[rd][0] = (u == 0u) ? static_cast<uint64_t>(static_cast<uint32_t>(fp_to_i32(f)))
                                           : static_cast<uint64_t>(fp_to_u32(f));
             }
-            cpu->v_hi[rd] = 0;
+            cpu->v[rd][1] = 0;
             return 0;
         }
 
@@ -2099,8 +2298,8 @@ struct Interp {
                     default: return val;
                 }
             };
-            cpu->v_lo[rd] = apply(cpu->v_lo[rd]);
-            cpu->v_hi[rd] = q ? apply(cpu->v_hi[rd]) : 0;
+            cpu->v[rd][0] = apply(cpu->v[rd][0]);
+            cpu->v[rd][1] = q ? apply(cpu->v[rd][1]) : 0;
             return 0;
         }
 
@@ -2119,7 +2318,7 @@ struct Interp {
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
 
             if (!scalar && opcode == 0x14u && esize < 64u) { // SSHLL / USHLL
-                uint64_t srcWord = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                uint64_t srcWord = q ? cpu->v[rn][1] : cpu->v[rn][0];
                 uint32_t dstEsize = esize * 2u;
                 uint64_t dstMask = (dstEsize == 64u) ? ~0ULL : ((1ULL << dstEsize) - 1ULL);
                 uint32_t lanes = 64u / esize;
@@ -2132,8 +2331,8 @@ struct Interp {
                     if (bp < 64u) out0 |= wide << bp;
                     else out1 |= wide << (bp - 64u);
                 }
-                cpu->v_lo[rd] = out0;
-                cpu->v_hi[rd] = out1;
+                cpu->v[rd][0] = out0;
+                cpu->v[rd][1] = out1;
                 return 0;
             }
             if (!scalar && opcode == 0x10u && u == 0u && esize < 64u) { // SHRN(2)
@@ -2143,15 +2342,15 @@ struct Interp {
                 uint64_t packed = 0;
                 for (uint32_t l = 0; l < lanes; l++) {
                     uint32_t bp = l * srcEsize;
-                    uint64_t elem = (bp < 64u) ? ((cpu->v_lo[rn] >> bp) & srcMask)
-                                               : ((cpu->v_hi[rn] >> (bp - 64u)) & srcMask);
+                    uint64_t elem = (bp < 64u) ? ((cpu->v[rn][0] >> bp) & srcMask)
+                                               : ((cpu->v[rn][1] >> (bp - 64u)) & srcMask);
                     packed |= ((elem >> rsh) & mask) << (l * esize);
                 }
                 if (q == 0u) {
-                    cpu->v_lo[rd] = packed;
-                    cpu->v_hi[rd] = 0;
+                    cpu->v[rd][0] = packed;
+                    cpu->v[rd][1] = 0;
                 } else {
-                    cpu->v_hi[rd] = packed;
+                    cpu->v[rd][1] = packed;
                 }
                 return 0;
             }
@@ -2170,8 +2369,8 @@ struct Interp {
                     return (shifted + rndBit) & mask;
                 };
                 for (int w = 0; w < words; w++) {
-                    uint64_t srcW = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                    uint64_t dstW = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                    uint64_t srcW = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                    uint64_t dstW = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                     uint64_t res = 0;
                     for (uint32_t l = 0; l < lanes; l++) {
                         uint32_t sh = l * esize;
@@ -2202,14 +2401,14 @@ struct Interp {
                     }
                     out[w] = res;
                 }
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
         }
 
         // DUP general
-        if ((ins & 0x9fe0fc00u) == 0x0e000c00u) {
+        if ((ins & 0xbfe0fc00u) == 0x0e000c00u) {
             uint32_t q = (ins >> 30) & 1u;
             uint32_t imm5 = (ins >> 16) & 0x1fu;
             uint32_t tz = ctz32(imm5);
@@ -2219,8 +2418,8 @@ struct Interp {
             if (tz == 0u) out = (v & 0xffULL) * 0x0101010101010101ULL;
             else if (tz == 1u) out = (v & 0xffffULL) * 0x0001000100010001ULL;
             else if (tz == 2u) { uint64_t s = v & 0xffffffffULL; out = s | (s << 32); }
-            cpu->v_lo[rd] = out;
-            cpu->v_hi[rd] = q ? out : 0;
+            cpu->v[rd][0] = out;
+            cpu->v[rd][1] = q ? out : 0;
             return 0;
         }
         // SMOV
@@ -2232,7 +2431,7 @@ struct Interp {
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t esize = 8u << tz;
             uint32_t bitOff = idx * esize;
-            uint64_t word = (bitOff < 64u) ? (cpu->v_lo[rn] >> bitOff) : (cpu->v_hi[rn] >> (bitOff - 64u));
+            uint64_t word = (bitOff < 64u) ? (cpu->v[rn][0] >> bitOff) : (cpu->v[rn][1] >> (bitOff - 64u));
             int64_t sval = sext(word, esize);
             setX(cpu, rd, q ? static_cast<uint64_t>(sval) : static_cast<uint64_t>(static_cast<uint32_t>(sval)));
             return 0;
@@ -2244,7 +2443,7 @@ struct Interp {
             if (tz > 3u) return WASMANY_EXIT_UNHANDLED_INS;
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t bitOff = idx * (8u << tz);
-            uint64_t word = (bitOff < 64u) ? (cpu->v_lo[rn] >> bitOff) : (cpu->v_hi[rn] >> (bitOff - 64u));
+            uint64_t word = (bitOff < 64u) ? (cpu->v[rn][0] >> bitOff) : (cpu->v[rn][1] >> (bitOff - 64u));
             if (tz < 3u) word &= (1ULL << (8u << tz)) - 1ULL;
             setX(cpu, rd, word);
             return 0;
@@ -2260,10 +2459,10 @@ struct Interp {
             uint64_t v = getX(cpu, rn);
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
             if (bitOff < 64u) {
-                cpu->v_lo[rd] = (cpu->v_lo[rd] & ~(mask << bitOff)) | ((v & mask) << bitOff);
+                cpu->v[rd][0] = (cpu->v[rd][0] & ~(mask << bitOff)) | ((v & mask) << bitOff);
             } else {
                 uint32_t bo = bitOff - 64u;
-                cpu->v_hi[rd] = (cpu->v_hi[rd] & ~(mask << bo)) | ((v & mask) << bo);
+                cpu->v[rd][1] = (cpu->v[rd][1] & ~(mask << bo)) | ((v & mask) << bo);
             }
             return 0;
         }
@@ -2280,13 +2479,13 @@ struct Interp {
             uint32_t dstBit = dstIdx * esize;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
             uint64_t elem = (srcBit < 64u)
-                ? ((cpu->v_lo[rn] >> srcBit) & mask)
-                : ((cpu->v_hi[rn] >> (srcBit - 64u)) & mask);
+                ? ((cpu->v[rn][0] >> srcBit) & mask)
+                : ((cpu->v[rn][1] >> (srcBit - 64u)) & mask);
             if (dstBit < 64u) {
-                cpu->v_lo[rd] = (cpu->v_lo[rd] & ~(mask << dstBit)) | (elem << dstBit);
+                cpu->v[rd][0] = (cpu->v[rd][0] & ~(mask << dstBit)) | (elem << dstBit);
             } else {
                 uint32_t bo = dstBit - 64u;
-                cpu->v_hi[rd] = (cpu->v_hi[rd] & ~(mask << bo)) | (elem << bo);
+                cpu->v[rd][1] = (cpu->v[rd][1] & ~(mask << bo)) | (elem << bo);
             }
             return 0;
         }
@@ -2300,10 +2499,10 @@ struct Interp {
             uint32_t bitOff = idx * esize;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
             uint64_t elem = (bitOff < 64u)
-                ? ((cpu->v_lo[rn] >> bitOff) & mask)
-                : ((cpu->v_hi[rn] >> (bitOff - 64u)) & mask);
-            cpu->v_lo[rd] = elem;
-            cpu->v_hi[rd] = 0;
+                ? ((cpu->v[rn][0] >> bitOff) & mask)
+                : ((cpu->v[rn][1] >> (bitOff - 64u)) & mask);
+            cpu->v[rd][0] = elem;
+            cpu->v[rd][1] = 0;
             return 0;
         }
         // DUP element (bit 29 == 0)
@@ -2315,13 +2514,13 @@ struct Interp {
             uint32_t idx = imm5 >> (tz + 1u);
             uint32_t esize = 8u << tz;
             uint32_t bitOff = idx * esize;
-            uint64_t elem = (bitOff < 64u) ? (cpu->v_lo[rn] >> bitOff) : (cpu->v_hi[rn] >> (bitOff - 64u));
+            uint64_t elem = (bitOff < 64u) ? (cpu->v[rn][0] >> bitOff) : (cpu->v[rn][1] >> (bitOff - 64u));
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
             elem &= mask;
             uint64_t out = 0;
             for (uint32_t o = 0; o < 64u; o += esize) out |= elem << o;
-            cpu->v_lo[rd] = out;
-            cpu->v_hi[rd] = q ? out : 0;
+            cpu->v[rd][0] = out;
+            cpu->v[rd][1] = q ? out : 0;
             return 0;
         }
         // EXT
@@ -2330,17 +2529,17 @@ struct Interp {
             uint32_t imm4 = (ins >> 11) & 0xfu;
             uint8_t buf[32];
             if (q == 0u) {
-                st64_le(buf, cpu->v_lo[rn]);
-                st64_le(buf + 8, cpu->v_lo[rm]);
-                cpu->v_lo[rd] = ld64_le(buf + (imm4 & 7u));
-                cpu->v_hi[rd] = 0;
+                st64_le(buf, cpu->v[rn][0]);
+                st64_le(buf + 8, cpu->v[rm][0]);
+                cpu->v[rd][0] = ld64_le(buf + (imm4 & 7u));
+                cpu->v[rd][1] = 0;
             } else {
-                st64_le(buf, cpu->v_lo[rn]);
-                st64_le(buf + 8, cpu->v_hi[rn]);
-                st64_le(buf + 16, cpu->v_lo[rm]);
-                st64_le(buf + 24, cpu->v_hi[rm]);
-                cpu->v_lo[rd] = ld64_le(buf + imm4);
-                cpu->v_hi[rd] = ld64_le(buf + imm4 + 8);
+                st64_le(buf, cpu->v[rn][0]);
+                st64_le(buf + 8, cpu->v[rn][1]);
+                st64_le(buf + 16, cpu->v[rm][0]);
+                st64_le(buf + 24, cpu->v[rm][1]);
+                cpu->v[rd][0] = ld64_le(buf + imm4);
+                cpu->v[rd][1] = ld64_le(buf + imm4 + 8);
             }
             return 0;
         }
@@ -2352,33 +2551,33 @@ struct Interp {
             uint8_t table[64];
             for (uint32_t r = 0; r < nregs; r++) {
                 uint32_t reg = (rn + r) & 31u;
-                st64_le(table + r * 16, cpu->v_lo[reg]);
-                st64_le(table + r * 16 + 8, cpu->v_hi[reg]);
+                st64_le(table + r * 16, cpu->v[reg][0]);
+                st64_le(table + r * 16 + 8, cpu->v[reg][1]);
             }
             uint32_t limit = nregs * 16u;
             uint32_t bytesOut = q ? 16u : 8u;
             uint8_t out[16];
             if (isTbx) {
-                st64_le(out, cpu->v_lo[rd]);
-                st64_le(out + 8, cpu->v_hi[rd]);
+                st64_le(out, cpu->v[rd][0]);
+                st64_le(out + 8, cpu->v[rd][1]);
             } else {
                 st64_le(out, 0);
                 st64_le(out + 8, 0);
             }
             uint8_t idxs[16];
-            st64_le(idxs, cpu->v_lo[rm]);
-            st64_le(idxs + 8, cpu->v_hi[rm]);
+            st64_le(idxs, cpu->v[rm][0]);
+            st64_le(idxs + 8, cpu->v[rm][1]);
             for (uint32_t i = 0; i < bytesOut; i++) {
                 if (idxs[i] < limit) out[i] = table[idxs[i]];
             }
-            cpu->v_lo[rd] = ld64_le(out);
-            cpu->v_hi[rd] = q ? ld64_le(out + 8) : 0;
+            cpu->v[rd][0] = ld64_le(out);
+            cpu->v[rd][1] = q ? ld64_le(out + 8) : 0;
             return 0;
         }
         // ADDP scalar Dd, Vn.2D
         if ((ins & 0xfffffc00u) == 0x5ef1b800u) {
-            cpu->v_lo[rd] = cpu->v_lo[rn] + cpu->v_hi[rn];
-            cpu->v_hi[rd] = 0;
+            cpu->v[rd][0] = cpu->v[rn][0] + cpu->v[rn][1];
+            cpu->v[rd][1] = 0;
             return 0;
         }
         // Across lanes (SMAXV/UMAXV/SMINV/UMINV/ADDV)
@@ -2394,7 +2593,7 @@ struct Interp {
             uint64_t vals[16];
             uint32_t cnt = 0;
             for (uint32_t w = 0; w < words; w++) {
-                uint64_t vw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                uint64_t vw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
                 for (uint32_t l = 0; l < lpw; l++) vals[cnt++] = (vw >> (l * esize)) & mask;
             }
             uint64_t acc = 0;
@@ -2419,8 +2618,8 @@ struct Interp {
                 matched = false;
             }
             if (matched) {
-                cpu->v_lo[rd] = acc & mask;
-                cpu->v_hi[rd] = 0;
+                cpu->v[rd][0] = acc & mask;
+                cpu->v[rd][1] = 0;
                 return 0;
             }
         }
@@ -2449,13 +2648,13 @@ struct Interp {
                         }
                         return out;
                     };
-                    cpu->v_lo[rd] = revW(cpu->v_lo[rn]);
-                    cpu->v_hi[rd] = q ? revW(cpu->v_hi[rn]) : 0;
+                    cpu->v[rd][0] = revW(cpu->v[rn][0]);
+                    cpu->v[rd][1] = q ? revW(cpu->v[rn][1]) : 0;
                     return 0;
                 }
             }
             if (op == 0x13u && u == 1u && size <= 2u) { // SHLL / SHLL2
-                uint64_t src = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                uint64_t src = q ? cpu->v[rn][1] : cpu->v[rn][0];
                 uint32_t esize = 8u << size;
                 uint32_t dstEsize = esize * 2u;
                 uint32_t laneCnt = 64u / esize;
@@ -2467,49 +2666,49 @@ struct Interp {
                     if (bp < 64u) lo |= v << bp;
                     else hi |= v << (bp - 64u);
                 }
-                cpu->v_lo[rd] = lo;
-                cpu->v_hi[rd] = hi;
+                cpu->v[rd][0] = lo;
+                cpu->v[rd][1] = hi;
                 return 0;
             }
             if (op == 0x16u && size <= 1u) { // FCVTN / FCVTN2 & FCVTXN / FCVTXN2
                 if (u == 0u && size == 0u) {
                     uint64_t packed = 0ULL;
                     for (uint32_t i = 0; i < 4u; i++) {
-                        uint64_t w = (i < 2u) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                        uint64_t w = (i < 2u) ? cpu->v[rn][0] : cpu->v[rn][1];
                         uint32_t s = static_cast<uint32_t>(w >> ((i & 1u) * 32u));
                         packed |= static_cast<uint64_t>(fp32_to_fp16_bits(s)) << (i * 16u);
                     }
-                    if (q) cpu->v_hi[rd] = packed;
-                    else { cpu->v_lo[rd] = packed; cpu->v_hi[rd] = 0; }
+                    if (q) cpu->v[rd][1] = packed;
+                    else { cpu->v[rd][0] = packed; cpu->v[rd][1] = 0; }
                     return 0;
                 }
                 if (size == 1u) {
-                    uint32_t f0 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v_lo[rn])
-                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v_lo[rn])));
-                    uint32_t f1 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v_hi[rn])
-                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v_hi[rn])));
+                    uint32_t f0 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v[rn][0])
+                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v[rn][0])));
+                    uint32_t f1 = (u == 1u) ? fp64_to_fp32_rodd_bits(cpu->v[rn][1])
+                                            : f32_to_bits(static_cast<float>(bits_to_f64(cpu->v[rn][1])));
                     uint64_t packed = static_cast<uint64_t>(f0) | (static_cast<uint64_t>(f1) << 32);
-                    if (q) cpu->v_hi[rd] = packed;
-                    else { cpu->v_lo[rd] = packed; cpu->v_hi[rd] = 0; }
+                    if (q) cpu->v[rd][1] = packed;
+                    else { cpu->v[rd][0] = packed; cpu->v[rd][1] = 0; }
                     return 0;
                 }
             }
             if (op == 0x17u && u == 0u && size <= 1u) { // FCVTL / FCVTL2
-                uint64_t src = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
+                uint64_t src = q ? cpu->v[rn][1] : cpu->v[rn][0];
                 if (size == 0u) {
-                    cpu->v_lo[rd] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src))) |
+                    cpu->v[rd][0] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src))) |
                                     (static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 16))) << 32);
-                    cpu->v_hi[rd] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 32))) |
+                    cpu->v[rd][1] = static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 32))) |
                                     (static_cast<uint64_t>(fp16_to_fp32_bits(static_cast<uint16_t>(src >> 48))) << 32);
                 } else {
-                    cpu->v_lo[rd] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src))));
-                    cpu->v_hi[rd] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src >> 32))));
+                    cpu->v[rd][0] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src))));
+                    cpu->v[rd][1] = f64_to_bits(static_cast<double>(bits_to_f32(static_cast<uint32_t>(src >> 32))));
                 }
                 return 0;
             }
             if (op == 0x05u && u == 1u && size == 0u) { // NOT
-                cpu->v_lo[rd] = ~cpu->v_lo[rn];
-                cpu->v_hi[rd] = q ? ~cpu->v_hi[rn] : 0;
+                cpu->v[rd][0] = ~cpu->v[rn][0];
+                cpu->v[rd][1] = q ? ~cpu->v[rn][1] : 0;
                 return 0;
             }
             if (op == 0x05u && u == 1u && size == 1u) { // RBIT
@@ -2518,8 +2717,8 @@ struct Interp {
                     for (int i = 0; i < 8; i++) out |= static_cast<uint64_t>(rbit8(static_cast<uint8_t>(w >> (i * 8)))) << (i * 8);
                     return out;
                 };
-                cpu->v_lo[rd] = revB(cpu->v_lo[rn]);
-                cpu->v_hi[rd] = q ? revB(cpu->v_hi[rn]) : 0;
+                cpu->v[rd][0] = revB(cpu->v[rn][0]);
+                cpu->v[rd][1] = q ? revB(cpu->v[rn][1]) : 0;
                 return 0;
             }
             if (op == 0x05u && u == 0u && size == 0u) { // CNT
@@ -2528,8 +2727,8 @@ struct Interp {
                     for (int i = 0; i < 8; i++) out |= static_cast<uint64_t>(popcnt8(static_cast<uint8_t>(w >> (i * 8)))) << (i * 8);
                     return out;
                 };
-                cpu->v_lo[rd] = cntB(cpu->v_lo[rn]);
-                cpu->v_hi[rd] = q ? cntB(cpu->v_hi[rn]) : 0;
+                cpu->v[rd][0] = cntB(cpu->v[rn][0]);
+                cpu->v[rd][1] = q ? cntB(cpu->v[rn][1]) : 0;
                 return 0;
             }
             if ((op == 0x02u || op == 0x06u) && size <= 2u) { // SADDLP/UADDLP/SADALP/UADALP
@@ -2541,8 +2740,8 @@ struct Interp {
                 uint32_t ppw = 64u / dstEsize;
                 uint64_t out[2] = {0, 0};
                 for (int w = 0; w < words; w++) {
-                    uint64_t srcW = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                    uint64_t dstW = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                    uint64_t srcW = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                    uint64_t dstW = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                     uint64_t res = 0;
                     for (uint32_t p = 0; p < ppw; p++) {
                         uint64_t a = (srcW >> (2u * p * esize)) & mask;
@@ -2555,8 +2754,8 @@ struct Interp {
                     }
                     out[w] = res;
                 }
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
             // Lane misc (CMGT/CMGE/CMEQ/CMLE/CMLT #0, ABS, NEG, CLZ)
@@ -2567,7 +2766,7 @@ struct Interp {
             uint64_t out[2] = {0, 0};
             bool ok = true;
             for (int w = 0; w < words && ok; w++) {
-                uint64_t srcW = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                uint64_t srcW = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
                 uint64_t res = 0;
                 for (uint32_t l = 0; l < lanes; l++) {
                     uint32_t sh = l * esize;
@@ -2601,8 +2800,8 @@ struct Interp {
                 out[w] = res;
             }
             if (ok) {
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
         }
@@ -2632,8 +2831,8 @@ struct Interp {
                         }
                     }
                 };
-                cpu->v_lo[rd] = applyBit(cpu->v_lo[rn], cpu->v_lo[rm], cpu->v_lo[rd]);
-                cpu->v_hi[rd] = q ? applyBit(cpu->v_hi[rn], cpu->v_hi[rm], cpu->v_hi[rd]) : 0;
+                cpu->v[rd][0] = applyBit(cpu->v[rn][0], cpu->v[rm][0], cpu->v[rd][0]);
+                cpu->v[rd][1] = q ? applyBit(cpu->v[rn][1], cpu->v[rm][1], cpu->v[rd][1]) : 0;
                 return 0;
             }
 
@@ -2646,24 +2845,25 @@ struct Interp {
                     if (is_f64) {
                         double outD[2] = {0.0, 0.0};
                         for (int p = 0; p < 2; p++) {
-                            double a = u64_to_f64(p == 0 ? cpu->v_lo[rn] : cpu->v_hi[rn]);
-                            double b = u64_to_f64(p == 0 ? cpu->v_lo[rm] : cpu->v_hi[rm]);
-                            double d = u64_to_f64(p == 0 ? cpu->v_lo[rd] : cpu->v_hi[rd]);
+                            double a = u64_to_f64(p == 0 ? cpu->v[rn][0] : cpu->v[rn][1]);
+                            double b = u64_to_f64(p == 0 ? cpu->v[rm][0] : cpu->v[rm][1]);
+                            double d = u64_to_f64(p == 0 ? cpu->v[rd][0] : cpu->v[rd][1]);
                             if (u == 0u && opcode == 0x1au) outD[p] = hi ? (a - b) : (a + b);
                             else if (u == 1u && opcode == 0x1bu) outD[p] = a * b;
                             else if (u == 1u && opcode == 0x1fu) outD[p] = a / b;
-                            else if (u == 0u && opcode == 0x19u) outD[p] = hi ? (d - a * b) : (d + a * b);
-                            else outD[p] = hi ? (a < b ? a : b) : (a > b ? a : b);
+                            else if (u == 0u && opcode == 0x19u) outD[p] = fp_fma64(hi ? -a : a, b, d);
+                            else if (opcode == 0x18u) outD[p] = hi ? fp_minnm(a, b) : fp_maxnm(a, b);
+                            else outD[p] = hi ? fp_min(a, b) : fp_max(a, b);
                         }
-                        cpu->v_lo[rd] = f64_to_u64(outD[0]);
-                        cpu->v_hi[rd] = f64_to_u64(outD[1]);
+                        cpu->v[rd][0] = f64_to_u64(outD[0]);
+                        cpu->v[rd][1] = f64_to_u64(outD[1]);
                     } else {
                         uint64_t outW[2] = {0, 0};
                         int words2 = q ? 2 : 1;
                         for (int w = 0; w < words2; w++) {
-                            uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                            uint64_t bw = (w == 0) ? cpu->v_lo[rm] : cpu->v_hi[rm];
-                            uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                            uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                            uint64_t bw = (w == 0) ? cpu->v[rm][0] : cpu->v[rm][1];
+                            uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                             uint64_t res = 0;
                             for (int l = 0; l < 2; l++) {
                                 float a = u32_to_f32(static_cast<uint32_t>(aw >> (l * 32)));
@@ -2673,14 +2873,15 @@ struct Interp {
                                 if (u == 0u && opcode == 0x1au) r = hi ? (a - b) : (a + b);
                                 else if (u == 1u && opcode == 0x1bu) r = a * b;
                                 else if (u == 1u && opcode == 0x1fu) r = a / b;
-                                else if (u == 0u && opcode == 0x19u) r = hi ? (d - a * b) : (d + a * b);
-                                else r = hi ? (a < b ? a : b) : (a > b ? a : b);
+                                else if (u == 0u && opcode == 0x19u) r = fp_mla32(hi ? -a : a, b, d);
+                                else if (opcode == 0x18u) r = static_cast<float>(hi ? fp_minnm(a, b) : fp_maxnm(a, b));
+                                else r = static_cast<float>(hi ? fp_min(a, b) : fp_max(a, b));
                                 res |= static_cast<uint64_t>(f32_to_u32(r)) << (l * 32);
                             }
                             outW[w] = res;
                         }
-                        cpu->v_lo[rd] = outW[0];
-                        cpu->v_hi[rd] = outW[1];
+                        cpu->v[rd][0] = outW[0];
+                        cpu->v[rd][1] = outW[1];
                     }
                     return 0;
                 }
@@ -2696,7 +2897,7 @@ struct Interp {
                 auto getElem = [&](uint32_t reg, int idx) -> uint64_t {
                     int w = idx / static_cast<int>(lpw);
                     uint32_t l = static_cast<uint32_t>(idx % static_cast<int>(lpw));
-                    return ((w == 0 ? cpu->v_lo[reg] : cpu->v_hi[reg]) >> (l * esize)) & mask;
+                    return ((w == 0 ? cpu->v[reg][0] : cpu->v[reg][1]) >> (l * esize)) & mask;
                 };
                 uint64_t out[2] = {0, 0};
                 for (int i = 0; i < total; i++) {
@@ -2721,17 +2922,17 @@ struct Interp {
                     uint32_t l = static_cast<uint32_t>(i % static_cast<int>(lpw));
                     out[w] |= (r & mask) << (l * esize);
                 }
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
 
             uint64_t out[2] = {0, 0};
             bool ok = true;
             for (int w = 0; w < words && ok; w++) {
-                uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                uint64_t bw = (w == 0) ? cpu->v_lo[rm] : cpu->v_hi[rm];
-                uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                uint64_t bw = (w == 0) ? cpu->v[rm][0] : cpu->v[rm][1];
+                uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                 uint64_t res = 0;
                 for (uint32_t l = 0; l < lpw; l++) {
                     uint32_t sh = l * esize;
@@ -2863,8 +3064,8 @@ struct Interp {
                 out[w] = res;
             }
             if (ok) {
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
         }
@@ -2877,8 +3078,8 @@ struct Interp {
             uint32_t opcode = (ins >> 12) & 0xfu;
             if (u == 0u && opcode == 0xeu && size == 3u) {
                 // PMULL / PMULL2 (64x64 -> 128 carryless polynomial multiply)
-                uint64_t a = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
-                uint64_t b = q ? cpu->v_hi[rm] : cpu->v_lo[rm];
+                uint64_t a = q ? cpu->v[rn][1] : cpu->v[rn][0];
+                uint64_t b = q ? cpu->v[rm][1] : cpu->v[rm][0];
                 uint64_t lo = 0, hi = 0;
                 for (uint32_t i = 0; i < 64u; i++) {
                     if ((b >> i) & 1ULL) {
@@ -2886,8 +3087,8 @@ struct Interp {
                         if (i > 0u) hi ^= a >> (64u - i);
                     }
                 }
-                cpu->v_lo[rd] = lo;
-                cpu->v_hi[rd] = hi;
+                cpu->v[rd][0] = lo;
+                cpu->v[rd][1] = hi;
                 return 0;
             }
             if (size <= 2u) {
@@ -2896,12 +3097,12 @@ struct Interp {
                 uint32_t lanes = 64u / esize;
                 uint64_t mask = (1ULL << esize) - 1ULL;
                 uint64_t dstMask = (dstEsize == 64u) ? ~0ULL : ((1ULL << dstEsize) - 1ULL);
-                uint64_t aWord = q ? cpu->v_hi[rn] : cpu->v_lo[rn];
-                uint64_t bWord = q ? cpu->v_hi[rm] : cpu->v_lo[rm];
+                uint64_t aWord = q ? cpu->v[rn][1] : cpu->v[rn][0];
+                uint64_t bWord = q ? cpu->v[rm][1] : cpu->v[rm][0];
                 auto getWide = [&](uint32_t reg, uint32_t l) -> uint64_t {
                     uint32_t bp = l * dstEsize;
-                    return (bp < 64u) ? ((cpu->v_lo[reg] >> bp) & dstMask)
-                                      : ((cpu->v_hi[reg] >> (bp - 64u)) & dstMask);
+                    return (bp < 64u) ? ((cpu->v[reg][0] >> bp) & dstMask)
+                                      : ((cpu->v[reg][1] >> (bp - 64u)) & dstMask);
                 };
                 uint64_t out0 = 0, out1 = 0;
                 bool ok = true;
@@ -2912,10 +3113,10 @@ struct Interp {
                     uint64_t dw = getWide(rd, l);
                     uint64_t r = 0;
                     switch (opcode) {
-                        case 0x0u: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) + sext(bn, esize)) : (an + bn); break;
-                        case 0x1u: r = (u == 0u) ? static_cast<uint64_t>(sext(aw, dstEsize) + sext(bn, esize)) : (aw + bn); break;
-                        case 0x2u: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) - sext(bn, esize)) : (an - bn); break;
-                        case 0x3u: r = (u == 0u) ? static_cast<uint64_t>(sext(aw, dstEsize) - sext(bn, esize)) : (aw - bn); break;
+                        case 0x0u: r = (u == 0u) ? (static_cast<uint64_t>(sext(an, esize)) + static_cast<uint64_t>(sext(bn, esize))) : (an + bn); break;
+                        case 0x1u: r = (u == 0u) ? (static_cast<uint64_t>(sext(aw, dstEsize)) + static_cast<uint64_t>(sext(bn, esize))) : (aw + bn); break;
+                        case 0x2u: r = (u == 0u) ? (static_cast<uint64_t>(sext(an, esize)) - static_cast<uint64_t>(sext(bn, esize))) : (an - bn); break;
+                        case 0x3u: r = (u == 0u) ? (static_cast<uint64_t>(sext(aw, dstEsize)) - static_cast<uint64_t>(sext(bn, esize))) : (aw - bn); break;
                         case 0x5u:
                         case 0x7u: {
                             uint64_t diff;
@@ -2928,8 +3129,8 @@ struct Interp {
                             r = (opcode == 0x5u) ? (dw + diff) : diff;
                             break;
                         }
-                        case 0x8u: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) + sext(an, esize) * sext(bn, esize)) : (dw + an * bn); break;
-                        case 0xau: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) - sext(an, esize) * sext(bn, esize)) : (dw - an * bn); break;
+                        case 0x8u: r = (u == 0u) ? (static_cast<uint64_t>(sext(dw, dstEsize)) + static_cast<uint64_t>(sext(an, esize) * sext(bn, esize))) : (dw + an * bn); break;
+                        case 0xau: r = (u == 0u) ? (static_cast<uint64_t>(sext(dw, dstEsize)) - static_cast<uint64_t>(sext(an, esize) * sext(bn, esize))) : (dw - an * bn); break;
                         case 0xcu: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) * sext(bn, esize)) : (an * bn); break;
                         case 0xeu:
                             if (u == 0u && size == 0u) {
@@ -2951,8 +3152,8 @@ struct Interp {
                     else out1 |= r << (bp - 64u);
                 }
                 if (ok) {
-                    cpu->v_lo[rd] = out0;
-                    cpu->v_hi[rd] = out1;
+                    cpu->v[rd][0] = out0;
+                    cpu->v[rd][1] = out1;
                     return 0;
                 }
             }
@@ -2971,7 +3172,7 @@ struct Interp {
                 uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
                 auto getElem = [&](uint32_t reg, uint32_t idx) -> uint64_t {
                     uint32_t bp = idx * esize;
-                    return (bp < 64u) ? ((cpu->v_lo[reg] >> bp) & mask) : ((cpu->v_hi[reg] >> (bp - 64u)) & mask);
+                    return (bp < 64u) ? ((cpu->v[reg][0] >> bp) & mask) : ((cpu->v[reg][1] >> (bp - 64u)) & mask);
                 };
                 uint64_t out[2] = {0, 0};
                 auto setOut = [&](uint32_t idx, uint64_t val) {
@@ -2998,8 +3199,8 @@ struct Interp {
                         setOut(2u * p + 1u, getElem(rm, base + p));
                     }
                 }
-                cpu->v_lo[rd] = out[0];
-                cpu->v_hi[rd] = out[1];
+                cpu->v[rd][0] = out[0];
+                cpu->v[rd][1] = out[1];
                 return 0;
             }
         }
@@ -3009,12 +3210,12 @@ struct Interp {
             uint32_t u = (ins >> 29) & 1u;
             uint32_t sz = (ins >> 22) & 1u;
             if (sz == 0u) {
-                float f = u ? static_cast<float>(static_cast<uint32_t>(cpu->v_lo[rn]))
-                            : static_cast<float>(static_cast<int32_t>(cpu->v_lo[rn]));
+                float f = u ? static_cast<float>(static_cast<uint32_t>(cpu->v[rn][0]))
+                            : static_cast<float>(static_cast<int32_t>(cpu->v[rn][0]));
                 setS(rd, f);
             } else {
-                double d = u ? static_cast<double>(cpu->v_lo[rn])
-                             : static_cast<double>(static_cast<int64_t>(cpu->v_lo[rn]));
+                double d = u ? static_cast<double>(cpu->v[rn][0])
+                             : static_cast<double>(static_cast<int64_t>(cpu->v[rn][0]));
                 setD(rd, d);
             }
             return 0;
@@ -3033,7 +3234,7 @@ struct Interp {
             if (sz == 1u && q == 1u) {
                 uint64_t outD[2];
                 for (int p = 0; p < 2; p++) {
-                    uint64_t v = (p == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                    uint64_t v = (p == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
                     if (isCvtToF) outD[p] = f64_to_u64(u == 0u ? static_cast<double>(static_cast<int64_t>(v)) : static_cast<double>(v));
                     else if (isCvtToI) {
                         double f = fp_trunc(u64_to_f64(v));
@@ -3045,15 +3246,15 @@ struct Interp {
                         outD[p] = f64_to_u64(__builtin_sqrt(u64_to_f64(v)));
                     } else outD[p] = v;
                 }
-                cpu->v_lo[rd] = outD[0];
-                cpu->v_hi[rd] = outD[1];
+                cpu->v[rd][0] = outD[0];
+                cpu->v[rd][1] = outD[1];
                 return 0;
             }
             if (sz == 0u) {
                 uint64_t outW[2] = {0, 0};
                 int words2 = q ? 2 : 1;
                 for (int w = 0; w < words2; w++) {
-                    uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
+                    uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
                     uint64_t res = 0;
                     for (int l = 0; l < 2; l++) {
                         uint32_t bits = static_cast<uint32_t>(aw >> (l * 32));
@@ -3072,8 +3273,8 @@ struct Interp {
                     }
                     outW[w] = res;
                 }
-                cpu->v_lo[rd] = outW[0];
-                cpu->v_hi[rd] = outW[1];
+                cpu->v[rd][0] = outW[0];
+                cpu->v[rd][1] = outW[1];
                 return 0;
             }
         }
@@ -3091,37 +3292,36 @@ struct Interp {
             if (u == 0u && (size == 2u || (size == 3u && q == 1u)) && (opcode == 0x1u || opcode == 0x5u || opcode == 0x9u)) {
                 uint32_t vrm = (mBit << 4) | rmLow;
                 if (size == 3u) {
-                    double b = u64_to_f64(hBit ? cpu->v_hi[vrm] : cpu->v_lo[vrm]);
+                    double b = u64_to_f64(hBit ? cpu->v[vrm][1] : cpu->v[vrm][0]);
                     double outD[2];
                     for (int p = 0; p < 2; p++) {
-                        double a = u64_to_f64(p == 0 ? cpu->v_lo[rn] : cpu->v_hi[rn]);
-                        double d = u64_to_f64(p == 0 ? cpu->v_lo[rd] : cpu->v_hi[rd]);
+                        double a = u64_to_f64(p == 0 ? cpu->v[rn][0] : cpu->v[rn][1]);
+                        double d = u64_to_f64(p == 0 ? cpu->v[rd][0] : cpu->v[rd][1]);
                         if (opcode == 0x9u) outD[p] = a * b;
-                        else if (opcode == 0x1u) outD[p] = d + a * b;
-                        else outD[p] = d - a * b;
+                        else outD[p] = fp_fma64(opcode == 0x5u ? -a : a, b, d);
                     }
-                    cpu->v_lo[rd] = f64_to_u64(outD[0]);
-                    cpu->v_hi[rd] = f64_to_u64(outD[1]);
+                    cpu->v[rd][0] = f64_to_u64(outD[0]);
+                    cpu->v[rd][1] = f64_to_u64(outD[1]);
                 } else {
                     uint32_t idx = (hBit << 1) | lBit;
-                    uint64_t sw = (idx >= 2u) ? cpu->v_hi[vrm] : cpu->v_lo[vrm];
+                    uint64_t sw = (idx >= 2u) ? cpu->v[vrm][1] : cpu->v[vrm][0];
                     float b = u32_to_f32(static_cast<uint32_t>(sw >> ((idx & 1u) * 32u)));
                     uint64_t outW[2] = {0, 0};
                     int words2 = q ? 2 : 1;
                     for (int w = 0; w < words2; w++) {
-                        uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                        uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                        uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                        uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                         uint64_t res = 0;
                         for (int l = 0; l < 2; l++) {
                             float a = u32_to_f32(static_cast<uint32_t>(aw >> (l * 32)));
                             float d = u32_to_f32(static_cast<uint32_t>(dw >> (l * 32)));
-                            float r = (opcode == 0x9u) ? (a * b) : ((opcode == 0x1u) ? (d + a * b) : (d - a * b));
+                            float r = (opcode == 0x9u) ? (a * b) : fp_mla32(opcode == 0x5u ? -a : a, b, d);
                             res |= static_cast<uint64_t>(f32_to_u32(r)) << (l * 32);
                         }
                         outW[w] = res;
                     }
-                    cpu->v_lo[rd] = outW[0];
-                    cpu->v_hi[rd] = outW[1];
+                    cpu->v[rd][0] = outW[0];
+                    cpu->v[rd][1] = outW[1];
                 }
                 return 0;
             }
@@ -3131,7 +3331,7 @@ struct Interp {
                 uint32_t vrm = (size == 1u) ? rmLow : ((mBit << 4) | rmLow);
                 uint32_t elemIdx = (size == 1u) ? ((hBit << 2) | (lBit << 1) | mBit) : ((hBit << 1) | lBit);
                 uint32_t ebp = elemIdx * esize;
-                uint64_t b = (ebp < 64u) ? ((cpu->v_lo[vrm] >> ebp) & mask) : ((cpu->v_hi[vrm] >> (ebp - 64u)) & mask);
+                uint64_t b = (ebp < 64u) ? ((cpu->v[vrm][0] >> ebp) & mask) : ((cpu->v[vrm][1] >> (ebp - 64u)) & mask);
                 int64_t minS = -(1LL << (esize - 1u));
                 int64_t maxS = (1LL << (esize - 1u)) - 1LL;
                 int64_t sb = sext(b, esize);
@@ -3140,8 +3340,8 @@ struct Interp {
                 uint64_t out[2] = {0, 0};
                 bool ok = true;
                 for (int w = 0; w < words && ok; w++) {
-                    uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                    uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                    uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                    uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                     uint64_t res = 0;
                     for (uint32_t l = 0; l < lanes; l++) {
                         uint32_t sh = l * esize;
@@ -3175,8 +3375,8 @@ struct Interp {
                     out[w] = res;
                 }
                 if (ok) {
-                    cpu->v_lo[rd] = out[0];
-                    cpu->v_hi[rd] = out[1];
+                    cpu->v[rd][0] = out[0];
+                    cpu->v[rd][1] = out[1];
                     return 0;
                 }
             }
@@ -3189,24 +3389,24 @@ struct Interp {
             int words = q ? 2 : 1;
             uint64_t out[2] = {0, 0};
             for (int w = 0; w < words; w++) {
-                uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                uint64_t bw = (w == 0) ? cpu->v_lo[rm] : cpu->v_hi[rm];
-                uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                uint64_t bw = (w == 0) ? cpu->v[rm][0] : cpu->v[rm][1];
+                uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                 uint64_t res = 0;
                 for (uint32_t l = 0; l < 2u; l++) {
                     uint32_t acc = static_cast<uint32_t>(dw >> (l * 32u));
                     for (uint32_t k = 0; k < 4u; k++) {
                         uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
                         uint8_t bb = static_cast<uint8_t>(bw >> ((l * 4u + k) * 8u));
-                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        if (u == 0u) acc += static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
                         else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
                     }
                     res |= static_cast<uint64_t>(acc) << (l * 32u);
                 }
                 out[w] = res;
             }
-            cpu->v_lo[rd] = out[0];
-            cpu->v_hi[rd] = out[1];
+            cpu->v[rd][0] = out[0];
+            cpu->v[rd][1] = out[1];
             return 0;
         }
         // ARMv8.2 DotProd by element
@@ -3219,28 +3419,28 @@ struct Interp {
             uint32_t hBit = (ins >> 11) & 1u;
             uint32_t vrm = (mBit << 4) | rmLow;
             uint32_t idx = (hBit << 1) | lBit;
-            uint64_t vw = (idx >= 2u) ? cpu->v_hi[vrm] : cpu->v_lo[vrm];
+            uint64_t vw = (idx >= 2u) ? cpu->v[vrm][1] : cpu->v[vrm][0];
             uint32_t elem32 = static_cast<uint32_t>(vw >> ((idx & 1u) * 32u));
             int words = q ? 2 : 1;
             uint64_t out[2] = {0, 0};
             for (int w = 0; w < words; w++) {
-                uint64_t aw = (w == 0) ? cpu->v_lo[rn] : cpu->v_hi[rn];
-                uint64_t dw = (w == 0) ? cpu->v_lo[rd] : cpu->v_hi[rd];
+                uint64_t aw = (w == 0) ? cpu->v[rn][0] : cpu->v[rn][1];
+                uint64_t dw = (w == 0) ? cpu->v[rd][0] : cpu->v[rd][1];
                 uint64_t res = 0;
                 for (uint32_t l = 0; l < 2u; l++) {
                     uint32_t acc = static_cast<uint32_t>(dw >> (l * 32u));
                     for (uint32_t k = 0; k < 4u; k++) {
                         uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
                         uint8_t bb = static_cast<uint8_t>(elem32 >> (k * 8u));
-                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        if (u == 0u) acc += static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
                         else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
                     }
                     res |= static_cast<uint64_t>(acc) << (l * 32u);
                 }
                 out[w] = res;
             }
-            cpu->v_lo[rd] = out[0];
-            cpu->v_hi[rd] = out[1];
+            cpu->v[rd][0] = out[0];
+            cpu->v[rd][1] = out[1];
             return 0;
         }
 
@@ -3251,32 +3451,32 @@ struct Interp {
             uint32_t op = (ins >> 12) & 0x1fu;
             uint32_t esize = 8u << size;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
-            uint64_t a = cpu->v_lo[rn] & mask;
+            uint64_t a = cpu->v[rn][0] & mask;
             int64_t sa = sext(a, esize);
-            if (size == 3u && op == 0x08u) { cpu->v_lo[rd] = ((u == 0u) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && op == 0x09u) { cpu->v_lo[rd] = ((u == 0u) ? (a == 0ULL) : (sa <= 0)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && u == 0u && op == 0x0au) { cpu->v_lo[rd] = (sa < 0) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && op == 0x0bu) { cpu->v_lo[rd] = (u == 0u) ? (sa < 0 ? static_cast<uint64_t>(-sa) : a) : static_cast<uint64_t>(-sa); cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && op == 0x08u) { cpu->v[rd][0] = ((u == 0u) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && op == 0x09u) { cpu->v[rd][0] = ((u == 0u) ? (a == 0ULL) : (sa <= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && u == 0u && op == 0x0au) { cpu->v[rd][0] = (sa < 0) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && op == 0x0bu) { cpu->v[rd][0] = (u == 0u) ? (sa < 0 ? static_cast<uint64_t>(-sa) : a) : static_cast<uint64_t>(-sa); cpu->v[rd][1] = 0; return 0; }
             if (op == 0x07u) {
-                if (u == 0u) cpu->v_lo[rd] = (sa < 0) ? ((esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize)) : a;
-                else cpu->v_lo[rd] = (esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
-                cpu->v_hi[rd] = 0;
+                if (u == 0u) cpu->v[rd][0] = (sa < 0) ? ((esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize)) : a;
+                else cpu->v[rd][0] = (esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
+                cpu->v[rd][1] = 0;
                 return 0;
             }
             if (size <= 2u && op == 0x14u) {
                 uint32_t srcBits = 16u << size;
                 uint64_t srcMask = (srcBits == 64u) ? ~0ULL : ((1ULL << srcBits) - 1ULL);
-                uint64_t sv = cpu->v_lo[rn] & srcMask;
-                cpu->v_lo[rd] = (u == 0u) ? sat_signed(sext(sv, srcBits), esize) : sat_unsigned(sv, esize);
-                cpu->v_hi[rd] = 0;
+                uint64_t sv = cpu->v[rn][0] & srcMask;
+                cpu->v[rd][0] = (u == 0u) ? sat_signed(sext(sv, srcBits), esize) : sat_unsigned(sv, esize);
+                cpu->v[rd][1] = 0;
                 return 0;
             }
             if (size <= 2u && u == 1u && op == 0x12u) {
                 uint32_t srcBits = 16u << size;
                 uint64_t srcMask = (srcBits == 64u) ? ~0ULL : ((1ULL << srcBits) - 1ULL);
-                int64_t ssa = sext(cpu->v_lo[rn] & srcMask, srcBits);
-                cpu->v_lo[rd] = (ssa < 0) ? 0ULL : sat_unsigned(static_cast<uint64_t>(ssa), esize);
-                cpu->v_hi[rd] = 0;
+                int64_t ssa = sext(cpu->v[rn][0] & srcMask, srcBits);
+                cpu->v[rd][0] = (ssa < 0) ? 0ULL : sat_unsigned(static_cast<uint64_t>(ssa), esize);
+                cpu->v[rd][1] = 0;
                 return 0;
             }
         }
@@ -3288,14 +3488,14 @@ struct Interp {
             uint32_t opcode = (ins >> 11) & 0x1fu;
             uint32_t esize = 8u << size;
             uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);
-            uint64_t a = cpu->v_lo[rn] & mask;
-            uint64_t b = cpu->v_lo[rm] & mask;
+            uint64_t a = cpu->v[rn][0] & mask;
+            uint64_t b = cpu->v[rm][0] & mask;
             int64_t sa = sext(a, esize);
             int64_t sb = sext(b, esize);
-            if (size == 3u && opcode == 0x10u) { cpu->v_lo[rd] = (u == 0u) ? (a + b) : (a - b); cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && opcode == 0x11u) { cpu->v_lo[rd] = ((u == 1u) ? (a == b) : ((a & b) != 0ULL)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && opcode == 0x06u) { cpu->v_lo[rd] = ((u == 1u) ? (a > b) : (sa > sb)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
-            if (size == 3u && opcode == 0x07u) { cpu->v_lo[rd] = ((u == 1u) ? (a >= b) : (sa >= sb)) ? ~0ULL : 0ULL; cpu->v_hi[rd] = 0; return 0; }
+            if (size == 3u && opcode == 0x10u) { cpu->v[rd][0] = (u == 0u) ? (a + b) : (a - b); cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && opcode == 0x11u) { cpu->v[rd][0] = ((u == 1u) ? (a == b) : ((a & b) != 0ULL)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && opcode == 0x06u) { cpu->v[rd][0] = ((u == 1u) ? (a > b) : (sa > sb)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && opcode == 0x07u) { cpu->v[rd][0] = ((u == 1u) ? (a >= b) : (sa >= sb)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
             if (size == 3u && opcode == 0x08u) {
                 int8_t sh = static_cast<int8_t>(b & 0xffu);
                 uint64_t r = 0ULL;
@@ -3305,26 +3505,26 @@ struct Interp {
                     if (rsh >= 64u) r = (u == 0u && sa < 0) ? ~0ULL : 0ULL;
                     else r = (u == 0u) ? static_cast<uint64_t>(sa >> rsh) : (a >> rsh);
                 }
-                cpu->v_lo[rd] = r; cpu->v_hi[rd] = 0; return 0;
+                cpu->v[rd][0] = r; cpu->v[rd][1] = 0; return 0;
             }
             if (opcode == 0x01u) {
                 if (u == 0u) {
-                    if (esize == 64u) { int64_t s = static_cast<int64_t>(a + b); cpu->v_lo[rd] = (((sa ^ s) & (sb ^ s)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(s); }
-                    else cpu->v_lo[rd] = sat_signed(sa + sb, esize);
+                    if (esize == 64u) { int64_t s = static_cast<int64_t>(a + b); cpu->v[rd][0] = (((sa ^ s) & (sb ^ s)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(s); }
+                    else cpu->v[rd][0] = sat_signed(sa + sb, esize);
                 } else {
-                    if (esize == 64u) { uint64_t s = a + b; cpu->v_lo[rd] = (s < a) ? ~0ULL : s; }
-                    else cpu->v_lo[rd] = sat_unsigned(a + b, esize);
+                    if (esize == 64u) { uint64_t s = a + b; cpu->v[rd][0] = (s < a) ? ~0ULL : s; }
+                    else cpu->v[rd][0] = sat_unsigned(a + b, esize);
                 }
-                cpu->v_hi[rd] = 0; return 0;
+                cpu->v[rd][1] = 0; return 0;
             }
             if (opcode == 0x05u) {
                 if (u == 0u) {
-                    if (esize == 64u) { int64_t d = static_cast<int64_t>(a - b); cpu->v_lo[rd] = (((sa ^ sb) & (sa ^ d)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(d); }
-                    else cpu->v_lo[rd] = sat_signed(sa - sb, esize);
+                    if (esize == 64u) { int64_t d = static_cast<int64_t>(a - b); cpu->v[rd][0] = (((sa ^ sb) & (sa ^ d)) < 0) ? (sa < 0 ? 0x8000000000000000ULL : 0x7fffffffffffffffULL) : static_cast<uint64_t>(d); }
+                    else cpu->v[rd][0] = sat_signed(sa - sb, esize);
                 } else {
-                    cpu->v_lo[rd] = (a < b) ? 0ULL : ((a - b) & mask);
+                    cpu->v[rd][0] = (a < b) ? 0ULL : ((a - b) & mask);
                 }
-                cpu->v_hi[rd] = 0; return 0;
+                cpu->v[rd][1] = 0; return 0;
             }
         }
 
@@ -3344,8 +3544,8 @@ struct Interp {
             uint32_t op = (ins >> 12) & 0x1fu;
             if (op >= 4u && op <= 7u) {
                 uint8_t d[16], n[16], out[16];
-                st64_le(d, cpu->v_lo[rd]); st64_le(d + 8, cpu->v_hi[rd]);
-                st64_le(n, cpu->v_lo[rn]); st64_le(n + 8, cpu->v_hi[rn]);
+                st64_le(d, cpu->v[rd][0]); st64_le(d + 8, cpu->v[rd][1]);
+                st64_le(n, cpu->v[rn][0]); st64_le(n + 8, cpu->v[rn][1]);
                 if (op == 4u) { // AESE: ShiftRows(SubBytes(d ^ n))
                     uint8_t s[16];
                     for (int i = 0; i < 16; i++) s[i] = d[i] ^ n[i];
@@ -3377,8 +3577,8 @@ struct Interp {
                         out[col * 4 + 3] = aes_gf_mul(a0, 0x0b) ^ aes_gf_mul(a1, 0x0d) ^ aes_gf_mul(a2, 0x09) ^ aes_gf_mul(a3, 0x0e);
                     }
                 }
-                cpu->v_lo[rd] = ld64_le(out);
-                cpu->v_hi[rd] = ld64_le(out + 8);
+                cpu->v[rd][0] = ld64_le(out);
+                cpu->v[rd][1] = ld64_le(out + 8);
                 return true;
             }
         }
@@ -3386,15 +3586,15 @@ struct Interp {
         // SHA1 / SHA256 3-register
         if ((ins & 0xffe08c00u) == 0x5e000000u) {
             uint32_t op = (ins >> 12) & 7u;
-            uint32_t d[4] = {static_cast<uint32_t>(cpu->v_lo[rd]), static_cast<uint32_t>(cpu->v_lo[rd] >> 32),
-                             static_cast<uint32_t>(cpu->v_hi[rd]), static_cast<uint32_t>(cpu->v_hi[rd] >> 32)};
-            uint32_t n[4] = {static_cast<uint32_t>(cpu->v_lo[rn]), static_cast<uint32_t>(cpu->v_lo[rn] >> 32),
-                             static_cast<uint32_t>(cpu->v_hi[rn]), static_cast<uint32_t>(cpu->v_hi[rn] >> 32)};
-            uint32_t m[4] = {static_cast<uint32_t>(cpu->v_lo[rm]), static_cast<uint32_t>(cpu->v_lo[rm] >> 32),
-                             static_cast<uint32_t>(cpu->v_hi[rm]), static_cast<uint32_t>(cpu->v_hi[rm] >> 32)};
+            uint32_t d[4] = {static_cast<uint32_t>(cpu->v[rd][0]), static_cast<uint32_t>(cpu->v[rd][0] >> 32),
+                             static_cast<uint32_t>(cpu->v[rd][1]), static_cast<uint32_t>(cpu->v[rd][1] >> 32)};
+            uint32_t n[4] = {static_cast<uint32_t>(cpu->v[rn][0]), static_cast<uint32_t>(cpu->v[rn][0] >> 32),
+                             static_cast<uint32_t>(cpu->v[rn][1]), static_cast<uint32_t>(cpu->v[rn][1] >> 32)};
+            uint32_t m[4] = {static_cast<uint32_t>(cpu->v[rm][0]), static_cast<uint32_t>(cpu->v[rm][0] >> 32),
+                             static_cast<uint32_t>(cpu->v[rm][1]), static_cast<uint32_t>(cpu->v[rm][1] >> 32)};
             auto pack4s = [&](const uint32_t w[4]) {
-                cpu->v_lo[rd] = static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
-                cpu->v_hi[rd] = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+                cpu->v[rd][0] = static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
+                cpu->v[rd][1] = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
             };
             if (op <= 2u) {
                 uint32_t y = n[0];
@@ -3445,15 +3645,15 @@ struct Interp {
         if ((ins & 0xff3e0c00u) == 0x5e280800u) {
             uint32_t op = (ins >> 12) & 0x1fu;
             if (op == 0u) {
-                cpu->v_lo[rd] = rotr32_c(static_cast<uint32_t>(cpu->v_lo[rn]), 2);
-                cpu->v_hi[rd] = 0;
+                cpu->v[rd][0] = rotr32_c(static_cast<uint32_t>(cpu->v[rn][0]), 2);
+                cpu->v[rd][1] = 0;
                 return true;
             }
             if (op == 1u || op == 2u) {
-                uint32_t d[4] = {static_cast<uint32_t>(cpu->v_lo[rd]), static_cast<uint32_t>(cpu->v_lo[rd] >> 32),
-                                 static_cast<uint32_t>(cpu->v_hi[rd]), static_cast<uint32_t>(cpu->v_hi[rd] >> 32)};
-                uint32_t n[4] = {static_cast<uint32_t>(cpu->v_lo[rn]), static_cast<uint32_t>(cpu->v_lo[rn] >> 32),
-                                 static_cast<uint32_t>(cpu->v_hi[rn]), static_cast<uint32_t>(cpu->v_hi[rn] >> 32)};
+                uint32_t d[4] = {static_cast<uint32_t>(cpu->v[rd][0]), static_cast<uint32_t>(cpu->v[rd][0] >> 32),
+                                 static_cast<uint32_t>(cpu->v[rd][1]), static_cast<uint32_t>(cpu->v[rd][1] >> 32)};
+                uint32_t n[4] = {static_cast<uint32_t>(cpu->v[rn][0]), static_cast<uint32_t>(cpu->v[rn][0] >> 32),
+                                 static_cast<uint32_t>(cpu->v[rn][1]), static_cast<uint32_t>(cpu->v[rn][1] >> 32)};
                 uint32_t out[4];
                 if (op == 1u) {
                     out[0] = rotr32_c(d[0] ^ n[1], 31);
@@ -3467,8 +3667,8 @@ struct Interp {
                     out[2] = d[2] + sig0(d[3]);
                     out[3] = d[3] + sig0(n[0]);
                 }
-                cpu->v_lo[rd] = static_cast<uint64_t>(out[0]) | (static_cast<uint64_t>(out[1]) << 32);
-                cpu->v_hi[rd] = static_cast<uint64_t>(out[2]) | (static_cast<uint64_t>(out[3]) << 32);
+                cpu->v[rd][0] = static_cast<uint64_t>(out[0]) | (static_cast<uint64_t>(out[1]) << 32);
+                cpu->v[rd][1] = static_cast<uint64_t>(out[2]) | (static_cast<uint64_t>(out[3]) << 32);
                 return true;
             }
         }
@@ -3476,27 +3676,27 @@ struct Interp {
         // SHA3 & SHA512
         if ((ins & 0xffe08000u) == 0xce000000u) { // EOR3
             uint32_t ra = (ins >> 10) & 31u;
-            cpu->v_lo[rd] = cpu->v_lo[rn] ^ cpu->v_lo[rm] ^ cpu->v_lo[ra];
-            cpu->v_hi[rd] = cpu->v_hi[rn] ^ cpu->v_hi[rm] ^ cpu->v_hi[ra];
+            cpu->v[rd][0] = cpu->v[rn][0] ^ cpu->v[rm][0] ^ cpu->v[ra][0];
+            cpu->v[rd][1] = cpu->v[rn][1] ^ cpu->v[rm][1] ^ cpu->v[ra][1];
             return true;
         }
         if ((ins & 0xffe08000u) == 0xce200000u) { // BCAX
             uint32_t ra = (ins >> 10) & 31u;
-            cpu->v_lo[rd] = cpu->v_lo[rn] ^ (cpu->v_lo[rm] & ~cpu->v_lo[ra]);
-            cpu->v_hi[rd] = cpu->v_hi[rn] ^ (cpu->v_hi[rm] & ~cpu->v_hi[ra]);
+            cpu->v[rd][0] = cpu->v[rn][0] ^ (cpu->v[rm][0] & ~cpu->v[ra][0]);
+            cpu->v[rd][1] = cpu->v[rn][1] ^ (cpu->v[rm][1] & ~cpu->v[ra][1]);
             return true;
         }
         if ((ins & 0xffe00000u) == 0xce800000u) { // XAR
             uint32_t imm6 = (ins >> 10) & 0x3fu;
-            cpu->v_lo[rd] = rotr64_c(cpu->v_lo[rn] ^ cpu->v_lo[rm], imm6);
-            cpu->v_hi[rd] = rotr64_c(cpu->v_hi[rn] ^ cpu->v_hi[rm], imm6);
+            cpu->v[rd][0] = rotr64_c(cpu->v[rn][0] ^ cpu->v[rm][0], imm6);
+            cpu->v[rd][1] = rotr64_c(cpu->v[rn][1] ^ cpu->v[rm][1], imm6);
             return true;
         }
         if ((ins & 0xffe0f000u) == 0xce608000u) { // SHA512H (0), SHA512H2 (1), SHA512SU1 (2), RAX1 (3)
             uint32_t op = (ins >> 10) & 3u;
-            uint64_t w0 = cpu->v_lo[rd], w1 = cpu->v_hi[rd];
-            uint64_t x0 = cpu->v_lo[rn], x1 = cpu->v_hi[rn];
-            uint64_t y0 = cpu->v_lo[rm], y1 = cpu->v_hi[rm];
+            uint64_t w0 = cpu->v[rd][0], w1 = cpu->v[rd][1];
+            uint64_t x0 = cpu->v[rn][0], x1 = cpu->v[rn][1];
+            uint64_t y0 = cpu->v[rm][0], y1 = cpu->v[rm][1];
             auto cap0 = [](uint64_t v) { return rotr64_c(v, 28) ^ rotr64_c(v, 34) ^ rotr64_c(v, 39); };
             auto cap1 = [](uint64_t v) { return rotr64_c(v, 14) ^ rotr64_c(v, 18) ^ rotr64_c(v, 41); };
             auto sig1 = [](uint64_t v) { return rotr64_c(v, 19) ^ rotr64_c(v, 61) ^ (v >> 6); };
@@ -3504,25 +3704,25 @@ struct Interp {
                 uint64_t hi = ((y1 & x0) ^ (~y1 & x1)) + cap1(y1) + w1;
                 uint64_t t = hi + y0;
                 uint64_t lo = ((t & y1) ^ (~t & x0)) + cap1(t) + w0;
-                cpu->v_lo[rd] = lo; cpu->v_hi[rd] = hi;
+                cpu->v[rd][0] = lo; cpu->v[rd][1] = hi;
             } else if (op == 1u) {
                 uint64_t hi = ((x0 & y1) ^ (x0 & y0) ^ (y1 & y0)) + cap0(y0) + w1;
                 uint64_t lo = ((hi & y0) ^ (hi & y1) ^ (y1 & y0)) + cap0(hi) + w0;
-                cpu->v_lo[rd] = lo; cpu->v_hi[rd] = hi;
+                cpu->v[rd][0] = lo; cpu->v[rd][1] = hi;
             } else if (op == 2u) {
-                cpu->v_lo[rd] = w0 + sig1(x0) + y0;
-                cpu->v_hi[rd] = w1 + sig1(x1) + y1;
+                cpu->v[rd][0] = w0 + sig1(x0) + y0;
+                cpu->v[rd][1] = w1 + sig1(x1) + y1;
             } else {
-                cpu->v_lo[rd] = x0 ^ rotr64_c(y0, 63);
-                cpu->v_hi[rd] = x1 ^ rotr64_c(y1, 63);
+                cpu->v[rd][0] = x0 ^ rotr64_c(y0, 63);
+                cpu->v[rd][1] = x1 ^ rotr64_c(y1, 63);
             }
             return true;
         }
         if ((ins & 0xfffffc00u) == 0xcec08000u) { // SHA512SU0
-            uint64_t w0 = cpu->v_lo[rd], w1 = cpu->v_hi[rd], x0 = cpu->v_lo[rn];
+            uint64_t w0 = cpu->v[rd][0], w1 = cpu->v[rd][1], x0 = cpu->v[rn][0];
             auto sig0 = [](uint64_t v) { return rotr64_c(v, 1) ^ rotr64_c(v, 8) ^ (v >> 7); };
-            cpu->v_lo[rd] = w0 + sig0(w1);
-            cpu->v_hi[rd] = w1 + sig0(x0);
+            cpu->v[rd][0] = w0 + sig0(w1);
+            cpu->v[rd][1] = w1 + sig0(x0);
             return true;
         }
         return false;
@@ -3533,61 +3733,94 @@ struct Interp {
 // Backward branches (real loops) pass weight=8 (compile after 32 iterations);
 // forward BL / Tier-1 entries pass weight=1 (compile after 256 calls, avoiding cold-helper thrash).
 // Returns 0 (continue Tier-1), WASMANY_EXIT_COMPILED_PC, or WASMANY_EXIT_HOT_PC.
-static inline uint32_t probe_hot_pc(WasmAnyProfileSlot* profile, uint64_t target_pc, uint32_t weight) {
-    if (!profile) return 0;
-    constexpr uint32_t kWeightedThreshold = WASMANY_HOT_THRESHOLD * 8u; // 256
-    uint32_t idx = hash_pc(target_pc);
+static inline WasmAnyProfileSlot* find_slot(WasmAnyProfileSlot* profile, uint32_t epoch, uint64_t pc) {
+    uint32_t idx = hash_pc(pc);
     WasmAnyProfileSlot* slot = &profile[idx];
-    if (slot->pc == target_pc) {
-        if (slot->flags & WASMANY_PROF_COMPILED) return WASMANY_EXIT_COMPILED_PC;
-        if (slot->flags & WASMANY_PROF_BLACKLISTED) return 0;
-        slot->count += weight;
-        if (slot->count >= kWeightedThreshold) {
-            return WASMANY_EXIT_HOT_PC;
+    if (__builtin_expect(slot->pc == pc && (slot->tag >> 2) == epoch, 1)) return slot;
+    slot = &profile[idx ^ 1u];
+    if (slot->pc == pc && (slot->tag >> 2) == epoch) return slot;
+    return nullptr;
+}
+
+static inline WasmAnyProfileSlot* claim_slot(WasmAnyProfileSlot* profile, uint32_t epoch, uint64_t pc, bool force) {
+    uint32_t idx = hash_pc(pc);
+    WasmAnyProfileSlot* slot = &profile[idx];
+    if ((slot->tag >> 2) == epoch && (slot->tag & 3u) != 0u) {
+        WasmAnyProfileSlot* other = &profile[idx ^ 1u];
+        if ((other->tag >> 2) != epoch || (other->tag & 3u) == 0u) slot = other;
+        else if (!force) {
+            // Both ways hold finished entries. Let a persistent newcomer in now and
+            // then: the host still has the evicted code and will reinstall it.
+            if ((other->pc ^ pc) & 0x1cu) return nullptr;
+            slot = other;
         }
-        return 0;
     }
-    // Check next linear probe slot so compiled entries stay sticky!
-    WasmAnyProfileSlot* slot2 = &profile[(idx + 1u) & WASMANY_PROFILE_MASK];
-    if (slot2->pc == target_pc) {
-        if (slot2->flags & WASMANY_PROF_COMPILED) return WASMANY_EXIT_COMPILED_PC;
-        if (slot2->flags & WASMANY_PROF_BLACKLISTED) return 0;
-        slot2->count += weight;
-        if (slot2->count >= kWeightedThreshold) return WASMANY_EXIT_HOT_PC;
-        return 0;
+    slot->pc = pc;
+    slot->val = 0;
+    slot->tag = epoch << 2;
+    return slot;
+}
+
+// Counts an arrival at target_pc. Non-zero means leave Tier-1: the PC is compiled or has become hot.
+static inline uint32_t probe_hot_pc(WasmAnyProfileSlot* profile, uint32_t epoch, uint64_t target_pc, uint32_t weight) {
+    WasmAnyProfileSlot* slot = find_slot(profile, epoch, target_pc);
+    if (!slot) {
+        slot = claim_slot(profile, epoch, target_pc, false);
+        if (!slot) return 0;
     }
-    if ((slot->flags & WASMANY_PROF_COMPILED) == 0) {
-        slot->pc = target_pc;
-        slot->count = weight;
-        slot->flags = 0;
-    } else if ((slot2->flags & WASMANY_PROF_COMPILED) == 0) {
-        slot2->pc = target_pc;
-        slot2->count = weight;
-        slot2->flags = 0;
+    uint32_t state = slot->tag & 3u;
+    if (state == 0u) {
+        slot->val += weight;
+        return slot->val >= WASMANY_HOT_THRESHOLD ? static_cast<uint32_t>(WASMANY_EXIT_HOT_PC) : 0u;
     }
-    return 0;
+    return (state & WASMANY_PROF_COMPILED) ? static_cast<uint32_t>(WASMANY_EXIT_COMPILED_PC) : 0u;
 }
 
 } // namespace
 
 extern "C" {
 
-void wasmany_profile_mark(WasmAnyProfileSlot* profile, uint64_t pc, uint32_t flag) {
+void wasmany_profile_mark(WasmAnyProfileSlot* profile, uint32_t epoch, uint64_t pc, uint32_t flag, uint32_t val) {
     if (!profile) return;
-    uint32_t idx = hash_pc(pc);
-    if (profile[idx].pc == pc || profile[idx].pc == 0) {
-        profile[idx].pc = pc;
-        profile[idx].flags |= flag;
-        return;
+    WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
+    if (!slot) slot = claim_slot(profile, epoch, pc, true);
+    slot->val = val;
+    slot->tag = (epoch << 2) | flag;
+}
+
+void wasmany_tlb_refill(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint64_t addr) {
+    const WasmAnyMemRegion* r = nullptr;
+    uint64_t ro_end = 0;
+    uint64_t off = addr - m->heap.base;
+    uint64_t seg = off >> WASMANY_HEAP_SEGMENT_SHIFT;
+    if (off < m->heap.len) {
+        r = &m->heap;
+    } else if (seg - 1u < WASMANY_HEAP_EXTRA_SEGMENTS && m->heap_segments[seg - 1u].len != 0) {
+        r = &m->heap_segments[seg - 1u];
+    } else if (addr - m->img.base < m->img.len) {
+        r = &m->img;
+        ro_end = m->img_ro_end;
+    } else {
+        uint32_t n = m->extra_count;
+        if (n > WASMANY_MAX_EXTRA_REGIONS) n = WASMANY_MAX_EXTRA_REGIONS;
+        for (uint32_t i = 0; i < n; i++) {
+            if (addr - m->extra[i].base < m->extra[i].len) {
+                r = &m->extra[i];
+                ro_end = m->extra_ro_end[i];
+                break;
+            }
+        }
     }
-    uint32_t idx2 = (idx + 1u) & WASMANY_PROFILE_MASK;
-    if (profile[idx2].pc == pc || profile[idx2].pc == 0 || (profile[idx2].flags & WASMANY_PROF_COMPILED) == 0) {
-        profile[idx2].pc = pc;
-        profile[idx2].flags |= flag;
-        return;
-    }
-    profile[idx].pc = pc;
-    profile[idx].flags = flag;
+    if (!r) return;
+    uint64_t start = 0, end = r->len;
+    if (ro_end > end) ro_end = end;
+    bool writable = (addr - r->base) >= ro_end;
+    if (writable) start = ro_end;
+    else end = ro_end;
+    cpu->tlb_base = r->base + start;
+    cpu->tlb_ptr = r->ptr + start;
+    cpu->tlb_lim = (end - start > 15u) ? end - start - 15u : 0u;
+    cpu->tlb_wlim = writable ? cpu->tlb_lim : 0u;
 }
 
 uint32_t wasmany_mem_r8(const WasmAnyMemMap* mem, uint64_t addr) {
@@ -3626,25 +3859,15 @@ void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
     else write_split_heap(mem, addr, 8, val);
 }
 
-uint32_t wasmany_arm64_run(
+static uint32_t run_tier1(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
     WasmAnyProfileSlot* profile,
+    uint32_t epoch,
     uint64_t max_steps
 ) {
     Interp I;
-    I.cpu = cpu;
-    I.mem = mem;
-    I.heap_base = mem->heap.base;
-    I.heap_len = mem->heap.len;
-    I.heap_ptr = ptr_from_u64(mem->heap.ptr);
-    I.stack_base = mem->stack.base;
-    I.stack_len = mem->stack.len;
-    I.stack_ptr = ptr_from_u64(mem->stack.ptr);
-    I.img_base = mem->img.base;
-    I.img_len = mem->img.len;
-    I.img_ptr = ptr_from_u64(mem->img.ptr);
-    I.nzcv = cpu->nzcv;
+    I.init(cpu, mem);
 
     // Active code-fetch region cache (fast switching across multiple ELF .so regions)
     uint64_t code_base = mem->img.base;
@@ -3657,8 +3880,8 @@ uint32_t wasmany_arm64_run(
     uint64_t executed = 0;
     uint32_t exit_reason = WASMANY_EXIT_STEP_BUDGET;
 
-    // Only true loop headers (backward branch targets) are promoted to Tier-2 DBT.
-    // Straight-line helper calls stay inside Tier-1 C++/Wasm with zero JS<->Wasm transition cost.
+    // Loop headers, call targets, and return sites are counted; a compiled or hot
+    // one ends the Tier-1 quantum so the dispatcher can take over.
 
     while (executed < max_steps) {
         if (__builtin_expect(pc == sentinel, 0)) {
@@ -3708,14 +3931,21 @@ uint32_t wasmany_arm64_run(
         // Ultra-hot scalar fast paths
         if (ins == 0xd65f03c0u) { // RET (X30)
             pc = cpu->x[30];
+            if (profile && pc < tramp) {
+                uint32_t hot = probe_hot_pc(profile, epoch, pc, WASMANY_WEIGHT_CALL);
+                if (hot != 0u) {
+                    exit_reason = hot;
+                    break;
+                }
+            }
             continue;
         }
         if ((ins & 0xff000010u) == 0x54000000u) { // B.cond
             if (I.cond(ins & 0xfu)) {
-                int64_t imm19 = static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13) << 2;
+                int64_t imm19 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13)) << 2);
                 uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
                 if (profile && target <= pc) {
-                    uint32_t hot = probe_hot_pc(profile, target, 8u);
+                    uint32_t hot = probe_hot_pc(profile, epoch, target, WASMANY_WEIGHT_BACKEDGE);
                     if (__builtin_expect(hot != 0, 0)) {
                         pc = target;
                         exit_reason = hot;
@@ -3734,10 +3964,10 @@ uint32_t wasmany_arm64_run(
             if ((ins >> 31) == 0u) v = static_cast<uint32_t>(v);
             bool taken = (((ins >> 24) & 1u) == 0u) ? (v == 0) : (v != 0);
             if (taken) {
-                int64_t imm19 = static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13) << 2;
+                int64_t imm19 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13)) << 2);
                 uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
                 if (profile && target <= pc) {
-                    uint32_t hot = probe_hot_pc(profile, target, 8u);
+                    uint32_t hot = probe_hot_pc(profile, epoch, target, WASMANY_WEIGHT_BACKEDGE);
                     if (__builtin_expect(hot != 0, 0)) {
                         pc = target;
                         exit_reason = hot;
@@ -3753,10 +3983,10 @@ uint32_t wasmany_arm64_run(
         if ((ins & 0x7c000000u) == 0x14000000u) { // B / BL
             bool isBL = (ins >> 31) != 0;
             if (isBL) cpu->x[30] = pc + 4;
-            int64_t imm26 = static_cast<int64_t>(static_cast<int32_t>(ins << 6) >> 6) << 2;
+            int64_t imm26 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 6) >> 6)) << 2);
             uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm26);
-            if (profile && !isBL && target <= pc && target < tramp) {
-                uint32_t hot = probe_hot_pc(profile, target, 8u);
+            if (profile && (isBL || target <= pc) && target < tramp) {
+                uint32_t hot = probe_hot_pc(profile, epoch, target, isBL ? WASMANY_WEIGHT_CALL : WASMANY_WEIGHT_BACKEDGE);
                 if (__builtin_expect(hot != 0, 0)) {
                     pc = target;
                     exit_reason = hot;
@@ -3879,8 +4109,9 @@ uint32_t wasmany_arm64_run(
             status = I.execDPImm(ins, pc);
         } else if ((op0 & 0xeu) == 0xau) {
             status = I.execBranchSys(ins, pc, &nextPC);
-            if (status == 0 && profile && nextPC <= pc && nextPC < tramp) {
-                uint32_t hot = probe_hot_pc(profile, nextPC, 8u);
+            bool indirect = (ins & 0xfe000000u) == 0xd6000000u;
+            if (status == 0 && profile && (indirect || nextPC <= pc) && nextPC < tramp) {
+                uint32_t hot = probe_hot_pc(profile, epoch, nextPC, nextPC <= pc ? WASMANY_WEIGHT_BACKEDGE : WASMANY_WEIGHT_CALL);
                 if (__builtin_expect(hot != 0, 0)) {
                     pc = nextPC;
                     exit_reason = hot;
@@ -3896,6 +4127,16 @@ uint32_t wasmany_arm64_run(
         }
 
         if (__builtin_expect(status != 0, 0)) {
+            if (status == WASMANY_EXIT_IC_IVAU) {
+                if (!profile) { // nothing compiled that could be stale
+                    pc += 4;
+                    continue;
+                }
+                cpu->last_ins = ins;
+                pc += 4;
+                exit_reason = status;
+                break;
+            }
             // Undo step count for faulting/unhandled instruction so Go fallback can execute it cleanly
             executed--;
             cpu->last_ins = ins;
@@ -3911,5 +4152,75 @@ uint32_t wasmany_arm64_run(
     cpu->exit_reason = exit_reason;
     return exit_reason;
 }
+
+uint32_t wasmany_arm64_run(
+    WasmAnyCPUState* cpu,
+    const WasmAnyMemMap* mem,
+    WasmAnyProfileSlot*,
+    uint64_t max_steps
+) {
+    return run_tier1(cpu, mem, nullptr, 0u, max_steps);
+}
+
+uint32_t wasmany_exec_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc) {
+    Interp I;
+    I.init(cpu, mem);
+    uint32_t op0 = (ins >> 25) & 0xfu;
+    uint64_t next = pc + 4;
+    uint32_t status = WASMANY_EXIT_UNHANDLED_INS;
+    if ((op0 & 0x5u) == 0x4u) status = I.execLoadStore(ins, pc);
+    else if ((op0 & 0x7u) == 0x7u) status = I.execFPSIMD(ins);
+    else if ((op0 & 0x7u) == 0x5u) status = I.execDPReg(ins);
+    else if ((op0 & 0xeu) == 0x8u) status = I.execDPImm(ins, pc);
+    else if ((op0 & 0xeu) == 0xau) status = I.execBranchSys(ins, pc, &next);
+    cpu->nzcv = I.nzcv;
+    if (status != 0u) cpu->last_ins = ins;
+    return status;
+}
+
+double wasmany_fma64(double a, double b, double c) { return fp_fma64(a, b, c); }
+
+#if defined(__wasm__)
+uint32_t wasmany_arm64_exec(
+    WasmAnyCPUState* cpu,
+    const WasmAnyMemMap* mem,
+    WasmAnyProfileSlot* profile,
+    uint32_t epoch,
+    uint64_t max_steps
+) {
+    typedef uint32_t (*Region)(WasmAnyCPUState*, const WasmAnyMemMap*, uint64_t);
+    const uint64_t end = cpu->steps + max_steps;
+    const uint64_t tramp = mem->tramp_base;
+    uint32_t reason;
+    for (;;) {
+        uint64_t pc = cpu->pc;
+        if (pc == cpu->sentinel_pc) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
+        if (pc >= tramp) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
+        uint64_t steps = cpu->steps;
+        if (steps >= end) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
+
+        WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
+        if (slot && (slot->tag & WASMANY_PROF_COMPILED)) {
+            Region fn = reinterpret_cast<Region>(static_cast<uintptr_t>(slot->val));
+            reason = fn(cpu, mem, end - steps);
+            cpu->t2_steps += cpu->steps - steps;
+            cpu->t2_calls++;
+            if (reason == WASMANY_EXIT_CONTINUE) continue;
+            break;
+        }
+        // Tier-2 arrived somewhere that is not compiled: this is how return sites
+        // and indirect call targets become hot.
+        if (probe_hot_pc(profile, epoch, pc, WASMANY_WEIGHT_CALL) == WASMANY_EXIT_HOT_PC) {
+            reason = WASMANY_EXIT_HOT_PC;
+            break;
+        }
+        reason = run_tier1(cpu, mem, profile, epoch, end - steps);
+        if (reason == WASMANY_EXIT_COMPILED_PC) continue;
+        break;
+    }
+    cpu->exit_reason = reason;
+    return reason;
+}
+#endif
 
 } // extern "C"
