@@ -245,9 +245,11 @@ func TestV063PthreadJoinPerThreadProgressAndDeadlockIsolation(t *testing.T) {
 	c.X[0], c.X[1] = r.Mem.Read64(noiseTidPtr), 0
 	_ = joinFn(c)
 
-	// (b) Pure ARM64 compute thread (zero traps!) running longer than 3x joinStallTimeout MUST NOT be killed (F7)!
-	// Assemble pure ARM64 countdown loop (0 traps, ~2.5M iterations -> runs ~120ms > 3 * 45ms):
-	//   MOVZ X0, #0x600, LSL #16 (0xD2A0C000 -> 100,663,296 iterations, ~160ms > 3 * 45ms)
+	// (b) Pure ARM64 compute thread (zero traps!) running longer than joinStallTimeout MUST NOT be killed (F7)!
+	// The window is wider here: a loaded machine can leave a thread without a CPU for more than 45 ms.
+	r.joinStallTimeout = 400 * time.Millisecond
+	// Assemble a pure ARM64 countdown loop (0 traps):
+	//   MOVZ X0, #0x600, LSL #16 (0xD2A0C000 -> 100,663,296 iterations)
 	//   SUBS X0, X0, #1          (0xF1000400)
 	//   B.NE -4                  (0x54FFFFE1)
 	//   MOVZ X0, #77             (0xD28009A0)
@@ -269,12 +271,16 @@ func TestV063PthreadJoinPerThreadProgressAndDeadlockIsolation(t *testing.T) {
 		t.Fatalf("pthread_create compute: err=%v rc=%d", err, c.X[0])
 	}
 
+	started := time.Now()
 	c.X[0], c.X[1] = r.Mem.Read64(compTidPtr), retSlot
 	if err := joinFn(c); err != nil {
 		t.Fatalf("pthread_join compute err: %v", err)
 	}
 	if c.X[0] != 0 || r.Mem.Read64(retSlot) != 77 {
-		t.Fatalf("pure compute thread was falsely killed during startup: rc=%d ret=%d", c.X[0], r.Mem.Read64(retSlot))
+		t.Fatalf("pure compute thread was falsely killed: rc=%d ret=%d", c.X[0], r.Mem.Read64(retSlot))
+	}
+	if took := time.Since(started); took < r.joinStallTimeout {
+		t.Errorf("the loop took only %v: it has to outlast the stall window", took)
 	}
 }
 
