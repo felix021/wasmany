@@ -25,7 +25,7 @@ const (
 	pthreadQuantum    = 32 << 10
 	pthreadFrameSteps = 2 * pthreadQuantum
 	pthreadWaitSteps  = 8 * pthreadQuantum
-	pthreadMaxSteps   = 2_000_000
+	pthreadMaxSteps   = maxNativeSteps // over the thread's life; pthreadFrameSteps bounds each frame
 	pthreadCleanupMax = pthreadQuantum
 
 	pthreadEPERM   = 1
@@ -391,6 +391,10 @@ func (m *nativeModule) waitForPthread(c *arm64.CPU, wait pthreadWait) (uint64, e
 			return pthreadEDEADLK, nil
 		}
 		c.Steps += m.runPthread(t, min(pthreadQuantum, limit-c.Steps-1))
+		// Nobody can join a detached thread to learn that it failed.
+		if t.done && t.detached {
+			m.reportPthreadError(t)
+		}
 	}
 	return 0, nil
 }
@@ -430,6 +434,12 @@ func (m *nativeModule) runPthread(t *nativePthread, budget uint64) uint64 {
 	}
 	m.pthreads.active = nil
 	return c.Steps - previous
+}
+
+func (m *nativeModule) reportPthreadError(t *nativePthread) {
+	if t.err != nil {
+		m.rt.actionDiagnostic = fmt.Sprintf("native pthread %s: %v", m.name, t.err)
+	}
 }
 
 func (m *nativeModule) finishPthread(t *nativePthread, err error) {
@@ -507,9 +517,7 @@ func (rt *Runtime) runReadyNativePthreads() bool {
 		steps += m.runPthread(t, min(pthreadQuantum, pthreadFrameSteps-steps))
 		if t.done {
 			changed = true
-			if t.err != nil {
-				rt.actionDiagnostic = fmt.Sprintf("native pthread %s: %v", m.name, t.err)
-			}
+			m.reportPthreadError(t)
 		}
 	}
 	for _, name := range names {

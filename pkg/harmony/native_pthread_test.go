@@ -187,7 +187,13 @@ func TestNativePthreadMemoryAndInstructionLimits(t *testing.T) {
 		thread.cpu.Steps < pthreadWaitSteps-2 || thread.cpu.Steps > pthreadWaitSteps || !rt.hasReadyNativePthreads() {
 		t.Fatalf("spin join should suspend after its wait budget: %d %v", status, err)
 	}
-	for frame := 0; frame < 1+pthreadMaxSteps/pthreadFrameSteps && rt.hasReadyNativePthreads(); frame++ {
+	// The limit covers the thread's whole life. Skip to its last few frames.
+	thread.cpu.Steps = pthreadMaxSteps - 3*pthreadFrameSteps
+	rt.TickVSync(16)
+	if thread.done {
+		t.Fatalf("worker stopped %d steps early: %v", pthreadMaxSteps-thread.cpu.Steps, thread.err)
+	}
+	for frame := 1; frame < 5 && rt.hasReadyNativePthreads(); frame++ {
 		rt.TickVSync(float64((frame + 1) * 16))
 	}
 	if !thread.done || thread.err == nil || !strings.Contains(thread.err.Error(), "instructions") ||
