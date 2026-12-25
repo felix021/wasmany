@@ -236,9 +236,19 @@ func traceNavigationData(data any, mark func(uint64)) bool {
 		}
 	case *uiNib:
 		mark(v.bundle)
+	case *uiStoryboard:
+		mark(v.bundle)
+	case *segueTemplate:
+		mark(v.controller)
+	case *segueData:
+		mark(v.source)
+		mark(v.destination)
 	case *UIVCData:
 		mark(v.View)
 		mark(v.nibBundle)
+		mark(v.storyboard)
+		mark(v.viewExternals)
+		many(v.segues)
 		mark(v.NavVC)
 		mark(v.TabVC)
 		mark(v.tabBarItem)

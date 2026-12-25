@@ -34,7 +34,9 @@ func (m *Memory) SetHostLeaf(addr uint64, kind HostLeaf) {
 		m.hostLeaves = make([]byte, maxHostLeaves)
 		m.regionGen.Add(1) // the engine reads the table's address with the memory map
 	}
-	m.hostLeaves[i] = byte(kind)
+	if m.hostLeaves[i] != byte(kind) {
+		m.hostLeaves[i] = byte(kind)
+	}
 }
 
 // ClearHostLeaves sends every trampoline to its Go handler again.

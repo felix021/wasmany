@@ -1981,12 +1981,13 @@ struct Interp {
     uint32_t execFPSIMD(uint32_t ins) {
         const uint32_t rd = ins & 31u, old_nzcv = nzcv;
         const uint64_t old_vd[2] = {cpu->v[rd][0], cpu->v[rd][1]};
+        if (cpu->fp_mode != 0u && softFP(ins, old_vd, old_nzcv)) return 0u;
         // execSimdExt has every saturating instruction and records QC.
         const bool exact = (cpu->fp_mode & WASMANY_FP_EXACT) != 0u;
         uint32_t status = exact ? execSimdExt(ins) : execFPSIMDCommon(ins);
         if (status == WASMANY_EXIT_UNHANDLED_INS) status = exact ? execFPSIMDCommon(ins) : execSimdExt(ins);
         if (status == WASMANY_EXIT_UNHANDLED_INS) return softFP(ins, old_vd, old_nzcv) ? 0u : status; // BF16
-        if (cpu->fp_mode != 0u || may_hold_nan(cpu->v[rd][0]) || may_hold_nan(cpu->v[rd][1]) || is_minmaxnm(ins))
+        if (cpu->fp_mode == 0u && (may_hold_nan(cpu->v[rd][0]) || may_hold_nan(cpu->v[rd][1]) || is_minmaxnm(ins)))
             softFP(ins, old_vd, old_nzcv);
         return status;
     }
@@ -3914,7 +3915,7 @@ static uint8_t* resolve_span(const WasmAnyMemMap* m, uint64_t addr, uint64_t& av
 static uint64_t run_host_leaf(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint64_t pc) {
     const uint64_t index = (pc - m->tramp_base) >> 2;
     if (index >= m->host_leaf_len || (pc & 3u)) return 0;
-    const uint32_t kind = ptr_from_u64(m->host_leaves)[index];
+    const uint32_t kind = __atomic_load_n(&ptr_from_u64(m->host_leaves)[index], __ATOMIC_RELAXED);
     if (kind == WASMANY_LEAF_NONE) return 0;
     uint64_t* x = cpu->x;
     if (kind == WASMANY_LEAF_RETURN) return 1;
@@ -3935,7 +3936,8 @@ static uint64_t run_host_leaf(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint
     const uint64_t avail = a_avail < b_avail ? a_avail : b_avail;
     uint64_t i = 0;
     if (kind >= WASMANY_LEAF_STRLEN) {
-        const uint64_t end = n < avail ? n : avail;
+        const uint64_t limit = avail < kMax ? avail : kMax;
+        const uint64_t end = n < limit ? n : limit;
         if (kind == WASMANY_LEAF_STRLEN) {
             while (i < end && a[i]) i++;
             if (i == end) return 0;
@@ -4316,24 +4318,28 @@ uint32_t wasmany_arm64_exec(
     uint32_t reason;
     for (;;) {
         uint64_t pc = cpu->pc;
-        if (pc == cpu->sentinel_pc) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
-        if (pc >= tramp) {
+        if (__builtin_expect(pc == cpu->sentinel_pc, 0)) { reason = WASMANY_EXIT_RET_SENTINEL; break; }
+        uint64_t steps = cpu->steps;
+        if (__builtin_expect(steps >= end, 0)) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
+        if (__builtin_expect(pc >= tramp, 0)) {
             uint64_t cost = run_host_leaf(cpu, mem, pc);
             if (!cost) { reason = WASMANY_EXIT_TRAMPOLINE; break; }
             cpu->steps += cost;
             cpu->pc = cpu->x[30];
             continue;
         }
-        uint64_t steps = cpu->steps;
-        if (steps >= end) { reason = WASMANY_EXIT_STEP_BUDGET; break; }
 
         WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
-        if (slot && (slot->tag & WASMANY_PROF_COMPILED)) {
+        if (__builtin_expect(slot && (slot->tag & WASMANY_PROF_COMPILED), 1)) {
             Region fn = reinterpret_cast<Region>(static_cast<uintptr_t>(slot->val));
             reason = fn(cpu, mem, end - steps);
-            cpu->t2_steps += cpu->steps - steps;
-            cpu->t2_calls++;
-            if (reason == WASMANY_EXIT_CONTINUE) continue;
+            uint64_t delta = cpu->steps - steps;
+            cpu->t2_steps += delta;
+            if (__builtin_expect(reason == WASMANY_EXIT_CONTINUE, 1)) {
+                cpu->t2_calls++;
+                continue;
+            }
+            if (delta || reason != WASMANY_EXIT_COMPILED_PC) cpu->t2_calls++;
             if (reason != WASMANY_EXIT_COMPILED_PC) break;
             // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
             // rare case it has no code for.

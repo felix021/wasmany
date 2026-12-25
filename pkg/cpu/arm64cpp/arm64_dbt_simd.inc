@@ -199,7 +199,11 @@ bool wants_nan_check(uint32_t ins) const {
     if (elem && op == 9u) return true;
     if ((ins & 0xff200000u) == 0x1e200000u) return (ins & 0xc00u) == 0x800u || ((ins & 0x7c00u) == 0x4000u && ((ins >> 15) & 63u) >= 3u);
     if ((ins & 0x9f20c400u) == 0x0e20c400u) { uint32_t o = (ins >> 11) & 7u; return o != 4u && o != 5u; } // three same
-    return (ins & 0x9f3e0c00u) == 0x0e200800u && ((ins >> 12) & 31u) >= 0x16u;        // sqrt, rounding, conversion
+    if ((ins & 0x9f3e0c00u) == 0x0e200800u) { // sqrt, rounding, float conversion (exclude FCVTZS/U, SCVTF/UCVTF)
+        uint32_t o = (ins >> 12) & 31u;
+        return o >= 0x16u && o != 0x1bu && o != 0x1du;
+    }
+    return false;
 }
 static bool is_fp_data(uint32_t ins) { return (ins & 0x0e000000u) == 0x0e000000u; }
 // FMADD and relatives, FMLA and FMLS on single precision
@@ -292,7 +296,17 @@ void emit_fpsimd_checked(uint32_t bi, uint32_t index, uint32_t ins, uint64_t pc)
         any_nan(loc_v[rn], d);
         if ((ins & 0x8f3efc00u) != 0x0e30c800u) { any_nan(loc_v[rm], d); w.u8(wasm::OP_I32_OR); }
     } else {
-        any_nan(loc_vchk, d);
+        bool d_out = d;
+        if ((ins & 0xff207c00u) == 0x1e204000u) { // scalar FCVT s,d / d,s
+            uint32_t opc = (ins >> 15) & 0x3fu;
+            if (opc == 4u) d_out = false;
+            else if (opc == 5u) d_out = true;
+        } else if ((ins & 0x9f3e0c00u) == 0x0e200800u) { // vector FCVTN(2) / FCVTL(2)
+            uint32_t op2 = (ins >> 12) & 31u;
+            if (op2 == 0x16u) d_out = false;
+            else if (op2 == 0x17u) d_out = true;
+        }
+        any_nan(loc_vchk, d_out);
     }
     w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
         emit_rare_fp(bi, index, ins, pc);

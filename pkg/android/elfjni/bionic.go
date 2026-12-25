@@ -1570,13 +1570,13 @@ func (r *Runtime) initBionic() {
 		return nil
 	})
 	r.regCoreLeaf("strncmp", mem.LeafStrncmp, func(cpu *arm64.CPU) error {
-		n := int(cpu.X[2])
+		n := cpu.X[2]
 		a := r.Mem.ReadCString(cpu.X[0])
 		b := r.Mem.ReadCString(cpu.X[1])
-		if len(a) > n {
+		if uint64(len(a)) > n {
 			a = a[:n]
 		}
-		if len(b) > n {
+		if uint64(len(b)) > n {
 			b = b[:n]
 		}
 		cpu.X[0] = uint64(int64(strings.Compare(a, b)))

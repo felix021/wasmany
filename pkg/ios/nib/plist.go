@@ -49,8 +49,15 @@ func xmlPlist(dec *xml.Decoder, start xml.StartElement, depth int) (any, error) 
 		return nil, errors.New("property list is nested too deeply")
 	}
 	kind := start.Name.Local
-	dict, list, text := map[string]any{}, []any{}, ""
-	var key string
+	var dict map[string]any
+	var list []any
+	if kind == "dict" {
+		dict = map[string]any{}
+	} else if kind == "array" {
+		list = []any{}
+	}
+	var text, key string
+	hasKey := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -64,14 +71,22 @@ func xmlPlist(dec *xml.Decoder, start xml.StartElement, depth int) (any, error) 
 				if err := dec.DecodeElement(&key, &t); err != nil {
 					return nil, err
 				}
+				hasKey = true
 				continue
 			}
 			v, err := xmlPlist(dec, t, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			dict[key] = v
-			list = append(list, v)
+			if kind == "dict" {
+				if !hasKey {
+					return nil, errors.New("property list dict value without key")
+				}
+				dict[key] = v
+				hasKey = false
+			} else if kind == "array" {
+				list = append(list, v)
+			}
 		case xml.EndElement:
 			switch kind {
 			case "dict":

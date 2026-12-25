@@ -2,6 +2,7 @@ package rt
 
 import (
 	"math"
+	"unicode/utf16"
 
 	"github.com/felix021/wasmany/pkg/android/vm"
 	"github.com/felix021/wasmany/pkg/gpu"
@@ -461,18 +462,23 @@ func registerCanvasExtras(v *vm.VM, getC2D func(*vm.Object) *gpu.Canvas2D, getPa
 		if a[0].Ref == nil {
 			return npe(v, "text")
 		}
-		text := []rune(v.GoString(a[0].Ref))
+		text := utf16.Encode([]rune(v.GoString(a[0].Ref)))
 		from, to := int(a[1].Int()), int(a[2].Int())
 		if from < 0 || to < from || to > len(text) {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/IndexOutOfBoundsException;", "drawText range")
 		}
 		p := getPaint(a[5].Ref)
-		getC2D(s).DrawText(string(text[from:to]), a[3].Float(), a[4].Float(), p.TextSize, p.drawColor(), p.TextAlign, p.Bold)
+		getC2D(s).DrawText(string(utf16.Decode(text[from:to])), a[3].Float(), a[4].Float(), p.TextSize, p.drawColor(), p.TextAlign, p.Bold)
 		return vm.NullVal(), nil
 	})
 
 	// Bitmaps through a rectangle or a matrix
 	drawBitmap := func(c *gpu.Canvas2D, bd *bitmapData, src, dst [4]float32, p *vm.Object) {
+		sw, sh := src[2]-src[0], src[3]-src[1]
+		dw, dh := dst[2]-dst[0], dst[3]-dst[1]
+		if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+			return
+		}
 		if bd.GPUID == 0 {
 			bd.GPUID = c.UploadBitmap(bd.W, bd.H, bd.RGBA)
 		}
@@ -480,7 +486,7 @@ func registerCanvasExtras(v *vm.VM, getC2D func(*vm.Object) *gpu.Canvas2D, getPa
 		if p != nil {
 			alpha = float32(getPaint(p).Alpha) / 255
 		}
-		c.DrawBitmap(bd.GPUID, src[0], src[1], src[2]-src[0], src[3]-src[1], dst[0], dst[1], dst[2]-dst[0], dst[3]-dst[1], alpha)
+		c.DrawBitmap(bd.GPUID, src[0], src[1], sw, sh, dst[0], dst[1], dw, dh, alpha)
 	}
 	for _, class := range []string{rect, androidRectF} {
 		v.RegisterNative(canvas, "drawBitmap", "("+bitmap+rect+class+paint+")V", func(v *vm.VM, s *vm.Object, a []vm.Val) (vm.Val, *vm.Object) {
@@ -574,9 +580,19 @@ func registerCanvasExtras(v *vm.VM, getC2D func(*vm.Object) *gpu.Canvas2D, getPa
 		if len(arr.Ints()) < 3 {
 			return vm.NullVal(), v.NewThrowable("Ljava/lang/RuntimeException;", "3 components required for hsv")
 		}
-		h, sat, val := floatAt(arr, 0), min(max(floatAt(arr, 1), 0), 1), min(max(floatAt(arr, 2), 0), 1)
+		h, sat, val := floatAt(arr, 0), floatAt(arr, 1), floatAt(arr, 2)
 		if !(h >= 0 && h < 360) {
 			h = 0
+		}
+		if math.IsNaN(sat) || sat < 0 {
+			sat = 0
+		} else if sat > 1 {
+			sat = 1
+		}
+		if math.IsNaN(val) || val < 0 {
+			val = 0
+		} else if val > 1 {
+			val = 1
 		}
 		channel := func(n float64) uint32 {
 			k := math.Mod(n+h/60, 6)

@@ -162,7 +162,7 @@ func (c *Canvas2D) ClipBounds() (l, t, r, b float64) {
 	}
 	m := c.state.matrix()
 	det := m[0]*m[3] - m[1]*m[2]
-	if d[0] >= d[2] || d[1] >= d[3] || det == 0 {
+	if d[0] >= d[2] || d[1] >= d[3] || det == 0 || math.IsNaN(det) || math.IsInf(det, 0) {
 		return 0, 0, 0, 0
 	}
 	o := mapBounds([6]float64{m[3] / det, -m[1] / det, -m[2] / det, m[0] / det,
@@ -174,7 +174,7 @@ func (c *Canvas2D) ClipBounds() (l, t, r, b float64) {
 // the transform it belongs to the save/restore state.
 func (c *Canvas2D) SetStroke(cap, join uint8, miter float32) {
 	n := strokeStyle{cap: cap, join: join, miter: miter}
-	if miter == defaultMiter || join != 0 {
+	if !(miter > 0) || miter == defaultMiter || join != 0 {
 		n.miter = 0
 	}
 	c.mu.Lock()
@@ -218,6 +218,9 @@ func (c *Canvas2D) ClipPath(verbs []PathVerb, evenOdd bool) {
 	var l, t, r, b float64
 	first := true
 	for _, v := range verbs {
+		if v.Op > 4 {
+			continue
+		}
 		for i := 0; i < [...]int{2, 2, 4, 6, 0}[v.Op]; i += 2 {
 			x, y := float64(v.Args[i]), float64(v.Args[i+1])
 			if first {
@@ -258,6 +261,11 @@ func (c *Canvas2D) Resize(w, h int32) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if w != c.Width || h != c.Height {
+		// Resizing an HTML5 canvas resets its 2D context state and stack.
+		c.state = canvasState{}
+		c.stack = c.stack[:0]
+	}
 	c.Width = w
 	c.Height = h
 	c.w.Op(C2DResize)

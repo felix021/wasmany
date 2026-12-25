@@ -133,6 +133,7 @@ func (m *nativeModule) pthreadCall(name string, c *arm64.CPU) error {
 		default:
 			t.detached = true
 			if t.done {
+				m.reportPthreadError(t)
 				m.forgetPthread(t)
 			}
 		}

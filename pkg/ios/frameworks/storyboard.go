@@ -28,6 +28,9 @@ type segueData struct {
 }
 
 func (e *Env) plistFile(name string, bundle uint64) map[string]any {
+	if e.VFS == nil {
+		return nil
+	}
 	root := e.VFS.BundleDir
 	if bundle != 0 {
 		if dir := e.RT.GoString(e.RT.CallObjC(bundle, "resourcePath")); dir != "" {
@@ -77,8 +80,12 @@ func (e *Env) storyboardController(ptr uint64, id string) uint64 {
 		return 0
 	}
 	file := sb.nibs[id]
+	if file == "" {
+		rt.Log("[storyboard] %s has no controller %q", sb.dir, id)
+		return 0
+	}
 	archive, err := nib.Decode(e.readNibResource(path.Join(sb.dir, file), sb.bundle))
-	if file == "" || err != nil {
+	if err != nil {
 		rt.Log("[storyboard] %s has no usable controller %q: %v", sb.dir, id, err)
 		return 0
 	}
@@ -136,9 +143,12 @@ func (e *Env) decodeController(n *nibInstance, self uint64) {
 	rt, vc, obj := e.RT, e.getVC(self), n.archive.Objects[n.current]
 	if n.storyboard != 0 {
 		vc.storyboard = n.storyboard
-		sb := rt.GetHostObj(n.storyboard).Data.(*uiStoryboard)
-		if name := n.text(obj, "UINibName"); name != "" {
-			vc.nibName, vc.nibBundle = path.Join(sb.dir, name), sb.bundle
+		if sbHost := rt.GetHostObj(n.storyboard); sbHost != nil {
+			if sb, ok := sbHost.Data.(*uiStoryboard); ok {
+				if name := n.text(obj, "UINibName"); name != "" {
+					vc.nibName, vc.nibBundle = path.Join(sb.dir, name), sb.bundle
+				}
+			}
 		}
 	} else if name := n.text(obj, "UINibName"); name != "" {
 		vc.nibName = name
@@ -231,9 +241,11 @@ func (e *Env) registerStoryboards() {
 	rt.AddMethod(vcClass, "performSegueWithIdentifier:sender:", func(rt *objc.Runtime, self uint64, _ string) {
 		id, sender := rt.GoString(rt.CPU.X[2]), rt.CPU.X[3]
 		for _, ptr := range e.getVC(self).segues {
-			if t := rt.GetHostObj(ptr).Data.(*segueTemplate); t.identifier == id {
-				e.performSegue(ptr, sender)
-				return
+			if host := rt.GetHostObj(ptr); host != nil {
+				if t, ok := host.Data.(*segueTemplate); ok && t.identifier == id {
+					e.performSegue(ptr, sender)
+					return
+				}
 			}
 		}
 		rt.Log("[storyboard] no segue %q", id)
