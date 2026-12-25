@@ -58,7 +58,7 @@ func (v pandaVal) asString() string {
 	case pvInt:
 		return strconv.FormatInt(v.i, 10)
 	case pvFloat:
-		return strconv.FormatFloat(v.floatValue(), 'f', -1, 64)
+		return formatNumber(v.floatValue())
 	case pvBigInt:
 		return v.bigIntString()
 	case pvBool:
@@ -87,42 +87,6 @@ func (v pandaVal) asNumber() (float64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func pandaAdd(a, b pandaVal) pandaVal {
-	if a.kind == pvStr || b.kind == pvStr {
-		return pandaVal{kind: pvStr, s: a.asString() + b.asString()}
-	}
-	if a.kind == pvInt && b.kind == pvInt {
-		return pandaVal{kind: pvInt, i: a.i + b.i}
-	}
-	fa, _ := a.asNumber()
-	fb, _ := b.asNumber()
-	if fa == math.Trunc(fa) && fb == math.Trunc(fb) {
-		return pandaVal{kind: pvInt, i: int64(fa + fb)}
-	}
-	return pandaFloat(fa + fb)
-}
-
-func pandaSub(a, b pandaVal) pandaVal {
-	if a.kind == pvInt && b.kind == pvInt {
-		return pandaVal{kind: pvInt, i: a.i - b.i}
-	}
-	fa, _ := a.asNumber()
-	fb, _ := b.asNumber()
-	if fa == math.Trunc(fa) && fb == math.Trunc(fb) {
-		return pandaVal{kind: pvInt, i: int64(fa - fb)}
-	}
-	return pandaFloat(fa - fb)
-}
-
-func pandaMul(a, b pandaVal) pandaVal {
-	if a.kind == pvInt && b.kind == pvInt {
-		return pandaVal{kind: pvInt, i: a.i * b.i}
-	}
-	fa, _ := a.asNumber()
-	fb, _ := b.asNumber()
-	return pandaFloat(fa * fb)
 }
 
 type arkBuildFrame struct {
@@ -294,9 +258,14 @@ func (pf *PandaFile) findMethodByOffset(off uint32) *PandaMethod {
 	return pf.methodsByOffset[off]
 }
 
-// Module entry points and decorators nest within normal calls. Keep a
-// separate instruction budget so a deep import cannot run unbounded.
-const maxArkCallDepth = 32
+const (
+	// Module entry points and decorators nest within normal calls, on top of
+	// the guest's own recursion.
+	maxArkCallDepth = 128
+	// maxArkSteps stops runaway guest code. It bounds one event or build, which
+	// blocks the Worker, to a fraction of a second.
+	maxArkSteps = 2_000_000
+)
 
 // execPandaMethod interprets ArkCompiler Panda EcmaScript/ArkTS bytecode instructions
 // to evaluate @State initializers, declarative ArkUI initialRender() trees, and onClick closures.
@@ -340,8 +309,13 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 	}
 	frame := ctx.registers[slot]
 	ctx.activeCalls++
+	used := min(len(frame.regs), pm.NumVRegs+3+len(args))
+	if resume != nil {
+		used = len(frame.regs)
+	}
 	defer func() {
-		*frame = arkRegisterFrame{}
+		clear(frame.regs[:used])
+		clear(frame.argv[:])
 		ctx.activeCalls--
 	}()
 	regs := &frame.regs
@@ -361,7 +335,7 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 		width := arkWidth(ins)
 		ctx.steps++
 		fail := func() { ctx.unsupported = fmt.Sprintf("%s +%d (0x%02x)", pm.Name, pc, op) }
-		if ctx.steps > 8192 {
+		if ctx.steps > maxArkSteps {
 			ctx.unsupported = fmt.Sprintf("%s +%d (ArkTS instruction limit)", pm.Name, pc)
 			break
 		}
@@ -553,9 +527,9 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			acc = pandaSub(regs[ins[2]], acc)
 		case 0xc:
 			acc = pandaMul(regs[ins[2]], acc)
-		case 0xd, 0xe, 0x11, 0x12, 0x13, 0x14:
-			a, ok := regs[ins[2]].asNumber()
-			b, ok2 := acc.asNumber()
+		case 0xd, 0xe, 0x1b:
+			a, ok := regs[ins[2]].toNumber()
+			b, ok2 := acc.toNumber()
 			if !ok || !ok2 {
 				fail()
 				break
@@ -565,15 +539,20 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 				acc = pandaFloat(a / b)
 			case 0xe:
 				acc = pandaFloat(math.Mod(a, b))
-			case 0x11:
-				acc = pandaBool(a < b)
-			case 0x12:
-				acc = pandaBool(a <= b)
-			case 0x13:
-				acc = pandaBool(a > b)
-			case 0x14:
-				acc = pandaBool(a >= b)
+			case 0x1b:
+				acc = pandaNumber(pandaPow(a, b))
 			}
+		case 0x11, 0x12, 0x13, 0x14:
+			result, ok := pandaCompare(op, regs[ins[2]], acc)
+			if !ok {
+				fail()
+				break
+			}
+			acc = pandaBool(result)
+		case 0x6a:
+			acc = pandaFloat(math.NaN())
+		case 0x6b:
+			acc = pandaFloat(math.Inf(1))
 		case 0xf, 0x10:
 			lhs := regs[ins[2]]
 			if lhs.kind == pvNull || lhs.kind == pvUndef || acc.kind == pvNull || acc.kind == pvUndef {
@@ -581,9 +560,11 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 				acc = pandaBool(eq == (op == 0xf))
 			} else if lhs.kind == pvStr && acc.kind == pvStr {
 				acc = pandaBool((lhs.s == acc.s) == (op == 0xf))
+			} else if lhs.kind == acc.kind && lhs.identity() != 0 && acc.identity() != 0 {
+				acc = pandaBool((lhs.identity() == acc.identity()) == (op == 0xf))
 			} else {
-				a, ok := lhs.asNumber()
-				b, ok2 := acc.asNumber()
+				a, ok := lhs.toNumber()
+				b, ok2 := acc.toNumber()
 				if !ok || !ok2 {
 					fail()
 					break
@@ -661,15 +642,21 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			acc = pandaBool(eq == (op == 0x28))
 		case 0x1c, 0x84:
 			acc = pandaVal{kind: pvStr, s: acc.typeName()}
-		case 0x18, 0x19, 0x1a:
-			a, ok := regs[ins[2]].asNumber()
-			b, ok2 := acc.asNumber()
+		case 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a:
+			a, ok := regs[ins[2]].toNumber()
+			b, ok2 := acc.toNumber()
 			if !ok || !ok2 {
 				fail()
 				break
 			}
-			x, y := int32(int64(math.Mod(a, 1<<32))), int32(int64(math.Mod(b, 1<<32)))
+			x, y := toInt32(a), toInt32(b)
 			switch op {
+			case 0x15:
+				x <<= uint32(y) & 31
+			case 0x16: // >>> yields an unsigned result
+				acc = pandaVal{kind: pvInt, i: int64(uint32(x) >> (uint32(y) & 31))}
+			case 0x17:
+				x >>= uint32(y) & 31
 			case 0x18:
 				x &= y
 			case 0x19:
@@ -677,25 +664,21 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			case 0x1a:
 				x ^= y
 			}
-			acc = pandaVal{kind: pvInt, i: int64(x)}
+			if op != 0x16 {
+				acc = pandaVal{kind: pvInt, i: int64(x)}
+			}
 		case 0x1d, 0x1e:
 			if acc.kind == pvInt || acc.kind == pvFloat {
 				break
 			}
-			value, ok := acc.asNumber()
-			if acc.kind == pvNull || acc.kind == pvStr && strings.TrimSpace(acc.s) == "" {
-				value, ok = 0, true
-			}
+			value, ok := acc.toNumber()
 			if !ok {
-				if acc.kind != pvStr && acc.kind != pvUndef {
-					fail()
-					break
-				}
-				value = math.NaN()
+				fail()
+				break
 			}
 			acc = pandaFloat(value)
-		case 0x1f, 0x21, 0x22:
-			x, ok := acc.asNumber()
+		case 0x1f, 0x20, 0x21, 0x22:
+			x, ok := acc.toNumber()
 			if !ok {
 				fail()
 				break
@@ -703,6 +686,8 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 			switch op {
 			case 0x1f:
 				x = -x
+			case 0x20:
+				x = float64(^toInt32(x))
 			case 0x21:
 				x++
 			case 0x22:

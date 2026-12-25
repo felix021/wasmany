@@ -54,7 +54,7 @@ const (
 	napiEnv        = 1
 	napiInfo       = 2
 	maxNativeBytes = 64 << 20
-	maxNativeSteps = 2_000_000
+	maxNativeSteps = 50_000_000
 	maxNativeWork  = 8 << 20
 )
 
@@ -181,8 +181,6 @@ func (m *nativeModule) start() error {
 	guard, _ := memory.Slice(stackGuard, 8)
 	rand.Read(guard)
 	m.cpu = arm64.New(memory, m.trap)
-	// The plugin heap and stack are smaller than the mobile DBT arenas.
-	m.cpu.DisableCpp = true
 	m.cpu.MaxSteps = maxNativeSteps
 	m.cpu.OnSVC = func(*arm64.CPU, uint32) error { return fmt.Errorf("system calls unavailable in native module") }
 	defer func() {
