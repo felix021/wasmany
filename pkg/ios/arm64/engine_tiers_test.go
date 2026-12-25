@@ -31,8 +31,10 @@ const (
 func coreWasmPath(t testing.TB, repoRoot string) string {
 	t.Helper()
 	path := filepath.Join(repoRoot, "web", "runtime", "arm64_core.wasm")
-	if _, err := os.Stat(path); err == nil {
-		return path
+	if fi, err := os.Stat(path); err == nil {
+		if gz, gerr := os.Stat(path + ".gz"); gerr != nil || !fi.ModTime().Before(gz.ModTime()) {
+			return path
+		}
 	}
 	packed, err := os.Open(path + ".gz")
 	if err != nil {

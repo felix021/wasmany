@@ -16,6 +16,7 @@ const goroot = process.env.GOROOT || execFileSync('go', ['env', 'GOROOT'], { enc
 globalThis.require = require;
 globalThis.fs = fs;
 globalThis.path = path;
+if (!globalThis.crypto) globalThis.crypto = require('node:crypto').webcrypto;
 require(path.join(goroot, 'lib', 'wasm', 'wasm_exec.js'));
 const { initWasmAnyArm64Engine } = require(path.join(runtime, 'arm64-engine.js'));
 

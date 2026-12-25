@@ -156,4 +156,20 @@ func TestTakeUnmappedReportsReplacedCode(t *testing.T) {
 	if !covered {
 		t.Fatal("a replaced page is missing after merging")
 	}
+
+	// Explicit in-place overwrite invalidation (e.g. MAP_FIXED below LargeBase).
+	m.InvalidateCode(0x10000, 0x14000)
+	if r := m.TakeUnmapped(); len(r) != 1 || r[0] != (Range{0x10000, 0x14000}) {
+		t.Fatalf("InvalidateCode reported %v", r)
+	}
+	// Overlapping Map() must also report the superseded range.
+	const mapBase = 0x50000000
+	m.Map(mapBase, make([]byte, 0x2000), "seg1")
+	if r := m.TakeUnmapped(); len(r) != 0 {
+		t.Fatalf("fresh Map reported %v", r)
+	}
+	m.Map(mapBase+0x1000, make([]byte, 0x2000), "seg2")
+	if r := m.TakeUnmapped(); len(r) != 1 || r[0] != (Range{mapBase + 0x1000, mapBase + 0x3000}) {
+		t.Fatalf("overlapping Map reported %v", r)
+	}
 }

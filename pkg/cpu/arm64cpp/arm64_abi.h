@@ -162,7 +162,7 @@ uint32_t wasmany_arm64_exec(
 #endif
 
 // Tier-2 DBT compiler entry point: translates the hot region starting at start_pc into a Wasm module.
-// The last 8 * (1 + WASMANY_MAX_ENTRIES) bytes of out_wasm receive a uint64 entry
+// The last WASMANY_META_BYTES (8 * (WASMANY_MAX_ENTRIES + 3)) bytes of out_wasm receive a uint64 entry
 // count followed by the guest PCs at which the module can be entered, then the
 // lowest and one-past-highest guest PC it was translated from.
 #define WASMANY_MAX_ENTRIES 13

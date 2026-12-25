@@ -137,8 +137,22 @@ static inline double fp_round_away(double d) {
     return (bits >> 63) ? -r : r;
 }
 
+static inline double fp_quiet_nan_f64(double x) {
+    return bits_to_f64(f64_to_bits(x) | 0x0008000000000000ULL);
+}
+static inline bool is_snan_f64(double x) {
+    uint64_t b = f64_to_bits(x);
+    return ((b >> 52) & 0x7ffULL) == 0x7ffULL && (b & 0x000fffffffffffffULL) != 0ULL && (b & 0x0008000000000000ULL) == 0ULL;
+}
+static inline double fp_nan2_f64(double a, double b) {
+    if (is_snan_f64(a)) return fp_quiet_nan_f64(a);
+    if (is_snan_f64(b)) return fp_quiet_nan_f64(b);
+    if (is_nan_f64(a)) return a;
+    return b;
+}
+
 static inline double fp_max(double a, double b) {
-    if (is_nan_f64(a) || is_nan_f64(b)) return a + b;
+    if (is_nan_f64(a) || is_nan_f64(b)) return fp_nan2_f64(a, b);
     if (a == 0.0 && b == 0.0) {
         return ((f64_to_bits(a) & f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
     }
@@ -146,7 +160,7 @@ static inline double fp_max(double a, double b) {
 }
 
 static inline double fp_min(double a, double b) {
-    if (is_nan_f64(a) || is_nan_f64(b)) return a + b;
+    if (is_nan_f64(a) || is_nan_f64(b)) return fp_nan2_f64(a, b);
     if (a == 0.0 && b == 0.0) {
         return ((f64_to_bits(a) | f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
     }
@@ -155,12 +169,12 @@ static inline double fp_min(double a, double b) {
 
 // maxNum/minNum (FMAXNM/FMINNM): a quiet NaN loses against a number.
 static inline double fp_maxnm(double a, double b) {
-    if (is_nan_f64(a)) return is_nan_f64(b) ? a + b : b;
+    if (is_nan_f64(a)) return is_nan_f64(b) ? fp_nan2_f64(a, b) : b;
     if (is_nan_f64(b)) return a;
     return fp_max(a, b);
 }
 static inline double fp_minnm(double a, double b) {
-    if (is_nan_f64(a)) return is_nan_f64(b) ? a + b : b;
+    if (is_nan_f64(a)) return is_nan_f64(b) ? fp_nan2_f64(a, b) : b;
     if (is_nan_f64(b)) return a;
     return fp_min(a, b);
 }
@@ -1545,7 +1559,7 @@ struct Interp {
             uint32_t rt2 = (ins >> 10) & 31u;
             uint64_t base = getXSP(cpu, rn);
             uint32_t scale = isV ? (2u + opc) : (opc == 2u ? 3u : 2u);
-            int64_t off = imm7 << scale;
+            int64_t off = static_cast<int64_t>(static_cast<uint64_t>(imm7) << scale);
             uint64_t addr = (mode != 1u) ? static_cast<uint64_t>(static_cast<int64_t>(base) + off) : base;
             uint64_t sz = 1ULL << scale;
 
@@ -2076,6 +2090,7 @@ struct Interp {
 
             // FCCMP / FCCMPE
             if ((ins & 0x7f200c00u) == 0x1e200400u) {
+                if (ftype == 2u) return WASMANY_EXIT_UNHANDLED_INS;
                 uint32_t cc = (ins >> 12) & 0xfu;
                 uint32_t imm_nzcv = ins & 0xfu;
                 if (cond(cc)) {
@@ -3098,10 +3113,10 @@ struct Interp {
                     uint64_t dw = getWide(rd, l);
                     uint64_t r = 0;
                     switch (opcode) {
-                        case 0x0u: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) + sext(bn, esize)) : (an + bn); break;
-                        case 0x1u: r = (u == 0u) ? static_cast<uint64_t>(sext(aw, dstEsize) + sext(bn, esize)) : (aw + bn); break;
-                        case 0x2u: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) - sext(bn, esize)) : (an - bn); break;
-                        case 0x3u: r = (u == 0u) ? static_cast<uint64_t>(sext(aw, dstEsize) - sext(bn, esize)) : (aw - bn); break;
+                        case 0x0u: r = (u == 0u) ? (static_cast<uint64_t>(sext(an, esize)) + static_cast<uint64_t>(sext(bn, esize))) : (an + bn); break;
+                        case 0x1u: r = (u == 0u) ? (static_cast<uint64_t>(sext(aw, dstEsize)) + static_cast<uint64_t>(sext(bn, esize))) : (aw + bn); break;
+                        case 0x2u: r = (u == 0u) ? (static_cast<uint64_t>(sext(an, esize)) - static_cast<uint64_t>(sext(bn, esize))) : (an - bn); break;
+                        case 0x3u: r = (u == 0u) ? (static_cast<uint64_t>(sext(aw, dstEsize)) - static_cast<uint64_t>(sext(bn, esize))) : (aw - bn); break;
                         case 0x5u:
                         case 0x7u: {
                             uint64_t diff;
@@ -3114,8 +3129,8 @@ struct Interp {
                             r = (opcode == 0x5u) ? (dw + diff) : diff;
                             break;
                         }
-                        case 0x8u: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) + sext(an, esize) * sext(bn, esize)) : (dw + an * bn); break;
-                        case 0xau: r = (u == 0u) ? static_cast<uint64_t>(sext(dw, dstEsize) - sext(an, esize) * sext(bn, esize)) : (dw - an * bn); break;
+                        case 0x8u: r = (u == 0u) ? (static_cast<uint64_t>(sext(dw, dstEsize)) + static_cast<uint64_t>(sext(an, esize) * sext(bn, esize))) : (dw + an * bn); break;
+                        case 0xau: r = (u == 0u) ? (static_cast<uint64_t>(sext(dw, dstEsize)) - static_cast<uint64_t>(sext(an, esize) * sext(bn, esize))) : (dw - an * bn); break;
                         case 0xcu: r = (u == 0u) ? static_cast<uint64_t>(sext(an, esize) * sext(bn, esize)) : (an * bn); break;
                         case 0xeu:
                             if (u == 0u && size == 0u) {
@@ -3383,7 +3398,7 @@ struct Interp {
                     for (uint32_t k = 0; k < 4u; k++) {
                         uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
                         uint8_t bb = static_cast<uint8_t>(bw >> ((l * 4u + k) * 8u));
-                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        if (u == 0u) acc += static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
                         else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
                     }
                     res |= static_cast<uint64_t>(acc) << (l * 32u);
@@ -3417,7 +3432,7 @@ struct Interp {
                     for (uint32_t k = 0; k < 4u; k++) {
                         uint8_t ab = static_cast<uint8_t>(aw >> ((l * 4u + k) * 8u));
                         uint8_t bb = static_cast<uint8_t>(elem32 >> (k * 8u));
-                        if (u == 0u) acc = static_cast<uint32_t>(static_cast<int32_t>(acc) + static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
+                        if (u == 0u) acc += static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(ab)) * static_cast<int32_t>(static_cast<int8_t>(bb)));
                         else acc += static_cast<uint32_t>(ab) * static_cast<uint32_t>(bb);
                     }
                     res |= static_cast<uint64_t>(acc) << (l * 32u);
@@ -3927,7 +3942,7 @@ static uint32_t run_tier1(
         }
         if ((ins & 0xff000010u) == 0x54000000u) { // B.cond
             if (I.cond(ins & 0xfu)) {
-                int64_t imm19 = static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13) << 2;
+                int64_t imm19 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13)) << 2);
                 uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
                 if (profile && target <= pc) {
                     uint32_t hot = probe_hot_pc(profile, epoch, target, WASMANY_WEIGHT_BACKEDGE);
@@ -3949,7 +3964,7 @@ static uint32_t run_tier1(
             if ((ins >> 31) == 0u) v = static_cast<uint32_t>(v);
             bool taken = (((ins >> 24) & 1u) == 0u) ? (v == 0) : (v != 0);
             if (taken) {
-                int64_t imm19 = static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13) << 2;
+                int64_t imm19 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 8) >> 13)) << 2);
                 uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
                 if (profile && target <= pc) {
                     uint32_t hot = probe_hot_pc(profile, epoch, target, WASMANY_WEIGHT_BACKEDGE);
@@ -3968,7 +3983,7 @@ static uint32_t run_tier1(
         if ((ins & 0x7c000000u) == 0x14000000u) { // B / BL
             bool isBL = (ins >> 31) != 0;
             if (isBL) cpu->x[30] = pc + 4;
-            int64_t imm26 = static_cast<int64_t>(static_cast<int32_t>(ins << 6) >> 6) << 2;
+            int64_t imm26 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins << 6) >> 6)) << 2);
             uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm26);
             if (profile && (isBL || target <= pc) && target < tramp) {
                 uint32_t hot = probe_hot_pc(profile, epoch, target, isBL ? WASMANY_WEIGHT_CALL : WASMANY_WEIGHT_BACKEDGE);

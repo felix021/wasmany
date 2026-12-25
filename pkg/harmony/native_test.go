@@ -108,7 +108,7 @@ func TestCompiledNative(t *testing.T) {
 		if len(m.handles) != 0 || len(m.refs) != 0 || m.ctx != nil {
 			t.Fatal("retained callback data")
 		}
-		ctx.nativeSteps = 2_000_000
+		ctx.nativeSteps = maxNativeSteps
 		ctx.callNative(fn, pandaVal{}, nil, 0)
 		if ctx.unsupported != "native execution limit" {
 			t.Fatal("native budget", ctx.unsupported)

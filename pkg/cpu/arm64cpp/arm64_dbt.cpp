@@ -591,7 +591,6 @@ struct DBTCompiler {
     // cpu->tlb_*, which covers globals, later heap segments, and mmap regions.
     uint32_t loc_heap_base, loc_heap_lim, loc_heap_ptr;
     uint32_t loc_stack_base, loc_stack_lim, loc_stack_ptr;
-    uint32_t loc_tlb_base, loc_tlb_lim, loc_tlb_wlim, loc_tlb_ptr;
 
     uint32_t loc_pc;      // i64: guest PC at exit
     uint32_t loc_v[32];   // v128 locals for used V registers
@@ -1051,9 +1050,6 @@ struct DBTCompiler {
             loc_heap_lim   = next++;
             loc_stack_base = next++;
             loc_stack_lim  = next++;
-            loc_tlb_base   = next++;
-            loc_tlb_lim    = next++;
-            loc_tlb_wlim   = next++;
         }
         num_i64_locals = next - i64_start;
 
@@ -1062,7 +1058,6 @@ struct DBTCompiler {
         if (uses_mem) {
             loc_heap_ptr  = next++;
             loc_stack_ptr = next++;
-            loc_tlb_ptr   = next++;
         }
         loc_bb = multi ? next++ : 0xffffffffu;
         loc_nzcv = (uses_nzcv || writes_nzcv) ? next++ : 0xffffffffu;
@@ -1071,12 +1066,18 @@ struct DBTCompiler {
         loc_reason = next++;
         num_i32_locals = next - i32_start;
 
-        // Group 3: v128 locals
+        // Group 3: v128 locals (omitted completely when no SIMD/FP register is used)
         uint32_t v_start = next;
-        loc_vt = next++;
-        loc_vt2 = next++;
-        for (uint32_t& l : loc_vf) l = next++;
-        for (uint32_t r = 0; r < 32; r++) loc_v[r] = (v_used & (1u << r)) ? next++ : 0xffffffffu;
+        if (v_used != 0u) {
+            loc_vt = next++;
+            loc_vt2 = next++;
+            for (uint32_t& l : loc_vf) l = next++;
+            for (uint32_t r = 0; r < 32; r++) loc_v[r] = (v_used & (1u << r)) ? next++ : 0xffffffffu;
+        } else {
+            loc_vt = loc_vt2 = 0xffffffffu;
+            for (uint32_t& l : loc_vf) l = 0xffffffffu;
+            for (uint32_t r = 0; r < 32; r++) loc_v[r] = 0xffffffffu;
+        }
         num_v128_locals = next - v_start;
     }
 
@@ -1165,12 +1166,6 @@ struct DBTCompiler {
     void load_v(uint32_t r) { w.local_get(L_CPU); w.simd_mem(wasm::V_LOAD, 4, OFF_V + r * 16u); w.local_set(loc_v[r]); }
     void store_nzcv() { w.local_get(L_CPU); w.local_get(loc_nzcv); w.mem_op(wasm::OP_I32_STORE, 2, OFF_NZCV); }
     void load_nzcv() { w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_NZCV); w.local_set(loc_nzcv); }
-    void load_tlb() {
-        w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TLB_BASE); w.local_set(loc_tlb_base);
-        w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TLB_LIM);  w.local_set(loc_tlb_lim);
-        w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TLB_WLIM); w.local_set(loc_tlb_wlim);
-        w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_TLB_PTR);  w.local_set(loc_tlb_ptr);
-    }
 
     // Run one instruction in Tier-1. Only registers its operand fields can name are
     // synchronised; anything else it could touch is not cached in locals by design.
@@ -1211,20 +1206,31 @@ struct DBTCompiler {
         w.local_get(loc_addr); w.local_get(base); w.u8(wasm::OP_I64_SUB);
         w.local_tee(loc_off); w.local_get(lim); w.u8(wasm::OP_I64_LT_U);
     }
+    void emit_probe_tlb(bool is_write) {
+        w.local_get(loc_addr);
+        w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, OFF_TLB_BASE);
+        w.u8(wasm::OP_I64_SUB);
+        w.local_tee(loc_off);
+        w.local_get(L_CPU); w.mem_op(wasm::OP_I64_LOAD, 3, is_write ? OFF_TLB_WLIM : OFF_TLB_LIM);
+        w.u8(wasm::OP_I64_LT_U);
+    }
     void emit_host_addr(uint32_t ptr) {
         w.local_get(loc_off); w.u8(wasm::OP_I32_WRAP_I64); w.local_get(ptr); w.u8(wasm::OP_I32_ADD);
     }
+    void emit_host_addr_tlb() {
+        w.local_get(loc_off); w.u8(wasm::OP_I32_WRAP_I64);
+        w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_TLB_PTR);
+        w.u8(wasm::OP_I32_ADD);
+    }
     void emit_refill() {
         w.local_get(L_CPU); w.local_get(L_MEM); w.local_get(loc_addr); w.call(FN_REFILL);
-        load_tlb();
     }
 
     // Load from loc_addr + disp (disp < 16 - access size) for each of `count` registers.
     // Pushes i64 for sizes 0..3 and v128 for SZ_*.
     void emit_load_u(uint32_t size) {
         uint8_t type = size >= SZ_Q ? wasm::VAL_V128 : wasm::VAL_I64;
-        auto fast = [&](uint32_t ptr) {
-            emit_host_addr(ptr);
+        auto load_op = [&]() {
             switch (size) {
                 case 0: w.mem_op(wasm::OP_I64_LOAD8_U, 0, 0); break;
                 case 1: w.mem_op(wasm::OP_I64_LOAD16_U, 0, 0); break;
@@ -1235,6 +1241,7 @@ struct DBTCompiler {
                 default:   w.simd_mem(wasm::V_LOAD64_ZERO, 0, 0); break;
             }
         };
+        auto fast = [&](uint32_t ptr) { emit_host_addr(ptr); load_op(); };
         emit_probe(sp_based ? loc_stack_base : loc_heap_base, sp_based ? loc_stack_lim : loc_heap_lim);
         w.u8(wasm::OP_IF); w.u8(type);
             fast(sp_based ? loc_stack_ptr : loc_heap_ptr);
@@ -1243,9 +1250,9 @@ struct DBTCompiler {
             w.u8(wasm::OP_IF); w.u8(type);
                 fast(sp_based ? loc_heap_ptr : loc_stack_ptr);
             w.u8(wasm::OP_ELSE);
-                emit_probe(loc_tlb_base, loc_tlb_lim);
+                emit_probe_tlb(false);
                 w.u8(wasm::OP_IF); w.u8(type);
-                    fast(loc_tlb_ptr);
+                    emit_host_addr_tlb(); load_op();
                 w.u8(wasm::OP_ELSE);
                     if (size >= SZ_Q) w.v128_const(0, 0);
                     w.local_get(L_MEM); w.local_get(loc_addr);
@@ -1265,8 +1272,7 @@ struct DBTCompiler {
 
     // Store `val_local` (i64 for sizes 0..3, v128 for SZ_*) at loc_addr.
     void emit_store(uint32_t size, uint32_t val_local) {
-        auto fast = [&](uint32_t ptr) {
-            emit_host_addr(ptr);
+        auto store_op = [&]() {
             w.local_get(val_local);
             switch (size) {
                 case 0: w.mem_op(wasm::OP_I64_STORE8, 0, 0); break;
@@ -1278,6 +1284,7 @@ struct DBTCompiler {
                 default:   w.simd_mem(0x5b, 0, 0); w.u8(0); break;
             }
         };
+        auto fast = [&](uint32_t ptr) { emit_host_addr(ptr); store_op(); };
         emit_probe(sp_based ? loc_stack_base : loc_heap_base, sp_based ? loc_stack_lim : loc_heap_lim);
         w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
             fast(sp_based ? loc_stack_ptr : loc_heap_ptr);
@@ -1286,9 +1293,9 @@ struct DBTCompiler {
             w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
                 fast(sp_based ? loc_heap_ptr : loc_stack_ptr);
             w.u8(wasm::OP_ELSE);
-                emit_probe(loc_tlb_base, loc_tlb_wlim); // 0 for read-only regions
+                emit_probe_tlb(true); // 0 for read-only regions
                 w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
-                    fast(loc_tlb_ptr);
+                    emit_host_addr_tlb(); store_op();
                 w.u8(wasm::OP_ELSE);
                     // The helpers enforce read-only prefixes exactly as Tier-1 does.
                     w.local_get(L_MEM); w.local_get(loc_addr); w.local_get(val_local);
@@ -2783,11 +2790,11 @@ struct DBTCompiler {
         w.u32(1);
         uint32_t sz_body = w.begin_sized();
 
-        // Local declarations (3 groups: i64, i32, v128)
-        w.u32(3);
+        // Local declarations (2 groups for integer-only, 3 with v128)
+        w.u32(num_v128_locals ? 3 : 2);
         w.u32(num_i64_locals); w.u8(wasm::VAL_I64);
         w.u32(num_i32_locals); w.u8(wasm::VAL_I32);
-        w.u32(num_v128_locals); w.u8(wasm::VAL_V128);
+        if (num_v128_locals) { w.u32(num_v128_locals); w.u8(wasm::VAL_V128); }
 
         // Prologue: load used registers from $cpu
         for (uint32_t r = 0; r < 32u; r++) if (used_mask & (1u << r)) load_x(r);
@@ -2812,7 +2819,6 @@ struct DBTCompiler {
             };
             load_region(OFF_HEAP_BASE, OFF_HEAP_PTR, OFF_HEAP_LEN, loc_heap_base, loc_heap_lim, loc_heap_ptr);
             load_region(OFF_STACK_BASE, OFF_STACK_PTR, OFF_STACK_LEN, loc_stack_base, loc_stack_lim, loc_stack_ptr);
-            load_tlb();
         }
 
         self_wrap = 0;

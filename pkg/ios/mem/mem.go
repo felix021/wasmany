@@ -160,6 +160,14 @@ func (m *Memory) addRegionLocked(r *Region) {
 func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	end := start + uint64(len(data))
+	for _, existing := range m.Regions {
+		eEnd := existing.Start + uint64(len(existing.Data))
+		if start < eEnd && end > existing.Start {
+			m.noteUnmappedLocked(start, end)
+			break
+		}
+	}
 	r := &Region{Start: start, Data: data, Name: name}
 	m.addRegionLocked(r)
 	if (start == ImageBase || start == 0x400000 || start == 0x08048000 || start == 0x140000000) && m.image.Load() == nil {
@@ -167,6 +175,17 @@ func (m *Memory) Map(start uint64, data []byte, name string) *Region {
 	}
 	m.regionGen.Add(1)
 	return r
+}
+
+// InvalidateCode marks [start, end) as replaced so any cached compiled code
+// translated from that range is dropped before next execution.
+func (m *Memory) InvalidateCode(start, end uint64) {
+	if end <= start {
+		return
+	}
+	m.mu.Lock()
+	m.noteUnmappedLocked(start, end)
+	m.mu.Unlock()
 }
 
 var nextID atomic.Uint32

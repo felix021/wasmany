@@ -70,7 +70,9 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 		return ExitUnhandledIns
 	}
 	for _, r := range m.TakeUnmapped() {
-		jsDropFn.Invoke(m.ID(), float64(r.Start), float64(r.End))
+		if jsDropFn.Type() == js.TypeFunction {
+			jsDropFn.Invoke(m.ID(), float64(r.Start), float64(r.End))
+		}
 	}
 	ctx.SyncMemMap(m)
 

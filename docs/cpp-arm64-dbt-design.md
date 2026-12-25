@@ -11,7 +11,7 @@ WasmAny currently executes guest ARM64 binaries (iOS Mach-O `.ipa` and Android `
   3. Lack of native JIT compilation of hot guest loops (e.g., `flate2`/`zlib` inflate, `sha2`, `chacha20`, `aes-gcm`, `memcpy`, `html5ever`, `serde_json`).
 - **Design goals**:
   1. **Cross-platform extreme performance** across **Desktop Browser + unjailbroken iOS (`WKWebView`) + Android (`WebView`) + Native CLI**, targeting **5×–20× speedup** on compute-heavy workloads (e.g., heavy native cold-start workloads from ~20s down to **1.5–4s**).
-  2. **Zero external runtime bloat**: keep the C++ Wasm core freestanding (`-nostdlib`, ~25–40 KB gzipped) with zero Emscripten glue and zero memory copying between Go and C++.
+  2. **Zero external runtime bloat**: keep the C++ Wasm core freestanding (`-nostdlib`, ~72 KB gzipped) with zero Emscripten glue and zero memory copying between Go and C++.
   3. **Compliance on unjailbroken iOS**: iOS forbids `PROT_EXEC` on runtime-loaded native code pages (`CS_KILL`), while Apple's `WKWebView` provides a legitimate hardware WebAssembly JIT (WebKit BBQ/OMG). Translating hot ARM64 code into WebAssembly modules lets unjailbroken iPhones execute translated guest loops as real hardware ARM64 machine code.
 
 ---
@@ -140,7 +140,7 @@ While the C++ Tier-1 + ARM64→Wasm Tier-2 DBT works identically across **Browse
 - `pkg/cpu/arm64cpp/arm64_dbt.cpp` — Tier-2 CFG builder + ARM64 → Wasm DBT compiler
 - `pkg/cpu/arm64cpp/bridge_wasm.go` (`//go:build js && wasm`) — Zero-copy Go ↔ `arm64_core.wasm` + JS `WebAssembly.Module` DBT cache bridge
 - `pkg/cpu/arm64cpp/bridge_cgo.go` (`//go:build !js && cgo`) — Native C++ Tier-1 bridge for CLI & differential tests
-- `web/runtime/arm64_core.wasm` (+ `.gz`) — Prebuilt freestanding C++ Wasm module (~30 KB gzipped)
+- `web/runtime/arm64_core.wasm` (+ `.gz`) — Prebuilt freestanding C++ Wasm module (~72 KB gzipped)
 
 ### Phased Rollout & Acceptance Criteria
 

@@ -163,6 +163,7 @@ uint32_t ext_fp3same(uint32_t rd, uint32_t rn, uint32_t rm, bool u, bool a, uint
     Lanes o;
     const uint32_t k = (u ? 2u : 0u) | (a ? 1u : 0u);
     const bool pair = u && (op == 0x18u || op == 0x1eu || (op == 0x1au && !a));
+    if (pair && n < 2u) return WASMANY_EXIT_UNHANDLED_INS;
     for (uint32_t i = 0; i < n; i++) {
         double x, y;
         if (pair) {

@@ -69,6 +69,7 @@ func (r *Runtime) guestMmap(addr, length uint64, prot, flags uint32, fd int32, o
 				data, _ = r.Mem.Slice(addr, size)
 				clear(data)
 				mapping.add(addr, addr+size)
+				r.Mem.InvalidateCode(addr, addr+size)
 				break
 			}
 		}
@@ -77,6 +78,7 @@ func (r *Runtime) guestMmap(addr, length uint64, prot, flags uint32, fd int32, o
 			if sl, ok := r.Mem.Slice(addr, size); ok {
 				data = sl
 				clear(data)
+				r.Mem.InvalidateCode(addr, addr+size)
 			} else {
 				data = make([]byte, size)
 				r.Mem.MapExact(addr, data, mmapRegion)

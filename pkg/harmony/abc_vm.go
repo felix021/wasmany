@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/felix021/wasmany/internal/guesttime"
 )
 
 type pandaValKind uint8
@@ -309,12 +311,8 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 	}
 	frame := ctx.registers[slot]
 	ctx.activeCalls++
-	used := min(len(frame.regs), pm.NumVRegs+3+len(args))
-	if resume != nil {
-		used = len(frame.regs)
-	}
 	defer func() {
-		clear(frame.regs[:used])
+		clear(frame.regs[:])
 		clear(frame.argv[:])
 		ctx.activeCalls--
 	}()
@@ -334,6 +332,9 @@ func (ctx *pandaExecCtx) runPandaMethod(pm *PandaMethod, depth int, resume *arkC
 		op := ins[0]
 		width := arkWidth(ins)
 		ctx.steps++
+		if ctx.steps&4095 == 0 {
+			guesttime.Yield()
+		}
 		fail := func() { ctx.unsupported = fmt.Sprintf("%s +%d (0x%02x)", pm.Name, pc, op) }
 		if ctx.steps > maxArkSteps {
 			ctx.unsupported = fmt.Sprintf("%s +%d (ArkTS instruction limit)", pm.Name, pc)

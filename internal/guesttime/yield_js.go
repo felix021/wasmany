@@ -12,6 +12,7 @@ var (
 	lastHostTurn time.Time
 	postTurn     func() // asks the host to call endTurn from a new event-loop task
 	turnWaiters  []chan struct{}
+	turnPending  bool
 )
 
 // Yield gives other goroutines a turn and, once per hostSlice, lets the Worker
@@ -32,9 +33,12 @@ func Yield() {
 func hostTurn() {
 	if postTurn == nil {
 		endTurn := js.FuncOf(func(js.Value, []js.Value) any {
-			if len(turnWaiters) > 0 {
-				close(turnWaiters[0])
-				turnWaiters = turnWaiters[1:]
+			turnPending = false
+			waiters := turnWaiters
+			turnWaiters = nil
+			for i, ch := range waiters {
+				close(ch)
+				waiters[i] = nil
 			}
 			return nil
 		})
@@ -52,6 +56,9 @@ func hostTurn() {
 	}
 	ready := make(chan struct{})
 	turnWaiters = append(turnWaiters, ready)
-	postTurn()
+	if !turnPending {
+		turnPending = true
+		postTurn()
+	}
 	<-ready
 }
