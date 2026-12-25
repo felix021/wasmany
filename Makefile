@@ -20,13 +20,18 @@ build-version:
 
 build-arm64-core:
 	@mkdir -p /tmp/wasmany-cpp-obj
-	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -ffreestanding -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/arm64cpp/arm64_interp.cpp -o /tmp/wasmany-cpp-obj/arm64_interp.o
-	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -ffreestanding -fno-exceptions -fno-rtti -fno-builtin -fno-jump-tables \
 		-c pkg/cpu/arm64cpp/arm64_dbt.cpp -o /tmp/wasmany-cpp-obj/arm64_dbt.o
 	$(WASM_LD) --no-entry --import-memory --initial-memory=65536 -z stack-size=0 --strip-all \
 		--export=__stack_pointer \
+		--export-table --growable-table \
 		--export=wasmany_arm64_run \
+		--export=wasmany_arm64_exec \
+		--export=wasmany_exec_one \
+		--export=wasmany_tlb_refill \
+		--export=wasmany_fma64 \
 		--export=wasmany_dbt_compile \
 		--export=wasmany_profile_mark \
 		--export=wasmany_mem_r8 --export=wasmany_mem_r16 --export=wasmany_mem_r32 --export=wasmany_mem_r64 \
@@ -40,9 +45,9 @@ build-arm64-core:
 
 build-dalvik-core:
 	@mkdir -p /tmp/wasmany-dalvik-obj
-	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -O3 -Wall -Wextra -nostdlib -ffreestanding -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/dalvikcpp/dalvik_interp.cpp -o /tmp/wasmany-dalvik-obj/dalvik_interp.o
-	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -fno-exceptions -fno-rtti -fno-builtin \
+	$(CLANGXX) --target=wasm32 $(CLANG_WASM_FLAGS) -std=c++17 -Os -Wall -Wextra -nostdlib -ffreestanding -fno-exceptions -fno-rtti -fno-builtin \
 		-c pkg/cpu/dalvikcpp/dalvik_dbt.cpp -o /tmp/wasmany-dalvik-obj/dalvik_dbt.o
 	$(WASM_LD) --no-entry --import-memory --initial-memory=65536 -z stack-size=0 --strip-all \
 		--export=__stack_pointer \

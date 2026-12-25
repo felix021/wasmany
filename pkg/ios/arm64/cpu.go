@@ -215,10 +215,7 @@ func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
 	}
 	st.Steps = c.Steps
 	st.SentinelPC = stopPC
-	for i := 0; i < 32; i++ {
-		st.VLo[i] = c.V[i][0]
-		st.VHi[i] = c.V[i][1]
-	}
+	st.V = c.V
 	st.ExclAddr = c.exclAddr
 	st.ExclVal = c.exclVal
 	st.ExclVal2 = c.exclVal2
@@ -238,10 +235,7 @@ func (c *CPU) syncFromCpp(st *arm64cpp.CPUState) {
 		atomic.AddUint64(&c.progressSteps, 1)
 	}
 	c.Steps = st.Steps
-	for i := 0; i < 32; i++ {
-		c.V[i][0] = st.VLo[i]
-		c.V[i][1] = st.VHi[i]
-	}
+	c.V = st.V
 	c.exclAddr = st.ExclAddr
 	c.exclVal = st.ExclVal
 	c.exclVal2 = st.ExclVal2
@@ -279,13 +273,6 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 		defaultQuantum = 500_000
 	}
 	const maxTrampBeforeYield uint64 = 1024
-	yieldNow := func() {
-		if runtime.GOOS == "js" {
-			guesttime.Sleep(0, nil)
-		} else {
-			runtime.Gosched()
-		}
-	}
 	lastYieldSteps := c.Steps
 	trampSinceYield := uint64(0)
 	for c.PC != stopPC {
@@ -305,7 +292,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			if c.Steps-lastYieldSteps >= defaultQuantum || trampSinceYield >= maxTrampBeforeYield {
 				lastYieldSteps = c.Steps
 				trampSinceYield = 0
-				yieldNow()
+				guesttime.Yield()
 			}
 			continue
 		}
@@ -335,7 +322,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			}
 			lastYieldSteps = c.Steps
 			trampSinceYield = 0
-			yieldNow()
+			guesttime.Yield()
 		case arm64cpp.ExitUnhandledIns, arm64cpp.ExitSVC:
 			ins := ctx.State.LastIns
 			c.Steps++
@@ -348,7 +335,7 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 			if c.Steps-lastYieldSteps >= defaultQuantum {
 				lastYieldSteps = c.Steps
 				trampSinceYield = 0
-				yieldNow()
+				guesttime.Yield()
 			}
 		case arm64cpp.ExitFault:
 			savedLR := c.Mem.Read64(c.X[29] + 8)
@@ -391,11 +378,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			trampSinceYield++
 			if trampSinceYield >= 1024 {
 				trampSinceYield = 0
-				if runtime.GOOS == "js" {
-					guesttime.Sleep(0, nil)
-				} else {
-					runtime.Gosched()
-				}
+				guesttime.Yield()
 			}
 			continue
 		}
@@ -404,11 +387,7 @@ func (c *CPU) RunUntil(stopPC uint64) error {
 			atomic.AddUint64(&c.progressSteps, 1)
 		}
 		if (c.Steps & 0x3ffff) == 0 {
-			if runtime.GOOS == "js" && (c.Steps&0xfffff) == 0 {
-				guesttime.Sleep(0, nil)
-			} else {
-				runtime.Gosched()
-			}
+			guesttime.Yield()
 		}
 		if c.MaxSteps > 0 && c.Steps > c.MaxSteps {
 			return fmt.Errorf("step limit exceeded (%d) at PC=0x%x", c.MaxSteps, c.PC)
@@ -1387,6 +1366,15 @@ func (c *CPU) execLoadStore(ins uint32) error {
 		if isV == 0 && ((ins>>24)&1) == 0 && ((ins>>21)&1) == 1 && ((ins>>10)&3) == 0 {
 			return c.execAtomic(ins)
 		}
+		if (ins & 0xff200400) == 0xf8200400 { // LDRAA / LDRAB: a signed pointer base, never signed here
+			imm10 := uint64((ins>>12)&0x1ff | (ins>>13)&0x200)
+			addr := base + uint64(int64(imm10<<54)>>51)
+			c.setX(rt, c.Mem.Read64(addr))
+			if (ins>>11)&1 == 1 {
+				c.setXSP(rn, addr)
+			}
+			return nil
+		}
 
 		var addr uint64
 		var writeback bool
@@ -2186,6 +2174,12 @@ func (c *CPU) execDPReg(ins uint32) error {
 			s := (ins >> 29) & 1
 			opc := (ins >> 10) & 0x3f
 			if (ins>>30)&1 == 1 && s == 0 { // 1-source
+				if rm != 0 { // PAC*, AUT*, XPAC*: guest pointers are never signed
+					if rm == 1 && sf && opc <= 0x11 {
+						return nil
+					}
+					return fmt.Errorf("unhandled DP 1-source ins=0x%08x", ins)
+				}
 				a := c.getX(rn)
 				if !sf {
 					a = uint64(uint32(a))
@@ -2332,34 +2326,10 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		switch opcode {
 		case 2, 3: // SCVTF / UCVTF fixed-point
 			raw := c.getX(rn)
-			var f float64
-			if opcode == 2 {
-				if sf {
-					f = math.Ldexp(float64(int64(raw)), -scale)
-				} else {
-					f = math.Ldexp(float64(int32(raw)), -scale)
-				}
-			} else {
-				if sf {
-					f = math.Ldexp(float64(raw), -scale)
-				} else {
-					f = math.Ldexp(float64(uint32(raw)), -scale)
-				}
-			}
-			if ftype == 1 {
-				c.SetD(rd, f)
-			} else {
-				c.SetS(rd, float32(f))
-			}
+			c.setFP(rd, ftype, math.Ldexp(intToFP(raw, opcode == 2, sf, ftype), -scale))
 			return nil
 		case 0, 1: // FCVTZS / FCVTZU fixed-point
-			var f float64
-			if ftype == 1 {
-				f = c.GetD(rn)
-			} else {
-				f = float64(c.GetS(rn))
-			}
-			f = math.Trunc(math.Ldexp(f, scale))
+			f := math.Trunc(math.Ldexp(c.getFP(rn, ftype), scale))
 			if opcode == 0 {
 				if sf {
 					c.setX(rd, fpSatI64(f))
@@ -2482,17 +2452,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		// FP Compare: (ins & 0x7f20fc00) == 0x1e202000
 		if (ins & 0x7f20fc07) == 0x1e202000 {
 			opc2 := (ins >> 3) & 3
-			var a, b float64
-			if ftype == 1 {
-				a = c.GetD(rn)
-				if (opc2 & 1) == 0 {
-					b = c.GetD(rm)
-				}
-			} else {
-				a = float64(c.GetS(rn))
-				if (opc2 & 1) == 0 {
-					b = float64(c.GetS(rm))
-				}
+			a, b := c.getFP(rn, ftype), 0.0
+			if opc2&1 == 0 {
+				b = c.getFP(rm, ftype)
 			}
 			if math.IsNaN(a) || math.IsNaN(b) {
 				c.N, c.Z, c.C, c.O = false, false, true, true
@@ -2510,11 +2472,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		if (ins & 0x7f201fe0) == 0x1e201000 {
 			imm8 := (ins >> 13) & 0xff
 			v := decodeFPImm8(imm8)
-			if ftype == 1 {
-				c.SetD(rd, v)
-			} else {
-				c.SetS(rd, float32(v))
-			}
+			c.setFP(rd, ftype, v)
 			return nil
 		}
 
@@ -2524,11 +2482,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			nzcv := ins & 0xf
 			if c.cond(cc) {
 				var a, b float64
-				if ftype == 1 {
-					a, b = c.GetD(rn), c.GetD(rm)
-				} else {
-					a, b = float64(c.GetS(rn)), float64(c.GetS(rm))
-				}
+				a, b = c.getFP(rn, ftype), c.getFP(rm, ftype)
 				if math.IsNaN(a) || math.IsNaN(b) {
 					c.N, c.Z, c.C, c.O = false, false, true, true
 				} else if a == b {
@@ -2554,10 +2508,13 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 			if c.cond(cc) {
 				src = rn
 			}
-			if ftype == 1 {
-				c.SetD(rd, c.GetD(src))
-			} else {
-				c.SetS(rd, c.GetS(src))
+			switch ftype { // copies bits: NaNs keep their payload
+			case 1:
+				c.V[rd] = [2]uint64{c.V[src][0]}
+			case 3:
+				c.V[rd] = [2]uint64{c.V[src][0] & 0xffff}
+			default:
+				c.V[rd] = [2]uint64{c.V[src][0] & 0xffffffff}
 			}
 			return nil
 		}
@@ -2565,12 +2522,8 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		// FP 2-source (FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM): (ins & 0x7f200c00) == 0x1e200800
 		if (ins & 0x7f200c00) == 0x1e200800 {
 			opc := (ins >> 12) & 0xf
-			var a, b, r float64
-			if ftype == 1 {
-				a, b = c.GetD(rn), c.GetD(rm)
-			} else {
-				a, b = float64(c.GetS(rn)), float64(c.GetS(rm))
-			}
+			var r float64
+			a, b := c.getFP(rn, ftype), c.getFP(rm, ftype)
 			switch opc {
 			case 0:
 				r = a * b
@@ -2580,20 +2533,20 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				r = a + b
 			case 3:
 				r = a - b
-			case 4, 6:
+			case 4:
 				r = math.Max(a, b)
-			case 5, 7:
+			case 5:
 				r = math.Min(a, b)
+			case 6:
+				r = maxNum(a, b)
+			case 7:
+				r = minNum(a, b)
 			case 8:
 				r = -(a * b)
 			default:
 				return fmt.Errorf("unhandled FP 2-src opc=%d", opc)
 			}
-			if ftype == 1 {
-				c.SetD(rd, r)
-			} else {
-				c.SetS(rd, float32(r))
-			}
+			c.setFP(rd, ftype, r)
 			return nil
 		}
 
@@ -2649,13 +2602,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				if rmode != 0 {
 					return fmt.Errorf("unhandled FP<->Int opcode=%d rmode=%d", opcode, rmode)
 				}
-				var f float64
-				if ftype == 1 {
-					f = c.GetD(rn)
-				} else {
-					f = float64(c.GetS(rn))
-				}
-				f = math.Round(f)
+				f := math.Round(c.getFP(rn, ftype))
 				if opcode == 4 {
 					if sf {
 						if math.IsNaN(f) {
@@ -2700,25 +2647,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 				return nil
 			case 2, 3: // SCVTF (2) / UCVTF (3)
 				raw := c.getX(rn)
-				var f float64
-				if opcode == 2 {
-					if sf {
-						f = float64(int64(raw))
-					} else {
-						f = float64(int32(raw))
-					}
-				} else {
-					if sf {
-						f = float64(raw)
-					} else {
-						f = float64(uint32(raw))
-					}
-				}
-				if ftype == 1 {
-					c.SetD(rd, f)
-				} else {
-					c.SetS(rd, float32(f))
-				}
+				c.setFP(rd, ftype, intToFP(raw, opcode == 2, sf, ftype))
 				return nil
 			case 6: // FMOV GPR <- FP
 				if rmode != 0 {
@@ -2757,25 +2686,17 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		o1 := (ins >> 21) & 1
 		o0 := (ins >> 15) & 1
 		ra := (ins >> 10) & 31
-		var a, b, acc float64
-		if ftype == 1 {
-			a, b, acc = c.GetD(rn), c.GetD(rm), c.GetD(ra)
-		} else {
-			a, b, acc = float64(c.GetS(rn)), float64(c.GetS(rm)), float64(c.GetS(ra))
-		}
-		var r float64
-		if o0 == 0 {
-			r = acc + a*b
-		} else {
-			r = acc - a*b
+		a, b, acc := c.getFP(rn, ftype), c.getFP(rm, ftype), c.getFP(ra, ftype)
+		if o0 != o1 {
+			a = -a
 		}
 		if o1 == 1 {
-			r = -r
+			acc = -acc
 		}
 		if ftype == 1 {
-			c.SetD(rd, r)
+			c.SetD(rd, fma64(a, b, acc))
 		} else {
-			c.SetS(rd, float32(r))
+			c.setFP(rd, ftype, fmaNarrow(a, b, acc))
 		}
 		return nil
 	}
@@ -3073,7 +2994,7 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		}
 	}
 	// DUP Vd, Rn (0x0e000c00) / INS Vd[idx], Rn (0x4e001c00) / UMOV Rd, Vn[idx] (0x0e003c00)
-	if (ins & 0x9fe0fc00) == 0x0e000c00 { // DUP general
+	if (ins & 0xbfe0fc00) == 0x0e000c00 { // DUP general
 		q := (ins >> 30) & 1
 		imm5 := (ins >> 16) & 0x1f
 		tz := bits.TrailingZeros32(imm5)
@@ -3905,10 +3826,13 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 							r = a / b
 						case u == 0 && opcode == 0x19:
 							if hi {
-								r = d - a*b
-							} else {
-								r = d + a*b
+								a = -a
 							}
+							r = fma64(a, b, d)
+						case opcode == 0x18 && hi:
+							r = minNum(a, b)
+						case opcode == 0x18:
+							r = maxNum(a, b)
 						default:
 							if hi {
 								r = math.Min(a, b)
@@ -3945,10 +3869,13 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 								r = a / b
 							case u == 0 && opcode == 0x19:
 								if hi {
-									r = d - a*b
-								} else {
-									r = d + a*b
+									a = -a
 								}
+								r = fma32(a, b, d)
+							case opcode == 0x18 && hi:
+								r = float32(minNum(float64(a), float64(b)))
+							case opcode == 0x18:
+								r = float32(maxNum(float64(a), float64(b)))
 							default:
 								if hi {
 									r = float32(math.Min(float64(a), float64(b)))
@@ -4062,9 +3989,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 						}
 						return 0, false, a * b
 					case opcode == 0x1f && u == 0 && !hi: // FRECPS
-						return 0, false, 2.0 - a*b
+						return 0, false, recipStep(a, b, isF64)
 					default: // FRSQRTS (opcode==0x1f && u==0 && hi)
-						return 0, false, (3.0 - a*b) / 2.0
+						return 0, false, rsqrtStep(a, b, isF64)
 					}
 				}
 				if isF64 {
@@ -4781,10 +4708,10 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 		op := (ins >> 12) & 0x1f
 		evalUnary := func(f float64) float64 {
 			if op == 0x1d && b23 == 1 { // FRECPE / FRSQRTE
-				if u == 0 {
-					return 1.0 / f
+				if sz == 1 {
+					return math.Float64frombits(fpEstimate(math.Float64bits(f), true, u == 1))
 				}
-				return 1.0 / math.Sqrt(f)
+				return float64(math.Float32frombits(uint32(fpEstimate(uint64(math.Float32bits(float32(f))), false, u == 1))))
 			}
 			switch {
 			case u == 0 && b23 == 0 && op == 0x18: // FRINTN
@@ -4990,9 +4917,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					if opcode == 0x9 {
 						r = a * b
 					} else if opcode == 0x1 {
-						r = d + a*b
+						r = fma64(a, b, d)
 					} else {
-						r = d - a*b
+						r = fma64(-a, b, d)
 					}
 					out[p] = math.Float64bits(r)
 				}
@@ -5014,9 +4941,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 						if opcode == 0x9 {
 							r = a * b
 						} else if opcode == 0x1 {
-							r = d + a*b
+							r = fma32(a, b, d)
 						} else {
-							r = d - a*b
+							r = fma32(-a, b, d)
 						}
 						res |= uint64(math.Float32bits(r)) << (l * 32)
 					}
@@ -5216,9 +5143,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					out = 0xffffffff
 				}
 			case u == 0 && b23 == 0 && op == 0x1f: // FRECPS (S)
-				out = math.Float32bits(float32(2.0 - a*b))
+				out = math.Float32bits(float32(recipStep(a, b, false)))
 			case u == 0 && b23 == 1 && op == 0x1f: // FRSQRTS (S)
-				out = math.Float32bits(float32((3.0 - a*b) / 2.0))
+				out = math.Float32bits(float32(rsqrtStep(a, b, false)))
 			default:
 				ok = false
 			}
@@ -5262,9 +5189,9 @@ func (c *CPU) execFPSIMD(ins uint32) error {
 					out = ^uint64(0)
 				}
 			case u == 0 && b23 == 0 && op == 0x1f: // FRECPS (D)
-				out = math.Float64bits(2.0 - a*b)
+				out = math.Float64bits(recipStep(a, b, true))
 			case u == 0 && b23 == 1 && op == 0x1f: // FRSQRTS (D)
-				out = math.Float64bits((3.0 - a*b) / 2.0)
+				out = math.Float64bits(rsqrtStep(a, b, true))
 			default:
 				ok = false
 			}

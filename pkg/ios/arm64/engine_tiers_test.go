@@ -1,0 +1,358 @@
+package arm64
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+	"unsafe"
+
+	"github.com/felix021/wasmany/pkg/cpu/arm64cpp"
+	"github.com/felix021/wasmany/pkg/ios/mem"
+)
+
+const (
+	testExtraBase = 0x410000000
+	testStackTop  = mem.StackBase + 0x3f000
+	stateSize     = int(unsafe.Sizeof(arm64cpp.CPUState{}))
+	testPageSize  = 4096
+)
+
+// coreWasmPath returns the built arm64 core, unpacking the committed .gz if
+// `make build-arm64-core` has not run in this checkout.
+func coreWasmPath(t testing.TB, repoRoot string) string {
+	t.Helper()
+	path := filepath.Join(repoRoot, "web", "runtime", "arm64_core.wasm")
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	packed, err := os.Open(path + ".gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packed.Close()
+	zr, err := gzip.NewReader(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "arm64_core.wasm")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// engineRun is one guest call: State starts it, and it ends at the sentinel.
+type engineRun struct {
+	State      arm64cpp.CPUState `json:"-"`
+	Space      uint32            `json:"space"`
+	Repeat     int               `json:"repeat"`               // same start state each time; the last result counts
+	Patch      string            `json:"patch,omitempty"`      // base64, written into the image first
+	PatchAt    int               `json:"patchAt,omitempty"`    // image offset
+	Invalidate []uint64          `json:"invalidate,omitempty"` // [lo, hi) guest range
+}
+
+type engineResult struct {
+	States  []arm64cpp.CPUState
+	Pages   [][]byte // first heap page after each run
+	Reasons []uint32
+	Ms      []float64
+	Stats   map[string]any
+}
+
+func runEngine(t testing.TB, mode string, image []byte, runs []engineRun) engineResult {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	states := make([]byte, 0, len(runs)*stateSize)
+	for i := range runs {
+		states = append(states, unsafe.Slice((*byte)(unsafe.Pointer(&runs[i].State)), stateSize)...)
+	}
+	out := filepath.Join(dir, "out.bin")
+	job, err := json.Marshal(map[string]any{
+		"core": coreWasmPath(t, root), "engine": filepath.Join(root, "web", "runtime", "arm64-engine.js"), "mode": mode,
+		"image": write("image.bin", image), "states": write("states.bin", states), "out": out, "runs": runs,
+		"imageBase": uint64(mem.ImageBase), "heapBase": uint64(mem.HeapBase), "stackBase": uint64(mem.StackBase),
+		"trampBase": uint64(mem.ImportBase), "extraBase": uint64(testExtraBase),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, "testdata/harness.cjs", write("job.json", job))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("node (%s): %v\n%s", mode, err, stderr.String())
+	}
+	var rep struct {
+		Results []struct {
+			Reason uint32  `json:"reason"`
+			Ms     float64 `json:"ms"`
+		} `json:"results"`
+		Stats  map[string]any `json:"stats"`
+		Errors []string       `json:"errors"`
+	}
+	if err := json.Unmarshal(stdout, &rep); err != nil {
+		t.Fatalf("node (%s): %v\n%s", mode, err, stdout)
+	}
+	if len(rep.Errors) > 0 {
+		t.Fatalf("%d regions failed to compile, first: %s", len(rep.Errors), rep.Errors[0])
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := engineResult{Stats: rep.Stats}
+	for i, r := range rep.Results {
+		rec := raw[i*(stateSize+testPageSize):]
+		var st arm64cpp.CPUState
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&st)), stateSize), rec)
+		res.States = append(res.States, st)
+		res.Pages = append(res.Pages, rec[stateSize:stateSize+testPageSize])
+		res.Reasons = append(res.Reasons, r.Reason)
+		res.Ms = append(res.Ms, r.Ms)
+	}
+	return res
+}
+
+func startState(entry uint64) arm64cpp.CPUState {
+	var st arm64cpp.CPUState
+	st.PC = mem.ImageBase + entry
+	st.SP = testStackTop
+	st.X[30] = mem.SentinelRet
+	st.SentinelPC = mem.SentinelRet
+	return st
+}
+
+func words(ins ...uint32) []byte {
+	var b []byte
+	for _, w := range ins {
+		b = binary.LittleEndian.AppendUint32(b, w)
+	}
+	return b
+}
+
+// TestEngineKernels runs compiled C (recursion, virtual calls, hashing, sorting,
+// a bytecode interpreter, NEON, float) and compares with results of a native build.
+func TestEngineKernels(t *testing.T) {
+	image, err := os.ReadFile("testdata/kernels.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	image = append(image, make([]byte, 64)...)
+	kernels := []struct {
+		name  string
+		entry uint64
+		want  uint64
+	}{
+		{"loop", 0x160, 4272940527715647363},
+		{"fib", 0x1ac, 288900},
+		{"leafcall", 0x204, 436854676},
+		{"virtual", 0x250, 15794716525834406251},
+		{"hash", 0x2e8, 473351938},
+		{"globals", 0x38c, 1610888031},
+		{"qsort", 0x404, 417422243930},
+		{"interp", 0x4a4, 11068046444319671816},
+		{"neon", 0x59c, 10376408340308740481},
+		{"float", 0x644, 4523724341936604530},
+	}
+	var runs []engineRun
+	for _, k := range kernels {
+		st := startState(k.entry)
+		st.X[0], st.X[1], st.X[2] = mem.HeapBase+0x1000, testExtraBase, 200
+		runs = append(runs, engineRun{State: st, Space: 1, Repeat: 2})
+	}
+	for _, mode := range []string{"tier1", "dbt"} {
+		t.Run(mode, func(t *testing.T) {
+			res := runEngine(t, mode, image, runs)
+			for i, k := range kernels {
+				if res.Reasons[i] != arm64cpp.ExitRetSentinel || res.States[i].X[0] != k.want {
+					t.Errorf("%s: reason %d, result %d, want %d", k.name, res.Reasons[i], res.States[i].X[0], k.want)
+				}
+				t.Logf("%-10s %6.0f MIPS", k.name, float64(res.States[i].Steps)/res.Ms[i]/1e3)
+			}
+			if mode == "dbt" && res.Stats["blacklistedBlocks"].(float64) != 0 {
+				t.Errorf("stats: %v", res.Stats)
+			}
+		})
+	}
+}
+
+// TestEngineRandomLoops runs loops of random instructions taken from the hardware
+// vectors, so that values stay in Wasm locals between them, and compares the tiers.
+func TestEngineRandomLoops(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	var pool []uint32
+	for _, v := range loadHWVectors(t) {
+		in := v.word
+		if isLoadStore(in) {
+			if in>>28&3 == 0 && in&(1<<23) != 0 && in&(1<<26) != 0 { // post-indexed structures would move X15
+				continue
+			}
+			if in>>27&7 == 5 && in>>23&1 == 1 || in>>27&7 == 7 && in>>24&1 == 0 && in>>21&1 == 0 && in>>10&1 == 1 {
+				continue // pre/post index
+			}
+		} else if r := in & 31; r >= 14 && r != 31 {
+			continue // keep the base, the index and the loop counter intact
+		}
+		pool = append(pool, in)
+	}
+	var image []byte
+	var runs []engineRun
+	for n := 0; n < 400; n++ {
+		st := hwInputState(uint32(100000+n), true)
+		st.PC = mem.ImageBase + uint64(len(image))
+		st.SP, st.X[30], st.SentinelPC = testStackTop, mem.SentinelRet, mem.SentinelRet
+		st.X[15] = mem.HeapBase + testPageSize/2
+		for k := range st.V {
+			for j, v := range st.V[k] {
+				if hasNaN(v) {
+					st.V[k][j] = 0
+				}
+			}
+		}
+		body := []uint32{0xd2800000 | 40<<5 | 28} // movz x28, #40
+		size := 4 + rng.Intn(20)
+		for i := 0; i < size; i++ {
+			body = append(body, pool[rng.Intn(len(pool))])
+		}
+		body = append(body, 0xd100079c, // sub x28, x28, #1
+			0xb5000000|uint32(-(size+1)&0x7ffff)<<5|28, // cbnz x28, loop
+			0xd65f03c0)
+		image = append(image, words(body...)...)
+		runs = append(runs, engineRun{State: st, Space: 1, Repeat: 1})
+	}
+	want, got := runEngine(t, "tier1", image, runs), runEngine(t, "dbt", image, runs)
+	compared := 0
+	for i := range runs {
+		w, g := want.States[i], got.States[i]
+		if slices.ContainsFunc(w.V[:], func(q [2]uint64) bool { return hasNaN(q[0]) || hasNaN(q[1]) }) {
+			continue
+		}
+		compared++
+		if want.Reasons[i] != got.Reasons[i] || w.X != g.X || w.V != g.V || w.NZCV != g.NZCV || w.PC != g.PC || w.Steps != g.Steps {
+			t.Errorf("loop %d at %#x: tiers disagree\ntier-1 %+v\ntier-2 %+v", i, runs[i].State.PC, w, g)
+		}
+	}
+	if compared < 50 {
+		t.Errorf("only %d loops without NaN", compared)
+	}
+	if n := got.Stats["compiledBlocks"].(float64); n < 400 {
+		t.Errorf("only %v regions compiled", n)
+	}
+	t.Logf("%d of %d loops compared", compared, len(runs))
+}
+
+// HarmonyOS modules map different code at the same address, and guests may
+// replace code they have already run. Compiled regions must follow.
+func TestEngineCodeIdentity(t *testing.T) {
+	ret := func(v uint32) string { // movz x0, #v; ret
+		return base64.StdEncoding.EncodeToString(words(0xd2800000|v<<5, 0xd65f03c0))
+	}
+	image := append(words(0, 0, 0, 0), words(0xd50b7520, 0xd5033fdf, 0xd65f03c0)...) // at 16: ic ivau, x0; isb; ret
+	fn := startState(0)
+	flush := startState(16)
+	flush.X[0] = mem.ImageBase
+	runs := []engineRun{
+		{State: fn, Space: 1, Repeat: 300, Patch: ret(1)},
+		{State: fn, Space: 2, Repeat: 300, Patch: ret(2)}, // another address space
+		{State: fn, Space: 1, Repeat: 1, Patch: ret(1)},
+		{State: fn, Space: 1, Repeat: 300, Patch: ret(3), Invalidate: []uint64{mem.ImageBase, mem.ImageBase + 4096}}, // remapped
+		{State: flush, Space: 1, Repeat: 1, Patch: ret(4)},
+		{State: fn, Space: 1, Repeat: 1}, // rewritten in place, then IC IVAU
+	}
+	want := []uint64{1, 2, 1, 3, mem.ImageBase, 4}
+	res := runEngine(t, "dbt", image, runs)
+	for i := range runs {
+		if res.Reasons[i] != arm64cpp.ExitRetSentinel || res.States[i].X[0] != want[i] {
+			t.Errorf("run %d: reason %d, X0 = %#x, want %#x", i, res.Reasons[i], res.States[i].X[0], want[i])
+		}
+	}
+	if n := res.Stats["compiledBlocks"].(float64); n < 3 {
+		t.Errorf("only %v regions compiled: %v", n, res.Stats)
+	}
+}
+
+// Pointers are never signed here, so signing leaves them alone and LDRAA/LDRAB
+// are plain loads with a scaled signed offset.
+func TestPointerAuthentication(t *testing.T) {
+	image := words(
+		0xd2800000|100<<5|28, // movz x28, #100
+		// loop:
+		0xaa0103e2,                          // mov x2, x1
+		0xdac10062,                          // pacia x2, x3
+		0xdac11062,                          // autia x2, x3
+		0xdac143e2,                          // xpaci x2
+		0xf8202440,                          // ldraa x0, [x2, #16]
+		0xf8a02c44,                          // ldrab x4, [x2, #16]!
+		0xf87ff445,                          // ldraa x5, [x2, #-8]
+		0xd100079c,                          // sub x28, x28, #1
+		0xb5000000|uint32(-8&0x7ffff)<<5|28, // cbnz x28, loop
+		0xd65f03c0,
+	)
+	const at = mem.HeapBase + 64
+	check := func(t *testing.T, x []uint64) {
+		t.Helper()
+		if x[0] != at+16 || x[4] != at+16 || x[5] != at+8 || x[2] != at+16 {
+			t.Errorf("x0=%#x x4=%#x x5=%#x x2=%#x", x[0], x[4], x[5], x[2])
+		}
+	}
+	// The loop first stores each address at itself, so a load names its address.
+	var prologue []byte
+	for off := uint32(0); off < 32; off += 8 {
+		prologue = append(prologue, words(0x91000000|off<<10|1<<5|6, 0xf90000c6)...) // add x6, x1, #off; str x6, [x6]
+	}
+	image = append(prologue, image...)
+	st := startState(0)
+	st.X[1], st.X[3] = at, 0x1234
+	for _, mode := range []string{"tier1", "dbt"} {
+		t.Run(mode, func(t *testing.T) {
+			res := runEngine(t, mode, image, []engineRun{{State: st, Space: 1, Repeat: 3}})
+			if res.Reasons[0] != arm64cpp.ExitRetSentinel {
+				t.Fatalf("reason %d", res.Reasons[0])
+			}
+			check(t, res.States[0].X[:])
+		})
+	}
+	t.Run("go", func(t *testing.T) {
+		m := mem.New()
+		m.Map(mem.ImageBase, image, "image")
+		c := New(m, nil)
+		c.syncFromCpp(&st)
+		for n := 0; c.PC != mem.SentinelRet; n++ {
+			next := c.PC + 4
+			if err := c.exec(m.Read32(c.PC), &next); err != nil || n > 2000 {
+				t.Fatalf("pc %#x, step %d: %v", c.PC, n, err)
+			}
+			c.PC = next
+		}
+		check(t, c.X[:])
+	})
+}

@@ -121,3 +121,39 @@ func TestVisitObjCRootsWithLargeAlloc(t *testing.T) {
 		t.Fatal("VisitObjCRoots did not scan contents of live large allocation")
 	}
 }
+
+func TestTakeUnmappedReportsReplacedCode(t *testing.T) {
+	m := New()
+	if other := New(); other.ID() == m.ID() {
+		t.Fatalf("two memories share ID %d", m.ID())
+	}
+	const base = LargeBase + 0x10000000
+	m.MapExact(base, make([]byte, 0x3000), "mmap-fixed")
+	if r := m.TakeUnmapped(); len(r) != 0 {
+		t.Fatalf("a fresh mapping replaced %v", r)
+	}
+	m.MapExact(base+0x1000, make([]byte, 0x1000), "mmap-fixed")
+	if r := m.TakeUnmapped(); len(r) != 1 || r[0] != (Range{base + 0x1000, base + 0x2000}) {
+		t.Fatalf("replacing the middle page reported %v", r)
+	}
+	if r := m.TakeUnmapped(); len(r) != 0 {
+		t.Fatalf("reported twice: %v", r)
+	}
+	m.Unmap(base)
+	if r := m.TakeUnmapped(); len(r) != 1 || r[0] != (Range{base, base + 0x1000}) {
+		t.Fatalf("Unmap reported %v", r)
+	}
+	// Past the limit the ranges merge, but must still cover everything.
+	for i := uint64(0); i < 100; i++ {
+		m.MapExact(base+0x1000, make([]byte, 0x1000), "mmap-fixed")
+		m.MapExact(base+0x2000+i*0x1000, make([]byte, 0x1000), "mmap-fixed")
+	}
+	m.MapExact(base+0x2000+50*0x1000, make([]byte, 0x1000), "mmap-fixed")
+	covered := false
+	for _, r := range m.TakeUnmapped() {
+		covered = covered || r.Start <= base+0x2000+50*0x1000 && r.End >= base+0x3000+50*0x1000
+	}
+	if !covered {
+		t.Fatal("a replaced page is missing after merging")
+	}
+}
