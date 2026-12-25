@@ -285,7 +285,7 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
     if ((op0 & 0xeu) == 0xau) {
         if ((ins & 0x7c000000u) == 0x14000000u) { // B / BL
             bool isBL = (ins >> 31) != 0;
-            int64_t imm26 = sext(ins & 0x03ffffffu, 26) << 2;
+            int64_t imm26 = sext(ins & 0x03ffffffu, 26) * 4;
             in.supported = true;
             in.is_term = true;
             in.target_pc = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm26);
@@ -298,7 +298,7 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
             return in;
         }
         if ((ins & 0x7e000000u) == 0x34000000u) { // CBZ / CBNZ
-            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
             in.supported = true;
             in.is_term = true;
             in.is_branch_direct = true;
@@ -308,7 +308,7 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
             return in;
         }
         if ((ins & 0x7e000000u) == 0x36000000u) { // TBZ / TBNZ
-            int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) << 2;
+            int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) * 4;
             in.supported = true;
             in.is_term = true;
             in.is_branch_direct = true;
@@ -318,7 +318,7 @@ static InsInfo analyze_insn(uint32_t ins, uint64_t pc) {
             return in;
         }
         if ((ins & 0xff000010u) == 0x54000000u) { // B.cond
-            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
             in.supported = true;
             in.is_term = true;
             in.is_branch_direct = true;
@@ -1783,7 +1783,7 @@ struct DBTCompiler {
                     uint64_t immlo = (ins >> 29) & 3u;
                     uint64_t immhi = (ins >> 5) & 0x7ffffu;
                     int64_t imm = sext((immhi << 2) | immlo, 21);
-                    uint64_t val = sf ? static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm << 12))
+                    uint64_t val = sf ? static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm * 4096))
                                       : static_cast<uint64_t>(static_cast<int64_t>(pc) + imm);
                     if (rd != 31u) {
                         w.i64_const(static_cast<int64_t>(val));
@@ -2178,7 +2178,7 @@ struct DBTCompiler {
             if ((ins & 0x3b000000u) == 0x18000000u) {
                 uint32_t opc = (ins >> 30) & 3u;
                 uint32_t v = (ins >> 26) & 1u;
-                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
                 uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
                 if (v == 1u) {
                     w.i64_const(static_cast<int64_t>(addr)); w.local_set(loc_addr);

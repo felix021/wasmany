@@ -986,7 +986,7 @@ struct Interp {
                 uint64_t immhi = (ins >> 5) & 0x7ffffu;
                 int64_t imm = sext((immhi << 2) | immlo, 21);
                 if (sf) {
-                    setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm << 12)));
+                    setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm * 4096)));
                 } else {
                     setX(cpu, rd, static_cast<uint64_t>(static_cast<int64_t>(pc) + imm));
                 }
@@ -1129,7 +1129,7 @@ struct Interp {
 
     uint32_t execBranchSys(uint32_t ins, uint64_t pc, uint64_t* nextPC) {
         if ((ins & 0x7c000000u) == 0x14000000u) { // B / BL
-            int64_t imm26 = sext(ins & 0x03ffffffu, 26) << 2;
+            int64_t imm26 = sext(ins & 0x03ffffffu, 26) * 4;
             if (ins >> 31) cpu->x[30] = pc + 4;
             *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm26);
             return 0;
@@ -1141,7 +1141,7 @@ struct Interp {
             uint64_t v = getX(cpu, rt);
             if (!sf) v = static_cast<uint32_t>(v);
             if ((v != 0) == isNZ) {
-                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             }
             return 0;
@@ -1152,14 +1152,14 @@ struct Interp {
             uint32_t rt = ins & 31u;
             uint64_t v = (getX(cpu, rt) >> bit) & 1ULL;
             if ((v != 0) == isNZ) {
-                int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) << 2;
+                int64_t imm14 = sext((ins >> 5) & 0x3fffu, 14) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm14);
             }
             return 0;
         }
         if ((ins & 0xff000010u) == 0x54000000u) { // B.cond
             if (cond(ins & 0xfu)) {
-                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+                int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
                 *nextPC = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             }
             return 0;
@@ -1239,7 +1239,7 @@ struct Interp {
                     cpu->tpidr = val;
                 } else if (sysreg == 0x5a20u) {
                     cpu->fpcr = static_cast<uint32_t>(val) & WASMANY_FPCR_MASK;
-                    cpu->fp_mode = (cpu->fp_mode & ~static_cast<uint32_t>(WASMANY_FP_CONTROL)) | (cpu->fpcr ? WASMANY_FP_CONTROL : 0u);
+                    cpu->fp_mode = (cpu->fp_mode & ~static_cast<uint32_t>(WASMANY_FP_CONTROL)) | (cpu->fpcr ? static_cast<uint32_t>(WASMANY_FP_CONTROL) : 0u);
                 } else if (sysreg == 0x5a21u) {
                     cpu->fp_mode |= WASMANY_FP_EXACT; // code that reads the flags clears them first
                     cpu->fpsr = static_cast<uint32_t>(val) & WASMANY_FPSR_MASK;
@@ -1542,7 +1542,7 @@ struct Interp {
         if ((ins & 0x3b000000u) == 0x18000000u) {
             uint32_t opc = (ins >> 30) & 3u;
             uint32_t v = (ins >> 26) & 1u;
-            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) << 2;
+            int64_t imm19 = sext((ins >> 5) & 0x7ffffu, 19) * 4;
             uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(pc) + imm19);
             if (v == 1) {
                 switch (opc) {
@@ -1796,10 +1796,9 @@ struct Interp {
                         if (!sf) res = static_cast<uint32_t>(res);
                         break;
                     case 1: {
-                        int64_t p = static_cast<int64_t>(static_cast<int32_t>(a)) *
-                                    static_cast<int64_t>(static_cast<int32_t>(b));
-                        res = static_cast<uint64_t>((o0 == 0) ? (static_cast<int64_t>(acc) + p)
-                                                              : (static_cast<int64_t>(acc) - p));
+                        uint64_t p = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) *
+                                                           static_cast<int64_t>(static_cast<int32_t>(b)));
+                        res = (o0 == 0) ? acc + p : acc - p;
                         break;
                     }
                     case 2: {
@@ -2807,8 +2806,8 @@ struct Interp {
                     else if (u == 0u && op == 0x09u) r = (a == 0) ? mask : 0;
                     else if (u == 1u && op == 0x09u) r = (sa <= 0) ? mask : 0;
                     else if (u == 0u && op == 0x0au) r = (sa < 0) ? mask : 0;
-                    else if (u == 0u && op == 0x0bu) r = (sa < 0) ? (static_cast<uint64_t>(-sa) & mask) : a;
-                    else if (u == 1u && op == 0x0bu) r = static_cast<uint64_t>(-sa) & mask;
+                    else if (u == 0u && op == 0x0bu) r = (sa < 0) ? ((0u - static_cast<uint64_t>(sa)) & mask) : a;
+                    else if (u == 1u && op == 0x0bu) r = (0u - static_cast<uint64_t>(sa)) & mask;
                     else if (u == 0u && op == 0x07u) {
                         if (sa < 0) r = (esize == 64u && static_cast<uint64_t>(sa) == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
                         else r = a;
@@ -3483,7 +3482,7 @@ struct Interp {
             if (size == 3u && op == 0x08u) { cpu->v[rd][0] = ((u == 0u) ? (sa > 0) : (sa >= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
             if (size == 3u && op == 0x09u) { cpu->v[rd][0] = ((u == 0u) ? (a == 0ULL) : (sa <= 0)) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
             if (size == 3u && u == 0u && op == 0x0au) { cpu->v[rd][0] = (sa < 0) ? ~0ULL : 0ULL; cpu->v[rd][1] = 0; return 0; }
-            if (size == 3u && op == 0x0bu) { cpu->v[rd][0] = (u == 0u) ? (sa < 0 ? static_cast<uint64_t>(-sa) : a) : static_cast<uint64_t>(-sa); cpu->v[rd][1] = 0; return 0; }
+            if (size == 3u && op == 0x0bu) { cpu->v[rd][0] = (u == 0u && sa >= 0) ? a : 0u - static_cast<uint64_t>(sa); cpu->v[rd][1] = 0; return 0; }
             if (op == 0x07u) {
                 if (u == 0u) cpu->v[rd][0] = (sa < 0) ? ((esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize)) : a;
                 else cpu->v[rd][0] = (esize == 64u && a == 0x8000000000000000ULL) ? 0x7fffffffffffffffULL : sat_signed(-sa, esize);
