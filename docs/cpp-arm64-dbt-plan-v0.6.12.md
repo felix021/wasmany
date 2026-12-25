@@ -171,7 +171,39 @@ fuzzer 比较什么（读 `fuzz.js`/`native.c` 确认）：
 
 ## 3. Go 回退解释器不支持的 535 个硬件向量
 
-未完成
+### 3.1 分类
+
+方法（已验证）：在仓库副本里加一个临时测试，对 2,490 个向量逐个调用 `c.exec`，收集返回错误的指令字（恰好 535 个），反汇编后按指令类归并。12 类之和为 535。
+
+| # | 指令类 | 数量 | 架构扩展 | 真实应用中出现的可能性 | 本轮 |
+|---|---|---:|---|---|---|
+| 1 | 饱和/舍入移位：`SQSHL`/`UQSHL`/`SQSHLU`（立即数与寄存器）、`SQRSHL`/`UQRSHL`、标量 `SRSHL`/`URSHL` | 89 | ARMv8.0 | 高：编解码器、图像缩放、定点 DSP | 实现 |
+| 2 | 饱和/舍入缩窄移位：`SQSHRN`/`SQSHRUN`/`SQRSHRN`/`SQRSHRUN`/`UQSHRN`/`UQRSHRN`/`RSHRN`（含 `2` 形式与标量） | 70 | ARMv8.0 | 高：libjpeg-turbo、libwebp、libyuv、音频重采样 | 实现 |
+| 3 | 饱和倍乘：`SQDMULH`/`SQRDMULH`（标量与按元素）、`SQDMULL`/`SQDMLAL`/`SQDMLSL`（含 `2`）、`SQRDMLAH`/`SQRDMLSH` | 68 | ARMv8.0；后两个为 v8.1 RDM（36 个） | 高（定点乘：Opus、WebRTC、量化推理）；RDM 部分中 | 实现（共用一个 helper） |
+| 4 | 定点转换：带 `#fbits` 的 `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU`（标量 SIMD 与向量） | 63 | ARMv8.0（其中 `.4h/.8h/h` 形式属 FP16） | 高：音频采样格式转换、定点与浮点互转 | 实现非 FP16 的形式 |
+| 5 | 高半部缩窄算术：`ADDHN`/`SUBHN`/`RADDHN`/`RSUBHN`（含 `2`） | 24 | ARMv8.0 | 中高：libyuv、libwebp、alpha 混合 | 实现 |
+| 6 | `TBX`（1–4 表） | 16 | ARMv8.0 | 中高：查表、字符分类、字节重排 | 实现 |
+| 7 | 按元素的标量/向量浮点：`FMUL`/`FMLA`/`FMLS`/`FMULX` 的 `s`/`d`/`.2s`/`.4s` 按元素形式 | 8 | ARMv8.0 | 高：编译器对矩阵、向量数学的常规输出 | 实现 |
+| 8 | 点积与矩阵乘：`SDOT`/`UDOT`、`USDOT`/`SUDOT`、`SMMLA`/`UMMLA`/`USMMLA` | 16 | v8.2 DotProd、v8.6 I8MM | 中（DotProd，推理库）；低（I8MM）。都靠运行时检测，而引擎不通告 | 实现 `SDOT`/`UDOT`（2 个）；其余 14 个列为边界 |
+| 9 | 半精度算术（标量、向量、按元素；含 `FRINT*`、`FCVT*` 的 `h` 形式、`FMOV` 立即数 `.4h/.8h`） | 132 | v8.2 FP16 | 低：只在显式用 `_Float16` 或推理库的检测路径里 | 边界 |
+| 10 | 复数：`FCADD`、`FCMLA` | 25 | v8.3 FCMA | 低 | 边界 |
+| 11 | `FMLAL`/`FMLSL`（含 `2`，向量与按元素） | 16 | v8.2 FP16FML | 低 | 边界 |
+| 12 | `FRINT32X/Z`、`FRINT64X/Z` | 8 | v8.5 FRINTTS | 低 | 边界 |
+
+- 本轮实现：第 1–7 类全部（338 个中扣除第 4 类里的 FP16 形式）加 `SDOT`/`UDOT`。**第 4 类中 FP16 形式的确切个数未单独清点**，实现后以测试日志的「不支持」计数为准；预期从 535 降到约 200。
+- 列为边界：FP16、FCMA、FP16FML、FRINTTS、I8MM，以及第 2 节的 BF16。理由：引擎不向 guest 通告这些扩展（Android `AT_HWCAP=0x3`，iOS `hw.optional.*` 返回 -1），C++ 核心已全部支持（BF16 在本轮补上），Go 解释器只在没有 C++ 核心时使用。
+- 需要注意的不一致（已验证存在，影响未评估）：`pkg/hwsim/hwsim.go:957` 的 `/proc/cpuinfo` 文本通告了 `fphp asimdhp asimdrdm asimddp`，与 `AT_HWCAP=0x3` 矛盾。读 `/proc/cpuinfo` 做检测的库会在 Go 解释器下走到不支持的指令。改动：把该文本的特性行收敛到三个引擎共同支持的集合，并加一个测试断言「通告的特性 ⊆ Go 解释器支持的特性」。
+
+### 3.2 改动
+
+- `pkg/ios/arm64/isa_ext.go`（或新文件 `simd_sat.go`）：按「元素宽度 + 有无符号 + 舍入 + 饱和」参数化的通用 helper，覆盖第 1、2、3、5 类；`TBX`、定点转换、按元素浮点放进 `cpu.go`/`fp.go` 现有的解码分支。饱和时置 `FPSR.QC`（与第 2 节的字段一起落地）。
+- `hwvectors_test.go`：`go` 子测试把「不支持」的指令字按类输出，并对计数设上限（实现后的实际值），防止回退。
+- `docs/cpp-arm64-dbt-design.md` 7.3 节：把「Go 解释器缺更多扩展」改成上表的边界清单。
+
+### 3.3 风险与验收
+
+- 风险：饱和与舍入的边界（移位量为 0、等于或超过元素宽度、负移位量）最容易错；每个 helper 用现有硬件向量和 `simd` 类单指令 fuzz（对 Go 解释器跑，需要给 fuzz 工具加一个 Go 引擎入口，或在 Go 测试里读同一批用例）验证。
+- 验收：`TestHardwareVectors/go` 报告的不支持数 ≤ 205，且所有剩余项都属于上表的边界类（测试里断言）；Go 解释器执行的向量 0 个与硬件不符；`cpp_diff_test.go` 的 lockstep 对新指令 0 差异。
 
 ## 4. Go 调用边界（EXIT_TRAMPOLINE -> Go -> handler）
 
