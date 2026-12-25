@@ -92,10 +92,11 @@ type appSession struct {
 	authToken       string
 	rewrites        []urlRewrite
 	lastVideoSource string
-	onLog           js.Value
-	onUIUpdate      js.Value
-	onOpenURL       js.Value
-	onEvalJS        js.Value
+	onLog            js.Value
+	onUIUpdate       js.Value
+	onOpenURL        js.Value
+	onClipboardWrite js.Value
+	onEvalJS         js.Value
 	onNeedVSync     js.Value
 	onVFSChange     js.Value
 	stopCh          chan struct{}
@@ -410,6 +411,12 @@ func (s *appSession) emitOpenURL(u string) {
 	}
 }
 
+func (s *appSession) emitClipboardWrite(text string) {
+	if s.onClipboardWrite.Type() == js.TypeFunction {
+		s.onClipboardWrite.Invoke(text)
+	}
+}
+
 func (s *appSession) emitEvalJS(script string) {
 	if script != "" && s.onEvalJS.Type() == js.TypeFunction {
 		s.onEvalJS.Invoke(script)
@@ -491,7 +498,7 @@ func main() {
 				bopts.origin = orig.String()
 			}
 		}
-		var onLog, onUI, onOpenURL, onEvalJS, onNeedVSync, onVFSChange js.Value
+		var onLog, onUI, onOpenURL, onClipboardWrite, onEvalJS, onNeedVSync, onVFSChange js.Value
 
 		if len(args) >= 2 && args[1].Type() == js.TypeObject {
 			opts := args[1]
@@ -541,6 +548,9 @@ func main() {
 			}
 			if v := opts.Get("onOpenURL"); v.Type() == js.TypeFunction {
 				onOpenURL = v
+			}
+			if v := opts.Get("onClipboardWrite"); v.Type() == js.TypeFunction {
+				onClipboardWrite = v
 			}
 			if v := opts.Get("onEvalJS"); v.Type() == js.TypeFunction {
 				onEvalJS = v
@@ -636,10 +646,11 @@ func main() {
 				origin:      bopts.origin,
 				authToken:   bopts.authToken,
 				rewrites:    bopts.rewrites,
-				onLog:       onLog,
-				onUIUpdate:  onUI,
-				onOpenURL:   onOpenURL,
-				onEvalJS:    onEvalJS,
+				onLog:            onLog,
+				onUIUpdate:       onUI,
+				onOpenURL:        onOpenURL,
+				onClipboardWrite: onClipboardWrite,
+				onEvalJS:         onEvalJS,
 				onNeedVSync: onNeedVSync,
 				onVFSChange: onVFSChange,
 				stopCh:      make(chan struct{}),

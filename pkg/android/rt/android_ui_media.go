@@ -392,6 +392,11 @@ func (e *Env) RegisterAndroidUIMedia() {
 	v.RegisterNative("Landroid/app/Activity;", "isChild", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		return vm.BoolVal(false), nil
 	})
+	v.RegisterNative("Landroid/app/Activity;", "hasWindowFocus", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		focused := self != nil && !self.GetField("_finishing").Bool() && !self.GetField("_destroyed").Bool() &&
+			(e.TopAct == nil || e.TopAct == self)
+		return vm.BoolVal(focused), nil
+	})
 	v.RegisterNative("Landroid/app/Activity;", "setTitle", "(Ljava/lang/CharSequence;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_title", args[0])
 		return vm.NullVal(), nil

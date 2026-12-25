@@ -2363,12 +2363,113 @@
       if (!e.defaultPrevented) e.preventDefault();
     };
 
-    // Desktop Mouse -> Mobile Touch emulation (W3C Pointer + Touch Events) for mobile WebViews.
-    // Real touch input (pointerType === 'touch') passes through untouched.
+    // Desktop Mouse -> Mobile Touch hybrid emulation for mobile WebViews.
+    // - Real touch input (pointerType === 'touch') passes through untouched.
+    // - Elements that claim touchstart (preventDefault) or prefer touch (canvas / touch-action:none)
+    //   run in full touch mode (enabling drag handles, sliders, touch games).
+    // - Holding mouse still >= 450ms triggers mobile long-press (selection menus, context menus).
+    // - Immediate desktop mouse click-and-drag (< 450ms) cancels synthetic touch cleanly and
+    //   yields to native mouse drag-selection / drag-and-drop, while rapid multi-clicks stay native.
     let touchState = null;
     let nextTouchId = 1;
     let swallowMouseUpUntil = 0;
     let swallowTrustedClickUntil = 0;
+    let lastQuickTapUpAt = 0;
+    let lastQuickTapX = 0;
+    let lastQuickTapY = 0;
+    let lastUserActivationAt = 0;
+
+    const MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024;
+    const USER_GESTURE_WINDOW_MS = 5000;
+    const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+    const clipboardByteLength = (str) => (utf8Encoder ? utf8Encoder.encode(str).byteLength : str.length * 2);
+    const noteUserActivation = (e) => {
+      if (!e || e.isTrusted !== false) lastUserActivationAt = Date.now();
+    };
+    const makeDomErr = (msg, name) => {
+      try {
+        if (typeof DOMException === 'function') return new DOMException(msg, name);
+      } catch (_) {}
+      const err = new Error(msg);
+      err.name = name || 'Error';
+      return err;
+    };
+    const requestHostClipboardWrite = async (rawText) => {
+      if (!alive) throw makeDomErr('Page closed', 'AbortError');
+      const text = rawText === undefined || rawText === null ? '' : String(rawText);
+      if (clipboardByteLength(text) > MAX_CLIPBOARD_BYTES) {
+        throw makeDomErr('Clipboard text exceeds 2 MiB limit', 'DataError');
+      }
+      if (Date.now() - lastUserActivationAt > USER_GESTURE_WINDOW_MS) {
+        throw makeDomErr('Clipboard write requires a recent user gesture', 'NotAllowedError');
+      }
+      const res = await rpcCall({ type: 'clipboardWrite', text });
+      if (res && res.ok === false) {
+        throw makeDomErr(res.error || 'Clipboard write failed', 'NotAllowedError');
+      }
+    };
+    const origExecCommand = typeof Document !== 'undefined' && Document.prototype && typeof Document.prototype.execCommand === 'function'
+      ? Document.prototype.execCommand
+      : null;
+    const readSelectedTextForCopy = () => {
+      try {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') && typeof active.selectionStart === 'number' && typeof active.selectionEnd === 'number' && active.selectionEnd > active.selectionStart) {
+          return String(active.value || '').slice(active.selectionStart, active.selectionEnd);
+        }
+      } catch (_) {}
+      try {
+        const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed) return String(sel.toString() || '');
+      } catch (_) {}
+      return '';
+    };
+    const clipboardShimObj = {
+      writeText: (text) => requestHostClipboardWrite(text),
+      write: async (items) => {
+        if (!Array.isArray(items) || !items.length) {
+          throw makeDomErr('Clipboard items must be a non-empty array', 'NotAllowedError');
+        }
+        for (const item of items) {
+          if (item && typeof item.getType === 'function' && Array.isArray(item.types) && item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            const txt = blob && typeof blob.text === 'function' ? await blob.text() : '';
+            await requestHostClipboardWrite(txt);
+            return;
+          }
+        }
+        throw makeDomErr('Only text/plain clipboard items are supported', 'NotAllowedError');
+      },
+      readText: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
+      read: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
+    };
+    const applyClipboardShim = () => {
+      defineNavigatorProp('clipboard', () => clipboardShimObj);
+      if (origExecCommand && typeof Document !== 'undefined' && Document.prototype) {
+        try {
+          Document.prototype.execCommand = function (cmd, showUI, value) {
+            const isCopy = String(cmd || '').toLowerCase() === 'copy';
+            const selected = isCopy ? readSelectedTextForCopy() : '';
+            let ok = false;
+            try { ok = !!origExecCommand.call(this, cmd, showUI, value); } catch (_) {}
+            if (isCopy && selected && Date.now() - lastUserActivationAt <= USER_GESTURE_WINDOW_MS) {
+              requestHostClipboardWrite(selected).catch(() => {});
+              return true;
+            }
+            return ok;
+          };
+        } catch (_) {}
+      }
+    };
+
+    const isTouchPreferredTarget = (rawTarget) => {
+      let el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement || null;
+      while (el && el !== document.body && el !== document.documentElement) {
+        if (String(el.tagName || '').toUpperCase() === 'CANVAS') return true;
+        el = el.parentElement || null;
+      }
+      return false;
+    };
 
     const isTextEditableTarget = (rawTarget) => {
       let el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement || null;
@@ -2509,6 +2610,8 @@
         id: nextTouchId++,
         target,
         startedByPointer,
+        sentSynthPointer: false,
+        touchClaimed: isTouchPreferredTarget(target),
         startX: Number(e.clientX) || 0,
         startY: Number(e.clientY) || 0,
         lastX: Number(e.clientX) || 0,
@@ -2520,8 +2623,12 @@
         scrollEl: findScrollableAncestor(target),
       };
       touchState = st;
-      if (startedByPointer) dispatchSynthPointer('pointerdown', st, e);
       st.startPrevented = !dispatchSynthTouch('touchstart', st, e);
+      if (st.startPrevented) st.touchClaimed = true;
+      if (startedByPointer && st.touchClaimed) {
+        st.sentSynthPointer = true;
+        dispatchSynthPointer('pointerdown', st, e);
+      }
       return st;
     };
 
@@ -2532,10 +2639,23 @@
       const dy = cy - st.lastY;
       st.lastX = cx;
       st.lastY = cy;
-      if (!st.moved && Math.hypot(cx - st.startX, cy - st.startY) >= 8) {
+      const dist = Math.hypot(cx - st.startX, cy - st.startY);
+      if (!st.moved && dist >= 4) {
         st.moved = true;
+        if (!st.touchClaimed) {
+          if (Date.now() - st.startTime < 450) {
+            // Immediate desktop mouse drag: cancel synthetic touch cleanly before selection starts
+            // and yield to native mouse drag-selection.
+            touchState = null;
+            dispatchSynthTouch('touchcancel', st, e);
+            return false;
+          }
+          // Drag started after long-press threshold: promote to claimed touch drag.
+          st.touchClaimed = true;
+        }
       }
-      if (viaPointer) dispatchSynthPointer('pointermove', st, e);
+      if (!st.touchClaimed) return false;
+      if (viaPointer && st.sentSynthPointer) dispatchSynthPointer('pointermove', st, e);
       const moveAllowed = dispatchSynthTouch('touchmove', st, e);
       if (!moveAllowed) st.movePrevented = true;
       if (st.moved && !st.startPrevented && !st.movePrevented && st.scrollEl) {
@@ -2544,70 +2664,113 @@
           if (dx && st.scrollEl.scrollWidth > st.scrollEl.clientWidth + 1) st.scrollEl.scrollLeft -= dx;
         } catch (_) {}
       }
+      return true;
     };
 
     const endMouseTouch = (st, e, isCancel, viaPointer) => {
       touchState = null;
-      if (viaPointer) dispatchSynthPointer(isCancel ? 'pointercancel' : 'pointerup', st, e);
-      const endAllowed = dispatchSynthTouch(isCancel ? 'touchcancel' : 'touchend', st, e);
       const elapsed = Date.now() - st.startTime;
-      const suppressClick = isCancel || st.moved || st.startPrevented || !endAllowed || elapsed >= 450;
-      if (suppressClick) {
-        swallowTrustedClickUntil = Date.now() + 250;
+      if (viaPointer && st.sentSynthPointer) {
+        dispatchSynthPointer(isCancel ? 'pointercancel' : 'pointerup', st, e);
       }
+      const endAllowed = dispatchSynthTouch(isCancel ? 'touchcancel' : 'touchend', st, e);
+      const longPress = elapsed >= 450 && !st.moved;
+      const claimedEnd = st.touchClaimed || longPress || !endAllowed;
+      if (!isCancel && !st.moved && !claimedEnd) {
+        lastQuickTapUpAt = Date.now();
+        lastQuickTapX = Number(e.clientX) || st.lastX;
+        lastQuickTapY = Number(e.clientY) || st.lastY;
+      }
+      if (claimedEnd) {
+        if (viaPointer) swallowMouseUpUntil = Date.now() + 120;
+        if (isCancel || st.moved || st.startPrevented || !endAllowed || longPress) {
+          swallowTrustedClickUntil = Date.now() + 250;
+        }
+      }
+      return claimedEnd;
+    };
+
+    const isRapidMultiClick = (e) => {
+      if ((Number(e.detail) || 0) >= 2) return true;
+      const now = Date.now();
+      if (now - lastQuickTapUpAt < 450) {
+        const cx = Number(e.clientX) || 0;
+        const cy = Number(e.clientY) || 0;
+        if (Math.hypot(cx - lastQuickTapX, cy - lastQuickTapY) < 14) return true;
+      }
+      return false;
     };
 
     const onTouchEmulPointerDown = (e) => {
       if (!mobileEnv.enabled || !mobileEnv.touchEmulation) return;
       if (!e.isTrusted || e.pointerType !== 'mouse' || e.button !== 0) return;
+      swallowMouseUpUntil = 0;
+      swallowTrustedClickUntil = 0;
       if (isTextEditableTarget(e.target)) return;
       if (touchState) endMouseTouch(touchState, e, true, touchState.startedByPointer);
-      e.stopImmediatePropagation();
-      startMouseTouch(e, true);
+      if (isRapidMultiClick(e)) return;
+      const st = startMouseTouch(e, true);
+      if (st && st.touchClaimed) e.stopImmediatePropagation();
     };
     const onTouchEmulPointerMove = (e) => {
       if (!touchState || !touchState.startedByPointer) return;
       if (!e.isTrusted || e.pointerType !== 'mouse') return;
-      e.stopImmediatePropagation();
-      moveMouseTouch(touchState, e, true);
+      const claimed = moveMouseTouch(touchState, e, true);
+      if (claimed) e.stopImmediatePropagation();
     };
     const onTouchEmulPointerUp = (e) => {
       if (!touchState || !touchState.startedByPointer) return;
       if (!e.isTrusted || e.pointerType !== 'mouse') return;
-      e.stopImmediatePropagation();
-      swallowMouseUpUntil = Date.now() + 120;
-      endMouseTouch(touchState, e, e.type === 'pointercancel', true);
+      const claimed = endMouseTouch(touchState, e, e.type === 'pointercancel', true);
+      if (claimed) e.stopImmediatePropagation();
     };
     const onTouchEmulMouseDown = (e) => {
       if (!mobileEnv.enabled || !mobileEnv.touchEmulation) return;
       if (!e.isTrusted || e.button !== 0) return;
       if (touchState && touchState.startedByPointer) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        if (touchState.touchClaimed) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
         return;
       }
+      swallowMouseUpUntil = 0;
+      swallowTrustedClickUntil = 0;
       if (isTextEditableTarget(e.target)) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      startMouseTouch(e, false);
+      if (isRapidMultiClick(e)) return;
+      const st = startMouseTouch(e, false);
+      if (st && st.touchClaimed) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
     };
     const onTouchEmulMouseMove = (e) => {
       if (!touchState || !e.isTrusted) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      if (!touchState.startedByPointer) {
-        moveMouseTouch(touchState, e, false);
+      if (touchState.startedByPointer) {
+        if (touchState.touchClaimed) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
+      const claimed = moveMouseTouch(touchState, e, false);
+      if (claimed) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
       }
     };
     const onTouchEmulMouseUp = (e) => {
       if (!e.isTrusted) return;
       if (touchState && !touchState.startedByPointer) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        endMouseTouch(touchState, e, false, false);
+        const claimed = endMouseTouch(touchState, e, false, false);
+        if (claimed) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
         return;
       }
       if (swallowMouseUpUntil > Date.now()) {
+        swallowMouseUpUntil = 0;
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -2693,7 +2856,11 @@
       const installBridges = () => {
         reapplyStorage();
         applyMobileNavigatorSpoof();
+        applyClipboardShim();
         window.addEventListener('message', onWindowThemeMessage);
+        for (const evType of ['pointerdown', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'click', 'keydown']) {
+          window.addEventListener(evType, noteUserActivation, true);
+        }
         if (mobileEnv.enabled) {
           window.addEventListener('contextmenu', onMobileContextMenuBubble, false);
           window.addEventListener('pointerdown', onTouchEmulPointerDown, true);
@@ -3168,19 +3335,47 @@
     }
   }
 
+  const MAX_HOST_CLIPBOARD_BYTES = 2 * 1024 * 1024;
+  async function writeHostClipboardText(rawText) {
+    const text = rawText === undefined || rawText === null ? '' : String(rawText);
+    const byteLen = typeof TextEncoder === 'function' ? new TextEncoder().encode(text).byteLength : text.length * 2;
+    if (byteLen > MAX_HOST_CLIPBOARD_BYTES) {
+      throw new Error('Clipboard text exceeds 2 MiB limit');
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (_) {}
+    }
+    const prevActive = document.activeElement;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    let ok = false;
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      ok = !!document.execCommand('copy');
+    } finally {
+      ta.remove();
+      if (prevActive && typeof prevActive.focus === 'function') {
+        try { prevActive.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+    if (!ok) throw new Error('Host clipboard write failed');
+  }
+
   async function copyTextWithFeedback(text, btn) {
     try {
-      await navigator.clipboard.writeText(text);
-    } catch (_) {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-    }
+      await writeHostClipboardText(text);
+    } catch (_) {}
     if (btn) {
       const prev = btn.textContent;
       btn.textContent = t('copied');
@@ -4768,6 +4963,8 @@
             }
           } else if (msg.type === 'openUrl') {
             this.requestOpenURL(msg.url, msg.source || 'native');
+          } else if (msg.type === 'clipboardWrite') {
+            writeHostClipboardText(msg.text || '').catch(() => {});
           } else if (msg.type === 'evalJs') {
             this.handleEvalJS(msg.script, msg.viewId, msg.revision, msg.request);
           } else if (msg.type === 'gpuActivated') {
@@ -6357,6 +6554,23 @@
               try { result = await ctl.loadDynamicElement(msg.href, msg.mimeType); } catch (_) {}
             }
             try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result }); } catch (_) {}
+            break;
+          }
+          case 'clipboardWrite': {
+            const text = typeof msg.text === 'string' ? msg.text : String(msg.text ?? '');
+            try {
+              await writeHostClipboardText(text);
+              this.callWorker('setClipboard', { text }).catch(() => {});
+              try { port.postMessage({ type: 'rpcReply', reqId: msg.reqId, result: { ok: true } }); } catch (_) {}
+            } catch (err) {
+              try {
+                port.postMessage({
+                  type: 'rpcReply',
+                  reqId: msg.reqId,
+                  result: { ok: false, error: String((err && err.message) || err) },
+                });
+              } catch (_) {}
+            }
             break;
           }
           case 'openUrl':

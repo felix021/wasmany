@@ -1022,6 +1022,14 @@ func (e *Env) registerUIKitClasses() {
 
 	// UIPasteboard
 	pbSingleton := rt.AllocHostObj("UIPasteboard", nil)
+	var pbChangeCount int64
+	setPasteboardString := func(text string) {
+		e.Clipboard = text
+		pbChangeCount++
+		if e.OnClipboardWrite != nil {
+			e.OnClipboardWrite(text)
+		}
+	}
 	rt.AddClassMethod("UIPasteboard", "generalPasteboard", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = pbSingleton
 	})
@@ -1033,7 +1041,41 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = rt.MakeNSString(e.Clipboard)
 	})
 	rt.AddMethod("UIPasteboard", "setString:", func(rt *objc.Runtime, self uint64, sel string) {
-		e.Clipboard = rt.GoString(rt.CPU.X[2])
+		setPasteboardString(rt.GoString(rt.CPU.X[2]))
+	})
+	rt.AddMethod("UIPasteboard", "hasStrings", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.Clipboard != "" {
+			rt.CPU.X[0] = 1
+		} else {
+			rt.CPU.X[0] = 0
+		}
+	})
+	rt.AddMethod("UIPasteboard", "strings", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.Clipboard == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString(e.Clipboard)})
+	})
+	rt.AddMethod("UIPasteboard", "setStrings:", func(rt *objc.Runtime, self uint64, sel string) {
+		if arr := e.ReadNSArray(rt.CPU.X[2]); len(arr) > 0 {
+			setPasteboardString(rt.GoString(arr[0]))
+		} else {
+			setPasteboardString("")
+		}
+	})
+	rt.AddMethod("UIPasteboard", "setValue:forPasteboardType:", func(rt *objc.Runtime, self uint64, sel string) {
+		setPasteboardString(rt.GoString(rt.CPU.X[2]))
+	})
+	rt.AddMethod("UIPasteboard", "valueForPasteboardType:", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.Clipboard == "" {
+			rt.CPU.X[0] = 0
+			return
+		}
+		rt.CPU.X[0] = rt.MakeNSString(e.Clipboard)
+	})
+	rt.AddMethod("UIPasteboard", "changeCount", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = uint64(pbChangeCount)
 	})
 
 	// UIColor
