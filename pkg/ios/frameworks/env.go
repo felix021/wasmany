@@ -77,8 +77,9 @@ type Env struct {
 	controllerTransition bool
 
 	// UI events callback (for Wasm browser bridge)
-	OnUIUpdate  func()
-	OnOpenURL   func(url string)
+	OnUIUpdate       func()
+	OnOpenURL        func(url string)
+	OnClipboardWrite func(text string)
 	OnPlayVideo func(url string, playerPtr uint64)
 	OnLoadWeb      func(url string, html string, baseURL string, webViewPtr uint64)
 	OnEvalJS       func(script string)

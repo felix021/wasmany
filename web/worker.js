@@ -648,6 +648,7 @@ self.onmessage = async (ev) => {
           self.postMessage({ type: 'ui', snapshot: snapJSON });
         },
         onOpenURL: (url) => self.postMessage({ type: 'openUrl', url: String(url), source: 'native' }),
+        onClipboardWrite: (text) => self.postMessage({ type: 'clipboardWrite', text: String(text == null ? '' : text) }),
         onEvalJS: (script, viewId, revision, request) => self.postMessage({ type: 'evalJs', script: String(script), viewId, revision, request }),
         onNeedVSync: delayMs => self.postMessage({ type: 'needVSync', delayMs }),
         onVFSChange: (op, path, u8) => {

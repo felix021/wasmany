@@ -1177,17 +1177,22 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     fireL(mobWinListeners, 'contextmenu', cmEv, false);
     assert.equal(cmEv.defaultPrevented, true, 'unhandled contextmenu in mobile WebView must be prevented');
 
-    // Desktop primary mouse drag synthesizes touchstart -> touchmove -> touchend and swallows trailing click
+    // Clipboard write without any prior user gesture must be rejected (prevents silent background hijack)
+    await assert.rejects(() => mobCtx2.navigator.clipboard.writeText('unsolicited'), /NotAllowedError|user gesture/i);
+
+    // 1. Touch-claimed element (touchstart calls preventDefault, e.g. selection handle / touch slider):
+    //    suppresses mousedown, synthesizes touchstart -> touchmove -> touchend, swallows trailing click.
     const dispatched = [];
-    const fakeTermEl = {
+    const fakeTouchHandle = {
       nodeType: 1,
       tagName: 'DIV',
       dispatchEvent(ev) {
         dispatched.push({ type: ev.type, touches: ev.touches?.length ?? -1, changed: ev.changedTouches?.length ?? -1 });
-        return true;
+        if (ev.type === 'touchstart') ev.preventDefault();
+        return !ev.defaultPrevented;
       },
     };
-    const mkMouse = (type, x, y) => ({
+    const mkMouse = (type, x, y, target = fakeTouchHandle, extra = {}) => ({
       type,
       isTrusted: true,
       button: 0,
@@ -1195,42 +1200,91 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
       clientY: y,
       screenX: x,
       screenY: y,
-      target: fakeTermEl,
+      target,
       defaultPrevented: false,
       _stoppedImmediate: false,
       preventDefault() { this.defaultPrevented = true; },
       stopImmediatePropagation() { this._stoppedImmediate = true; },
+      ...extra,
     });
-    const md = mkMouse('mousedown', 100, 100);
-    fireL(mobWinListeners, 'mousedown', md, true);
-    assert.equal(md.defaultPrevented, true, 'mousedown on non-input target must be prevented while touch-emulating');
-    const mm = mkMouse('mousemove', 100, 130);
-    fireL(mobWinListeners, 'mousemove', mm, true);
-    const mu = mkMouse('mouseup', 100, 130);
-    fireL(mobWinListeners, 'mouseup', mu, true);
+    const mdHandle = mkMouse('mousedown', 100, 100, fakeTouchHandle);
+    fireL(mobWinListeners, 'mousedown', mdHandle, true);
+    assert.equal(mdHandle.defaultPrevented, true, 'mousedown on touch-claimed handle must be prevented');
+    fireL(mobWinListeners, 'mousemove', mkMouse('mousemove', 100, 130, fakeTouchHandle), true);
+    fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 100, 130, fakeTouchHandle), true);
     assert.deepEqual(
       dispatched.map((d) => d.type),
       ['touchstart', 'touchmove', 'touchend'],
-      'mouse press/drag/release must synthesize W3C touchstart/touchmove/touchend'
+      'touch-claimed drag must synthesize W3C touchstart/touchmove/touchend'
     );
     assert.equal(dispatched[0].touches, 1);
     assert.equal(dispatched[2].touches, 0);
     assert.equal(dispatched[2].changed, 1);
-    // Trailing trusted click after drag must be swallowed
-    const clickAfterDrag = mkMouse('click', 100, 130);
-    fireL(mobWinListeners, 'click', clickAfterDrag, true);
-    assert.equal(clickAfterDrag.defaultPrevented, true, 'trailing trusted click after drag must be swallowed');
+    const clickAfterHandleDrag = mkMouse('click', 100, 130, fakeTouchHandle);
+    fireL(mobWinListeners, 'click', clickAfterHandleDrag, true);
+    assert.equal(clickAfterHandleDrag.defaultPrevented, true, 'trailing trusted click after touch-claimed drag must be swallowed');
 
-    // Editable <input type="text"> is NOT intercepted by mouse-to-touch emulation
+    // 2. Immediate desktop mouse drag on non-touch-claimed text/terminal element:
+    //    leaves mousedown/mousemove/mouseup native for drag-selection and emits touchcancel on move >= 6px.
+    const textDispatched = [];
+    const fakeTermEl = {
+      nodeType: 1,
+      tagName: 'DIV',
+      dispatchEvent(ev) {
+        textDispatched.push(ev.type);
+        return true;
+      },
+    };
+    const mdText = mkMouse('mousedown', 20, 20, fakeTermEl);
+    fireL(mobWinListeners, 'mousedown', mdText, true);
+    assert.equal(mdText.defaultPrevented, false, 'mousedown on normal text must stay native for focus & drag-select');
+    const mmText = mkMouse('mousemove', 60, 20, fakeTermEl);
+    fireL(mobWinListeners, 'mousemove', mmText, true);
+    assert.equal(mmText.defaultPrevented, false, 'immediate desktop mouse drag must flow natively');
+    const muText = mkMouse('mouseup', 60, 20, fakeTermEl);
+    fireL(mobWinListeners, 'mouseup', muText, true);
+    assert.equal(muText.defaultPrevented, false, 'mouseup after desktop drag must stay native');
+    assert.deepEqual(textDispatched, ['touchstart', 'touchcancel'], 'immediate desktop drag cancels pending synthetic touch cleanly');
+
+    // 3. Rapid double-click skips synthetic touchstart/touchend so native word selection is not cleared
+    textDispatched.length = 0;
+    fireL(mobWinListeners, 'mousedown', mkMouse('mousedown', 80, 20, fakeTermEl, { detail: 2 }), true);
+    fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 80, 20, fakeTermEl, { detail: 2 }), true);
+    assert.deepEqual(textDispatched, [], 'double-click must not synthesize touch events');
+
+    // 4. Editable <input type="text"> is NOT intercepted by mouse-to-touch emulation
     const fakeInput = { nodeType: 1, tagName: 'INPUT', type: 'text', dispatchEvent() { dispatched.push({ type: 'input-touch' }); return true; } };
-    const mdInput = { ...mkMouse('mousedown', 50, 50), target: fakeInput };
+    const mdInput = mkMouse('mousedown', 50, 50, fakeInput);
     fireL(mobWinListeners, 'mousedown', mdInput, true);
     assert.equal(mdInput.defaultPrevented, false, 'text <input> mousedown must remain native for caret/focus');
+
+    // 5. Sandboxed WebView clipboard bridge over MessagePort (gesture-gated, size-capped, readText blocked, survives document.open)
+    const clipMsgs = [];
+    chMob.port1.onmessage = (ev) => {
+      const m = ev.data;
+      if (m && m.type === 'clipboardWrite') {
+        clipMsgs.push(m.text);
+        chMob.port1.postMessage({ type: 'rpcReply', reqId: m.reqId, result: { ok: true } });
+      }
+    };
+    // readText is always blocked in opaque sandboxed WebView
+    await assert.rejects(() => mobCtx2.navigator.clipboard.readText(), /NotAllowedError|disabled/i);
+    // writeText without recent user gesture is rejected (reset by mounting a fresh context or testing >2 MiB first)
+    await assert.rejects(() => mobCtx2.navigator.clipboard.writeText('x'.repeat(2 * 1024 * 1024 + 16)), /2 MiB|DataError/i);
+    // writeText WITH recent user gesture (from our mousedown/click above) succeeds over MessagePort
+    await mobCtx2.navigator.clipboard.writeText('copied-from-guest');
+    assert.deepEqual(clipMsgs, ['copied-from-guest'], 'navigator.clipboard.writeText must forward text over MessagePort');
+
+    // Survives document.open() reload
+    vm.runInContext('document.open(); document.write("<html><body>reloaded-2</body></html>"); document.close();', mobCtx2);
+    fireL(mobWinListeners, 'click', mkMouse('click', 10, 10, fakeTermEl), true);
+    await mobCtx2.navigator.clipboard.writeText('after-reload');
+    assert.deepEqual(clipMsgs, ['copied-from-guest', 'after-reload'], 'clipboard bridge must survive document.open() reload');
 
     // Live toggle off via MessagePort disables mouse-to-touch interception
     chMob.port1.postMessage({ type: 'touchEmulation', enabled: false });
     await new Promise((r) => setTimeout(r, 15));
-    const mdOff = mkMouse('mousedown', 120, 120);
+    const mdOff = mkMouse('mousedown', 120, 120, fakeTouchHandle);
     fireL(mobWinListeners, 'mousedown', mdOff, true);
     assert.equal(mdOff.defaultPrevented, false, 'disabling touchEmulation must let desktop mousedown pass through');
 

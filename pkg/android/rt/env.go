@@ -807,9 +807,10 @@ type Env struct {
 	Prefs           map[string]map[string]any
 	prefObjects     map[string]*vm.Object
 	prefListeners   map[string][]*vm.Object
-	SavePreferences preferences.Save
-	Clipboard       string
-	LastToast            string
+	SavePreferences  preferences.Save
+	Clipboard        string
+	OnClipboardWrite func(text string)
+	LastToast        string
 	optionsMenuAct       *vm.Object
 	optionsMenuGen       uint64
 	optionsMenuChecked   uint64

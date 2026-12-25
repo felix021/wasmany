@@ -111,6 +111,7 @@ func (s *appSession) bootIOS(pkgBytes []byte, bopts bootOptions, sharedHW *hwsim
 		s.mu.Lock()
 	}
 	env.OnOpenURL = s.emitOpenURL
+	env.OnClipboardWrite = s.emitClipboardWrite
 	env.OnEvalJS = s.emitEvalJS
 	env.OnEvaluateJS = func(script string, viewID, revision, reqID uint64) {
 		s.emitEvalJSRequest(script, viewID, revision, reqID)

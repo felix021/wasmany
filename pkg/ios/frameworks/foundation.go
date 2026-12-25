@@ -498,6 +498,7 @@ func (e *Env) registerFoundationCFunctions() {
 		}
 		return len(cfBlocks) > 0
 	}
+	var scheduleCFWake func()
 	// WithRunLoopCycle brackets any main-thread guest callback in a true Apple
 	// CFRunLoop wake pass (AfterWaiting -> BeforeTimers -> BeforeSources -> work ->
 	// BeforeWaiting), preventing frameworks like Rust tao/wry from observing
@@ -542,9 +543,12 @@ func (e *Env) registerFoundationCFunctions() {
 			fireCFObservers(0x04)
 			drainSignaledCFSources()
 		}
+		if hasPendingCFWork(time.Now()) {
+			scheduleCFWake()
+		}
 	}
 	rt.OnMainQueueDispatch = e.WithRunLoopCycle
-	scheduleCFWake := func() {
+	scheduleCFWake = func() {
 		if !cfRunLoopStarted {
 			if cfWakePending {
 				return

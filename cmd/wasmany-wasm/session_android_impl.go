@@ -102,6 +102,7 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	}
 	env.OnUIUpdate = s.emitUI
 	env.OnOpenURL = s.emitOpenURL
+	env.OnClipboardWrite = s.emitClipboardWrite
 	if s.onEvalJS.Type() == js.TypeFunction {
 		env.OnEvaluateJS = func(script string, viewID, revision, request uint64) {
 			s.onEvalJS.Invoke(script, float64(viewID), float64(revision), float64(request))

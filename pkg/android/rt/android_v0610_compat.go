@@ -1247,13 +1247,67 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		}
 	})
 
-	// ClipData & ClipData$Item
+	// ClipData, ClipData$Item, ClipDescription & ClipboardManager
 	const clipDataClass = "Landroid/content/ClipData;"
 	const clipItemClass = "Landroid/content/ClipData$Item;"
+	const clipDescClass = "Landroid/content/ClipDescription;"
+	const clipMgrClass = "Landroid/content/ClipboardManager;"
+	const legacyClipMgrClass = "Landroid/text/ClipboardManager;"
 	v.RegisterHostClass(clipDataClass, "Ljava/lang/Object;", "Landroid/os/Parcelable;")
 	v.RegisterHostClass(clipItemClass, "Ljava/lang/Object;")
+	v.RegisterHostClass(clipDescClass, "Ljava/lang/Object;", "Landroid/os/Parcelable;")
+	v.RegisterHostClass(clipMgrClass, "Ljava/lang/Object;")
+	v.RegisterHostClass(legacyClipMgrClass, "Ljava/lang/Object;")
+	makeClipDesc := func(label vm.Val, mimes []string) *vm.Object {
+		desc := v.NewObject(clipDescClass)
+		desc.SetField("_label", label)
+		desc.Data = mimes
+		return desc
+	}
+	makePlainTextClip := func(label, text string) *vm.Object {
+		cd := v.NewObject(clipDataClass)
+		it := v.NewObject(clipItemClass)
+		it.SetField("_text", vm.RefVal(v.NewString(text)))
+		labelVal := vm.RefVal(v.NewString(label))
+		cd.SetField("_label", labelVal)
+		cd.SetField("_desc", vm.RefVal(makeClipDesc(labelVal, []string{"text/plain"})))
+		cd.Data = []*vm.Object{it}
+		return cd
+	}
+	v.RegisterNative(clipDescClass, "getLabel", "()Ljava/lang/CharSequence;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_label"), nil
+	})
+	v.RegisterNative(clipDescClass, "getMimeTypeCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if mimes, ok := self.Data.([]string); ok {
+			return vm.IntVal(int32(len(mimes))), nil
+		}
+		return vm.IntVal(0), nil
+	})
+	v.RegisterNative(clipDescClass, "getMimeType", "(I)Ljava/lang/String;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		idx := int(args[0].Int())
+		if mimes, ok := self.Data.([]string); ok && idx >= 0 && idx < len(mimes) {
+			return vm.RefVal(v.NewString(mimes[idx])), nil
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(clipDescClass, "hasMimeType", "(Ljava/lang/String;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		want := v.GoString(args[0].Ref)
+		if mimes, ok := self.Data.([]string); ok {
+			for _, m := range mimes {
+				if m == want || (strings.HasSuffix(want, "/*") && strings.HasPrefix(m, strings.TrimSuffix(want, "*"))) {
+					return vm.BoolVal(true), nil
+				}
+			}
+		}
+		return vm.BoolVal(false), nil
+	})
 	v.RegisterNative(clipItemClass, "<init>", "(Ljava/lang/CharSequence;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		self.SetField("_text", args[0])
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(clipItemClass, "<init>", "(Ljava/lang/CharSequence;Ljava/lang/String;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		self.SetField("_text", args[0])
+		self.SetField("_html", args[1])
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative(clipItemClass, "<init>", "(Landroid/content/Intent;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1267,17 +1321,42 @@ func (e *Env) RegisterAndroidV0610Compat() {
 	v.RegisterNative(clipItemClass, "getText", "()Ljava/lang/CharSequence;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_text"), nil
 	})
+	v.RegisterNative(clipItemClass, "getHtmlText", "()Ljava/lang/String;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return self.GetField("_html"), nil
+	})
 	v.RegisterNative(clipItemClass, "getIntent", "()Landroid/content/Intent;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_intent"), nil
 	})
 	v.RegisterNative(clipItemClass, "getUri", "()Landroid/net/Uri;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return self.GetField("_uri"), nil
 	})
+	v.RegisterNative(clipItemClass, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", func(v *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if t := self.GetField("_text"); t.Ref != nil {
+			return t, nil
+		}
+		if u := self.GetField("_uri"); u.Ref != nil {
+			if s, exc := v.CallVirtual(u.Ref, "toString", "()Ljava/lang/String;"); exc == nil && s.Ref != nil {
+				return s, nil
+			}
+		}
+		return vm.RefVal(v.NewString("")), nil
+	})
 	v.RegisterNative(clipDataClass, "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 		cd := v.NewObject(clipDataClass)
 		it := v.NewObject(clipItemClass)
 		it.SetField("_text", args[1])
 		cd.SetField("_label", args[0])
+		cd.SetField("_desc", vm.RefVal(makeClipDesc(args[0], []string{"text/plain"})))
+		cd.Data = []*vm.Object{it}
+		return vm.RefVal(cd), nil
+	})
+	v.RegisterNative(clipDataClass, "newHtmlText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/String;)Landroid/content/ClipData;", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cd := v.NewObject(clipDataClass)
+		it := v.NewObject(clipItemClass)
+		it.SetField("_text", args[1])
+		it.SetField("_html", args[2])
+		cd.SetField("_label", args[0])
+		cd.SetField("_desc", vm.RefVal(makeClipDesc(args[0], []string{"text/html", "text/plain"})))
 		cd.Data = []*vm.Object{it}
 		return vm.RefVal(cd), nil
 	})
@@ -1286,6 +1365,7 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		it := v.NewObject(clipItemClass)
 		it.SetField("_intent", args[1])
 		cd.SetField("_label", args[0])
+		cd.SetField("_desc", vm.RefVal(makeClipDesc(args[0], []string{"text/vnd.android.intent"})))
 		cd.Data = []*vm.Object{it}
 		return vm.RefVal(cd), nil
 	})
@@ -1294,8 +1374,22 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		it := v.NewObject(clipItemClass)
 		it.SetField("_uri", args[1])
 		cd.SetField("_label", args[0])
+		cd.SetField("_desc", vm.RefVal(makeClipDesc(args[0], []string{"text/uri-list"})))
 		cd.Data = []*vm.Object{it}
 		return vm.RefVal(cd), nil
+	})
+	v.RegisterNative(clipDataClass, "addItem", "(Landroid/content/ClipData$Item;)V", func(_ *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		if args[0].Ref != nil {
+			items, _ := self.Data.([]*vm.Object)
+			self.Data = append(items, args[0].Ref)
+		}
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(clipDataClass, "getDescription", "()Landroid/content/ClipDescription;", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if d := self.GetField("_desc"); d.Ref != nil {
+			return d, nil
+		}
+		return vm.RefVal(makeClipDesc(self.GetField("_label"), []string{"text/plain"})), nil
 	})
 	v.RegisterNative(clipDataClass, "getItemCount", "()I", func(_ *vm.VM, self *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		if items, ok := self.Data.([]*vm.Object); ok {
@@ -1308,6 +1402,81 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		if items, ok := self.Data.([]*vm.Object); ok && idx >= 0 && idx < len(items) {
 			return vm.RefVal(items[idx]), nil
 		}
+		return vm.NullVal(), nil
+	})
+	setClipboardText := func(text string) {
+		e.Clipboard = text
+		if e.OnClipboardWrite != nil {
+			e.OnClipboardWrite(text)
+		}
+	}
+	extractCharSeqText := func(v *vm.VM, obj *vm.Object) string {
+		if obj == nil {
+			return ""
+		}
+		if s := v.GoString(obj); s != "" || obj.Class == nil || obj.Class.Descriptor == "Ljava/lang/String;" {
+			return s
+		}
+		if res, exc := v.CallVirtual(obj, "toString", "()Ljava/lang/String;"); exc == nil && res.Ref != nil {
+			return v.GoString(res.Ref)
+		}
+		return ""
+	}
+	v.RegisterNative(clipMgrClass, "setPrimaryClip", "(Landroid/content/ClipData;)V", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+		cd := args[0].Ref
+		if cd == nil {
+			setClipboardText("")
+			return vm.NullVal(), nil
+		}
+		text := ""
+		if items, ok := cd.Data.([]*vm.Object); ok && len(items) > 0 && items[0] != nil {
+			if tv := items[0].GetField("_text"); tv.Ref != nil {
+				text = extractCharSeqText(v, tv.Ref)
+			} else if uv := items[0].GetField("_uri"); uv.Ref != nil {
+				text = extractCharSeqText(v, uv.Ref)
+			}
+		}
+		setClipboardText(text)
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(clipMgrClass, "getPrimaryClip", "()Landroid/content/ClipData;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if e.Clipboard == "" {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(makePlainTextClip("clipboard", e.Clipboard)), nil
+	})
+	v.RegisterNative(clipMgrClass, "hasPrimaryClip", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.BoolVal(e.Clipboard != ""), nil
+	})
+	v.RegisterNative(clipMgrClass, "getPrimaryClipDescription", "()Landroid/content/ClipDescription;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		if e.Clipboard == "" {
+			return vm.NullVal(), nil
+		}
+		return vm.RefVal(makeClipDesc(vm.RefVal(v.NewString("clipboard")), []string{"text/plain"})), nil
+	})
+	v.RegisterNative(clipMgrClass, "clearPrimaryClip", "()V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		setClipboardText("")
+		return vm.NullVal(), nil
+	})
+	for _, cls := range []string{clipMgrClass, legacyClipMgrClass} {
+		v.RegisterNative(cls, "getText", "()Ljava/lang/CharSequence;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			if e.Clipboard == "" {
+				return vm.NullVal(), nil
+			}
+			return vm.RefVal(v.NewString(e.Clipboard)), nil
+		})
+		v.RegisterNative(cls, "setText", "(Ljava/lang/CharSequence;)V", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			setClipboardText(extractCharSeqText(v, args[0].Ref))
+			return vm.NullVal(), nil
+		})
+		v.RegisterNative(cls, "hasText", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+			return vm.BoolVal(e.Clipboard != ""), nil
+		})
+	}
+	v.RegisterNative(clipMgrClass, "addPrimaryClipChangedListener", "(Landroid/content/ClipboardManager$OnPrimaryClipChangedListener;)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
+		return vm.NullVal(), nil
+	})
+	v.RegisterNative(clipMgrClass, "removePrimaryClipChangedListener", "(Landroid/content/ClipboardManager$OnPrimaryClipChangedListener;)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
 		return vm.NullVal(), nil
 	})
 
