@@ -2378,6 +2378,44 @@
     let lastQuickTapX = 0;
     let lastQuickTapY = 0;
     let lastUserActivationAt = 0;
+    let inSpeculativeTouchStart = false;
+    let currentSpeculativeMouseDown = null;
+    let lastCopyEventText = null;
+
+    const wrapSpeculativeAddRemove = (targetObj) => {
+      if (!targetObj || typeof targetObj.addEventListener !== 'function' || targetObj.__wasmanySpecHooked) return;
+      const origETAdd = targetObj.addEventListener;
+      const origETRemove = typeof targetObj.removeEventListener === 'function' ? targetObj.removeEventListener : null;
+      const specWrapMap = new WeakMap();
+      try {
+        Object.defineProperty(targetObj, '__wasmanySpecHooked', { value: true });
+        targetObj.addEventListener = function (type, listener, options) {
+          if (inSpeculativeTouchStart && type === 'mousedown' && typeof listener === 'function') {
+            const activeDown = currentSpeculativeMouseDown;
+            let wrapped = specWrapMap.get(listener);
+            if (!wrapped) {
+              wrapped = function (ev) {
+                if (ev && ev === wrapped.__skipDown) return;
+                return listener.call(this, ev);
+              };
+              specWrapMap.set(listener, wrapped);
+            }
+            wrapped.__skipDown = activeDown;
+            return origETAdd.call(this, type, wrapped, options);
+          }
+          return origETAdd.call(this, type, listener, options);
+        };
+        if (origETRemove) {
+          targetObj.removeEventListener = function (type, listener, options) {
+            if (type === 'mousedown' && typeof listener === 'function') {
+              const wrapped = specWrapMap.get(listener);
+              if (wrapped) origETRemove.call(this, type, wrapped, options);
+            }
+            return origETRemove.call(this, type, listener, options);
+          };
+        }
+      } catch (_) {}
+    };
 
     const MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024;
     const USER_GESTURE_WINDOW_MS = 5000;
@@ -2443,12 +2481,41 @@
       readText: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
       read: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
     };
+    const onClipboardEventCapture = (e) => {
+      lastCopyEventText = null;
+      const dt = e && e.clipboardData;
+      if (dt && typeof dt.setData === 'function' && !dt.__wasmanyHooked) {
+        const origSetData = dt.setData;
+        try {
+          Object.defineProperty(dt, '__wasmanyHooked', { value: true });
+          dt.setData = function (format, data) {
+            const fmt = String(format || '').toLowerCase();
+            if (fmt === 'text/plain' || fmt === 'text') {
+              lastCopyEventText = data === undefined || data === null ? '' : String(data);
+            }
+            return origSetData.call(this, format, data);
+          };
+        } catch (_) {}
+      }
+    };
+    const onClipboardEventBubble = (e) => {
+      if (Date.now() - lastUserActivationAt > USER_GESTURE_WINDOW_MS) return;
+      let text = lastCopyEventText;
+      lastCopyEventText = null;
+      if (text === null && e && !e.defaultPrevented) {
+        text = readSelectedTextForCopy();
+      }
+      if (typeof text === 'string' && text.length > 0) {
+        requestHostClipboardWrite(text).catch(() => {});
+      }
+    };
     const applyClipboardShim = () => {
       defineNavigatorProp('clipboard', () => clipboardShimObj);
       if (origExecCommand && typeof Document !== 'undefined' && Document.prototype) {
         try {
           Document.prototype.execCommand = function (cmd, showUI, value) {
-            const isCopy = String(cmd || '').toLowerCase() === 'copy';
+            const lc = String(cmd || '').toLowerCase();
+            const isCopy = lc === 'copy' || lc === 'cut';
             const selected = isCopy ? readSelectedTextForCopy() : '';
             let ok = false;
             try { ok = !!origExecCommand.call(this, cmd, showUI, value); } catch (_) {}
@@ -2460,15 +2527,6 @@
           };
         } catch (_) {}
       }
-    };
-
-    const isTouchPreferredTarget = (rawTarget) => {
-      let el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement || null;
-      while (el && el !== document.body && el !== document.documentElement) {
-        if (String(el.tagName || '').toUpperCase() === 'CANVAS') return true;
-        el = el.parentElement || null;
-      }
-      return false;
     };
 
     const isTextEditableTarget = (rawTarget) => {
@@ -2611,7 +2669,7 @@
         target,
         startedByPointer,
         sentSynthPointer: false,
-        touchClaimed: isTouchPreferredTarget(target),
+        touchClaimed: false,
         startX: Number(e.clientX) || 0,
         startY: Number(e.clientY) || 0,
         lastX: Number(e.clientX) || 0,
@@ -2623,9 +2681,16 @@
         scrollEl: findScrollableAncestor(target),
       };
       touchState = st;
-      st.startPrevented = !dispatchSynthTouch('touchstart', st, e);
-      if (st.startPrevented) st.touchClaimed = true;
-      if (startedByPointer && st.touchClaimed) {
+      inSpeculativeTouchStart = true;
+      currentSpeculativeMouseDown = e;
+      try {
+        st.startPrevented = !dispatchSynthTouch('touchstart', st, e);
+      } finally {
+        inSpeculativeTouchStart = false;
+        currentSpeculativeMouseDown = null;
+      }
+      if (st.startPrevented) {
+        st.touchClaimed = true;
         st.sentSynthPointer = true;
         dispatchSynthPointer('pointerdown', st, e);
       }
@@ -2655,7 +2720,7 @@
         }
       }
       if (!st.touchClaimed) return false;
-      if (viaPointer && st.sentSynthPointer) dispatchSynthPointer('pointermove', st, e);
+      if (st.sentSynthPointer) dispatchSynthPointer('pointermove', st, e);
       const moveAllowed = dispatchSynthTouch('touchmove', st, e);
       if (!moveAllowed) st.movePrevented = true;
       if (st.moved && !st.startPrevented && !st.movePrevented && st.scrollEl) {
@@ -2670,7 +2735,7 @@
     const endMouseTouch = (st, e, isCancel, viaPointer) => {
       touchState = null;
       const elapsed = Date.now() - st.startTime;
-      if (viaPointer && st.sentSynthPointer) {
+      if (st.sentSynthPointer) {
         dispatchSynthPointer(isCancel ? 'pointercancel' : 'pointerup', st, e);
       }
       const endAllowed = dispatchSynthTouch(isCancel ? 'touchcancel' : 'touchend', st, e);
@@ -2854,6 +2919,9 @@
         reapplyStorage.hydrateLocal(cfg.isSimBrowser === true ? null : (cfg.initialLocalStorage || null));
       }
       const installBridges = () => {
+        if (typeof EventTarget !== 'undefined' && EventTarget.prototype) wrapSpeculativeAddRemove(EventTarget.prototype);
+        wrapSpeculativeAddRemove(window);
+        if (typeof document !== 'undefined') wrapSpeculativeAddRemove(document);
         reapplyStorage();
         applyMobileNavigatorSpoof();
         applyClipboardShim();
@@ -2861,12 +2929,12 @@
         for (const evType of ['pointerdown', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'click', 'keydown']) {
           window.addEventListener(evType, noteUserActivation, true);
         }
+        window.addEventListener('copy', onClipboardEventCapture, true);
+        window.addEventListener('cut', onClipboardEventCapture, true);
+        window.addEventListener('copy', onClipboardEventBubble, false);
+        window.addEventListener('cut', onClipboardEventBubble, false);
         if (mobileEnv.enabled) {
           window.addEventListener('contextmenu', onMobileContextMenuBubble, false);
-          window.addEventListener('pointerdown', onTouchEmulPointerDown, true);
-          window.addEventListener('pointermove', onTouchEmulPointerMove, true);
-          window.addEventListener('pointerup', onTouchEmulPointerUp, true);
-          window.addEventListener('pointercancel', onTouchEmulPointerUp, true);
           window.addEventListener('mousedown', onTouchEmulMouseDown, true);
           window.addEventListener('mousemove', onTouchEmulMouseMove, true);
           window.addEventListener('mouseup', onTouchEmulMouseUp, true);

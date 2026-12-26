@@ -17,7 +17,8 @@ func (s *appSession) bootAndroid(pkgBytes []byte, bopts bootOptions, sharedHW *h
 	return fmt.Errorf("Android runtime is not included in wasmany-ios.wasm")
 }
 
-func (s *appSession) exportAndroidUI() any { return nil }
+func (s *appSession) exportAndroidUI() any          { return nil }
+func (s *appSession) tryGetAndroidUI() (any, bool) { return nil, false }
 func (s *appSession) backAndroid()         {}
 
 func (s *appSession) tapViewAndroid(id, rowToken uint64)                         {}

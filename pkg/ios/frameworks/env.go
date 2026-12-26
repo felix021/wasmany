@@ -48,12 +48,14 @@ type Env struct {
 	UserDefaults       map[string]any
 	registeredDefaults map[string]uint64
 	SavePreferences    preferences.Save
+	clipMu             sync.RWMutex
 	Clipboard          string
 	Notifications      map[string][]notifObserver
 	App                uint64
 	AppDelegate        uint64
 	appState           uint64
 	windowScene        uint64
+	defaultWindowScene uint64
 	sceneDelegate      uint64
 	KeyWindow          uint64
 	firstResponder     uint64
@@ -308,6 +310,26 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 	e.registerDataConstants()
 	rt.OnAttachImage = e.RegisterGuestPluginBridges
 	return e
+}
+
+// SetClipboard updates UIPasteboard backing text under a leaf lock without touching session locks.
+func (e *Env) SetClipboard(text string) {
+	if e == nil {
+		return
+	}
+	e.clipMu.Lock()
+	e.Clipboard = text
+	e.clipMu.Unlock()
+}
+
+// GetClipboard reads UIPasteboard backing text under a leaf lock.
+func (e *Env) GetClipboard() string {
+	if e == nil {
+		return ""
+	}
+	e.clipMu.RLock()
+	defer e.clipMu.RUnlock()
+	return e.Clipboard
 }
 
 func (e *Env) EmitLog(line string) {

@@ -191,6 +191,14 @@ func (c *CPU) SetExclState(valid bool, addr, val, val2 uint64) {
 	c.exclValid, c.exclAddr, c.exclVal, c.exclVal2 = valid, addr, val, val2
 }
 
+// ResetCppContext detaches any inherited C++ DBT ExecContext after a struct copy
+// so each cooperative guest thread owns an isolated CPUState and TLB buffer.
+func (c *CPU) ResetCppContext() {
+	if c != nil {
+		c.cppCtx = nil
+	}
+}
+
 func (c *CPU) syncToCpp(st *arm64cpp.CPUState, stopPC uint64) {
 	st.X = c.X
 	st.SP = c.SP

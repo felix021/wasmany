@@ -1405,7 +1405,7 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		return vm.NullVal(), nil
 	})
 	setClipboardText := func(text string) {
-		e.Clipboard = text
+		e.SetClipboard(text)
 		if e.OnClipboardWrite != nil {
 			e.OnClipboardWrite(text)
 		}
@@ -1440,16 +1440,17 @@ func (e *Env) RegisterAndroidV0610Compat() {
 		return vm.NullVal(), nil
 	})
 	v.RegisterNative(clipMgrClass, "getPrimaryClip", "()Landroid/content/ClipData;", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		if e.Clipboard == "" {
+		clip := e.GetClipboard()
+		if clip == "" {
 			return vm.NullVal(), nil
 		}
-		return vm.RefVal(makePlainTextClip("clipboard", e.Clipboard)), nil
+		return vm.RefVal(makePlainTextClip("clipboard", clip)), nil
 	})
 	v.RegisterNative(clipMgrClass, "hasPrimaryClip", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		return vm.BoolVal(e.Clipboard != ""), nil
+		return vm.BoolVal(e.GetClipboard() != ""), nil
 	})
 	v.RegisterNative(clipMgrClass, "getPrimaryClipDescription", "()Landroid/content/ClipDescription;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-		if e.Clipboard == "" {
+		if e.GetClipboard() == "" {
 			return vm.NullVal(), nil
 		}
 		return vm.RefVal(makeClipDesc(vm.RefVal(v.NewString("clipboard")), []string{"text/plain"})), nil
@@ -1460,17 +1461,18 @@ func (e *Env) RegisterAndroidV0610Compat() {
 	})
 	for _, cls := range []string{clipMgrClass, legacyClipMgrClass} {
 		v.RegisterNative(cls, "getText", "()Ljava/lang/CharSequence;", func(v *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-			if e.Clipboard == "" {
+			clip := e.GetClipboard()
+			if clip == "" {
 				return vm.NullVal(), nil
 			}
-			return vm.RefVal(v.NewString(e.Clipboard)), nil
+			return vm.RefVal(v.NewString(clip)), nil
 		})
 		v.RegisterNative(cls, "setText", "(Ljava/lang/CharSequence;)V", func(v *vm.VM, _ *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			setClipboardText(extractCharSeqText(v, args[0].Ref))
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(cls, "hasText", "()Z", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {
-			return vm.BoolVal(e.Clipboard != ""), nil
+			return vm.BoolVal(e.GetClipboard() != ""), nil
 		})
 	}
 	v.RegisterNative(clipMgrClass, "addPrimaryClipChangedListener", "(Landroid/content/ClipboardManager$OnPrimaryClipChangedListener;)V", func(_ *vm.VM, _ *vm.Object, _ []vm.Val) (vm.Val, *vm.Object) {

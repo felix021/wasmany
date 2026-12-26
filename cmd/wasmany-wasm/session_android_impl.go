@@ -254,8 +254,19 @@ func (s *appSession) tapDialogAndroid(id uint64, idx int, values []string) bool 
 
 func (s *appSession) setClipboardAndroid(v string) {
 	if s.android.env != nil {
-		s.android.env.Clipboard = v
+		s.android.env.SetClipboard(v)
 	}
+}
+
+func (s *appSession) tryGetAndroidUI() (any, bool) {
+	if s.android.env == nil || s.android.vm == nil {
+		return nil, false
+	}
+	if !s.android.vm.TryLockGIL() {
+		return nil, false
+	}
+	defer s.android.vm.UnlockGIL()
+	return s.android.env.ExportUI(), true
 }
 
 func (s *appSession) videoEndedAndroid() {
@@ -445,7 +456,9 @@ func (s *appSession) gpuStatsAndroid(out map[string]any) {
 }
 
 func (s *appSession) refreshBuildProfileAndroid() {
-	if s.android.env != nil {
+	if s.android.env != nil && s.android.vm != nil {
+		s.android.vm.LockGIL()
+		defer s.android.vm.UnlockGIL()
 		s.android.env.RefreshBuildProfile()
 	}
 }

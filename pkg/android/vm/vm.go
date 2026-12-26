@@ -191,6 +191,8 @@ type VM struct {
 	gilMu          sync.Mutex
 	gilOwner       int64
 	gilDepth       int32
+	hostCallDepth  int32
+	extCallDepth   sync.Map
 	gilStart       time.Time
 	gilElapsed     time.Duration
 	gilWaiters     int32

@@ -432,6 +432,7 @@ func (e *Env) RegisterLibSystem() {
 	var threadOrder []*darwinThread
 	nextTID := uint64(0x2001)
 	var activeWorker *darwinThread
+	var wakeThreadsForCond func(cond uint64, all bool)
 
 	stepDarwinThread := func(th *darwinThread, budget uint64) {
 		if th == nil || th.inFlight || th.fn == 0 || activeWorker != nil {
@@ -449,6 +450,7 @@ func (e *Env) RegisterLibSystem() {
 			const stackSize = 256 * 1024
 			stackBase := rt.Mem.AllocThreadStack(stackSize)
 			th.savedCPU = *rt.CPU
+			th.savedCPU.ResetCppContext()
 			th.savedCPU.X = [31]uint64{}
 			th.savedCPU.V = [32][2]uint64{}
 			th.savedCPU.SP = (stackBase + stackSize - 64) &^ 15
@@ -473,12 +475,14 @@ func (e *Env) RegisterLibSystem() {
 		threadMu.Unlock()
 		th.hasParkedSteps = false
 
+		justFinished := false
 		rt.RunDispatchCallback(false, func() {
 			if err := rt.CPU.RunUntil(threadStopPC); err != nil && !strings.Contains(err.Error(), "step limit") {
 				rt.Log("[pthread] tid=%d stopped with err: %v", th.tid, err)
 				threadMu.Lock()
 				th.done = true
 				threadMu.Unlock()
+				justFinished = true
 			}
 		})
 
@@ -496,8 +500,12 @@ func (e *Env) RegisterLibSystem() {
 			th.done = true
 			threadMu.Unlock()
 			th.ret = rt.CPU.X[0]
+			justFinished = true
 		} else {
 			th.savedCPU = *rt.CPU
+		}
+		if justFinished && wakeThreadsForCond != nil {
+			wakeThreadsForCond(th.tid, true)
 		}
 		*rt.CPU = savedCaller
 		rt.CPU.Steps += deltaSteps
@@ -515,7 +523,7 @@ func (e *Env) RegisterLibSystem() {
 			rt.CPU.Steps = rt.CPU.MaxSteps + 1
 		}
 	}
-	wakeThreadsForCond := func(cond uint64, all bool) {
+	wakeThreadsForCond = func(cond uint64, all bool) {
 		threadMu.Lock()
 		defer threadMu.Unlock()
 		for _, th := range threadOrder {
@@ -596,21 +604,132 @@ func (e *Env) RegisterLibSystem() {
 		threadMu.Lock()
 		th := threads[tid]
 		threadMu.Unlock()
-		for i := 0; i < 8 && th != nil; i++ {
-			threadMu.Lock()
-			if th.done {
-				threadMu.Unlock()
-				break
-			}
+		if th == nil {
+			rt.CPU.X[0] = 3 // ESRCH
+			return
+		}
+		if activeWorker == th {
+			rt.CPU.X[0] = 11 // EDEADLK
+			return
+		}
+		threadMu.Lock()
+		done := th.done
+		if !done {
 			th.parked = false
 			th.parkCond = 0
-			threadMu.Unlock()
-			stepDarwinThread(th, 4_000_000)
 		}
-		if retPtr != 0 && th != nil {
-			rt.Mem.Write64(retPtr, th.ret)
+		threadMu.Unlock()
+		if done {
+			if retPtr != 0 {
+				rt.Mem.Write64(retPtr, th.ret)
+			}
+			rt.CPU.X[0] = 0
+			return
+		}
+		if activeWorker != nil {
+			if rt.CPU.CallDepth == 0 {
+				if rt.CPU.PC >= mem.ImportBase {
+					activeWorker.retryPC = rt.CPU.PC
+				}
+				e.ParkCurrentWorker(tid)
+				return
+			}
+			// Nested synchronous rt.CPU.Call inside a worker: pump target and siblings cooperatively.
+			curWorker := activeWorker
+			savedNestedCPU := *rt.CPU
+			savedTID := currentTID
+			activeWorker = nil
+			for i := 0; i < 256; i++ {
+				threadMu.Lock()
+				if th.done {
+					threadMu.Unlock()
+					break
+				}
+				th.parked = false
+				th.parkCond = 0
+				snapshot := append([]*darwinThread(nil), threadOrder...)
+				threadMu.Unlock()
+				prevProg := th.savedCPU.ProgressSteps()
+				stepDarwinThread(th, 4_000_000)
+				threadMu.Lock()
+				nowDone := th.done
+				threadMu.Unlock()
+				if nowDone {
+					break
+				}
+				ranOther := false
+				for _, sib := range snapshot {
+					if sib == nil || sib == curWorker || sib == th {
+						continue
+					}
+					threadMu.Lock()
+					sibSkip := sib.done || sib.inFlight || sib.parked
+					threadMu.Unlock()
+					if !sibSkip {
+						stepDarwinThread(sib, 2_000_000)
+						ranOther = true
+					}
+				}
+				drained := rt.DrainQueues(64) > 0
+				if th.savedCPU.ProgressSteps() == prevProg && !ranOther && !drained {
+					break
+				}
+			}
+			*rt.CPU = savedNestedCPU
+			currentTID = savedTID
+			activeWorker = curWorker
+		} else {
+			for i := 0; i < 256; i++ {
+				threadMu.Lock()
+				if th.done {
+					threadMu.Unlock()
+					break
+				}
+				th.parked = false
+				th.parkCond = 0
+				threadMu.Unlock()
+				prevProg := th.savedCPU.ProgressSteps()
+				stepDarwinThread(th, 4_000_000)
+				threadMu.Lock()
+				nowDone := th.done
+				threadMu.Unlock()
+				if nowDone {
+					break
+				}
+				ranOther := e.PumpThreads != nil && e.PumpThreads(1)
+				drained := rt.DrainQueues(64) > 0
+				if th.savedCPU.ProgressSteps() == prevProg && !ranOther && !drained {
+					break
+				}
+			}
+		}
+		threadMu.Lock()
+		finalDone := th.done
+		retVal := th.ret
+		threadMu.Unlock()
+		if !finalDone {
+			rt.CPU.X[0] = 11 // EDEADLK
+			return
+		}
+		if retPtr != 0 {
+			rt.Mem.Write64(retPtr, retVal)
 		}
 		rt.CPU.X[0] = 0
+	})
+	rt.RegisterSymbol("_pthread_exit", func(rt *objc.Runtime) {
+		if activeWorker != nil {
+			activeWorker.ret = rt.CPU.X[0]
+			threadMu.Lock()
+			activeWorker.done = true
+			threadMu.Unlock()
+			wakeThreadsForCond(activeWorker.tid, true)
+			rt.CPU.X[30] = threadStopPC
+			if rt.CPU.MaxSteps > 0 {
+				rt.CPU.Steps = rt.CPU.MaxSteps + 1
+			}
+		} else {
+			rt.CPU.X[30] = 0x7FFF_00000
+		}
 	})
 	rt.RegisterSymbol("_pthread_detach", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
 	rt.RegisterSymbol("_pthread_setname_np", func(rt *objc.Runtime) { rt.CPU.X[0] = 0 })
@@ -1545,7 +1664,10 @@ func (e *Env) RegisterLibSystem() {
 	rt.RegisterSymbol("_abort", func(rt *objc.Runtime) {
 		rt.Log("[sys] WARNING: abort() called from LR=0x%x", rt.CPU.X[30])
 		if activeWorker != nil {
+			threadMu.Lock()
 			activeWorker.done = true
+			threadMu.Unlock()
+			wakeThreadsForCond(activeWorker.tid, true)
 			rt.CPU.X[30] = threadStopPC
 			if rt.CPU.MaxSteps > 0 {
 				rt.CPU.Steps = rt.CPU.MaxSteps + 1

@@ -1281,6 +1281,89 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     await mobCtx2.navigator.clipboard.writeText('after-reload');
     assert.deepEqual(clipMsgs, ['copied-from-guest', 'after-reload'], 'clipboard bridge must survive document.open() reload');
 
+    // Desktop mouse drag-selection on <canvas> (e.g. xterm.js .xterm-screen canvas) must NOT be force-claimed as touch-only
+    const canvasTouchLog = [];
+    const fakeXtermCanvas = {
+      nodeType: 1,
+      tagName: 'CANVAS',
+      className: 'xterm-cursor-layer',
+      parentElement: fakeTermEl,
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 640 }),
+      dispatchEvent(ev) {
+        canvasTouchLog.push(ev.type);
+        fireL(mobWinListeners, ev.type, ev, true);
+        return !ev.defaultPrevented;
+      },
+    };
+    const mdCanvas1 = mkMouse('mousedown', 40, 80, fakeXtermCanvas);
+    fireL(mobWinListeners, 'mousedown', mdCanvas1, true);
+    assert.equal(mdCanvas1.defaultPrevented, false, 'canvas without touchstart.preventDefault() must allow native mousedown for xterm selection');
+    const mmCanvas1 = mkMouse('mousemove', 120, 80, fakeXtermCanvas);
+    fireL(mobWinListeners, 'mousemove', mmCanvas1, true);
+    assert.equal(mmCanvas1.defaultPrevented, false, 'canvas drag mousemove must pass through unblocked');
+    const muCanvas1 = mkMouse('mouseup', 120, 80, fakeXtermCanvas);
+    fireL(mobWinListeners, 'mouseup', muCanvas1, true);
+
+    // Drag #2 regression: a ghost-mouse guard added to document during speculative touchstart must NOT swallow the active mousedown
+    let specTouchActive = true;
+    let drag2MousedownReachedXterm = false;
+    let guardSwallowedCount = 0;
+    mobCtx2.window.addEventListener('touchstart', () => {
+      if (!specTouchActive) return;
+      specTouchActive = false;
+      let oneShot = true;
+      mobCtx2.document.addEventListener('mousedown', (ev) => {
+        if (!oneShot) return;
+        oneShot = false;
+        guardSwallowedCount++;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }, true);
+    }, { capture: true });
+    mobCtx2.document.addEventListener('mousedown', (ev) => {
+      if (!ev.defaultPrevented) drag2MousedownReachedXterm = true;
+    }, false);
+    const mdCanvas2 = mkMouse('mousedown', 50, 100, fakeXtermCanvas);
+    fireL(mobWinListeners, 'mousedown', mdCanvas2, true);
+    if (!mdCanvas2._stoppedImmediate) {
+      fireL(mobDocListeners, 'mousedown', mdCanvas2, true);
+    }
+    if (!mdCanvas2._stoppedImmediate) {
+      fireL(mobDocListeners, 'mousedown', mdCanvas2, false);
+    }
+    assert.equal(mdCanvas2.defaultPrevented, false, 'ghost-mouse guard added during speculative touchstart must not preventDefault current mousedown');
+    assert.equal(guardSwallowedCount, 0, 'ghost-mouse guard must skip the currently propagating real mousedown');
+    assert.equal(drag2MousedownReachedXterm, true, 'Drag #2 mousedown must reach bubble listeners (xterm SelectionService)');
+    fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 90, 100, fakeXtermCanvas), true);
+
+    // Keyboard Cmd+C / Ctrl+C copy event bridge: clipboardData.setData('text/plain', ...) forwards to host clipboard
+    let copyHookActive = true;
+    mobCtx2.document.addEventListener('copy', (ev) => {
+      if (!copyHookActive) return;
+      if (ev && ev.clipboardData && typeof ev.clipboardData.setData === 'function') {
+        ev.clipboardData.setData('text/plain', 'copied-via-copy-event');
+        ev.preventDefault();
+      }
+    });
+    const copyEv = {
+      type: 'copy',
+      target: fakeXtermCanvas,
+      defaultPrevented: false,
+      clipboardData: {
+        _data: {},
+        setData(t, v) { this._data[t] = String(v); },
+        getData(t) { return this._data[t] || ''; },
+      },
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    fireL(mobWinListeners, 'copy', copyEv, true);
+    fireL(mobDocListeners, 'copy', copyEv, false);
+    fireL(mobWinListeners, 'copy', copyEv, false);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(clipMsgs[clipMsgs.length - 1], 'copied-via-copy-event', 'copy event setData(text/plain) must bridge to host clipboardWrite');
+    copyHookActive = false;
+
     // Live toggle off via MessagePort disables mouse-to-touch interception
     chMob.port1.postMessage({ type: 'touchEmulation', enabled: false });
     await new Promise((r) => setTimeout(r, 15));
