@@ -471,6 +471,46 @@ func TestEnginePreciseFlags(t *testing.T) {
 	}
 }
 
+// TestEngineFJCVTZSFlags compares with flags recorded on an Apple M3.
+func TestEngineFJCVTZSFlags(t *testing.T) {
+	image := words(
+		0xd51b4401, // msr fpcr, x1
+		0xd51b443f, // loop: msr fpsr, xzr
+		0x1e7e0003, // fjcvtzs w3, d0
+		0xd53b4422, // mrs x2, fpsr
+		0xf1000400, // subs x0, x0, #1
+		0x54ffff81, // b.ne loop
+		0xd51b441f, // msr fpcr, xzr
+		0xd65f03c0,
+	)
+	const flush = 1 << 24
+	for _, tc := range []struct{ in, fpcr, val, flags uint64 }{
+		{0, 0, 0, 0},
+		{1 << 63, 0, 0, 0},
+		{1, 0, 0, 0x10},
+		{1, flush, 0, 0x80},
+		{0x3ff8000000000000, 0, 1, 0x10},
+		{0x41dfffffffe00000, 0, 0x7fffffff, 0x10},
+		{0x41e0000000000000, 0, 0x80000000, 0x01},
+		{0xc1e0000000000000, 0, 0x80000000, 0},
+		{0xc1e0000000100000, 0, 0x80000000, 0x10},
+		{0xc1e0000000200000, 0, 0x7fffffff, 0x01},
+		{0x4330000000000001, 0, 1, 0x01},
+		{0x7fe0000000000000, 0, 0, 0x01},
+		{0x7ff0000000000000, 0, 0, 0x01},
+		{0x7ff8000000000000, 0, 0, 0x01},
+	} {
+		st := startState(0)
+		st.X[0], st.X[1], st.V[0][0] = 200, tc.fpcr, tc.in
+		for _, mode := range []string{"tier1", "dbt"} {
+			got := runEngine(t, mode, image, []engineRun{{State: st, Space: 1, Repeat: 1}}).States[0]
+			if got.X[3] != tc.val || got.X[2] != tc.flags {
+				t.Errorf("%#x, fpcr %#x, %s: %#x with flags %#x, want %#x with %#x", tc.in, tc.fpcr, mode, got.X[3], got.X[2], tc.val, tc.flags)
+			}
+		}
+	}
+}
+
 // TestEngineFloatingPointControl changes FPCR and reads FPSR inside a hot loop.
 func TestEngineFloatingPointControl(t *testing.T) {
 	image := words(

@@ -2144,7 +2144,9 @@ struct Interp {
             }
             if ((ins & 0xfffffc00u) == 0x1e7e0000u) { // FJCVTZS Wd, Dn
                 bool exact = false;
-                uint32_t val = fjcvtzs_eval(cpu->v[rn][0], &exact);
+                const uint64_t d = cpu->v[rn][0];
+                uint32_t val = fjcvtzs_eval(d, &exact);
+                if (cpu->fp_mode != 0u) cpu->fpsr |= fjcvtzs_flags(d, exact, ((cpu->fpcr >> 24) & 1u) != 0u);
                 setX(cpu, rd, val);
                 nzcv = exact ? 0x40000000u : 0u;
                 return 0;
