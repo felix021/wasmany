@@ -58,6 +58,9 @@ func TestEngineFaultModes(t *testing.T) {
 			for i := range 15 {
 				st.X[i] = uint64(i) * 0x1111
 			}
+			for i := range 6 {
+				st.V[i] = [2]uint64{uint64(i+1) * 0x101010101010101, uint64(i+1) * 0x202020202020202}
+			}
 			st.X[1], st.X[12] = end-64*good, 0
 			image = append(image, words(
 				0xd2800000|total<<5|28, // mov x28, #total

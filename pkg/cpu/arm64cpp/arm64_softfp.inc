@@ -15,8 +15,8 @@ enum FpClass : uint8_t { FC_ZERO, FC_NUM, FC_INF, FC_QNAN, FC_SNAN };
 // though the result wraps. Minus zero is inexact only for the Z flag.
 static inline uint32_t fjcvtzs_flags(uint64_t d, bool exact, bool flush) {
     const uint64_t mag = d & ~(1ULL << 63);
+    if (flush && (mag >> 52) == 0ULL && mag != 0ULL) return FP_IDC;
     if (exact || mag == 0ULL) return 0u;
-    if (flush && (mag >> 52) == 0ULL) return FP_IDC;
     const uint64_t limit = 0x41e0000000000000ULL + ((d >> 63) != 0ULL ? 1ULL << 21 : 0ULL); // 2^31, or 2^31 + 1 below zero
     return mag >= limit ? FP_IOC : FP_IXC;
 }

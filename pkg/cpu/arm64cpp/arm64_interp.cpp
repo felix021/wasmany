@@ -426,12 +426,12 @@ static inline uint32_t fp64_to_fp32_rodd_bits(uint64_t d) {
     return (sign << 31) | (static_cast<uint32_t>(sExp) << 23) | static_cast<uint32_t>(q & 0x7fffffULL);
 }
 
-static inline uint32_t fjcvtzs_eval(uint64_t d, bool* out_exact) {
+static inline uint32_t fjcvtzs_eval(uint64_t d, bool* out_exact, bool flush) {
     bool neg = (d >> 63) != 0ULL;
     int32_t biased = static_cast<int32_t>((d >> 52) & 0x7ffULL);
     uint64_t frac = d & ((1ULL << 52) - 1ULL);
     if (biased == 0x7ff) { *out_exact = false; return 0u; }
-    if (biased < 1023) { *out_exact = (biased == 0 && frac == 0ULL && !neg); return 0u; }
+    if (biased < 1023) { *out_exact = (biased == 0 && (frac == 0ULL || flush) && !neg); return 0u; }
     uint64_t mant = frac | (1ULL << 52);
     int32_t shift = biased - 1075;
     uint64_t mag = 0ULL;
@@ -2145,8 +2145,9 @@ struct Interp {
             if ((ins & 0xfffffc00u) == 0x1e7e0000u) { // FJCVTZS Wd, Dn
                 bool exact = false;
                 const uint64_t d = cpu->v[rn][0];
-                uint32_t val = fjcvtzs_eval(d, &exact);
-                if (cpu->fp_mode != 0u) cpu->fpsr |= fjcvtzs_flags(d, exact, ((cpu->fpcr >> 24) & 1u) != 0u);
+                const bool flush = ((cpu->fpcr >> 24) & 1u) != 0u;
+                uint32_t val = fjcvtzs_eval(d, &exact, flush);
+                if (cpu->fp_mode != 0u) cpu->fpsr |= fjcvtzs_flags(d, exact, flush);
                 setX(cpu, rd, val);
                 nzcv = exact ? 0x40000000u : 0u;
                 return 0;
@@ -4060,16 +4061,42 @@ static uint32_t exec_checked(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uin
                                 ((ins & 31u) + 1u) & 31u, (((ins >> 16) & 31u) + 1u) & 31u};
     uint64_t saved[6]; // x[31] is SP
     for (uint32_t i = 0; i < 6u; i++) saved[i] = Interp::getXSP(cpu, fields[i]);
+    const uint32_t vfields[5] = {ins & 31u, ((ins & 31u) + 1u) & 31u, ((ins & 31u) + 2u) & 31u,
+                                 ((ins & 31u) + 3u) & 31u, (ins >> 10) & 31u};
+    uint64_t saved_v[5][2];
+    uint32_t saved_excl_valid = 0;
+    uint64_t saved_excl_addr = 0, saved_excl_val = 0, saved_excl_val2 = 0;
+    if (undo) {
+        for (uint32_t i = 0; i < 5u; i++) {
+            saved_v[i][0] = cpu->v[vfields[i]][0];
+            saved_v[i][1] = cpu->v[vfields[i]][1];
+        }
+        saved_excl_valid = cpu->excl_valid;
+        saved_excl_addr = cpu->excl_addr;
+        saved_excl_val = cpu->excl_val;
+        saved_excl_val2 = cpu->excl_val2;
+    }
     map->fault_info = 0;
     if (const uint32_t size = atomic_size(ins)) {
         const uint64_t addr = saved[1];
         if ((addr & 15u) + size > 16u) {
             map->fault_addr = addr;
             map->fault_info = size | WASMANY_FAULT_ALIGN;
+            if (undo) return 0u;
         }
     }
     const uint32_t status = run_one(cpu, mem, ins, pc);
-    if (undo && mem->fault_info != 0u) for (uint32_t i = 0; i < 6u; i++) Interp::setXSP(cpu, fields[i], saved[i]);
+    if (undo && mem->fault_info != 0u) {
+        for (uint32_t i = 0; i < 6u; i++) Interp::setXSP(cpu, fields[i], saved[i]);
+        for (uint32_t i = 0; i < 5u; i++) {
+            cpu->v[vfields[i]][0] = saved_v[i][0];
+            cpu->v[vfields[i]][1] = saved_v[i][1];
+        }
+        cpu->excl_valid = saved_excl_valid;
+        cpu->excl_addr = saved_excl_addr;
+        cpu->excl_val = saved_excl_val;
+        cpu->excl_val2 = saved_excl_val2;
+    }
     return status;
 }
 
@@ -4481,7 +4508,8 @@ uint32_t wasmany_arm64_exec(
                 break;
             }
             if (reason == WASMANY_EXIT_MEM_MISS) { // Tier-1 finds out what is wrong
-                reason = run_tier1(cpu, mem, profile, epoch, end - cpu->steps);
+                const uint64_t rem = cpu->steps < end ? end - cpu->steps : 1u;
+                reason = run_tier1(cpu, mem, profile, epoch, rem);
                 if (reason == WASMANY_EXIT_COMPILED_PC) continue;
                 break;
             }

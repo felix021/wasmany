@@ -128,3 +128,21 @@ func TestEngineInlineCachePhases(t *testing.T) {
 	}
 	t.Logf("stats %v", res.Stats)
 }
+
+// A single-block region whose indirect branch targets its own entry must compile cleanly.
+func TestEngineInlineCacheSingleBlockSelf(t *testing.T) {
+	// Loop: sub x0, x0, #1; cbz x0, +8; br x1 (where x1 == entry); ret
+	// Single-block variant: sub x0, x0, #1; csel x2, x30, x1, eq (subs x0, x0, #1; csel x2, x30, x1, eq; br x2)
+	image := words(
+		0xf1000400, // subs x0, x0, #1
+		0x9a8103c2, // csel x2, x30, x1, eq
+		0xd61f0040, // br x2
+	)
+	st := startState(0)
+	st.X[0] = 200
+	st.X[1] = mem.ImageBase
+	res := compareTiers(t, image, []engineRun{{State: st, Space: 1, Repeat: 4}})
+	if res.Stats["compileErrors"].(float64) != 0 || res.Stats["blacklistedBlocks"].(float64) != 0 {
+		t.Fatalf("single-block self-IC failed: %v", res.Stats)
+	}
+}

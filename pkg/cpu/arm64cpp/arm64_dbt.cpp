@@ -819,7 +819,8 @@ struct DBTCompiler {
                 if (i + 1u < n) { w.local_get(loc_addr); w.i64_const(static_cast<int64_t>(each)); w.u8(wasm::OP_I64_ADD); w.local_set(loc_addr); }
             };
             if (vs.load) {
-                for (uint32_t i = 0; i < n; i++) { emit_load_u(vs.q ? SZ_Q : SZ_D); w.local_set(v(i)); advance(i); }
+                for (uint32_t i = 0; i < n; i++) { emit_load_u(vs.q ? SZ_Q : SZ_D); advance(i); }
+                for (uint32_t i = n; i-- > 0u; ) w.local_set(v(i));
                 // An n-way deinterleave is log2(n) rounds of UZP on register pairs.
                 if (vs.elems == 2u) { uzp(v(0), v(1), 0); uzp(v(0), v(1), 1); w.local_set(v(1)); w.local_set(v(0)); }
                 if (vs.elems == 4u) {
@@ -1110,6 +1111,11 @@ struct DBTCompiler {
             if (blocks[bi].entry && ++entries > WASMANY_MAX_ENTRIES) blocks[bi].entry = false;
         }
         multi = num_blocks > 1;
+        if (!multi && num_blocks == 1) {
+            for (int16_t k : blocks[0].ic) {
+                if (k >= 0) { multi = true; break; }
+            }
+        }
         used_mask = read_mask | write_mask;
         return true;
     }
@@ -2297,8 +2303,14 @@ struct DBTCompiler {
                     auto next = [&]() {
                         w.local_get(loc_addr); w.i64_const(static_cast<int64_t>(step)); w.u8(wasm::OP_I64_ADD); w.local_set(loc_addr);
                     };
-                    if (isLoad) { emit_load_v(rt, scale); next(); emit_load_v(rt2, scale); }
-                    else { emit_store_v(rt, scale); next(); emit_store_v(rt2, scale); }
+                    if (isLoad) {
+                        uint32_t sz = scale == 4u ? SZ_Q : scale == 2u ? SZ_S : SZ_D;
+                        emit_load_u(sz); w.local_set(loc_vt);
+                        next();
+                        emit_load_u(sz); w.local_set(loc_vt2);
+                        w.local_get(loc_vt); setQ(rt);
+                        w.local_get(loc_vt2); setQ(rt2);
+                    } else { emit_store_v(rt, scale); next(); emit_store_v(rt2, scale); }
                 } else if (isLoad) {
                     uint32_t sz = (opc == 2u) ? 3u : 2u;
                     emit_load_u(sz);

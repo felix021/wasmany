@@ -38,9 +38,13 @@ static inline WasmAnyICSlot* ic_record(WasmAnyProfileSlot* profile, uint32_t epo
         for (uint32_t way = 0; way < 2u && !s; way++) if ((t[h ^ way].tag >> 2) != epoch) s = &t[h ^ way];
         if (!s) {
             WasmAnyICSlot *a = &t[h], *b = &t[h ^ 1u];
-            WasmAnyICSlot* low = a->count[0] <= b->count[0] ? a : b;
-            low->count[0] >>= 1;
-            if (low->count[0] != 0u) return nullptr;
+            auto weight = [](const WasmAnyICSlot* x) -> uint64_t {
+                return uint64_t{x->count[0]} + x->count[1] + x->count[2] + x->count[3] + x->other;
+            };
+            WasmAnyICSlot* low = weight(a) <= weight(b) ? a : b;
+            for (uint32_t i = 0; i < WASMANY_IC_WAYS; i++) low->count[i] >>= 1;
+            low->other >>= 1;
+            if (weight(low) != 0u) return nullptr;
             s = low;
         }
         *s = WasmAnyICSlot{};

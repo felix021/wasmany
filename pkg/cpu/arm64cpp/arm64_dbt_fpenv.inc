@@ -27,6 +27,7 @@ static bool fp_is_neutral(uint32_t ins) {
     const bool u = (ins >> 29) & 1u;
     if ((ins >> 24) == 0xceu) return true;                                // EOR3, BCAX, XAR, RAX1
     if ((ins & 0x7f200000u) == 0x1e200000u) {
+        if ((ins & 0xfffffc00u) == 0x1e7e0000u) return false;             // FJCVTZS sets NZCV and FPSR
         const uint32_t low = ins & 0xfc00u;
         if (low == 0u) return ((ins >> 17) & 3u) == 3u;                   // FMOV to and from general registers
         if (ins >> 31) return false;

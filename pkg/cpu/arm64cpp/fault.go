@@ -68,7 +68,12 @@ func init() {
 // SetFaultMode applies to every guest from its next quantum on. The initial mode comes
 // from the environment variable WASMANY_FAULT_MODE, on js/wasm from
 // globalThis.__wasmanyFaultMode.
-func SetFaultMode(mode FaultMode) { currentFaultMode.Store(uint32(mode)) }
+func SetFaultMode(mode FaultMode) {
+	if mode > FaultStrict {
+		mode = FaultOff
+	}
+	currentFaultMode.Store(uint32(mode))
+}
 
 func CurrentFaultMode() FaultMode { return FaultMode(currentFaultMode.Load()) }
 
@@ -171,6 +176,9 @@ func (ctx *ExecContext) collectFaults(m *mem.Memory) {
 		key := siteKey{m.ID(), s.pc}
 		site := faults.sites[key]
 		if site == nil {
+			if len(faults.sites) >= 1024 {
+				continue
+			}
 			site = &FaultSite{Fault: newFault(m, s.pc, s.addr, s.info)}
 			faults.sites[key] = site
 			if n := len(faults.sites); n <= maxLoggedSites {
