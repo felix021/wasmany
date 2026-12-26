@@ -192,7 +192,7 @@ Single runs vary by up to a factor of two or more on some kernels. For v0.6.12, 
 The kernels do not measure calls into Go, which real apps make constantly (`BenchmarkHostCall` does). The proposed order is:
 
 1. **Host calls.** Done for memory and string functions and for ARC functions without an effect: they run inside the core (`run_host_leaf`). Still open are `objc_msgSend`, `objc_retain`/`release` on real objects, and `malloc`/`free`; [the v0.6.12 results](cpp-arm64-dbt-results-v0.6.12.md#4-go-调用边界) say what each would need.
-2. **Indirect calls.** Give each `BLR`/`BR` site a one-entry inline cache of target and table index in place of the shared table lookup.
+2. **Indirect calls.** Done for small targets: each `BLR`/`BR` site inlines up to four targets it has seen and goes back to the shared lookup when there are too many ([the v0.6.13 results](cpp-arm64-dbt-results-v0.6.13.md#1-虚调用多态内联缓存) describe the policy). Still open are direct calls to targets too large to inline, a jump table for 5 to 16 targets, and learning again after a site became megamorphic.
 3. **Compile cost.** Compile larger regions asynchronously while Tier-1 continues, and keep translated modules in IndexedDB keyed by code hash.
 4. **Tight loops.** Count steps once per loop entry when the trip count is known.
 5. **ArkTS.** Shrink the 72-byte values and 18 KB frames, then add inline caches for property access.
@@ -201,9 +201,9 @@ Measure each step on real apps (cold start and frame time) as well as on the ker
 
 ### 7.3 Known gaps in the instruction set
 
-- `FPSR` flags raised before the guest first reads or writes `FPSR` (or calls a `<fenv.h>` flag function) are lost. From then on the C++ core tracks them.
+- `FPSR` flags raised before the guest first reads or writes `FPSR` (or calls a `<fenv.h>` flag function) are lost. From then on the C++ core tracks them, and Tier-2 compiles floating point with a check per instruction: one that may raise a new flag, or that runs under a non-default rounding or flushing mode, is executed by Tier-1.
 - Pointer authentication never signs, and a failed authentication is never reported.
-- Reads of unmapped memory return zero instead of raising a fault.
+- By default, reads of unmapped memory return zero and writes to it are dropped. `WASMANY_FAULT_MODE=audit` (or `globalThis.__wasmanyFaultMode` in a browser) records such accesses, and `strict` raises a fault at the instruction. Neither mode covers library functions implemented in Go or the Go interpreter.
 - The Go interpreter, which runs only where the C++ core is missing, ignores `FPCR`, does not reproduce NaN payloads, and lacks FP16, FCMA, FP16FML, FRINTTS, I8MM and BF16. The runtimes advertise none of these to guests. `goGaps` in `hwvectors_test.go` is the full list, and the test fails if anything else is missing.
 
 ### 7.4 Tests
@@ -212,5 +212,6 @@ Measure each step on real apps (cold start and frame time) as well as on the ker
 - `TestHardwareFloatingPoint` does the same for NaN bits, `FPCR` modes, `FPSR` flags and BF16 (`testdata/fpvectors.bin`). The bits are compared exactly.
 - `TestHostLeaves` compares the functions inside the core with the Go handlers on random operands.
 - `TestSampleAPK` and `TestSampleIPA` boot an app given by path, to compare engines on real programs.
+- `engine_ic_test.go` tests the inline caches with 1 to many targets per site, growth and invalidation. `fault_test.go` checks that both tiers report the same bad accesses.
 - `engine_tiers_test.go` compares Tier-1 with Tier-2 on compiled C and on random loops, and tests invalidation.
 - `web/tests/go_js_engine_exec.cjs` runs the Go tests as js/wasm with the C++ core attached, as the browser does.
