@@ -5,6 +5,7 @@
 //   2. Native 64-bit cgo library (-O3) for CLI & lockstep differential testing.
 
 #include "arm64_abi.h"
+#include "arm64_ic.h"
 
 #if !defined(__wasm__)
 #include <atomic>
@@ -425,12 +426,12 @@ static inline uint32_t fp64_to_fp32_rodd_bits(uint64_t d) {
     return (sign << 31) | (static_cast<uint32_t>(sExp) << 23) | static_cast<uint32_t>(q & 0x7fffffULL);
 }
 
-static inline uint32_t fjcvtzs_eval(uint64_t d, bool* out_exact) {
+static inline uint32_t fjcvtzs_eval(uint64_t d, bool* out_exact, bool flush) {
     bool neg = (d >> 63) != 0ULL;
     int32_t biased = static_cast<int32_t>((d >> 52) & 0x7ffULL);
     uint64_t frac = d & ((1ULL << 52) - 1ULL);
     if (biased == 0x7ff) { *out_exact = false; return 0u; }
-    if (biased < 1023) { *out_exact = (biased == 0 && frac == 0ULL && !neg); return 0u; }
+    if (biased < 1023) { *out_exact = (biased == 0 && (frac == 0ULL || flush) && !neg); return 0u; }
     uint64_t mant = frac | (1ULL << 52);
     int32_t shift = biased - 1075;
     uint64_t mag = 0ULL;
@@ -736,10 +737,62 @@ static inline uint8_t* resolve_mem_write_slow(const WasmAnyMemMap* m, uint64_t a
     return nullptr;
 }
 
+// Notes a fault of the current instruction, unless every byte is there: then the
+// access only straddles two regions. True if so.
+static bool check_fault(const WasmAnyMemMap* m, uint64_t addr, uint32_t size, bool write) {
+    for (uint32_t i = 0; i < size; i++) {
+        if (write ? resolve_mem_write_slow(m, addr + i, 1) : resolve_mem_slow(m, addr + i, 1)) continue;
+        if (m->fault_info == 0u) {
+            WasmAnyMemMap* map = const_cast<WasmAnyMemMap*>(m);
+            const bool present = write && resolve_mem_slow(m, addr + i, 1);
+            map->fault_addr = addr + i;
+            map->fault_info = size | (write ? static_cast<uint32_t>(WASMANY_FAULT_WRITE) : 0u) |
+                              static_cast<uint32_t>(present ? WASMANY_FAULT_ACCESS : WASMANY_FAULT_MAP);
+        }
+        return false;
+    }
+    return true;
+}
+
+// Accesses no single region covers.
+__attribute__((noinline)) static uint64_t read_miss(const WasmAnyMemMap* m, uint64_t addr, uint32_t size) {
+    uint8_t *first, *second;
+    uint64_t n;
+    if (split_heap(m, addr, size, first, second, n)) return read_split_heap(m, addr, size);
+    if (m->fault_mode == WASMANY_FAULT_OFF || !check_fault(m, addr, size, false)) return 0;
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < size; i++) value |= static_cast<uint64_t>(*resolve_mem_slow(m, addr + i, 1)) << (8u * i);
+    return value;
+}
+__attribute__((noinline)) static void write_miss(const WasmAnyMemMap* m, uint64_t addr, uint32_t size, uint64_t v) {
+    uint8_t *first, *second;
+    uint64_t n;
+    if (split_heap(m, addr, size, first, second, n)) return write_split_heap(m, addr, size, v);
+    if (m->fault_mode == WASMANY_FAULT_OFF || !check_fault(m, addr, size, true)) return;
+    for (uint32_t i = 0; i < size; i++) *resolve_mem_write_slow(m, addr + i, 1) = static_cast<uint8_t>(v >> (8u * i));
+}
+
 static inline uint32_t hash_pc(uint64_t pc) {
     uint64_t h = pc >> 2;
     h ^= h >> 13;
     return static_cast<uint32_t>(h) & WASMANY_PROFILE_MASK;
+}
+
+static inline uint64_t ld_sized(const uint8_t* p, uint32_t size) {
+    switch (size) {
+        case 0: return *p;
+        case 1: return ld16_le(p);
+        case 2: return ld32_le(p);
+        default: return ld64_le(p);
+    }
+}
+static inline void st_sized(uint8_t* p, uint32_t size, uint64_t v) {
+    switch (size) {
+        case 0: *p = static_cast<uint8_t>(v); break;
+        case 1: st16_le(p, static_cast<uint16_t>(v)); break;
+        case 2: st32_le(p, static_cast<uint32_t>(v)); break;
+        default: st64_le(p, v); break;
+    }
 }
 
 // Fast interpreter state wrapper with cached hot region pointers in registers/locals.
@@ -902,38 +955,39 @@ struct Interp {
 
     inline uint8_t read8(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 1);
-        return p ? *p : 0;
+        return p ? *p : static_cast<uint8_t>(read_miss(mem, addr, 1));
     }
     inline uint16_t read16(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 2);
-        return p ? ld16_le(p) : static_cast<uint16_t>(read_split_heap(mem, addr, 2));
+        return p ? ld16_le(p) : static_cast<uint16_t>(read_miss(mem, addr, 2));
     }
     inline uint32_t read32(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 4);
-        return p ? ld32_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 4));
+        return p ? ld32_le(p) : static_cast<uint32_t>(read_miss(mem, addr, 4));
     }
     inline uint64_t read64(uint64_t addr) const {
         uint8_t* p = resolveFast(addr, 8);
-        return p ? ld64_le(p) : read_split_heap(mem, addr, 8);
+        return p ? ld64_le(p) : read_miss(mem, addr, 8);
     }
     inline void write8(uint64_t addr, uint8_t v) const {
         uint8_t* p = resolveWriteFast(addr, 1);
         if (p) *p = v;
+        else write_miss(mem, addr, 1, v);
     }
     inline void write16(uint64_t addr, uint16_t v) const {
         uint8_t* p = resolveWriteFast(addr, 2);
         if (p) st16_le(p, v);
-        else write_split_heap(mem, addr, 2, v);
+        else write_miss(mem, addr, 2, v);
     }
     inline void write32(uint64_t addr, uint32_t v) const {
         uint8_t* p = resolveWriteFast(addr, 4);
         if (p) st32_le(p, v);
-        else write_split_heap(mem, addr, 4, v);
+        else write_miss(mem, addr, 4, v);
     }
     inline void write64(uint64_t addr, uint64_t v) const {
         uint8_t* p = resolveWriteFast(addr, 8);
         if (p) st64_le(p, v);
-        else write_split_heap(mem, addr, 8, v);
+        else write_miss(mem, addr, 8, v);
     }
 
     inline uint64_t readSized(uint64_t addr, uint32_t size) const {
@@ -2090,7 +2144,10 @@ struct Interp {
             }
             if ((ins & 0xfffffc00u) == 0x1e7e0000u) { // FJCVTZS Wd, Dn
                 bool exact = false;
-                uint32_t val = fjcvtzs_eval(cpu->v[rn][0], &exact);
+                const uint64_t d = cpu->v[rn][0];
+                const bool flush = ((cpu->fpcr >> 24) & 1u) != 0u;
+                uint32_t val = fjcvtzs_eval(d, &exact, flush);
+                if (cpu->fp_mode != 0u) cpu->fpsr |= fjcvtzs_flags(d, exact, flush);
                 setX(cpu, rd, val);
                 nzcv = exact ? 0x40000000u : 0u;
                 return 0;
@@ -3852,38 +3909,39 @@ void wasmany_tlb_refill(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint64_t a
 
 uint32_t wasmany_mem_r8(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 1);
-    return p ? static_cast<uint32_t>(*p) : 0u;
+    return p ? static_cast<uint32_t>(*p) : static_cast<uint32_t>(read_miss(mem, addr, 1));
 }
 uint32_t wasmany_mem_r16(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 2);
-    return p ? ld16_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 2));
+    return p ? ld16_le(p) : static_cast<uint32_t>(read_miss(mem, addr, 2));
 }
 uint32_t wasmany_mem_r32(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 4);
-    return p ? ld32_le(p) : static_cast<uint32_t>(read_split_heap(mem, addr, 4));
+    return p ? ld32_le(p) : static_cast<uint32_t>(read_miss(mem, addr, 4));
 }
 uint64_t wasmany_mem_r64(const WasmAnyMemMap* mem, uint64_t addr) {
     uint8_t* p = resolve_mem_slow(mem, addr, 8);
-    return p ? ld64_le(p) : read_split_heap(mem, addr, 8);
+    return p ? ld64_le(p) : read_miss(mem, addr, 8);
 }
 void wasmany_mem_w8(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 1);
     if (p) *p = static_cast<uint8_t>(val);
+    else write_miss(mem, addr, 1, val);
 }
 void wasmany_mem_w16(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 2);
     if (p) st16_le(p, static_cast<uint16_t>(val));
-    else write_split_heap(mem, addr, 2, val);
+    else write_miss(mem, addr, 2, val);
 }
 void wasmany_mem_w32(const WasmAnyMemMap* mem, uint64_t addr, uint32_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 4);
     if (p) st32_le(p, val);
-    else write_split_heap(mem, addr, 4, val);
+    else write_miss(mem, addr, 4, val);
 }
 void wasmany_mem_w64(const WasmAnyMemMap* mem, uint64_t addr, uint64_t val) {
     uint8_t* p = resolve_mem_write_slow(mem, addr, 8);
     if (p) st64_le(p, val);
-    else write_split_heap(mem, addr, 8, val);
+    else write_miss(mem, addr, 8, val);
 }
 
 // Host pointer for guest address addr and the bytes up to the end of its region.
@@ -3969,6 +4027,104 @@ static uint64_t run_host_leaf(WasmAnyCPUState* cpu, const WasmAnyMemMap* m, uint
     return 1 + (n >> 4);
 }
 
+__attribute__((noinline)) static uint32_t run_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc) {
+    Interp I;
+    I.init(cpu, mem);
+    uint32_t op0 = (ins >> 25) & 0xfu;
+    uint64_t next = pc + 4;
+    uint32_t status = WASMANY_EXIT_UNHANDLED_INS;
+    if ((op0 & 0x5u) == 0x4u) status = I.execLoadStore(ins, pc);
+    else if ((op0 & 0x7u) == 0x7u) status = I.execFPSIMD(ins);
+    else if ((op0 & 0x7u) == 0x5u) status = I.execDPReg(ins);
+    else if ((op0 & 0xeu) == 0x8u) status = I.execDPImm(ins, pc);
+    else if ((op0 & 0xeu) == 0xau) status = I.execBranchSys(ins, pc, &next);
+    cpu->nzcv = I.nzcv;
+    if (status != 0u) cpu->last_ins = ins;
+    return status;
+}
+
+static inline bool accesses_memory(uint32_t ins) {
+    return ((ins >> 25) & 5u) == 4u || (ins & 0xffffffe0u) == 0xd50b7420u; // loads and stores, DC ZVA
+}
+
+// Bytes an exclusive, ordered or atomic instruction accesses at [Xn], or 0 for others.
+static uint32_t atomic_size(uint32_t ins) {
+    if ((ins & 0x3f000000u) == 0x08000000u) return (ins & 0x00a00000u) == 0x00200000u ? 8u << ((ins >> 30) & 1u) : 1u << (ins >> 30);
+    return (ins & 0x3f200c00u) == 0x38200000u ? 1u << (ins >> 30) : 0u;
+}
+
+// wasmany_exec_one for an instruction that accesses memory while fault_mode is on. After
+// a fault mem->fault_info is set, and with `undo` the registers it could use are as before.
+static uint32_t exec_checked(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc, bool undo) {
+    WasmAnyMemMap* map = const_cast<WasmAnyMemMap*>(mem);
+    const uint32_t fields[6] = {ins & 31u, (ins >> 5) & 31u, (ins >> 10) & 31u, (ins >> 16) & 31u,
+                                ((ins & 31u) + 1u) & 31u, (((ins >> 16) & 31u) + 1u) & 31u};
+    uint64_t saved[6]; // x[31] is SP
+    for (uint32_t i = 0; i < 6u; i++) saved[i] = Interp::getXSP(cpu, fields[i]);
+    const uint32_t vfields[5] = {ins & 31u, ((ins & 31u) + 1u) & 31u, ((ins & 31u) + 2u) & 31u,
+                                 ((ins & 31u) + 3u) & 31u, (ins >> 10) & 31u};
+    uint64_t saved_v[5][2];
+    uint32_t saved_excl_valid = 0;
+    uint64_t saved_excl_addr = 0, saved_excl_val = 0, saved_excl_val2 = 0;
+    if (undo) {
+        for (uint32_t i = 0; i < 5u; i++) {
+            saved_v[i][0] = cpu->v[vfields[i]][0];
+            saved_v[i][1] = cpu->v[vfields[i]][1];
+        }
+        saved_excl_valid = cpu->excl_valid;
+        saved_excl_addr = cpu->excl_addr;
+        saved_excl_val = cpu->excl_val;
+        saved_excl_val2 = cpu->excl_val2;
+    }
+    map->fault_info = 0;
+    if (const uint32_t size = atomic_size(ins)) {
+        const uint64_t addr = saved[1];
+        if ((addr & 15u) + size > 16u) {
+            map->fault_addr = addr;
+            map->fault_info = size | WASMANY_FAULT_ALIGN;
+            if (undo) return 0u;
+        }
+    }
+    const uint32_t status = run_one(cpu, mem, ins, pc);
+    if (undo && mem->fault_info != 0u) {
+        for (uint32_t i = 0; i < 6u; i++) Interp::setXSP(cpu, fields[i], saved[i]);
+        for (uint32_t i = 0; i < 5u; i++) {
+            cpu->v[vfields[i]][0] = saved_v[i][0];
+            cpu->v[vfields[i]][1] = saved_v[i][1];
+        }
+        cpu->excl_valid = saved_excl_valid;
+        cpu->excl_addr = saved_excl_addr;
+        cpu->excl_val = saved_excl_val;
+        cpu->excl_val2 = saved_excl_val2;
+    }
+    return status;
+}
+
+static void record_fault(WasmAnyMemMap* map, uint64_t pc) {
+    const uint32_t info = map->fault_info;
+    map->fault_info = 0;
+    map->fault_total++;
+    uint32_t i = 0;
+    while (i < map->fault_site_count && map->fault_sites[i].pc != pc) i++;
+    if (i == WASMANY_FAULT_SITES) return;
+    if (i == map->fault_site_count) {
+        map->fault_sites[i] = {pc, map->fault_addr, info, 0};
+        map->fault_site_count++;
+    }
+    map->fault_sites[i].count++;
+}
+
+// Tier-1's step for loads and stores while fault_mode is on. They leave the flags alone.
+__attribute__((noinline)) static uint32_t step_checked(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc) {
+    if (mem->fault_mode == WASMANY_FAULT_OFF) return run_one(cpu, mem, ins, pc);
+    const bool strict = mem->fault_mode == WASMANY_FAULT_STRICT;
+    const uint32_t status = exec_checked(cpu, mem, ins, pc, strict);
+    if (status != 0u || mem->fault_info == 0u) return status;
+    if (strict) return WASMANY_EXIT_MEM_MISS;
+    record_fault(const_cast<WasmAnyMemMap*>(mem), pc);
+    return 0;
+}
+
 static uint32_t run_tier1(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
@@ -3987,6 +4143,7 @@ static uint32_t run_tier1(
     uint64_t pc = cpu->pc;
     const uint64_t sentinel = cpu->sentinel_pc;
     const uint64_t tramp = mem->tramp_base;
+    const bool precise_fp = cpu->fp_mode != 0u;
     uint64_t executed = 0;
     uint32_t exit_reason = WASMANY_EXIT_STEP_BUDGET;
 
@@ -4118,13 +4275,13 @@ static uint32_t run_tier1(
             uint32_t rt = ins & 31u;
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
             uint64_t addr = base + (static_cast<uint64_t>((ins >> 10) & 0xfffu) << size);
-            if (opc == 0u) {
-                I.writeSized(addr, size, Interp::getX(cpu, rt));
-            } else {
-                Interp::setX(cpu, rt, I.readSized(addr, size));
+            uint8_t* p = opc == 0u ? I.resolveWriteFast(addr, 1u << size) : I.resolveFast(addr, 1u << size);
+            if (__builtin_expect(p != nullptr, 1)) {
+                if (opc == 0u) st_sized(p, size, Interp::getX(cpu, rt));
+                else Interp::setX(cpu, rt, ld_sized(p, size));
+                pc += 4;
+                continue;
             }
-            pc += 4;
-            continue;
         }
         if ((ins & 0x3fa00c00u) == 0x38200800u && ((ins >> 13) & 7u) == 3u) { // LDR/STR [Xn, Xm{, LSL #size}] (isV=0, opc=0/1, LSL)
             uint32_t size = (ins >> 30) & 3u;
@@ -4136,13 +4293,13 @@ static uint32_t run_tier1(
             uint64_t idx = (rm < 31u) ? cpu->x[rm] : 0ULL;
             if ((ins >> 12) & 1u) idx <<= size;
             uint64_t addr = base + idx;
-            if (opc == 0u) {
-                I.writeSized(addr, size, Interp::getX(cpu, rt));
-            } else {
-                Interp::setX(cpu, rt, I.readSized(addr, size));
+            uint8_t* p = opc == 0u ? I.resolveWriteFast(addr, 1u << size) : I.resolveFast(addr, 1u << size);
+            if (__builtin_expect(p != nullptr, 1)) {
+                if (opc == 0u) st_sized(p, size, Interp::getX(cpu, rt));
+                else Interp::setX(cpu, rt, ld_sized(p, size));
+                pc += 4;
+                continue;
             }
-            pc += 4;
-            continue;
         }
         if ((ins & 0x3fa00c00u) == 0x38000400u) { // LDR/STR post-index [Xn], #simm9 (isV=0, opc=0/1)
             uint32_t size = (ins >> 30) & 3u;
@@ -4151,16 +4308,16 @@ static uint32_t run_tier1(
             uint32_t rt = ins & 31u;
             int64_t simm9 = sext((ins >> 12) & 0x1ffu, 9);
             uint64_t base = (rn == 31u) ? cpu->sp : cpu->x[rn];
-            if (opc == 0u) {
-                I.writeSized(base, size, Interp::getX(cpu, rt));
-            } else {
-                Interp::setX(cpu, rt, I.readSized(base, size));
+            uint8_t* p = opc == 0u ? I.resolveWriteFast(base, 1u << size) : I.resolveFast(base, 1u << size);
+            if (__builtin_expect(p != nullptr, 1)) {
+                if (opc == 0u) st_sized(p, size, Interp::getX(cpu, rt));
+                else Interp::setX(cpu, rt, ld_sized(p, size));
+                uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + simm9);
+                if (rn == 31u) cpu->sp = wb;
+                else cpu->x[rn] = wb;
+                pc += 4;
+                continue;
             }
-            uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + simm9);
-            if (rn == 31u) cpu->sp = wb;
-            else cpu->x[rn] = wb;
-            pc += 4;
-            continue;
         }
         if ((ins & 0x3f800000u) == 0x11000000u) { // ADD/SUB imm (no flags)
             bool sf = (ins >> 31) != 0;
@@ -4223,8 +4380,15 @@ static uint32_t run_tier1(
         if ((op0 & 0xeu) == 0x8u) {
             status = I.execDPImm(ins, pc);
         } else if ((op0 & 0xeu) == 0xau) {
-            status = I.execBranchSys(ins, pc, &nextPC);
+            if (__builtin_expect((ins & 0xffffffe0u) == 0xd50b7420u, 0)) status = step_checked(cpu, mem, ins, pc); // DC ZVA
+            else status = I.execBranchSys(ins, pc, &nextPC);
+            if (__builtin_expect((ins & 0xffd00000u) == 0xd5100000u, 0) && profile && (cpu->fp_mode != 0u) != precise_fp) {
+                pc = nextPC; // MSR FPCR or an access to FPSR: the rest has other translations
+                exit_reason = WASMANY_EXIT_COMPILED_PC;
+                break;
+            }
             bool indirect = (ins & 0xfe000000u) == 0xd6000000u;
+            if (profile && status == 0 && (ins & 0xfe400000u) == 0xd6000000u && nextPC < tramp) ic_record(profile, epoch, pc, nextPC);
             if (status == 0 && profile && (indirect || nextPC <= pc) && nextPC < tramp) {
                 uint32_t hot = probe_hot_pc(profile, epoch, nextPC, nextPC <= pc ? WASMANY_WEIGHT_BACKEDGE : WASMANY_WEIGHT_CALL);
                 if (__builtin_expect(hot != 0, 0)) {
@@ -4234,7 +4398,8 @@ static uint32_t run_tier1(
                 }
             }
         } else if ((op0 & 0x5u) == 0x4u) {
-            status = I.execLoadStore(ins, pc);
+            if (__builtin_expect(mem->fault_mode != WASMANY_FAULT_OFF, 0)) status = step_checked(cpu, mem, ins, pc);
+            else status = I.execLoadStore(ins, pc);
         } else if ((op0 & 0x7u) == 0x5u) {
             status = I.execDPReg(ins);
         } else if ((op0 & 0x7u) == 0x7u) {
@@ -4278,19 +4443,11 @@ uint32_t wasmany_arm64_run(
 }
 
 uint32_t wasmany_exec_one(WasmAnyCPUState* cpu, const WasmAnyMemMap* mem, uint32_t ins, uint64_t pc) {
-    Interp I;
-    I.init(cpu, mem);
-    uint32_t op0 = (ins >> 25) & 0xfu;
-    uint64_t next = pc + 4;
-    uint32_t status = WASMANY_EXIT_UNHANDLED_INS;
-    if ((op0 & 0x5u) == 0x4u) status = I.execLoadStore(ins, pc);
-    else if ((op0 & 0x7u) == 0x7u) status = I.execFPSIMD(ins);
-    else if ((op0 & 0x7u) == 0x5u) status = I.execDPReg(ins);
-    else if ((op0 & 0xeu) == 0x8u) status = I.execDPImm(ins, pc);
-    else if ((op0 & 0xeu) == 0xau) status = I.execBranchSys(ins, pc, &next);
-    cpu->nzcv = I.nzcv;
-    if (status != 0u) cpu->last_ins = ins;
-    return status;
+    if (__builtin_expect(mem->fault_mode != WASMANY_FAULT_OFF, 0) && accesses_memory(ins)) {
+        const uint32_t status = exec_checked(cpu, mem, ins, pc, true);
+        return status == 0u && mem->fault_info != 0u ? static_cast<uint32_t>(WASMANY_EXIT_MEM_MISS) : status;
+    }
+    return run_one(cpu, mem, ins, pc);
 }
 
 double wasmany_fma64(double a, double b, double c) { return fp_fma64(a, b, c); }
@@ -4309,12 +4466,14 @@ uint32_t wasmany_arm64_exec(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
     WasmAnyProfileSlot* profile,
-    uint32_t epoch,
+    uint32_t fast_epoch,
+    uint32_t precise_epoch,
     uint64_t max_steps
 ) {
     typedef uint32_t (*Region)(WasmAnyCPUState*, const WasmAnyMemMap*, uint64_t);
     const uint64_t end = cpu->steps + max_steps;
     const uint64_t tramp = mem->tramp_base;
+    if (mem->fault_mode != WASMANY_FAULT_OFF) const_cast<WasmAnyMemMap*>(mem)->fault_info = 0;
     uint32_t reason;
     for (;;) {
         uint64_t pc = cpu->pc;
@@ -4329,6 +4488,7 @@ uint32_t wasmany_arm64_exec(
             continue;
         }
 
+        const uint32_t epoch = __builtin_expect(cpu->fp_mode != 0u, 0) ? precise_epoch : fast_epoch;
         WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
         if (__builtin_expect(slot && (slot->tag & WASMANY_PROF_COMPILED), 1)) {
             Region fn = reinterpret_cast<Region>(static_cast<uintptr_t>(slot->val));
@@ -4340,9 +4500,21 @@ uint32_t wasmany_arm64_exec(
                 continue;
             }
             if (delta || reason != WASMANY_EXIT_COMPILED_PC) cpu->t2_calls++;
+            if (reason == WASMANY_EXIT_IC_MISS) {
+                const uint32_t region = slot->val;
+                if (__builtin_expect(cpu->pc >= tramp || !ic_miss(profile, epoch, cpu->ic_site, cpu->pc), 1)) continue;
+                cpu->last_ins = region;
+                reason = WASMANY_EXIT_IC_GROW;
+                break;
+            }
+            if (reason == WASMANY_EXIT_MEM_MISS) { // Tier-1 finds out what is wrong
+                const uint64_t rem = cpu->steps < end ? end - cpu->steps : 1u;
+                reason = run_tier1(cpu, mem, profile, epoch, rem);
+                if (reason == WASMANY_EXIT_COMPILED_PC) continue;
+                break;
+            }
             if (reason != WASMANY_EXIT_COMPILED_PC) break;
-            // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
-            // rare case it has no code for.
+            // The region met a rare floating-point case it has no code for.
             if (cpu->fp_mode == 0u && rare_fp_is_frequent(cpu)) { reason = WASMANY_EXIT_RARE_FP; break; }
             reason = run_tier1(cpu, mem, profile, epoch, end - steps);
             if (reason == WASMANY_EXIT_COMPILED_PC) continue;

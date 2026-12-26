@@ -3,6 +3,7 @@
 package arm64cpp
 
 import (
+	"log"
 	"math"
 	"runtime"
 	"syscall/js"
@@ -36,6 +37,13 @@ func ensureJSInit() bool {
 		return jsAvailable
 	}
 	jsInitDone = true
+	if v := js.Global().Get("__wasmanyFaultMode"); v.Type() == js.TypeString {
+		if mode, err := ParseFaultMode(v.String()); err != nil {
+			log.Print(err)
+		} else {
+			SetFaultMode(mode)
+		}
+	}
 	eng := js.Global().Get("__wasmanyArm64")
 	if eng.IsUndefined() || eng.IsNull() {
 		return false
@@ -77,15 +85,17 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 		}
 	}
 	ctx.SyncMemMap(m)
+	ctx.Mem.FaultMode = CurrentFaultMode()
 
 	cpuPtr := uint32(uintptr(unsafe.Pointer(&ctx.State)))
 	memPtr := uint32(uintptr(unsafe.Pointer(&ctx.Mem)))
-	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable[0])))
+	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable)))
 	arenaPtr := uint32(uintptr(unsafe.Pointer(&emitArena[0])))
 
 	jsRunArgs = [6]uint32{cpuPtr, memPtr, profPtr, arenaPtr, ScratchArenaCap, uint32(min(maxSteps, math.MaxUint32))}
 	res := jsRunFn.Invoke()
 	runtime.KeepAlive(m)
 	runtime.KeepAlive(ctx)
+	ctx.collectFaults(m)
 	return uint32(res.Int())
 }

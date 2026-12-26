@@ -3,6 +3,7 @@
 // SIMD128 for NEON) sharing Go's memory: zero copies, zero heap allocations, zero .data/.bss.
 
 #include "arm64_abi.h"
+#include "arm64_ic.h"
 #include "wasm_emit.h"
 
 namespace {
@@ -68,10 +69,14 @@ static constexpr uint32_t OFF_TLB_BASE    = 0x360;
 static constexpr uint32_t OFF_TLB_LIM     = 0x368;
 static constexpr uint32_t OFF_TLB_WLIM    = 0x370;
 static constexpr uint32_t OFF_TLB_PTR     = 0x378;
+static constexpr uint32_t OFF_FPCR        = 0x380;
+static constexpr uint32_t OFF_FPSR        = 0x384;
 static constexpr uint32_t OFF_FP_MODE     = 0x388;
+static constexpr uint32_t OFF_IC_SITE     = 0x390;
 
 // MemMap field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_HEAP_BASE  = 24;
+static constexpr uint32_t OFF_FAULT_INFO = 9052;
 static constexpr uint32_t OFF_HEAP_PTR   = 32;
 static constexpr uint32_t OFF_HEAP_LEN   = 40;
 static constexpr uint32_t OFF_STACK_BASE = 48;
@@ -566,6 +571,8 @@ struct BasicBlock {
     bool     nzcv_live_out;
     bool     ret_site;        // a BL inside the region returns here
     bool     entry;           // the dispatcher may enter the region here
+    int16_t  ic[WASMANY_IC_WAYS]; // inlined targets of the BLR or BR at the end (-1: none)
+    bool     ic_learn;        // report other targets of it
 };
 
 struct DBTCompiler {
@@ -574,6 +581,12 @@ struct DBTCompiler {
     uint64_t code_len;
     const uint8_t* code_ptr;
     uint64_t tramp_base;
+    const WasmAnyProfileSlot* profile;
+    uint32_t epoch;
+    bool ic_learning;
+    bool check_memory;       // mem->fault_mode is on
+    uint64_t cur_pc = 0;     // the instruction being translated
+    uint32_t cur_left = 0;   // and how many its block has from there on
 
     // CFG representation (no heap allocation)
     BasicBlock blocks[MAX_BLOCKS];
@@ -629,6 +642,7 @@ struct DBTCompiler {
     uint32_t loc_acc[3], loc_save[MAX_FP_SAVE]; // v128, see emit_fp_run
     bool acc_valid = false;
     bool rare_fp_inline = false; // see WASMANY_DBT_RARE_FP_INLINE
+    bool precise_fp = false;     // see WASMANY_DBT_PRECISE_FP
     bool host_is_arm = true; // as far as its NaNs tell
 
     // Emission position
@@ -722,6 +736,9 @@ struct DBTCompiler {
                 in = via_tier1(in);
             }
         }
+        if (precise_fp && !in.supported && ((ins & 0xffd0ffc0u) == 0xd5104400u) && (ins & 0xfff0ffe0u) != 0xd5104400u) {
+            in = via_tier1(in); // MRS FPCR, MRS FPSR, MSR FPSR
+        }
         if (in.via_tier1 && !ldst) in.reads_nzcv = in.writes_nzcv = true; // FCCMP, RMIF, FJCVTZS...
         return in;
     }
@@ -802,7 +819,8 @@ struct DBTCompiler {
                 if (i + 1u < n) { w.local_get(loc_addr); w.i64_const(static_cast<int64_t>(each)); w.u8(wasm::OP_I64_ADD); w.local_set(loc_addr); }
             };
             if (vs.load) {
-                for (uint32_t i = 0; i < n; i++) { emit_load_u(vs.q ? SZ_Q : SZ_D); w.local_set(v(i)); advance(i); }
+                for (uint32_t i = 0; i < n; i++) { emit_load_u(vs.q ? SZ_Q : SZ_D); advance(i); }
+                for (uint32_t i = n; i-- > 0u; ) w.local_set(v(i));
                 // An n-way deinterleave is log2(n) rounds of UZP on register pairs.
                 if (vs.elems == 2u) { uzp(v(0), v(1), 0); uzp(v(0), v(1), 1); w.local_set(v(1)); w.local_set(v(0)); }
                 if (vs.elems == 4u) {
@@ -836,6 +854,20 @@ struct DBTCompiler {
         }
     }
 
+    // The targets of an indirect branch worth inlining. A site with more than
+    // WASMANY_IC_WAYS targets keeps the ones it has if they cover half of the arrivals;
+    // otherwise it is megamorphic and always leaves through the dispatcher.
+    const WasmAnyICSlot* ic_targets(uint64_t site) const {
+        const WasmAnyICSlot* s = ic_find(profile, epoch, site);
+        return s && !ic_megamorphic(s) ? s : nullptr;
+    }
+    void add_ic_targets(uint64_t site, uint64_t* callees, uint32_t& num_callees) const {
+        const WasmAnyICSlot* s = ic_targets(site);
+        for (uint32_t i = 0; s && i < WASMANY_IC_WAYS; i++) {
+            if (s->count[i] != 0u && num_callees < MAX_CALLEES && in_code_region(s->target[i])) callees[num_callees++] = s->target[i];
+        }
+    }
+
     // Follows leaders [from, num_leaders) inside one function. Calls end a block and
     // continue at the return address; their targets are collected as inlining candidates.
     bool discover(uint32_t from, uint32_t& budget, uint64_t near, uint64_t* callees, uint32_t& num_callees) {
@@ -853,9 +885,12 @@ struct DBTCompiler {
                         if (in.is_cond_branch) complete &= add_leader(pc + 4, near);
                     } else if (in.is_call_bl || ((fetch(pc) & 0xfe600000u) == 0xd6200000u)) { // BL, BLR*
                         complete &= add_leader(pc + 4, near);
+                        if (!in.is_call_bl) add_ic_targets(pc, callees, num_callees);
                         if (in.is_call_bl && num_callees < MAX_CALLEES && in_code_region(in.target_pc)) {
                             callees[num_callees++] = in.target_pc;
                         }
+                    } else if ((fetch(pc) & 0xfe600000u) == 0xd6000000u) { // BR*
+                        add_ic_targets(pc, callees, num_callees);
                     }
                     break;
                 }
@@ -957,6 +992,8 @@ struct DBTCompiler {
             bb.nzcv_live_out = false;
             bb.ret_site = false;
             bb.entry = li == 0;
+            for (int16_t& t : bb.ic) t = -1;
+            bb.ic_learn = false;
 
             while (total_insns < max_insns && in_code_region(pc)) {
                 if (bb.count > 0 && find_leader(pc) >= 0) break;
@@ -1017,6 +1054,18 @@ struct DBTCompiler {
                     else blocks[site].entry = true;
                 }
             }
+            if (bb.ends_with_term && (last_ins & 0xfe400000u) == 0xd6000000u) { // BR* / BLR*
+                const WasmAnyICSlot* s = ic_targets(last_pc);
+                uint32_t n = 0;
+                for (uint32_t i = 0; s && i < WASMANY_IC_WAYS; i++) {
+                    int t = s->count[i] != 0u ? find_block(s->target[i]) : -1;
+                    if (t >= 0) bb.ic[n++] = static_cast<int16_t>(t);
+                }
+                int site = find_block(bb.fall_pc);
+                if (n != 0u && site >= 0 && (last_ins & 0x00200000u)) blocks[site].ret_site = true;
+                const WasmAnyICSlot* seen = ic_find(profile, epoch, last_pc);
+                bb.ic_learn = ic_learning && !(seen && (seen->tag & 3u) == WASMANY_IC_GROWTH);
+            }
         }
 
         // Pass 4: Backward liveness analysis for NZCV (enables dead-flag elimination on fused CMP+B.cond!)
@@ -1062,6 +1111,11 @@ struct DBTCompiler {
             if (blocks[bi].entry && ++entries > WASMANY_MAX_ENTRIES) blocks[bi].entry = false;
         }
         multi = num_blocks > 1;
+        if (!multi && num_blocks == 1) {
+            for (int16_t k : blocks[0].ic) {
+                if (k >= 0) { multi = true; break; }
+            }
+        }
         used_mask = read_mask | write_mask;
         return true;
     }
@@ -1264,6 +1318,19 @@ struct DBTCompiler {
         w.local_get(L_CPU); w.local_get(L_MEM); w.local_get(loc_addr); w.call(FN_REFILL);
     }
 
+    // After an out-of-line access: a fault ends the region in front of the instruction,
+    // which has changed nothing yet but registers it only loads. `extra` as in emit_exit.
+    void emit_fault_check(uint32_t extra) {
+        if (!check_memory) return;
+        w.local_get(L_MEM); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_FAULT_INFO);
+        w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+            w.local_get(loc_steps); w.i64_const(static_cast<int64_t>(cur_left)); w.u8(wasm::OP_I64_SUB);
+            w.local_set(loc_steps);
+            w.i64_const(static_cast<int64_t>(cur_pc)); w.i32_const(WASMANY_EXIT_MEM_MISS);
+            w.br(exit_depth(extra + 1u));
+        w.u8(wasm::OP_END);
+    }
+
     // Load from loc_addr + disp (disp < 16 - access size) for each of `count` registers.
     // Pushes i64 for sizes 0..3 and v128 for SZ_*.
     void emit_load_u(uint32_t size) {
@@ -1303,6 +1370,7 @@ struct DBTCompiler {
                         w.call(FN_R64); w.simd_lane(wasm::V_I64X2_REPLACE, 1);
                     }
                     emit_refill();
+                    emit_fault_check(3);
                 w.u8(wasm::OP_END);
             w.u8(wasm::OP_END);
         w.u8(wasm::OP_END);
@@ -1346,6 +1414,7 @@ struct DBTCompiler {
                         w.call(FN_W64);
                     }
                     emit_refill();
+                    emit_fault_check(3);
                 w.u8(wasm::OP_END);
             w.u8(wasm::OP_END);
         w.u8(wasm::OP_END);
@@ -1366,6 +1435,7 @@ struct DBTCompiler {
     }
 
 #include "arm64_dbt_simd.inc"
+#include "arm64_dbt_fpenv.inc"
 
     // ---- Flag & Condition Code Emission ----
     // Evaluate ARM64 condition `cc` from `loc_nzcv`, pushing i32 (0 or 1).
@@ -1615,6 +1685,18 @@ struct DBTCompiler {
             w.local_set(loc_bb);
             w.br(num_blocks - 1u - bi + self_wrap + extra_depth);
         }
+    }
+
+    // Branch from block `bi` to block `k` if loc_t0 is its address.
+    void emit_branch_if_target(uint32_t bi, uint32_t k) {
+        w.local_get(loc_t0); w.i64_const(static_cast<int64_t>(blocks[k].start_pc)); w.u8(wasm::OP_I64_EQ);
+        w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+            if (k > bi) w.br(k - bi + self_wrap);
+            else {
+                w.i32_const(static_cast<int32_t>(k)); w.local_set(loc_bb);
+                w.br(num_blocks - bi + self_wrap);
+            }
+        w.u8(wasm::OP_END);
     }
 
     // Falling into the next block needs no branch unless a private loop is open.
@@ -2058,6 +2140,15 @@ struct DBTCompiler {
                     w.i64_const(static_cast<int64_t>(pc + 4));
                     emit_setX(30u);
                 }
+                if (!ret) {
+                    bool back = false;
+                    for (int16_t t : bb.ic) back |= t >= 0 && blocks[t].start_pc <= pc;
+                    if (back) emit_budget_check(0, [&]() { w.local_get(loc_t0); });
+                    for (int16_t t : bb.ic) if (t >= 0) emit_branch_if_target(bi, static_cast<uint32_t>(t));
+                    if (bb.ic_learn) {
+                        w.local_get(L_CPU); w.i64_const(static_cast<int64_t>(pc)); w.mem_op(wasm::OP_I64_STORE, 3, OFF_IC_SITE);
+                    }
+                }
                 bool checked = false;
                 for (uint32_t k = 0; ret && k < num_blocks; k++) {
                     if (!blocks[k].ret_site) continue;
@@ -2065,17 +2156,10 @@ struct DBTCompiler {
                         emit_budget_check(0, [&]() { w.local_get(loc_t0); });
                         checked = true;
                     }
-                    w.local_get(loc_t0); w.i64_const(static_cast<int64_t>(blocks[k].start_pc)); w.u8(wasm::OP_I64_EQ);
-                    w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
-                        if (k > bi) w.br(k - bi + self_wrap);
-                        else {
-                            w.i32_const(static_cast<int32_t>(k)); w.local_set(loc_bb);
-                            w.br(num_blocks - bi + self_wrap);
-                        }
-                    w.u8(wasm::OP_END);
+                    emit_branch_if_target(bi, k);
                 }
                 w.local_get(loc_t0); w.local_set(loc_pc);
-                emit_exit(WASMANY_EXIT_CONTINUE, 0);
+                emit_exit(!ret && bb.ic_learn ? WASMANY_EXIT_IC_MISS : WASMANY_EXIT_CONTINUE, 0);
                 return;
             }
             if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / barriers)
@@ -2219,8 +2303,14 @@ struct DBTCompiler {
                     auto next = [&]() {
                         w.local_get(loc_addr); w.i64_const(static_cast<int64_t>(step)); w.u8(wasm::OP_I64_ADD); w.local_set(loc_addr);
                     };
-                    if (isLoad) { emit_load_v(rt, scale); next(); emit_load_v(rt2, scale); }
-                    else { emit_store_v(rt, scale); next(); emit_store_v(rt2, scale); }
+                    if (isLoad) {
+                        uint32_t sz = scale == 4u ? SZ_Q : scale == 2u ? SZ_S : SZ_D;
+                        emit_load_u(sz); w.local_set(loc_vt);
+                        next();
+                        emit_load_u(sz); w.local_set(loc_vt2);
+                        w.local_get(loc_vt); setQ(rt);
+                        w.local_get(loc_vt2); setQ(rt2);
+                    } else { emit_store_v(rt, scale); next(); emit_store_v(rt2, scale); }
                 } else if (isLoad) {
                     uint32_t sz = (opc == 2u) ? 3u : 2u;
                     emit_load_u(sz);
@@ -2733,6 +2823,8 @@ struct DBTCompiler {
         for (uint32_t i = 0; i < bb.count; i++) {
             uint32_t ins = insns[bb.insns_off + i];
             uint64_t pc = bb.start_pc + static_cast<uint64_t>(i) * 4ULL;
+            cur_pc = pc;
+            cur_left = bb.count - i;
             // Fused CMP/SUBS/TST + B.cond check
             if (i + 2u == bb.count) {
                 uint32_t next_ins = insns[bb.insns_off + i + 1u];
@@ -2744,6 +2836,7 @@ struct DBTCompiler {
             }
             if (uint32_t n = emit_fp_run(bi, i)) { i += n - 1u; continue; }
             if (is_via_tier1[bb.insns_off + i]) emit_via_tier1(bi, i, ins, pc);
+            else if (precise_fp && is_fp_data(ins)) emit_fpsimd_precise(bi, i, ins, pc);
             else if ((ins & 0x0e000000u) == 0x0e000000u && wants_nan_check(ins)) emit_fpsimd_checked(bi, i, ins, pc);
             else emit_insn(bi, ins, pc);
         }
@@ -2839,7 +2932,7 @@ struct DBTCompiler {
         if (num_v128_locals) { w.u32(num_v128_locals); w.u8(wasm::VAL_V128); }
 
         // Only Tier-1 implements the FPCR modes and FPSR. The dispatcher runs it.
-        if (has_fp) {
+        if (has_fp && !precise_fp) {
             w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_FP_MODE);
             w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
                 w.i32_const(WASMANY_EXIT_COMPILED_PC); w.u8(wasm::OP_RETURN);
@@ -2923,15 +3016,22 @@ uint32_t wasmany_dbt_compile(
     uint8_t* out_wasm,
     uint32_t out_cap,
     uint32_t max_insns,
-    uint32_t flags
+    uint32_t flags,
+    const WasmAnyProfileSlot* profile,
+    uint32_t epoch
 ) {
     if (!mem || !out_wasm || out_cap < 256u + WASMANY_META_BYTES) return 0;
     out_cap -= WASMANY_META_BYTES;
     DBTCompiler c;
     c.mem = mem;
+    c.profile = profile;
+    c.epoch = epoch;
+    c.ic_learning = profile && !(flags & WASMANY_DBT_NO_IC_LEARN);
+    c.check_memory = mem->fault_mode != WASMANY_FAULT_OFF;
     c.dry = false;
     c.sp_based = false;
-    c.rare_fp_inline = (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
+    c.precise_fp = (flags & WASMANY_DBT_PRECISE_FP) != 0u;
+    c.rare_fp_inline = c.precise_fp || (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
     c.host_is_arm = host_has_arm_nans<double, uint64_t>() && host_has_arm_nans<float, uint32_t>();
     c.w.init(nullptr, 0);
     if (!c.build_cfg(start_pc, max_insns)) return 0;

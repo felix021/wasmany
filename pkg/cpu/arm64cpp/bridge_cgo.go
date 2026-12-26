@@ -36,6 +36,7 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	m.LockHeapMap()
 	gen, regions := m.SnapshotRegions()
 	ctx.syncMemMap(m, gen, regions)
+	ctx.Mem.FaultMode = CurrentFaultMode()
 	res := C.wasmany_arm64_run(
 		(*C.WasmAnyCPUState)(unsafe.Pointer(&ctx.State)),
 		(*C.WasmAnyMemMap)(unsafe.Pointer(&ctx.Mem)),
@@ -46,6 +47,7 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	runtime.KeepAlive(regions)
 	runtime.KeepAlive(m)
 	runtime.KeepAlive(ctx)
+	ctx.collectFaults(m)
 	return uint32(res)
 }
 
@@ -60,7 +62,7 @@ func CompileDBT(ctx *ExecContext, m *mem.Memory, startPC uint64, maxInsns uint32
 		(*C.uint8_t)(unsafe.Pointer(&arena[0])),
 		C.uint32_t(ScratchArenaCap),
 		C.uint32_t(maxInsns),
-		0,
+		0, nil, 0,
 	)
 	runtime.KeepAlive(regions)
 	runtime.KeepAlive(m)

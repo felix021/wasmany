@@ -70,10 +70,10 @@ const { performance } = require('perf_hooks');
 
   // Layout inside linear memory:
   //   0x010000: C++ shadow stack (64 KB, top = 0x020000)
-  //   0x020000: WasmAnyCPUState (912 B)
+  //   0x020000: WasmAnyCPUState (928 B)
   //   0x021000: WasmAnyMemMap (9 KB)
-  //   0x030000: ProfileTable (128 KB)
-  //   0x050000: Scratch Arena (256 KB)
+  //   0x030000: ProfileTable (200 KB)
+  //   0x062000: Scratch Arena (248 KB)
   //   0x0a0000: Guest Stack (256 KB)
   //   0x100000: Guest Image
   //   0x400000: Guest Heap (4 MB)
@@ -81,8 +81,8 @@ const { performance } = require('perf_hooks');
   const cpuPtr   = 0x020000;
   const memPtr   = 0x021000;
   const profPtr  = 0x030000;
-  const arenaPtr = 0x050000;
-  const arenaCap = 256 * 1024;
+  const arenaPtr = 0x062000;
+  const arenaCap = 248 * 1024;
   const stkPtr   = 0x0a0000;
   const stkLen   = 256 * 1024;
   const imgPtr   = 0x100000;

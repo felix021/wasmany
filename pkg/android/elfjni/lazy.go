@@ -155,6 +155,7 @@ func (r *Runtime) ensureNative() error {
 
 	r.CPU = arm64.New(m, r.onTrap)
 	r.CPU.OnSVC = r.handleLinuxSVC
+	r.CPU.OnFault = r.handleFault
 	r.CPU.MaxSteps = 0 // long-lived interactive native runtime
 	r.CPU.ThreadID = 1000
 	r.CPU.TLSAddr = m.TLSAddr()

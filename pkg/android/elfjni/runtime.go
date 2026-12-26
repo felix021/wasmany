@@ -686,6 +686,7 @@ func (r *Runtime) acquireJNICPU() *arm64.CPU {
 	tlsBase := r.Mem.Calloc(1, 4096)
 	c := arm64.New(r.Mem, r.onTrap)
 	c.OnSVC = r.handleLinuxSVC
+	c.OnFault = r.handleFault
 	c.SP = (stackBase + stackSize - 64) &^ 15
 	c.TLSAddr = tlsBase + 0x100
 	c.ThreadID = tid

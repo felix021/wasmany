@@ -305,6 +305,7 @@ func NewEnv(rt *objc.Runtime, vfs *VFS) *Env {
 	e.RegisterGLESAndDisplay()
 	e.RegisterMetal()
 	e.RegisterHardwareAndSensors()
+	e.registerDataConstants()
 	rt.OnAttachImage = e.RegisterGuestPluginBridges
 	return e
 }

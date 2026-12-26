@@ -20,6 +20,8 @@ enum WasmAnyExitReason {
     WASMANY_EXIT_CONTINUE      = 9,  // Tier-2 left its region for another guest PC -> dispatcher looks it up
     WASMANY_EXIT_IC_IVAU       = 10, // IC IVAU executed (last_ins holds the word) -> host drops stale code
     WASMANY_EXIT_RARE_FP       = 11, // Regions keep leaving for rare FP cases -> host recompiles with them inline
+    WASMANY_EXIT_IC_MISS       = 12, // CONTINUE from an indirect branch whose target the region has no code for (cpu->ic_site)
+    WASMANY_EXIT_IC_GROW       = 13, // That site has learnt enough: host recompiles region cpu->last_ins (table index)
 };
 
 // Profile entry state (low two bits of WasmAnyProfileSlot::tag; the rest is the
@@ -47,6 +49,8 @@ enum WasmAnyHostLeaf {
 // Flags of wasmany_dbt_compile.
 enum WasmAnyDBTFlags {
     WASMANY_DBT_RARE_FP_INLINE = 1u << 0, // handle rare FP cases in the region instead of leaving it
+    WASMANY_DBT_NO_IC_LEARN    = 1u << 1, // indirect branches stop reporting unknown targets
+    WASMANY_DBT_PRECISE_FP     = 1u << 2, // for guests with fp_mode != 0: every flag of FPSR, and any FPCR
 };
 
 // WasmAnyCPUState::fp_mode.
@@ -96,6 +100,8 @@ typedef struct WasmAnyCPUState {
     uint32_t fpsr;           // offset 0x384: complete only under WASMANY_FP_EXACT
     uint32_t fp_mode;        // offset 0x388: WasmAnyFPMode; 0 allows the fast paths
     uint32_t fp_rare;        // offset 0x38C: dispatcher count of rare floating-point exits
+    uint64_t ic_site;        // offset 0x390: PC of the branch behind WASMANY_EXIT_IC_MISS
+    uint64_t pad;
 } WasmAnyCPUState;
 
 // Flat memory region descriptor (24 bytes).
@@ -106,6 +112,29 @@ typedef struct WasmAnyMemRegion {
     uint64_t ptr;            // Host linear-memory offset (wasm32) or host pointer (native)
     uint64_t len;            // Byte length
 } WasmAnyMemRegion;
+
+// What to do about an access to memory that is not mapped or not writable.
+enum WasmAnyFaultMode {
+    WASMANY_FAULT_OFF    = 0, // reads give 0, writes are dropped
+    WASMANY_FAULT_AUDIT  = 1, // the same, and recorded in fault_sites
+    WASMANY_FAULT_STRICT = 2, // WASMANY_EXIT_MEM_MISS in front of the instruction
+};
+enum WasmAnyFaultInfo {
+    WASMANY_FAULT_SIZE  = 0xff,
+    WASMANY_FAULT_WRITE = 1u << 8,
+    WASMANY_FAULT_MAP   = 1u << 16, // no memory there
+    WASMANY_FAULT_ACCESS = 2u << 16, // read-only
+    WASMANY_FAULT_ALIGN = 3u << 16, // exclusive or atomic access across 16 bytes
+};
+
+// One faulting instruction, for audit.
+#define WASMANY_FAULT_SITES 32
+typedef struct WasmAnyFaultSite {
+    uint64_t pc;
+    uint64_t addr;           // of the first fault
+    uint32_t info;
+    uint32_t count;
+} WasmAnyFaultSite;
 
 // Flat memory map passed on every Tier-1 / Tier-2 entry.
 // The first heap segment, stack, and image are cached by the fast paths.
@@ -123,6 +152,13 @@ typedef struct WasmAnyMemMap {
     uint32_t space_id;                                 // Identifies the guest address space (compiled code is per space)
     uint32_t host_leaf_len;                            // Entries in host_leaves
     uint64_t host_leaves;                              // uint8_t WasmAnyHostLeaf per trampoline, index (pc - tramp_base) / 4
+    // Written by the engine although the map is passed as const.
+    uint32_t fault_mode;                               // WasmAnyFaultMode
+    uint32_t fault_info;                               // the current instruction faulted: size | WasmAnyFaultInfo
+    uint64_t fault_addr;                               // first byte it could not access
+    uint32_t fault_total;                              // audit: faulting instructions executed since the host cleared this
+    uint32_t fault_site_count;
+    WasmAnyFaultSite fault_sites[WASMANY_FAULT_SITES];
 } WasmAnyMemMap;
 
 // Two-way hotness profile and jump table (16 bytes * 8192 = 128 KB). A slot is
@@ -132,6 +168,21 @@ typedef struct WasmAnyProfileSlot {
     uint32_t val;            // arrivals while counting, function table index once compiled
     uint32_t tag;            // epoch << 2 | WasmAnyProfileFlags
 } WasmAnyProfileSlot;
+
+// Targets seen at one BLR or BR. The table follows the profile table in memory.
+// Tier-1 counts every arrival, Tier-2 only the targets it has no code for.
+#define WASMANY_IC_WAYS   4
+#define WASMANY_IC_SLOTS  1024 // two-way
+#define WASMANY_IC_GROWTH 3u   // recompilations one site may ask for
+typedef struct WasmAnyICSlot {
+    uint64_t site;
+    uint32_t tag;            // epoch << 2 | recompilations so far
+    uint32_t misses;         // reported by Tier-2 since the last one
+    uint32_t count[WASMANY_IC_WAYS];
+    uint64_t target[WASMANY_IC_WAYS];
+    uint32_t other;          // arrivals at targets beyond WASMANY_IC_WAYS
+    uint32_t pad;
+} WasmAnyICSlot;
 
 #ifdef __cplusplus
 static_assert(offsetof(WasmAnyCPUState, sp) == 0x0F8, "sp offset mismatch");
@@ -143,7 +194,7 @@ static_assert(offsetof(WasmAnyCPUState, last_cntvct) == 0x348, "last_cntvct offs
 static_assert(offsetof(WasmAnyCPUState, t2_steps) == 0x350, "t2_steps offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, tlb_base) == 0x360, "tlb_base offset mismatch");
 static_assert(offsetof(WasmAnyCPUState, fp_mode) == 0x388, "fp_mode offset mismatch");
-static_assert(sizeof(WasmAnyCPUState) == 912, "WasmAnyCPUState size mismatch");
+static_assert(sizeof(WasmAnyCPUState) == 928, "WasmAnyCPUState size mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap) == 24, "heap offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, stack) == 48, "stack offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, tramp_base) == 72, "tramp_base offset mismatch");
@@ -151,6 +202,9 @@ static_assert(offsetof(WasmAnyMemMap, extra_count) == 80, "extra_count offset mi
 static_assert(offsetof(WasmAnyMemMap, extra) == 88, "extra offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap_segments) == 8288, "heap_segments offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, space_id) == 9032, "space_id offset mismatch");
+static_assert(offsetof(WasmAnyMemMap, fault_mode) == 9048, "fault_mode offset mismatch");
+static_assert(sizeof(WasmAnyMemMap) == 9840, "WasmAnyMemMap size mismatch");
+static_assert(sizeof(WasmAnyICSlot) == 72, "WasmAnyICSlot size mismatch");
 static_assert(sizeof(WasmAnyProfileSlot) == 16, "WasmAnyProfileSlot size mismatch");
 #endif
 
@@ -192,6 +246,7 @@ uint32_t wasmany_arm64_exec(
     const WasmAnyMemMap* mem,
     WasmAnyProfileSlot* profile,
     uint32_t epoch,
+    uint32_t precise_epoch,  // of the code compiled with WASMANY_DBT_PRECISE_FP, used while cpu->fp_mode != 0
     uint64_t max_steps
 );
 #endif
@@ -208,7 +263,9 @@ uint32_t wasmany_dbt_compile(
     uint8_t* out_wasm,
     uint32_t out_cap,
     uint32_t max_insns,
-    uint32_t flags           // WasmAnyDBTFlags
+    uint32_t flags,          // WasmAnyDBTFlags
+    const WasmAnyProfileSlot* profile, // with the IC table behind it; may be null
+    uint32_t epoch
 );
 
 // Marks a PC as compiled (val = function table index) or blacklisted.
