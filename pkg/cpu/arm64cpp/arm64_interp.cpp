@@ -4114,6 +4114,7 @@ static uint32_t run_tier1(
     uint64_t pc = cpu->pc;
     const uint64_t sentinel = cpu->sentinel_pc;
     const uint64_t tramp = mem->tramp_base;
+    const bool precise_fp = cpu->fp_mode != 0u;
     uint64_t executed = 0;
     uint32_t exit_reason = WASMANY_EXIT_STEP_BUDGET;
 
@@ -4352,6 +4353,11 @@ static uint32_t run_tier1(
         } else if ((op0 & 0xeu) == 0xau) {
             if (__builtin_expect((ins & 0xffffffe0u) == 0xd50b7420u, 0)) status = step_checked(cpu, mem, ins, pc); // DC ZVA
             else status = I.execBranchSys(ins, pc, &nextPC);
+            if (__builtin_expect((ins & 0xffd00000u) == 0xd5100000u, 0) && profile && (cpu->fp_mode != 0u) != precise_fp) {
+                pc = nextPC; // MSR FPCR or an access to FPSR: the rest has other translations
+                exit_reason = WASMANY_EXIT_COMPILED_PC;
+                break;
+            }
             bool indirect = (ins & 0xfe000000u) == 0xd6000000u;
             if (profile && status == 0 && (ins & 0xfe400000u) == 0xd6000000u && nextPC < tramp) ic_record(profile, epoch, pc, nextPC);
             if (status == 0 && profile && (indirect || nextPC <= pc) && nextPC < tramp) {
@@ -4431,7 +4437,8 @@ uint32_t wasmany_arm64_exec(
     WasmAnyCPUState* cpu,
     const WasmAnyMemMap* mem,
     WasmAnyProfileSlot* profile,
-    uint32_t epoch,
+    uint32_t fast_epoch,
+    uint32_t precise_epoch,
     uint64_t max_steps
 ) {
     typedef uint32_t (*Region)(WasmAnyCPUState*, const WasmAnyMemMap*, uint64_t);
@@ -4452,6 +4459,7 @@ uint32_t wasmany_arm64_exec(
             continue;
         }
 
+        const uint32_t epoch = __builtin_expect(cpu->fp_mode != 0u, 0) ? precise_epoch : fast_epoch;
         WasmAnyProfileSlot* slot = find_slot(profile, epoch, pc);
         if (__builtin_expect(slot && (slot->tag & WASMANY_PROF_COMPILED), 1)) {
             Region fn = reinterpret_cast<Region>(static_cast<uintptr_t>(slot->val));
@@ -4476,8 +4484,7 @@ uint32_t wasmany_arm64_exec(
                 break;
             }
             if (reason != WASMANY_EXIT_COMPILED_PC) break;
-            // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
-            // rare case it has no code for.
+            // The region met a rare floating-point case it has no code for.
             if (cpu->fp_mode == 0u && rare_fp_is_frequent(cpu)) { reason = WASMANY_EXIT_RARE_FP; break; }
             reason = run_tier1(cpu, mem, profile, epoch, end - steps);
             if (reason == WASMANY_EXIT_COMPILED_PC) continue;

@@ -17,12 +17,13 @@
   const EXIT_IC_GROW     = 13;
   const DBT_RARE_FP_INLINE = 1;
   const DBT_NO_IC_LEARN    = 2;
+  const DBT_PRECISE_FP     = 4;
   const MAX_REGION_VERSIONS = 8; // after that a region keeps the inline caches it has
 
   const PROF_COMPILED    = 1;
   const PROF_BLACKLISTED = 2;
   const MAX_REGIONS      = 8192;
-  const MAX_SPACES       = 64;
+  const MAX_SPACES       = 128; // two for each guest address space
 
   // Must match pkg/cpu/arm64cpp/arm64_abi.h
   const OFF_PC       = 0x100;
@@ -30,6 +31,7 @@
   const OFF_STEPS    = 0x120;
   const OFF_T2_STEPS = 0x350;
   const OFF_T2_CALLS = 0x358;
+  const OFF_FP_MODE  = 0x388;
   const OFF_SPACE_ID   = 9032; // in WasmAnyMemMap
   const OFF_FAULT_MODE = 9048;
   const MAX_ENTRIES  = 13;
@@ -91,8 +93,9 @@
 
     // Compiled code belongs to one guest address space: HarmonyOS native modules
     // each map their own image at the same address. An epoch names one generation
-    // of one space's code; profile slots of any other epoch are ignored.
-    const spaces = new Map(); // space id -> { epoch, entries: Map(pc -> table index), regions, lo, hi, flags for the compiler }
+    // of one space's code; profile slots of any other epoch are ignored. Guests that
+    // read FPSR or set FPCR run other translations, kept as a space of their own.
+    const spaces = new Map(); // 2 * space id + (precise floating point) -> { epoch, entries: Map(pc -> table index), regions, lo, hi, flags for the compiler }
     const freeSlots = [];
     let nextEpoch = 1;
     let regionCount = 0;
@@ -128,7 +131,8 @@
       return u32[idx] + u32[idx + 1] * 4294967296;
     }
 
-    function getSpace(id) {
+    function getSpace(guestId, precise) {
+      const id = 2 * guestId + precise;
       let space = spaces.get(id);
       if (space === undefined) {
         if (spaces.size >= MAX_SPACES) {
@@ -136,7 +140,7 @@
           flushSpace(spaces.get(oldest));
           spaces.delete(oldest);
         }
-        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0, flags: 0, faultMode: 0 };
+        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0, flags: precise ? DBT_PRECISE_FP : 0, faultMode: 0 };
         spaces.set(id, space);
       }
       return space;
@@ -251,8 +255,10 @@
       },
       // Guest memory [lo, hi) of an address space was unmapped or replaced.
       invalidate(spaceId, lo, hi) {
-        const space = spaces.get(spaceId);
-        if (space !== undefined) invalidateRange(space, lo, hi);
+        for (const id of [2 * spaceId, 2 * spaceId + 1]) {
+          const space = spaces.get(id);
+          if (space !== undefined) invalidateRange(space, lo, hi);
+        }
       },
       stats() {
         return Object.assign({ cacheSize: regionCount }, stats);
@@ -276,18 +282,22 @@
           stats.tier1Steps += readU64(cpuPtr + OFF_STEPS) - startSteps;
           return reason;
         }
-        const space = getSpace(u32[(memPtr + OFF_SPACE_ID) >>> 2]);
+        const spaceId = u32[(memPtr + OFF_SPACE_ID) >>> 2];
+        const both = [getSpace(spaceId, 0), getSpace(spaceId, 1)];
         const faultMode = u32[(memPtr + OFF_FAULT_MODE) >>> 2];
-        if (space.faultMode !== faultMode) { // compiled code depends on it
-          flushSpace(space);
-          space.faultMode = faultMode;
+        for (const space of both) {
+          if (space.faultMode !== faultMode) { // compiled code depends on it
+            flushSpace(space);
+            space.faultMode = faultMode;
+          }
         }
         const t2Steps = readU64(cpuPtr + OFF_T2_STEPS);
         const t2Calls = readU64(cpuPtr + OFF_T2_CALLS);
         let left = maxSteps;
         let reason = EXIT_STEP_BUDGET;
         while (left > 0) {
-          reason = coreExec(cpuPtr, memPtr, profilePtr, space.epoch, BigInt(left)) >>> 0;
+          reason = coreExec(cpuPtr, memPtr, profilePtr, both[0].epoch, both[1].epoch, BigInt(left)) >>> 0;
+          const space = both[u32[(cpuPtr + OFF_FP_MODE) >>> 2] ? 1 : 0];
           if (reason === EXIT_HOT_PC) {
             compileHot(space, memPtr, profilePtr, arenaPtr, arenaCap, readU64(cpuPtr + OFF_PC));
           } else if (reason === EXIT_IC_GROW) {
@@ -295,7 +305,7 @@
           } else if (reason === EXIT_IC_IVAU) {
             const rt = u32[(cpuPtr + OFF_LAST_INS) >>> 2] & 31;
             const line = rt === 31 ? 0 : readU64(cpuPtr + rt * 8) - (u32[(cpuPtr + rt * 8) >>> 2] & 63);
-            invalidateRange(space, line, line + 64);
+            for (const s of both) invalidateRange(s, line, line + 64);
           } else if (reason === EXIT_RARE_FP) {
             if (space.flags !== DBT_RARE_FP_INLINE) {
               space.flags = DBT_RARE_FP_INLINE;

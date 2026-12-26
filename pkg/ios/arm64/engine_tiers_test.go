@@ -262,6 +262,29 @@ func TestEngineRandomLoops(t *testing.T) {
 		image = append(image, words(body...)...)
 		runs = append(runs, engineRun{State: st, Space: 1, Repeat: 1})
 	}
+	t.Run("precise", func(t *testing.T) { // the same loops for a guest that reads FPSR
+		precise := slices.Clone(runs)
+		for i := range precise {
+			st := &precise[i].State
+			st.FPMode = arm64cpp.FPExact
+			if i%2 == 1 {
+				st.FPSR = 0x10 // IXC, the usual state after some arithmetic
+			}
+			if i%8 == 7 {
+				st.FPMode, st.FPCR = st.FPMode|arm64cpp.FPControl, uint32(i>>3&7)<<22 // rounding, flushing
+			}
+		}
+		want, got := runEngine(t, "tier1", image, precise), runEngine(t, "dbt", image, precise)
+		for i := range precise {
+			w, g := want.States[i], got.States[i]
+			if want.Reasons[i] != got.Reasons[i] || w.X != g.X || w.V != g.V || w.NZCV != g.NZCV || w.FPSR != g.FPSR || w.PC != g.PC || w.Steps != g.Steps {
+				t.Errorf("loop %d at %#x: tiers disagree\ntier-1 %+v\ntier-2 %+v", i, precise[i].State.PC, w, g)
+			}
+		}
+		if t1, t2 := got.Stats["tier1Steps"].(float64), got.Stats["tier2Steps"].(float64); t2 < t1/4 {
+			t.Errorf("%v steps in tier-1, %v in tier-2", t1, t2)
+		}
+	})
 	want, got := runEngine(t, "tier1", image, runs), runEngine(t, "dbt", image, runs)
 	compared := 0
 	for i := range runs {
@@ -401,6 +424,50 @@ func TestEngineRareFloatingPoint(t *testing.T) {
 				t.Errorf("only %.0f steps in compiled code", t2)
 			}
 		})
+	}
+}
+
+// TestEnginePreciseFlags raises one flag after the other in a hot loop that has long been
+// compiled, and reads FPSR only at the end.
+func TestEnginePreciseFlags(t *testing.T) {
+	image := words(
+		0xd51b443f, // msr fpsr, xzr
+		0x1e612803, // loop: fadd d3, d0, d1
+		0x1e610804, // fmul d4, d0, d1
+		0x1e621805, // fdiv d5, d0, d2
+		0x1e622020, // fcmp d1, d2
+		0x9a9f07e6, // cset x6, ne
+		0x9e780087, // fcvtzs x7, d4
+		0x0b0600a5, // add w5, w5, w6
+		0xf1000400, // subs x0, x0, #1
+		0x54ffff01, // b.ne loop
+		0xd53b4422, // mrs x2, fpsr
+		0xd65f03c0,
+	)
+	const one, third, huge, tiny = 0x3ff0000000000000, 0x3fd5555555555555, 0x7fe0000000000000, 0x0010000000000000
+	for _, tc := range []struct {
+		name    string
+		a, b, c uint64
+		want    uint64
+	}{
+		{"exact", one, one, one, 0},
+		{"inexact", one, third, third, 0x10},
+		{"overflow", huge, huge, one, 0x15}, // and the conversion of infinity is invalid
+		{"underflow", tiny, third, one, 0x18},
+		{"divide by zero", one, third, 0, 0x12},
+		{"invalid", one, one, 0x7ff0000000000001, 0x01},
+	} {
+		st := startState(0)
+		st.X[0], st.V[0][0], st.V[1][0], st.V[2][0] = 2000, tc.a, tc.b, tc.c
+		for _, mode := range []string{"tier1", "dbt"} {
+			res := runEngine(t, mode, image, []engineRun{{State: st, Space: 1, Repeat: 1}})
+			if got := res.States[0].X[2]; got != tc.want {
+				t.Errorf("%s, %s: fpsr %#x, want %#x", tc.name, mode, got, tc.want)
+			}
+			if t2 := res.Stats["tier2Steps"].(float64); mode == "dbt" && t2 < 17000 {
+				t.Errorf("%s: only %.0f steps in compiled code", tc.name, t2)
+			}
+		}
 	}
 }
 

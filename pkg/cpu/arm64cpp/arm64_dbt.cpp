@@ -69,6 +69,8 @@ static constexpr uint32_t OFF_TLB_BASE    = 0x360;
 static constexpr uint32_t OFF_TLB_LIM     = 0x368;
 static constexpr uint32_t OFF_TLB_WLIM    = 0x370;
 static constexpr uint32_t OFF_TLB_PTR     = 0x378;
+static constexpr uint32_t OFF_FPCR        = 0x380;
+static constexpr uint32_t OFF_FPSR        = 0x384;
 static constexpr uint32_t OFF_FP_MODE     = 0x388;
 static constexpr uint32_t OFF_IC_SITE     = 0x390;
 
@@ -640,6 +642,7 @@ struct DBTCompiler {
     uint32_t loc_acc[3], loc_save[MAX_FP_SAVE]; // v128, see emit_fp_run
     bool acc_valid = false;
     bool rare_fp_inline = false; // see WASMANY_DBT_RARE_FP_INLINE
+    bool precise_fp = false;     // see WASMANY_DBT_PRECISE_FP
     bool host_is_arm = true; // as far as its NaNs tell
 
     // Emission position
@@ -732,6 +735,9 @@ struct DBTCompiler {
             } else {
                 in = via_tier1(in);
             }
+        }
+        if (precise_fp && !in.supported && ((ins & 0xffd0ffc0u) == 0xd5104400u) && (ins & 0xfff0ffe0u) != 0xd5104400u) {
+            in = via_tier1(in); // MRS FPCR, MRS FPSR, MSR FPSR
         }
         if (in.via_tier1 && !ldst) in.reads_nzcv = in.writes_nzcv = true; // FCCMP, RMIF, FJCVTZS...
         return in;
@@ -1423,6 +1429,7 @@ struct DBTCompiler {
     }
 
 #include "arm64_dbt_simd.inc"
+#include "arm64_dbt_fpenv.inc"
 
     // ---- Flag & Condition Code Emission ----
     // Evaluate ARM64 condition `cc` from `loc_nzcv`, pushing i32 (0 or 1).
@@ -2817,6 +2824,7 @@ struct DBTCompiler {
             }
             if (uint32_t n = emit_fp_run(bi, i)) { i += n - 1u; continue; }
             if (is_via_tier1[bb.insns_off + i]) emit_via_tier1(bi, i, ins, pc);
+            else if (precise_fp && is_fp_data(ins)) emit_fpsimd_precise(bi, i, ins, pc);
             else if ((ins & 0x0e000000u) == 0x0e000000u && wants_nan_check(ins)) emit_fpsimd_checked(bi, i, ins, pc);
             else emit_insn(bi, ins, pc);
         }
@@ -2912,7 +2920,7 @@ struct DBTCompiler {
         if (num_v128_locals) { w.u32(num_v128_locals); w.u8(wasm::VAL_V128); }
 
         // Only Tier-1 implements the FPCR modes and FPSR. The dispatcher runs it.
-        if (has_fp) {
+        if (has_fp && !precise_fp) {
             w.local_get(L_CPU); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_FP_MODE);
             w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
                 w.i32_const(WASMANY_EXIT_COMPILED_PC); w.u8(wasm::OP_RETURN);
@@ -3010,7 +3018,8 @@ uint32_t wasmany_dbt_compile(
     c.check_memory = mem->fault_mode != WASMANY_FAULT_OFF;
     c.dry = false;
     c.sp_based = false;
-    c.rare_fp_inline = (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
+    c.precise_fp = (flags & WASMANY_DBT_PRECISE_FP) != 0u;
+    c.rare_fp_inline = c.precise_fp || (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
     c.host_is_arm = host_has_arm_nans<double, uint64_t>() && host_has_arm_nans<float, uint32_t>();
     c.w.init(nullptr, 0);
     if (!c.build_cfg(start_pc, max_insns)) return 0;

@@ -50,6 +50,7 @@ enum WasmAnyHostLeaf {
 enum WasmAnyDBTFlags {
     WASMANY_DBT_RARE_FP_INLINE = 1u << 0, // handle rare FP cases in the region instead of leaving it
     WASMANY_DBT_NO_IC_LEARN    = 1u << 1, // indirect branches stop reporting unknown targets
+    WASMANY_DBT_PRECISE_FP     = 1u << 2, // for guests with fp_mode != 0: every flag of FPSR, and any FPCR
 };
 
 // WasmAnyCPUState::fp_mode.
@@ -245,6 +246,7 @@ uint32_t wasmany_arm64_exec(
     const WasmAnyMemMap* mem,
     WasmAnyProfileSlot* profile,
     uint32_t epoch,
+    uint32_t precise_epoch,  // of the code compiled with WASMANY_DBT_PRECISE_FP, used while cpu->fp_mode != 0
     uint64_t max_steps
 );
 #endif
