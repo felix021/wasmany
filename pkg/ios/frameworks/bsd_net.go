@@ -1423,9 +1423,9 @@ func (e *Env) RegisterBSDNetworking(homeDir string) {
 	// -------------------------------------------------------------------------
 	// 2. Core libc / Rust std / Darwin runtime helpers
 	// -------------------------------------------------------------------------
-	stderrPtrSym := rt.AllocDataSymbol("___stderrp", 8)
-	stderrFILE := rt.Mem.Calloc(1, 128)
-	rt.Mem.Write64(stderrPtrSym, stderrFILE)
+	for _, name := range []string{"___stdinp", "___stdoutp", "___stderrp"} {
+		rt.Mem.Write64(rt.AllocDataSymbol(name, 8), rt.Mem.Calloc(1, 128))
+	}
 
 	envArr := rt.Mem.Calloc(4, 8)
 	rt.Mem.Write64(envArr+0, rt.Mem.AllocCString("HOME="+homeDir))
