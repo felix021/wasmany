@@ -112,6 +112,29 @@ typedef struct WasmAnyMemRegion {
     uint64_t len;            // Byte length
 } WasmAnyMemRegion;
 
+// What to do about an access to memory that is not mapped or not writable.
+enum WasmAnyFaultMode {
+    WASMANY_FAULT_OFF    = 0, // reads give 0, writes are dropped
+    WASMANY_FAULT_AUDIT  = 1, // the same, and recorded in fault_sites
+    WASMANY_FAULT_STRICT = 2, // WASMANY_EXIT_MEM_MISS in front of the instruction
+};
+enum WasmAnyFaultInfo {
+    WASMANY_FAULT_SIZE  = 0xff,
+    WASMANY_FAULT_WRITE = 1u << 8,
+    WASMANY_FAULT_MAP   = 1u << 16, // no memory there
+    WASMANY_FAULT_ACCESS = 2u << 16, // read-only
+    WASMANY_FAULT_ALIGN = 3u << 16, // exclusive or atomic access across 16 bytes
+};
+
+// One faulting instruction, for audit.
+#define WASMANY_FAULT_SITES 32
+typedef struct WasmAnyFaultSite {
+    uint64_t pc;
+    uint64_t addr;           // of the first fault
+    uint32_t info;
+    uint32_t count;
+} WasmAnyFaultSite;
+
 // Flat memory map passed on every Tier-1 / Tier-2 entry.
 // The first heap segment, stack, and image are cached by the fast paths.
 typedef struct WasmAnyMemMap {
@@ -128,6 +151,13 @@ typedef struct WasmAnyMemMap {
     uint32_t space_id;                                 // Identifies the guest address space (compiled code is per space)
     uint32_t host_leaf_len;                            // Entries in host_leaves
     uint64_t host_leaves;                              // uint8_t WasmAnyHostLeaf per trampoline, index (pc - tramp_base) / 4
+    // Written by the engine although the map is passed as const.
+    uint32_t fault_mode;                               // WasmAnyFaultMode
+    uint32_t fault_info;                               // the current instruction faulted: size | WasmAnyFaultInfo
+    uint64_t fault_addr;                               // first byte it could not access
+    uint32_t fault_total;                              // audit: faulting instructions executed since the host cleared this
+    uint32_t fault_site_count;
+    WasmAnyFaultSite fault_sites[WASMANY_FAULT_SITES];
 } WasmAnyMemMap;
 
 // Two-way hotness profile and jump table (16 bytes * 8192 = 128 KB). A slot is
@@ -171,6 +201,8 @@ static_assert(offsetof(WasmAnyMemMap, extra_count) == 80, "extra_count offset mi
 static_assert(offsetof(WasmAnyMemMap, extra) == 88, "extra offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, heap_segments) == 8288, "heap_segments offset mismatch");
 static_assert(offsetof(WasmAnyMemMap, space_id) == 9032, "space_id offset mismatch");
+static_assert(offsetof(WasmAnyMemMap, fault_mode) == 9048, "fault_mode offset mismatch");
+static_assert(sizeof(WasmAnyMemMap) == 9840, "WasmAnyMemMap size mismatch");
 static_assert(sizeof(WasmAnyICSlot) == 72, "WasmAnyICSlot size mismatch");
 static_assert(sizeof(WasmAnyProfileSlot) == 16, "WasmAnyProfileSlot size mismatch");
 #endif

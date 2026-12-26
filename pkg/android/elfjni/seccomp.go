@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/felix021/wasmany/pkg/cpu/arm64cpp"
 	"github.com/felix021/wasmany/pkg/ios/arm64"
 )
 
@@ -15,6 +16,8 @@ const (
 	seccompModeFilter     = 2
 	seccompSetModeFilter  = 1
 	auditArchAArch64      = 0xc00000b7
+	sigBUS                = 7
+	sigSEGV               = 11
 	sigSYS                = 31
 	sysSeccomp            = 1
 	saSiginfo             = 0x4
@@ -282,34 +285,72 @@ func (r *Runtime) deliverSeccompSIGSYS(cpu *arm64.CPU, retData uint16) bool {
 		return false
 	}
 
+	var info [32]byte                                          // siginfo_t for SYS_SECCOMP
+	binary.LittleEndian.PutUint32(info[0:], sigSYS)            // si_signo
+	binary.LittleEndian.PutUint32(info[4:], uint32(retData))   // si_errno
+	binary.LittleEndian.PutUint32(info[8:], sysSeccomp)        // si_code = SYS_SECCOMP (1)
+	binary.LittleEndian.PutUint64(info[16:], cpu.PC)           // _sifields._sigsys._call_addr
+	binary.LittleEndian.PutUint32(info[24:], uint32(cpu.X[8])) // _sifields._sigsys._syscall
+	binary.LittleEndian.PutUint32(info[28:], auditArchAArch64) // _sifields._sigsys._arch
+	_, _ = r.runSignalHandler(cpu, act, sigSYS, info[:], 0, cpu.PC+4)
+	return true
+}
+
+// handleFault gives a memory fault to the guest's SIGSEGV or SIGBUS handler, as the
+// kernel would. The handler can repair the mapping or change the interrupted registers
+// and PC; a fault nobody handles, or one inside the handler, ends the guest call.
+func (r *Runtime) handleFault(cpu *arm64.CPU, fault *arm64cpp.Fault) error {
+	signo, code := sigSEGV, 1 // SEGV_MAPERR, BUS_ADRALN
+	switch fault.Kind {
+	case arm64cpp.FaultReadOnly:
+		code = 2 // SEGV_ACCERR
+	case arm64cpp.FaultAlignment:
+		signo = sigBUS
+	}
+	r.sigMu.RLock()
+	act := r.sigActions[signo]
+	r.sigMu.RUnlock()
+	if act.Handler <= 1 {
+		return fmt.Errorf("%w (LR=%#x)", fault, cpu.X[30])
+	}
+	var info [32]byte
+	binary.LittleEndian.PutUint32(info[0:], uint32(signo))
+	binary.LittleEndian.PutUint32(info[8:], uint32(code))
+	binary.LittleEndian.PutUint64(info[16:], fault.Addr) // si_addr
+	pc, err := r.runSignalHandler(cpu, act, signo, info[:], fault.Addr, fault.PC)
+	if err != nil {
+		return fmt.Errorf("%w; its handler at %#x failed: %w", fault, act.Handler, err)
+	}
+	cpu.PC = pc
+	return nil
+}
+
+// runSignalHandler calls act.Handler on a nested CPU with siginfo_t and ucontext_t, and
+// copies the registers of the ucontext_t back into cpu. It returns the PC to resume at.
+func (r *Runtime) runSignalHandler(cpu *arm64.CPU, act sigActionEntry, signo int, info []byte, faultAddr, resumePC uint64) (_ uint64, err error) {
 	// Allocate siginfo_t (128B) + ucontext_t (0x1200B) on a dedicated heap frame
 	// (avoids colliding with the thread's active stack frame).
 	const siginfoSize = 128
 	const ucontextSize = 0x1200
 	frameBase := r.Mem.Calloc(1, siginfoSize+ucontextSize)
 	if frameBase == 0 {
-		return false
+		return 0, fmt.Errorf("signal %d: no memory for the frame", signo)
 	}
+	defer r.Mem.Free(frameBase)
 	siginfoPtr := frameBase
 	ucontextPtr := frameBase + siginfoSize
 
-	// Populate Linux AArch64 siginfo_t for SYS_SECCOMP.
-	r.Mem.Write32(siginfoPtr+0, sigSYS)            // si_signo
-	r.Mem.Write32(siginfoPtr+4, uint32(retData))   // si_errno
-	r.Mem.Write32(siginfoPtr+8, sysSeccomp)        // si_code = SYS_SECCOMP (1)
-	r.Mem.Write64(siginfoPtr+16, cpu.PC)           // _sifields._sigsys._call_addr
-	r.Mem.Write32(siginfoPtr+24, uint32(cpu.X[8])) // _sifields._sigsys._syscall
-	r.Mem.Write32(siginfoPtr+28, auditArchAArch64) // _sifields._sigsys._arch
+	r.Mem.WriteBytes(siginfoPtr, info)
 
 	// Populate Linux AArch64 ucontext_t (uc_mcontext at +0xb0, regs[0..30] at +0xb8).
 	const mctxOff = 0xb0
-	const regsOff = mctxOff + 8           // 0xb8 = 184
-	r.Mem.Write64(ucontextPtr+mctxOff, 0) // fault_address
+	const regsOff = mctxOff + 8                   // 0xb8 = 184
+	r.Mem.Write64(ucontextPtr+mctxOff, faultAddr) // fault_address
 	for i := 0; i < 31; i++ {
 		r.Mem.Write64(ucontextPtr+regsOff+uint64(i*8), cpu.X[i])
 	}
 	r.Mem.Write64(ucontextPtr+regsOff+31*8, cpu.SP)   // sp (+0x1b0)
-	r.Mem.Write64(ucontextPtr+regsOff+32*8, cpu.PC+4) // pc (+0x1b8)
+	r.Mem.Write64(ucontextPtr+regsOff+32*8, resumePC) // pc (+0x1b8)
 	var pstate uint64
 	if cpu.N {
 		pstate |= 1 << 31
@@ -334,11 +375,11 @@ func (r *Runtime) deliverSeccompSIGSYS(cpu *arm64.CPU, retData uint16) bool {
 	sigCPU.MaxSteps = 50_000_000
 	sigCPU.SP = (cpu.SP - 0x400) &^ 0xf
 	sigCPU.PC = act.Handler
-	sigCPU.X[0] = sigSYS
+	sigCPU.X[0] = uint64(signo)
 	sigCPU.X[1] = siginfoPtr
 	sigCPU.X[2] = ucontextPtr
 	sigCPU.X[30] = retSentinel
-	_ = sigCPU.RunUntil(retSentinel)
+	err = sigCPU.RunUntil(retSentinel)
 	cpu.Steps += sigCPU.Steps
 
 	// Copy modified mcontext registers back into the trapped thread's CPU state.
@@ -346,5 +387,5 @@ func (r *Runtime) deliverSeccompSIGSYS(cpu *arm64.CPU, retData uint16) bool {
 		cpu.X[i] = r.Mem.Read64(ucontextPtr + regsOff + uint64(i*8))
 	}
 	cpu.SP = r.Mem.Read64(ucontextPtr + regsOff + 31*8)
-	return true
+	return r.Mem.Read64(ucontextPtr + regsOff + 32*8), err
 }

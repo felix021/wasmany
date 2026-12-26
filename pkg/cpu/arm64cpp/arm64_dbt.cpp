@@ -74,6 +74,7 @@ static constexpr uint32_t OFF_IC_SITE     = 0x390;
 
 // MemMap field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_HEAP_BASE  = 24;
+static constexpr uint32_t OFF_FAULT_INFO = 9052;
 static constexpr uint32_t OFF_HEAP_PTR   = 32;
 static constexpr uint32_t OFF_HEAP_LEN   = 40;
 static constexpr uint32_t OFF_STACK_BASE = 48;
@@ -581,6 +582,9 @@ struct DBTCompiler {
     const WasmAnyProfileSlot* profile;
     uint32_t epoch;
     bool ic_learning;
+    bool check_memory;       // mem->fault_mode is on
+    uint64_t cur_pc = 0;     // the instruction being translated
+    uint32_t cur_left = 0;   // and how many its block has from there on
 
     // CFG representation (no heap allocation)
     BasicBlock blocks[MAX_BLOCKS];
@@ -1302,6 +1306,19 @@ struct DBTCompiler {
         w.local_get(L_CPU); w.local_get(L_MEM); w.local_get(loc_addr); w.call(FN_REFILL);
     }
 
+    // After an out-of-line access: a fault ends the region in front of the instruction,
+    // which has changed nothing yet but registers it only loads. `extra` as in emit_exit.
+    void emit_fault_check(uint32_t extra) {
+        if (!check_memory) return;
+        w.local_get(L_MEM); w.mem_op(wasm::OP_I32_LOAD, 2, OFF_FAULT_INFO);
+        w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+            w.local_get(loc_steps); w.i64_const(static_cast<int64_t>(cur_left)); w.u8(wasm::OP_I64_SUB);
+            w.local_set(loc_steps);
+            w.i64_const(static_cast<int64_t>(cur_pc)); w.i32_const(WASMANY_EXIT_MEM_MISS);
+            w.br(exit_depth(extra + 1u));
+        w.u8(wasm::OP_END);
+    }
+
     // Load from loc_addr + disp (disp < 16 - access size) for each of `count` registers.
     // Pushes i64 for sizes 0..3 and v128 for SZ_*.
     void emit_load_u(uint32_t size) {
@@ -1341,6 +1358,7 @@ struct DBTCompiler {
                         w.call(FN_R64); w.simd_lane(wasm::V_I64X2_REPLACE, 1);
                     }
                     emit_refill();
+                    emit_fault_check(3);
                 w.u8(wasm::OP_END);
             w.u8(wasm::OP_END);
         w.u8(wasm::OP_END);
@@ -1384,6 +1402,7 @@ struct DBTCompiler {
                         w.call(FN_W64);
                     }
                     emit_refill();
+                    emit_fault_check(3);
                 w.u8(wasm::OP_END);
             w.u8(wasm::OP_END);
         w.u8(wasm::OP_END);
@@ -2785,6 +2804,8 @@ struct DBTCompiler {
         for (uint32_t i = 0; i < bb.count; i++) {
             uint32_t ins = insns[bb.insns_off + i];
             uint64_t pc = bb.start_pc + static_cast<uint64_t>(i) * 4ULL;
+            cur_pc = pc;
+            cur_left = bb.count - i;
             // Fused CMP/SUBS/TST + B.cond check
             if (i + 2u == bb.count) {
                 uint32_t next_ins = insns[bb.insns_off + i + 1u];
@@ -2986,6 +3007,7 @@ uint32_t wasmany_dbt_compile(
     c.profile = profile;
     c.epoch = epoch;
     c.ic_learning = profile && !(flags & WASMANY_DBT_NO_IC_LEARN);
+    c.check_memory = mem->fault_mode != WASMANY_FAULT_OFF;
     c.dry = false;
     c.sp_based = false;
     c.rare_fp_inline = (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;

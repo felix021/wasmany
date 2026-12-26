@@ -30,7 +30,8 @@
   const OFF_STEPS    = 0x120;
   const OFF_T2_STEPS = 0x350;
   const OFF_T2_CALLS = 0x358;
-  const OFF_SPACE_ID = 9032; // in WasmAnyMemMap
+  const OFF_SPACE_ID   = 9032; // in WasmAnyMemMap
+  const OFF_FAULT_MODE = 9048;
   const MAX_ENTRIES  = 13;
   const META_BYTES   = 8 * (MAX_ENTRIES + 3);
 
@@ -135,7 +136,7 @@
           flushSpace(spaces.get(oldest));
           spaces.delete(oldest);
         }
-        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0, flags: 0 };
+        space = { epoch: nextEpoch++, entries: new Map(), regions: [], lo: Infinity, hi: 0, flags: 0, faultMode: 0 };
         spaces.set(id, space);
       }
       return space;
@@ -276,6 +277,11 @@
           return reason;
         }
         const space = getSpace(u32[(memPtr + OFF_SPACE_ID) >>> 2]);
+        const faultMode = u32[(memPtr + OFF_FAULT_MODE) >>> 2];
+        if (space.faultMode !== faultMode) { // compiled code depends on it
+          flushSpace(space);
+          space.faultMode = faultMode;
+        }
         const t2Steps = readU64(cpuPtr + OFF_T2_STEPS);
         const t2Calls = readU64(cpuPtr + OFF_T2_CALLS);
         let left = maxSteps;

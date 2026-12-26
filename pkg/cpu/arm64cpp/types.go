@@ -84,6 +84,12 @@ type MemMap struct {
 	SpaceID      uint32
 	HostLeafLen  uint32
 	HostLeaves   uint64
+	FaultMode    FaultMode
+	FaultInfo    uint32
+	FaultAddr    uint64
+	FaultTotal   uint32
+	faultSiteLen uint32
+	faultSites   [maxFaultSites]faultSite
 }
 
 // ProfileSlot mirrors WasmAnyProfileSlot in arm64_abi.h.
@@ -133,7 +139,8 @@ func init() {
 	var mm MemMap
 	if unsafe.Offsetof(mm.Heap) != 24 || unsafe.Offsetof(mm.Stack) != 48 ||
 		unsafe.Offsetof(mm.TrampBase) != 72 || unsafe.Offsetof(mm.ExtraCount) != 80 ||
-		unsafe.Offsetof(mm.Extra) != 88 || unsafe.Offsetof(mm.SpaceID) != 9032 || unsafe.Offsetof(mm.HostLeaves) != 9040 {
+		unsafe.Offsetof(mm.Extra) != 88 || unsafe.Offsetof(mm.SpaceID) != 9032 || unsafe.Offsetof(mm.HostLeaves) != 9040 ||
+		unsafe.Offsetof(mm.FaultMode) != 9048 || unsafe.Sizeof(mm) != 9840 {
 		panic("arm64cpp.MemMap field offset mismatch with arm64_abi.h")
 	}
 	var ps ProfileSlot

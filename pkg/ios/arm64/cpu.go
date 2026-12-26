@@ -32,6 +32,10 @@ type CPU struct {
 	ThreadID      uint64
 	OnTrap        TrapHandler
 	OnSVC         func(cpu *CPU, imm16 uint32) error
+	// OnFault may handle a memory fault reported in arm64cpp.FaultStrict mode, by changing
+	// the state to resume with or the memory map. Without it, or if it returns an error,
+	// the guest call fails.
+	OnFault       func(cpu *CPU, fault *arm64cpp.Fault) error
 	Steps         uint64
 	MaxSteps      uint64
 	CallDepth     int
@@ -348,6 +352,16 @@ func (c *CPU) runUntilCpp(stopPC uint64) error {
 				trampSinceYield = 0
 				guesttime.Yield()
 			}
+		case arm64cpp.ExitMemMiss:
+			fault := ctx.Fault(c.Mem)
+			atomic.AddUint64(&c.progressSteps, 1)
+			if c.OnFault == nil {
+				return fmt.Errorf("%w (LR=0x%x BT=[%s])", fault, c.X[30], c.btChain())
+			}
+			if err := c.OnFault(c, fault); err != nil {
+				return err
+			}
+			guesttime.Yield()
 		case arm64cpp.ExitFault:
 			savedLR := c.Mem.Read64(c.X[29] + 8)
 			var callerIns uint32

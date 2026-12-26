@@ -58,12 +58,13 @@ func coreWasmPath(t testing.TB, repoRoot string) string {
 
 // engineRun is one guest call: State starts it, and it ends at the sentinel.
 type engineRun struct {
-	State      arm64cpp.CPUState `json:"-"`
-	Space      uint32            `json:"space"`
-	Repeat     int               `json:"repeat"`               // same start state each time; the last result counts
-	Patch      string            `json:"patch,omitempty"`      // base64, written into the image first
-	PatchAt    int               `json:"patchAt,omitempty"`    // image offset
-	Invalidate []uint64          `json:"invalidate,omitempty"` // [lo, hi) guest range
+	State      arm64cpp.CPUState  `json:"-"`
+	Space      uint32             `json:"space"`
+	Repeat     int                `json:"repeat"`               // same start state each time; the last result counts
+	Patch      string             `json:"patch,omitempty"`      // base64, written into the image first
+	PatchAt    int                `json:"patchAt,omitempty"`    // image offset
+	Invalidate []uint64           `json:"invalidate,omitempty"` // [lo, hi) guest range
+	FaultMode  arm64cpp.FaultMode `json:"faultMode,omitempty"`
 }
 
 type engineResult struct {
@@ -71,7 +72,15 @@ type engineResult struct {
 	Pages   [][]byte // first heap page after each run
 	Reasons []uint32
 	Ms      []float64
+	Faults  []engineFault
 	Stats   map[string]any
+}
+
+// engineFault is what the engine left in the fault fields of its memory map.
+type engineFault struct {
+	Sites [][4]uint64 `json:"faults"` // PC, address, info, count
+	Addr  uint64      `json:"faultAddr"`
+	Info  uint32      `json:"faultInfo"`
 }
 
 func runEngine(t testing.TB, mode string, image []byte, runs []engineRun) engineResult {
@@ -117,6 +126,7 @@ func runEngine(t testing.TB, mode string, image []byte, runs []engineRun) engine
 		Results []struct {
 			Reason uint32  `json:"reason"`
 			Ms     float64 `json:"ms"`
+			engineFault
 		} `json:"results"`
 		Stats  map[string]any `json:"stats"`
 		Errors []string       `json:"errors"`
@@ -140,6 +150,7 @@ func runEngine(t testing.TB, mode string, image []byte, runs []engineRun) engine
 		res.Pages = append(res.Pages, rec[stateSize:stateSize+testPageSize])
 		res.Reasons = append(res.Reasons, r.Reason)
 		res.Ms = append(res.Ms, r.Ms)
+		res.Faults = append(res.Faults, r.engineFault)
 	}
 	return res
 }

@@ -36,6 +36,7 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	m.LockHeapMap()
 	gen, regions := m.SnapshotRegions()
 	ctx.syncMemMap(m, gen, regions)
+	ctx.Mem.FaultMode = CurrentFaultMode()
 	res := C.wasmany_arm64_run(
 		(*C.WasmAnyCPUState)(unsafe.Pointer(&ctx.State)),
 		(*C.WasmAnyMemMap)(unsafe.Pointer(&ctx.Mem)),
@@ -46,6 +47,7 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 	runtime.KeepAlive(regions)
 	runtime.KeepAlive(m)
 	runtime.KeepAlive(ctx)
+	ctx.collectFaults(m)
 	return uint32(res)
 }
 

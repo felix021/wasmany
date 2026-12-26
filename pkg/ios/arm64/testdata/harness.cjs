@@ -44,6 +44,8 @@ const HEAP = 0x400000, HEAP_LEN = 0x400000;
     if (run.patch) u8.set(Buffer.from(run.patch, 'base64'), IMAGE + (run.patchAt || 0));
     if (run.invalidate) eng.invalidate(run.space, run.invalidate[0], run.invalidate[1]);
     dv.setUint32(MAP + 9032, run.space, true);
+    dv.setUint32(MAP + 9048, run.faultMode || 0, true);
+    dv.setBigUint64(MAP + 9064, 0n, true); // fault_total, fault_site_count
     let reason, ms = Infinity;
     for (let k = 0; k < run.repeat; k++) {
       u8.set(states.subarray(n * STATE, (n + 1) * STATE), CPU);
@@ -53,7 +55,12 @@ const HEAP = 0x400000, HEAP_LEN = 0x400000;
       while (reason === 0 && performance.now() - t0 < 60000);
       ms = Math.min(ms, performance.now() - t0);
     }
-    results.push({ reason, ms });
+    const faults = [];
+    for (let i = 0; i < dv.getUint32(MAP + 9068, true); i++) {
+      const site = MAP + 9072 + 24 * i;
+      faults.push([Number(dv.getBigUint64(site, true)), Number(dv.getBigUint64(site + 8, true)), dv.getUint32(site + 16, true), dv.getUint32(site + 20, true)]);
+    }
+    results.push({ reason, ms, faults, faultAddr: Number(dv.getBigUint64(MAP + 9056, true)), faultInfo: dv.getUint32(MAP + 9052, true) });
     out.set(u8.subarray(CPU, CPU + STATE), n * (STATE + PAGE));
     out.set(u8.subarray(HEAP, HEAP + PAGE), n * (STATE + PAGE) + STATE);
   });

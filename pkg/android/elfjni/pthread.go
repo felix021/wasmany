@@ -284,6 +284,7 @@ func (r *Runtime) pthreadCreate(cpu *arm64.CPU) error {
 	tlsBase := r.Mem.Calloc(1, 4096)
 	thCPU := arm64.New(r.Mem, r.onTrap)
 	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.OnFault = r.handleFault
 	thCPU.FPCR = cpu.FPCR
 	thCPU.SP = (base + size - 64) &^ 15
 	thCPU.TLSAddr = tlsBase + 0x100
@@ -382,6 +383,7 @@ func (r *Runtime) linuxClone(cpu *arm64.CPU, flags, newsp, ptidPtr, tlsVal, ctid
 	tlsBase := r.Mem.Calloc(1, 4096)
 	thCPU := arm64.New(r.Mem, r.onTrap)
 	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.OnFault = r.handleFault
 	thCPU.FPCR = cpu.FPCR
 	thCPU.X = cpu.X
 	thCPU.V = cpu.V
@@ -495,6 +497,7 @@ func (r *Runtime) bionicCloneFunc(cpu *arm64.CPU, fnPtr, childStack, flags, arg,
 	tlsBase := r.Mem.Calloc(1, 4096)
 	thCPU := arm64.New(r.Mem, r.onTrap)
 	thCPU.OnSVC = r.handleLinuxSVC
+	thCPU.OnFault = r.handleFault
 	thCPU.FPCR = cpu.FPCR
 	thCPU.SP = childStack &^ 15
 	thCPU.X[0] = arg
