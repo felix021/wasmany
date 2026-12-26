@@ -13,8 +13,11 @@
   const EXIT_STEP_BUDGET = 0;
   const EXIT_HOT_PC      = 6;
   const EXIT_IC_IVAU     = 10;
-  const EXIT_RARE_FP = 11;
+  const EXIT_RARE_FP     = 11;
+  const EXIT_IC_GROW     = 13;
   const DBT_RARE_FP_INLINE = 1;
+  const DBT_NO_IC_LEARN    = 2;
+  const MAX_REGION_VERSIONS = 8; // after that a region keeps the inline caches it has
 
   const PROF_COMPILED    = 1;
   const PROF_BLACKLISTED = 2;
@@ -116,6 +119,7 @@
       compiledBytes: 0,
       cacheEvictions: 0,
       invalidations: 0,
+      icRecompiles: 0,
     };
 
     function readU64(byteOff) { // exact for guest addresses and step counts (< 2^53)
@@ -169,20 +173,51 @@
         for (const s of spaces.values()) flushSpace(s);
         stats.cacheEvictions++;
       }
-      const wasmLen = coreCompile(memPtr, BigInt(pc), arenaPtr, arenaCap, 512, space.flags) >>> 0;
-      if (wasmLen === 0) {
+      if (!translate(space, memPtr, profilePtr, arenaPtr, arenaCap, pc, null)) {
         coreMark(profilePtr, space.epoch, BigInt(pc), PROF_BLACKLISTED, 0);
         stats.blacklistedBlocks++;
-        return;
       }
+      if (t0) stats.compileTimeMs += performance.now() - t0;
+    }
+
+    // An indirect branch of a region keeps reaching targets the region has no code for:
+    // translate it again with the inline caches the profile has now.
+    function growRegion(space, memPtr, profilePtr, arenaPtr, arenaCap, slot) {
+      const old = space.regions.find((r) => r.slot === slot);
+      if (old === undefined || old.fixed) return;
+      const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+      if (translate(space, memPtr, profilePtr, arenaPtr, arenaCap, old.pc, old)) stats.icRecompiles++;
+      else old.fixed = true;
+      if (t0) stats.compileTimeMs += performance.now() - t0;
+    }
+
+    function dropRegion(space, profilePtr, region) {
+      for (const [entry, slot] of space.entries) {
+        if (slot !== region.slot) continue;
+        space.entries.delete(entry);
+        coreMark(profilePtr, space.epoch, BigInt(entry), 0, 0);
+      }
+      space.regions.splice(space.regions.indexOf(region), 1);
+      table.set(region.slot, null);
+      freeSlots.push(region.slot);
+      regionCount--;
+    }
+
+    // Compiles the region at pc and installs it, in place of `old` if given.
+    function translate(space, memPtr, profilePtr, arenaPtr, arenaCap, pc, old) {
+      const version = old ? old.version + 1 : 0;
+      const flags = space.flags | (version >= MAX_REGION_VERSIONS ? DBT_NO_IC_LEARN : 0);
+      const wasmLen = coreCompile(memPtr, BigInt(pc), arenaPtr, arenaCap, 512, flags, profilePtr, space.epoch) >>> 0;
+      if (wasmLen === 0) return false;
       try {
         syncViews();
         const mod = new WebAssembly.Module(new Uint8Array(cachedBuf, arenaPtr, wasmLen));
         const fn = new WebAssembly.Instance(mod, dbtImports).exports.run;
+        if (old) dropRegion(space, profilePtr, old);
         const slot = freeSlots.length ? freeSlots.pop() : table.grow(1);
         table.set(slot, fn);
         const meta = arenaPtr + arenaCap - META_BYTES;
-        const region = { slot, lo: readU64(meta + 8 * (MAX_ENTRIES + 1)), hi: readU64(meta + 8 * (MAX_ENTRIES + 2)) };
+        const region = { slot, pc, version, fixed: false, lo: readU64(meta + 8 * (MAX_ENTRIES + 1)), hi: readU64(meta + 8 * (MAX_ENTRIES + 2)) };
         space.regions.push(region);
         space.lo = Math.min(space.lo, region.lo);
         space.hi = Math.max(space.hi, region.hi);
@@ -195,11 +230,11 @@
         }
         stats.compiledBlocks++;
         stats.compiledBytes += wasmLen;
-        if (t0) stats.compileTimeMs += performance.now() - t0;
+        return true;
       } catch (err) {
-        coreMark(profilePtr, space.epoch, BigInt(pc), PROF_BLACKLISTED, 0);
         stats.compileErrors++;
         if (opts.onCompileError) opts.onCompileError(pc, err);
+        return false;
       }
     }
 
@@ -249,6 +284,8 @@
           reason = coreExec(cpuPtr, memPtr, profilePtr, space.epoch, BigInt(left)) >>> 0;
           if (reason === EXIT_HOT_PC) {
             compileHot(space, memPtr, profilePtr, arenaPtr, arenaCap, readU64(cpuPtr + OFF_PC));
+          } else if (reason === EXIT_IC_GROW) {
+            growRegion(space, memPtr, profilePtr, arenaPtr, arenaCap, u32[(cpuPtr + OFF_LAST_INS) >>> 2]);
           } else if (reason === EXIT_IC_IVAU) {
             const rt = u32[(cpuPtr + OFF_LAST_INS) >>> 2] & 31;
             const line = rt === 31 ? 0 : readU64(cpuPtr + rt * 8) - (u32[(cpuPtr + rt * 8) >>> 2] & 63);

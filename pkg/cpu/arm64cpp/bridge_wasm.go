@@ -80,7 +80,7 @@ func Run(ctx *ExecContext, m *mem.Memory, maxSteps uint64) uint32 {
 
 	cpuPtr := uint32(uintptr(unsafe.Pointer(&ctx.State)))
 	memPtr := uint32(uintptr(unsafe.Pointer(&ctx.Mem)))
-	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable[0])))
+	profPtr := uint32(uintptr(unsafe.Pointer(&profileTable)))
 	arenaPtr := uint32(uintptr(unsafe.Pointer(&emitArena[0])))
 
 	jsRunArgs = [6]uint32{cpuPtr, memPtr, profPtr, arenaPtr, ScratchArenaCap, uint32(min(maxSteps, math.MaxUint32))}

@@ -60,7 +60,7 @@ func CompileDBT(ctx *ExecContext, m *mem.Memory, startPC uint64, maxInsns uint32
 		(*C.uint8_t)(unsafe.Pointer(&arena[0])),
 		C.uint32_t(ScratchArenaCap),
 		C.uint32_t(maxInsns),
-		0,
+		0, nil, 0,
 	)
 	runtime.KeepAlive(regions)
 	runtime.KeepAlive(m)

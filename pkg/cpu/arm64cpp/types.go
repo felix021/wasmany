@@ -18,6 +18,8 @@ const (
 	ExitFault        uint32 = 7
 	ExitCompiledPC   uint32 = 8
 	ExitContinue     uint32 = 9
+	ExitICMiss       uint32 = 12
+	ExitICGrow       uint32 = 13
 
 	// CPUState.FPMode
 	FPControl uint32 = 1 // FPCR is not the default
@@ -27,6 +29,7 @@ const (
 
 	MaxExtraRegions = 256
 	ProfileSlots    = 8192
+	ICSlots         = 1024
 	ScratchArenaCap = 256 * 1024 // 256 KB scratch arena for DBT Wasm emission
 )
 
@@ -54,7 +57,9 @@ type CPUState struct {
 	FPCR       uint32
 	FPSR       uint32
 	FPMode     uint32
-	_          uint32
+	_          uint32 // fp_rare
+	ICSite     uint64
+	_          uint64
 }
 
 // MemRegion mirrors WasmAnyMemRegion in arm64_abi.h.
@@ -88,8 +93,23 @@ type ProfileSlot struct {
 	Tag uint32
 }
 
-// ProfileTable is a fixed-size 128 KB hotness profile and jump table.
-type ProfileTable [ProfileSlots]ProfileSlot
+// ICSlot mirrors WasmAnyICSlot in arm64_abi.h.
+type ICSlot struct {
+	Site   uint64
+	Tag    uint32
+	Misses uint32
+	Count  [4]uint32
+	Target [4]uint64
+	Other  uint32
+	_      uint32
+}
+
+// ProfileTable is the fixed-size 128 KB hotness profile and jump table, followed
+// by the 72 KB of inline cache feedback.
+type ProfileTable struct {
+	Slots [ProfileSlots]ProfileSlot
+	IC    [ICSlots]ICSlot
+}
 
 // ExecContext holds reusable pinned scratch buffers for a CPU instance.
 type ExecContext struct {
@@ -101,8 +121,8 @@ type ExecContext struct {
 
 func init() {
 	var st CPUState
-	if unsafe.Sizeof(st) != 912 {
-		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 912", unsafe.Sizeof(st)))
+	if unsafe.Sizeof(st) != 928 {
+		panic(fmt.Sprintf("arm64cpp.CPUState size=%d want 928", unsafe.Sizeof(st)))
 	}
 	if unsafe.Offsetof(st.SP) != 0x0F8 || unsafe.Offsetof(st.PC) != 0x100 ||
 		unsafe.Offsetof(st.NZCV) != 0x110 || unsafe.Offsetof(st.Steps) != 0x120 ||
@@ -119,6 +139,9 @@ func init() {
 	var ps ProfileSlot
 	if unsafe.Sizeof(ps) != 16 {
 		panic("arm64cpp.ProfileSlot size mismatch with arm64_abi.h")
+	}
+	if unsafe.Sizeof(ICSlot{}) != 72 {
+		panic("arm64cpp.ICSlot size mismatch with arm64_abi.h")
 	}
 }
 

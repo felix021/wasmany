@@ -6,9 +6,9 @@ const { performance } = require('perf_hooks');
 const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { initWasmAnyArm64Engine } = require(job.engine);
 
-const STATE = 912, PAGE = 4096;
+const STATE = 928, PAGE = 4096;
 // Host layout. Guest addresses come from the job.
-const CPU = 0x20000, MAP = 0x21000, PROFILE = 0x30000, ARENA = 0x50000, ARENA_CAP = 0x40000;
+const CPU = 0x20000, MAP = 0x21000, PROFILE = 0x30000, ARENA = 0x62000, ARENA_CAP = 0x3e000;
 const STACK = 0xa0000, STACK_LEN = 0x40000, IMAGE = 0x100000, EXTRA = 0x300000, EXTRA_LEN = 0x10000;
 const HEAP = 0x400000, HEAP_LEN = 0x400000;
 

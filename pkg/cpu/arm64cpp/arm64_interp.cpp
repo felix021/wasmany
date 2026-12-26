@@ -5,6 +5,7 @@
 //   2. Native 64-bit cgo library (-O3) for CLI & lockstep differential testing.
 
 #include "arm64_abi.h"
+#include "arm64_ic.h"
 
 #if !defined(__wasm__)
 #include <atomic>
@@ -4225,6 +4226,7 @@ static uint32_t run_tier1(
         } else if ((op0 & 0xeu) == 0xau) {
             status = I.execBranchSys(ins, pc, &nextPC);
             bool indirect = (ins & 0xfe000000u) == 0xd6000000u;
+            if (profile && status == 0 && (ins & 0xfe400000u) == 0xd6000000u && nextPC < tramp) ic_record(profile, epoch, pc, nextPC);
             if (status == 0 && profile && (indirect || nextPC <= pc) && nextPC < tramp) {
                 uint32_t hot = probe_hot_pc(profile, epoch, nextPC, nextPC <= pc ? WASMANY_WEIGHT_BACKEDGE : WASMANY_WEIGHT_CALL);
                 if (__builtin_expect(hot != 0, 0)) {
@@ -4340,6 +4342,13 @@ uint32_t wasmany_arm64_exec(
                 continue;
             }
             if (delta || reason != WASMANY_EXIT_COMPILED_PC) cpu->t2_calls++;
+            if (reason == WASMANY_EXIT_IC_MISS) {
+                const uint32_t region = slot->val;
+                if (__builtin_expect(cpu->pc >= tramp || !ic_miss(profile, epoch, cpu->ic_site, cpu->pc), 1)) continue;
+                cpu->last_ins = region;
+                reason = WASMANY_EXIT_IC_GROW;
+                break;
+            }
             if (reason != WASMANY_EXIT_COMPILED_PC) break;
             // The region has floating point and cpu->fp_mode asks for Tier-1, or it met a
             // rare case it has no code for.

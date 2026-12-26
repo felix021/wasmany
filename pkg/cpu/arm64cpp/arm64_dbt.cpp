@@ -3,6 +3,7 @@
 // SIMD128 for NEON) sharing Go's memory: zero copies, zero heap allocations, zero .data/.bss.
 
 #include "arm64_abi.h"
+#include "arm64_ic.h"
 #include "wasm_emit.h"
 
 namespace {
@@ -69,6 +70,7 @@ static constexpr uint32_t OFF_TLB_LIM     = 0x368;
 static constexpr uint32_t OFF_TLB_WLIM    = 0x370;
 static constexpr uint32_t OFF_TLB_PTR     = 0x378;
 static constexpr uint32_t OFF_FP_MODE     = 0x388;
+static constexpr uint32_t OFF_IC_SITE     = 0x390;
 
 // MemMap field byte offsets (must match arm64_abi.h)
 static constexpr uint32_t OFF_HEAP_BASE  = 24;
@@ -566,6 +568,8 @@ struct BasicBlock {
     bool     nzcv_live_out;
     bool     ret_site;        // a BL inside the region returns here
     bool     entry;           // the dispatcher may enter the region here
+    int16_t  ic[WASMANY_IC_WAYS]; // inlined targets of the BLR or BR at the end (-1: none)
+    bool     ic_learn;        // report other targets of it
 };
 
 struct DBTCompiler {
@@ -574,6 +578,9 @@ struct DBTCompiler {
     uint64_t code_len;
     const uint8_t* code_ptr;
     uint64_t tramp_base;
+    const WasmAnyProfileSlot* profile;
+    uint32_t epoch;
+    bool ic_learning;
 
     // CFG representation (no heap allocation)
     BasicBlock blocks[MAX_BLOCKS];
@@ -836,6 +843,20 @@ struct DBTCompiler {
         }
     }
 
+    // The targets of an indirect branch worth inlining. A site with more than
+    // WASMANY_IC_WAYS targets keeps the ones it has if they cover half of the arrivals;
+    // otherwise it is megamorphic and always leaves through the dispatcher.
+    const WasmAnyICSlot* ic_targets(uint64_t site) const {
+        const WasmAnyICSlot* s = ic_find(profile, epoch, site);
+        return s && !ic_megamorphic(s) ? s : nullptr;
+    }
+    void add_ic_targets(uint64_t site, uint64_t* callees, uint32_t& num_callees) const {
+        const WasmAnyICSlot* s = ic_targets(site);
+        for (uint32_t i = 0; s && i < WASMANY_IC_WAYS; i++) {
+            if (s->count[i] != 0u && num_callees < MAX_CALLEES && in_code_region(s->target[i])) callees[num_callees++] = s->target[i];
+        }
+    }
+
     // Follows leaders [from, num_leaders) inside one function. Calls end a block and
     // continue at the return address; their targets are collected as inlining candidates.
     bool discover(uint32_t from, uint32_t& budget, uint64_t near, uint64_t* callees, uint32_t& num_callees) {
@@ -853,9 +874,12 @@ struct DBTCompiler {
                         if (in.is_cond_branch) complete &= add_leader(pc + 4, near);
                     } else if (in.is_call_bl || ((fetch(pc) & 0xfe600000u) == 0xd6200000u)) { // BL, BLR*
                         complete &= add_leader(pc + 4, near);
+                        if (!in.is_call_bl) add_ic_targets(pc, callees, num_callees);
                         if (in.is_call_bl && num_callees < MAX_CALLEES && in_code_region(in.target_pc)) {
                             callees[num_callees++] = in.target_pc;
                         }
+                    } else if ((fetch(pc) & 0xfe600000u) == 0xd6000000u) { // BR*
+                        add_ic_targets(pc, callees, num_callees);
                     }
                     break;
                 }
@@ -957,6 +981,8 @@ struct DBTCompiler {
             bb.nzcv_live_out = false;
             bb.ret_site = false;
             bb.entry = li == 0;
+            for (int16_t& t : bb.ic) t = -1;
+            bb.ic_learn = false;
 
             while (total_insns < max_insns && in_code_region(pc)) {
                 if (bb.count > 0 && find_leader(pc) >= 0) break;
@@ -1016,6 +1042,18 @@ struct DBTCompiler {
                     if (callee >= 0) blocks[site].ret_site = true;
                     else blocks[site].entry = true;
                 }
+            }
+            if (bb.ends_with_term && (last_ins & 0xfe400000u) == 0xd6000000u) { // BR* / BLR*
+                const WasmAnyICSlot* s = ic_targets(last_pc);
+                uint32_t n = 0;
+                for (uint32_t i = 0; s && i < WASMANY_IC_WAYS; i++) {
+                    int t = s->count[i] != 0u ? find_block(s->target[i]) : -1;
+                    if (t >= 0) bb.ic[n++] = static_cast<int16_t>(t);
+                }
+                int site = find_block(bb.fall_pc);
+                if (n != 0u && site >= 0 && (last_ins & 0x00200000u)) blocks[site].ret_site = true;
+                const WasmAnyICSlot* seen = ic_find(profile, epoch, last_pc);
+                bb.ic_learn = ic_learning && !(seen && (seen->tag & 3u) == WASMANY_IC_GROWTH);
             }
         }
 
@@ -1617,6 +1655,18 @@ struct DBTCompiler {
         }
     }
 
+    // Branch from block `bi` to block `k` if loc_t0 is its address.
+    void emit_branch_if_target(uint32_t bi, uint32_t k) {
+        w.local_get(loc_t0); w.i64_const(static_cast<int64_t>(blocks[k].start_pc)); w.u8(wasm::OP_I64_EQ);
+        w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
+            if (k > bi) w.br(k - bi + self_wrap);
+            else {
+                w.i32_const(static_cast<int32_t>(k)); w.local_set(loc_bb);
+                w.br(num_blocks - bi + self_wrap);
+            }
+        w.u8(wasm::OP_END);
+    }
+
     // Falling into the next block needs no branch unless a private loop is open.
     bool falls_through(uint32_t bi, uint64_t target_pc, uint64_t cur_pc, int16_t blk) const {
         return blk == static_cast<int16_t>(bi + 1) && target_pc > cur_pc && self_wrap == 0u;
@@ -2058,6 +2108,15 @@ struct DBTCompiler {
                     w.i64_const(static_cast<int64_t>(pc + 4));
                     emit_setX(30u);
                 }
+                if (!ret) {
+                    bool back = false;
+                    for (int16_t t : bb.ic) back |= t >= 0 && blocks[t].start_pc <= pc;
+                    if (back) emit_budget_check(0, [&]() { w.local_get(loc_t0); });
+                    for (int16_t t : bb.ic) if (t >= 0) emit_branch_if_target(bi, static_cast<uint32_t>(t));
+                    if (bb.ic_learn) {
+                        w.local_get(L_CPU); w.i64_const(static_cast<int64_t>(pc)); w.mem_op(wasm::OP_I64_STORE, 3, OFF_IC_SITE);
+                    }
+                }
                 bool checked = false;
                 for (uint32_t k = 0; ret && k < num_blocks; k++) {
                     if (!blocks[k].ret_site) continue;
@@ -2065,17 +2124,10 @@ struct DBTCompiler {
                         emit_budget_check(0, [&]() { w.local_get(loc_t0); });
                         checked = true;
                     }
-                    w.local_get(loc_t0); w.i64_const(static_cast<int64_t>(blocks[k].start_pc)); w.u8(wasm::OP_I64_EQ);
-                    w.u8(wasm::OP_IF); w.u8(wasm::BLK_VOID);
-                        if (k > bi) w.br(k - bi + self_wrap);
-                        else {
-                            w.i32_const(static_cast<int32_t>(k)); w.local_set(loc_bb);
-                            w.br(num_blocks - bi + self_wrap);
-                        }
-                    w.u8(wasm::OP_END);
+                    emit_branch_if_target(bi, k);
                 }
                 w.local_get(loc_t0); w.local_set(loc_pc);
-                emit_exit(WASMANY_EXIT_CONTINUE, 0);
+                emit_exit(!ret && bb.ic_learn ? WASMANY_EXIT_IC_MISS : WASMANY_EXIT_CONTINUE, 0);
                 return;
             }
             if ((ins & 0xffc00000u) == 0xd5000000u) { // System (MRS / MSR / NOP / barriers)
@@ -2923,12 +2975,17 @@ uint32_t wasmany_dbt_compile(
     uint8_t* out_wasm,
     uint32_t out_cap,
     uint32_t max_insns,
-    uint32_t flags
+    uint32_t flags,
+    const WasmAnyProfileSlot* profile,
+    uint32_t epoch
 ) {
     if (!mem || !out_wasm || out_cap < 256u + WASMANY_META_BYTES) return 0;
     out_cap -= WASMANY_META_BYTES;
     DBTCompiler c;
     c.mem = mem;
+    c.profile = profile;
+    c.epoch = epoch;
+    c.ic_learning = profile && !(flags & WASMANY_DBT_NO_IC_LEARN);
     c.dry = false;
     c.sp_based = false;
     c.rare_fp_inline = (flags & WASMANY_DBT_RARE_FP_INLINE) != 0u;
