@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall/js"
 	"time"
 
@@ -93,6 +94,7 @@ type appSession struct {
 	authToken        string
 	rewrites         []urlRewrite
 	lastVideoSource  string
+	lastSnapshot     atomic.Pointer[string]
 	onLog            js.Value
 	onUIUpdate       js.Value
 	onOpenURL        js.Value
@@ -107,7 +109,22 @@ type appSession struct {
 	extra   extraSessionState
 }
 
-var sess *appSession
+var (
+	sessMu sync.RWMutex
+	sess   *appSession
+)
+
+func currentSession() *appSession {
+	sessMu.RLock()
+	defer sessMu.RUnlock()
+	return sess
+}
+
+func setCurrentSession(s *appSession) {
+	sessMu.Lock()
+	sess = s
+	sessMu.Unlock()
+}
 
 // Only dialog clicks may enter a suspended mobile boot.
 var bootingSession *appSession
@@ -389,7 +406,41 @@ func (s *appSession) snapshotJSON() string {
 		s.populateExtraSnapshot(us)
 	}
 	b, _ := json.Marshal(us)
-	return string(b)
+	wire := string(b)
+	s.lastSnapshot.Store(&wire)
+	return wire
+}
+
+// getSnapshotNonBlocking avoids blocking syscall/js.handleEvent on s.mu or the
+// Android VM GIL while a guest turn is suspended in guesttime.Yield/Sleep.
+func (s *appSession) getSnapshotNonBlocking() string {
+	if s.platform == "harmony" {
+		var wire string
+		guesttime.Sync(func() { wire = s.getHarmonyJSON() })
+		return wire
+	}
+	if s.platform == "android" {
+		if ui, ok := s.tryGetAndroidUI(); ok {
+			us := &unifiedSnapshot{
+				Platform:        s.platform,
+				AppName:         s.appName,
+				BundleID:        s.bundleID,
+				LastVideoSource: s.lastVideoSource,
+				Android:         ui,
+			}
+			b, _ := json.Marshal(us)
+			wire := string(b)
+			s.lastSnapshot.Store(&wire)
+			return wire
+		}
+	} else if s.mu.TryLock() {
+		defer s.mu.Unlock()
+		return s.snapshotJSON()
+	}
+	if pub := s.lastSnapshot.Load(); pub != nil {
+		return *pub
+	}
+	return "{}"
 }
 
 func (s *appSession) awaitDialog() {
@@ -631,8 +682,8 @@ func main() {
 				return nil, err
 			}
 
-			if old := sess; old != nil {
-				sess = nil
+			if old := currentSession(); old != nil {
+				setCurrentSession(nil)
 				old.shutdown()
 			}
 			if sq := js.Global().Get("__wasmanySQLite"); sq.Type() == js.TypeObject {
@@ -657,7 +708,7 @@ func main() {
 				stopCh:           make(chan struct{}),
 			}
 			defer func() {
-				if sess != s {
+				if currentSession() != s {
 					s.shutdown()
 				}
 			}()
@@ -691,9 +742,9 @@ func main() {
 				// Publish the fully encoded initial view before callbacks
 				// can request synchronous UI while an action is running.
 				snap = s.snapshotJSON()
-				sess = s
+				setCurrentSession(s)
 			} else {
-				sess = s
+				setCurrentSession(s)
 				snap = s.snapshotJSON()
 			}
 			if s.onUIUpdate.Type() == js.TypeFunction {
@@ -873,19 +924,16 @@ func main() {
 			return nil
 		}
 		s, text := sess, args[0].String()
-		// The lock's holder may be waiting for the event loop, which a
-		// synchronous Lock here would block for good.
-		return makePromise(func() (any, error) {
-			if s == nil {
-				return nil, nil
-			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
+		// Write through the per-Env leaf lock so clipboard updates neither block
+		// behind a long-running session/VM lock nor race with background threads.
+		if s != nil {
 			if s.platform == "ios" {
 				s.setClipboardIOS(text)
 			} else {
 				s.setClipboardAndroid(text)
 			}
+		}
+		return makePromise(func() (any, error) {
 			return nil, nil
 		})
 	}))
@@ -1319,13 +1367,7 @@ func main() {
 		if s == nil {
 			return "{}"
 		}
-		if s.platform == "harmony" {
-			// A dirty page renders here, inside the callback.
-			var wire string
-			guesttime.Sync(func() { wire = s.getHarmonyJSON() })
-			return wire
-		}
-		return s.snapshotJSON()
+		return s.getSnapshotNonBlocking()
 	}))
 
 	api.Set("onVSync", js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -1488,8 +1530,12 @@ func main() {
 			return false
 		}
 		sharedHW.SetConfig(cfg)
-		if sess != nil && sess.platform == "android" {
-			sess.refreshBuildProfileAndroid()
+		if s := currentSession(); s != nil && s.platform == "android" {
+			go func() {
+				if currentSession() == s {
+					s.refreshBuildProfileAndroid()
+				}
+			}()
 		}
 		return true
 	}))

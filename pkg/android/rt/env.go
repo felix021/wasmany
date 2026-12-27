@@ -808,6 +808,7 @@ type Env struct {
 	prefObjects     map[string]*vm.Object
 	prefListeners   map[string][]*vm.Object
 	SavePreferences  preferences.Save
+	clipMu           sync.RWMutex
 	Clipboard        string
 	OnClipboardWrite func(text string)
 	LastToast        string
@@ -1061,6 +1062,26 @@ func unwrapSplitArchive(archiveBytes []byte) (baseBytes []byte, splits []SplitAP
 		splits = append(splits, SplitAPK{Name: it.name, Bytes: it.bytes})
 	}
 	return baseBytes, splits, true, nil
+}
+
+// SetClipboard updates the guest clipboard under a leaf lock without touching the VM GIL.
+func (e *Env) SetClipboard(text string) {
+	if e == nil {
+		return
+	}
+	e.clipMu.Lock()
+	e.Clipboard = text
+	e.clipMu.Unlock()
+}
+
+// GetClipboard reads the guest clipboard under a leaf lock.
+func (e *Env) GetClipboard() string {
+	if e == nil {
+		return ""
+	}
+	e.clipMu.RLock()
+	defer e.clipMu.RUnlock()
+	return e.Clipboard
 }
 
 func (e *Env) MountAPK(apkBytes []byte) error {

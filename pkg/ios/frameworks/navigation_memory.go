@@ -115,7 +115,7 @@ func (e *Env) collectNavigationObjects() {
 			work = append(work, o)
 		}
 	}
-	for _, p := range [...]uint64{e.App, e.AppDelegate, e.windowScene, e.sceneDelegate, e.KeyWindow, e.RootVC, e.PresentedVC, e.firstResponder, e.ActiveAlert, e.ActivePlayer, e.ActiveWebView, e.ActiveMTKView, e.ActiveGLKView} {
+	for _, p := range [...]uint64{e.App, e.AppDelegate, e.windowScene, e.defaultWindowScene, e.sceneDelegate, e.KeyWindow, e.RootVC, e.PresentedVC, e.firstResponder, e.ActiveAlert, e.ActivePlayer, e.ActiveWebView, e.ActiveMTKView, e.ActiveGLKView} {
 		mark(p)
 	}
 	for _, p := range rt.CPU.X {

@@ -39,6 +39,15 @@ func (v *VM) execMethodArena(m *Method, self *Object, args []Val, fa *frameArena
 	if m == nil {
 		return NullVal(), nil
 	}
+	okDepth, gilSlot, extGid := v.enterHostCall()
+	if !okDepth {
+		desc := m.Name
+		if m.Class != nil {
+			desc = m.Class.Descriptor + "." + m.Name
+		}
+		return NullVal(), v.NewThrowable("Ljava/lang/StackOverflowError;", desc)
+	}
+	defer v.leaveHostCall(gilSlot, extGid)
 	if (m.AccessFlags & (dex.AccSynchronized | 0x20000)) != 0 {
 		var syncObj *Object
 		if m.IsStatic() {

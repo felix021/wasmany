@@ -92,6 +92,27 @@ func (v *VM) LockGIL() {
 	v.gilStart = time.Now()
 }
 
+// TryLockGIL attempts to acquire the reentrant VM GIL without blocking.
+// Safe for synchronous js/wasm callbacks running on syscall/js.handleEvent.
+func (v *VM) TryLockGIL() bool {
+	if v == nil {
+		return false
+	}
+	gid := curGoroutineID()
+	if atomic.LoadInt64(&v.gilOwner) == gid {
+		v.gilDepth++
+		return true
+	}
+	if !v.gilMu.TryLock() {
+		return false
+	}
+	v.multiThreaded.Store(true)
+	atomic.StoreInt64(&v.gilOwner, gid)
+	v.gilDepth = 1
+	v.gilStart = time.Now()
+	return true
+}
+
 // UnlockGIL releases one recursion level of the VM GIL.
 func (v *VM) UnlockGIL() {
 	if v == nil {
@@ -123,6 +144,7 @@ func (v *VM) YieldGIL(fn func()) {
 		return
 	}
 	depth := v.gilDepth
+	callDepth := v.hostCallDepth
 	var saved any
 	if v.OnYieldSave != nil {
 		saved = v.OnYieldSave()
@@ -134,6 +156,7 @@ func (v *VM) YieldGIL(fn func()) {
 	v.multiThreaded.Store(true)
 	v.gilElapsed += time.Since(v.gilStart)
 	v.gilDepth = 0
+	v.hostCallDepth = 0
 	atomic.StoreInt64(&v.gilOwner, 0)
 	v.gilMu.Unlock()
 
@@ -147,6 +170,7 @@ func (v *VM) YieldGIL(fn func()) {
 		atomic.StoreInt64(&v.gilOwner, gid)
 		v.gilStart = time.Now()
 		v.gilDepth = depth
+		v.hostCallDepth = callDepth
 		if v.OnYieldRestore != nil {
 			v.OnYieldRestore(saved)
 		}
@@ -484,4 +508,55 @@ func (v *VM) NotifyMonitor(obj *Object, all bool) {
 		}
 	}
 	m.mu.Unlock()
+}
+
+
+func maxHostCallDepth() int32 {
+	if runtime.GOOS == "js" {
+		// V8 limits the combined JS + Wasm execution stack to ~984 KB; each nested
+		// execMethodArena / execDexFastTop frame carries ~3 KB of locals (64 inline
+		// dexCallFrames), so capping host re-entry at 160 (~10,240 fast DEX frames)
+		// converts unbounded Java/native recursion into a catchable StackOverflowError
+		// well before exhausting V8's native Wasm call stack.
+		return 160
+	}
+	return 512
+}
+
+func (v *VM) enterHostCall() (ok bool, useGILSlot bool, gid int64) {
+	limit := maxHostCallDepth()
+	if v.HasGIL() {
+		if v.hostCallDepth >= limit {
+			return false, true, 0
+		}
+		v.hostCallDepth++
+		return true, true, 0
+	}
+	gid = curGoroutineID()
+	var cur int32
+	if prev, loaded := v.extCallDepth.Load(gid); loaded {
+		cur = prev.(int32)
+	}
+	if cur >= limit {
+		return false, false, gid
+	}
+	v.extCallDepth.Store(gid, cur+1)
+	return true, false, gid
+}
+
+func (v *VM) leaveHostCall(useGILSlot bool, gid int64) {
+	if useGILSlot {
+		if v.hostCallDepth > 0 {
+			v.hostCallDepth--
+		}
+		return
+	}
+	if prev, loaded := v.extCallDepth.Load(gid); loaded {
+		next := prev.(int32) - 1
+		if next <= 0 {
+			v.extCallDepth.Delete(gid)
+		} else {
+			v.extCallDepth.Store(gid, next)
+		}
+	}
 }

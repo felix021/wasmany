@@ -236,7 +236,7 @@ func (s *appSession) tapDialogIOS(id uint64, idx int, values []string) bool {
 
 func (s *appSession) setClipboardIOS(v string) {
 	if s.ios.env != nil {
-		s.ios.env.Clipboard = v
+		s.ios.env.SetClipboard(v)
 	}
 }
 

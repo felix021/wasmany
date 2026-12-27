@@ -289,9 +289,7 @@ func (e *Env) RegisterUIKit() {
 	rt.RegisterHostClass("UISceneActivationRequestOptions", "NSObject")
 	rt.RegisterHostClass("UISceneSessionActivationRequest", "NSObject")
 	rt.RegisterHostClass("ASWebAuthenticationSession", "NSObject")
-	rt.RegisterHostClass("UIPanGestureRecognizer", "UIGestureRecognizer")
 	rt.RegisterHostClass("UITraitCollection", "NSObject")
-	rt.RegisterHostClass("UIWindowScene", "UIResponder")
 	rt.RegisterHostClass("UIBezierPath", "NSObject")
 	rt.RegisterHostClass("UINib", "NSObject")
 	rt.RegisterHostClass("NSTextAttachment", "NSObject")
@@ -918,10 +916,26 @@ func (e *Env) registerUIKitClasses() {
 	})
 	rt.AddMethod("UIApplication", "connectedScenes", func(rt *objc.Runtime, self uint64, sel string) {
 		scenes := &nsArrayData{}
-		if e.windowScene != 0 {
-			scenes.Items = []uint64{e.windowScene}
+		if ws := e.activeWindowScene(); ws != 0 {
+			scenes.Items = []uint64{ws}
 		}
 		rt.CPU.X[0] = rt.AllocHostObj("NSSet", scenes)
+	})
+	rt.AddMethod("UIWindowScene", "windows", func(rt *objc.Runtime, self uint64, sel string) {
+		if e.KeyWindow != 0 {
+			rt.CPU.X[0] = e.MakeNSArray([]uint64{e.KeyWindow})
+		} else {
+			rt.CPU.X[0] = e.MakeNSArray(nil)
+		}
+	})
+	rt.AddMethod("UIWindowScene", "keyWindow", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = e.KeyWindow
+	})
+	rt.AddMethod("UIWindowScene", "screen", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = rt.CallObjC(rt.Classes["UIScreen"].Addr, "mainScreen")
+	})
+	rt.AddMethod("UIWindowScene", "interfaceOrientation", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = 1
 	})
 	rt.AddMethod("UIApplication", "applicationState", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = e.appState })
 	rt.AddMethod("UIScene", "activationState", func(rt *objc.Runtime, self uint64, sel string) { rt.CPU.X[0] = e.appState })
@@ -1044,7 +1058,7 @@ func (e *Env) registerUIKitClasses() {
 	pbSingleton := rt.AllocHostObj("UIPasteboard", nil)
 	var pbChangeCount int64
 	setPasteboardString := func(text string) {
-		e.Clipboard = text
+		e.SetClipboard(text)
 		pbChangeCount++
 		if e.OnClipboardWrite != nil {
 			e.OnClipboardWrite(text)
@@ -1054,28 +1068,30 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = pbSingleton
 	})
 	rt.AddMethod("UIPasteboard", "string", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.Clipboard == "" {
+		clip := e.GetClipboard()
+		if clip == "" {
 			rt.CPU.X[0] = 0
 			return
 		}
-		rt.CPU.X[0] = rt.MakeNSString(e.Clipboard)
+		rt.CPU.X[0] = rt.MakeNSString(clip)
 	})
 	rt.AddMethod("UIPasteboard", "setString:", func(rt *objc.Runtime, self uint64, sel string) {
 		setPasteboardString(rt.GoString(rt.CPU.X[2]))
 	})
 	rt.AddMethod("UIPasteboard", "hasStrings", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.Clipboard != "" {
+		if e.GetClipboard() != "" {
 			rt.CPU.X[0] = 1
 		} else {
 			rt.CPU.X[0] = 0
 		}
 	})
 	rt.AddMethod("UIPasteboard", "strings", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.Clipboard == "" {
+		clip := e.GetClipboard()
+		if clip == "" {
 			rt.CPU.X[0] = 0
 			return
 		}
-		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString(e.Clipboard)})
+		rt.CPU.X[0] = e.MakeNSArray([]uint64{rt.MakeNSString(clip)})
 	})
 	rt.AddMethod("UIPasteboard", "setStrings:", func(rt *objc.Runtime, self uint64, sel string) {
 		if arr := e.ReadNSArray(rt.CPU.X[2]); len(arr) > 0 {
@@ -1088,11 +1104,12 @@ func (e *Env) registerUIKitClasses() {
 		setPasteboardString(rt.GoString(rt.CPU.X[2]))
 	})
 	rt.AddMethod("UIPasteboard", "valueForPasteboardType:", func(rt *objc.Runtime, self uint64, sel string) {
-		if e.Clipboard == "" {
+		clip := e.GetClipboard()
+		if clip == "" {
 			rt.CPU.X[0] = 0
 			return
 		}
-		rt.CPU.X[0] = rt.MakeNSString(e.Clipboard)
+		rt.CPU.X[0] = rt.MakeNSString(clip)
 	})
 	rt.AddMethod("UIPasteboard", "changeCount", func(rt *objc.Runtime, self uint64, sel string) {
 		rt.CPU.X[0] = uint64(pbChangeCount)
@@ -1566,7 +1583,10 @@ func (e *Env) registerUIKitClasses() {
 		rt.CPU.X[0] = e.RootVC
 	})
 	rt.AddMethod("UIWindow", "windowScene", func(rt *objc.Runtime, self uint64, sel string) {
-		rt.CPU.X[0] = e.windowScene
+		rt.CPU.X[0] = e.activeWindowScene()
+	})
+	rt.AddMethod("UIWindow", "isKeyWindow", func(rt *objc.Runtime, self uint64, sel string) {
+		rt.CPU.X[0] = boolInt(self != 0 && self == e.KeyWindow)
 	})
 	rt.AddMethod("UIWindow", "makeKeyAndVisible", func(rt *objc.Runtime, self uint64, sel string) {
 		e.KeyWindow = self
@@ -2438,4 +2458,17 @@ func (e *Env) FindViewByClass(className string) *UIViewNode {
 	}
 	walk(e.KeyWindow)
 	return found
+}
+
+func (e *Env) activeWindowScene() uint64 {
+	if e.windowScene != 0 {
+		return e.windowScene
+	}
+	if e.KeyWindow == 0 || e.RT == nil {
+		return 0
+	}
+	if e.defaultWindowScene == 0 {
+		e.defaultWindowScene = e.RT.AllocHostObj("UIWindowScene", nil)
+	}
+	return e.defaultWindowScene
 }

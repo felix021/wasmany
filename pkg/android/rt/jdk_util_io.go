@@ -1574,6 +1574,17 @@ func (e *Env) RegisterJDKUtilIO() {
 		}
 		return false
 	}
+	hasConcreteHostMapSuper := func(c *vm.Class) bool {
+		for p := c; p != nil; p = p.Super {
+			if p.Descriptor == "Ljava/util/AbstractMap;" {
+				return false
+			}
+			if isBuiltinJavaMapClass(p.Descriptor) {
+				return true
+			}
+		}
+		return false
+	}
 	hasCustomEntrySet := func(v *vm.VM, obj *vm.Object) bool {
 		if obj == nil || obj.Class == nil {
 			return false
@@ -1581,28 +1592,78 @@ func (e *Env) RegisterJDKUtilIO() {
 		esM := v.LookupVirtual(obj.Class, "entrySet", "()Ljava/util/Set;")
 		return esM != nil && esM.Class != nil && !isBuiltinJavaMapClass(esM.Class.Descriptor)
 	}
-	snapshotCustomEntrySet := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool) {
+	// Only pure AbstractMap subclasses (without a concrete host Map backing like
+	// HashMap / LinkedHashMap / TreeMap / ConcurrentHashMap) delegate core
+	// size/isEmpty/get/containsKey queries to entrySet(). Subclasses of concrete
+	// maps (whose overridden entrySet() may call isEmpty() / super.entrySet())
+	// read their *javaMap backing directly without infinite recursion.
+	usesAbstractMapEntrySet := func(v *vm.VM, obj *vm.Object) bool {
+		return obj != nil && !hasConcreteHostMapSuper(obj.Class) && hasCustomEntrySet(v, obj)
+	}
+	snapshotCustomEntrySet := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool, *vm.Object) {
+		seenES, overflow, leaveES := enterActiveEntrySet(obj)
+		if overflow {
+			return nil, false, v.NewThrowable("Ljava/lang/StackOverflowError;", "AbstractMap.entrySet recursion limit")
+		}
+		if seenES {
+			if m, ok := obj.Data.(*javaMap); ok && m != nil {
+				m.mu.RLock()
+				cp := append([]javaMapEntry(nil), m.entries...)
+				m.mu.RUnlock()
+				return cp, true, nil
+			}
+			return nil, false, nil
+		}
+		defer leaveES()
 		esVal, exc := v.CallVirtual(obj, "entrySet", "()Ljava/util/Set;")
 		if exc != nil || esVal.Ref == nil {
-			return nil, false
+			return nil, false, exc
 		}
-		items, ok := snapshotCollectionItems(v, esVal.Ref)
-		if !ok {
-			return nil, false
+		set := esVal.Ref
+		var items []*vm.Object
+		_, hostList := set.Data.(*javaList)
+		if hostList && set.Class != nil && (set.Class.Descriptor == "Ljava/util/HashSet;" || set.Class.Descriptor == "Ljava/util/LinkedHashSet;" || set.Class.Descriptor == "Ljava/util/TreeSet;") {
+			var ok bool
+			items, ok = snapshotCollectionItems(v, set)
+			if !ok {
+				return nil, false, nil
+			}
+		} else {
+			it, exc := v.CallVirtual(set, "iterator", "()Ljava/util/Iterator;")
+			if exc != nil || it.Ref == nil {
+				return nil, false, exc
+			}
+			for {
+				more, exc := v.CallVirtual(it.Ref, "hasNext", "()Z")
+				if exc != nil {
+					return nil, false, exc
+				}
+				if !more.Bool() {
+					break
+				}
+				item, exc := v.CallVirtual(it.Ref, "next", "()Ljava/lang/Object;")
+				if exc != nil {
+					return nil, false, exc
+				}
+				items = append(items, item.Ref)
+			}
 		}
 		out := make([]javaMapEntry, 0, len(items))
 		for _, entObj := range items {
 			if entObj == nil {
 				continue
 			}
-			kv, ex1 := v.CallVirtual(entObj, "getKey", "()Ljava/lang/Object;")
-			vv, ex2 := v.CallVirtual(entObj, "getValue", "()Ljava/lang/Object;")
-			if ex1 != nil || ex2 != nil {
-				return nil, false
+			kv, exc := v.CallVirtual(entObj, "getKey", "()Ljava/lang/Object;")
+			if exc != nil {
+				return nil, false, exc
+			}
+			vv, exc := v.CallVirtual(entObj, "getValue", "()Ljava/lang/Object;")
+			if exc != nil {
+				return nil, false, exc
 			}
 			out = append(out, javaMapEntry{key: kv.Ref, val: vv.Ref})
 		}
-		return out, true
+		return out, true, nil
 	}
 	for _, cls := range mapClasses {
 		super := "Ljava/util/AbstractMap;"
@@ -1620,16 +1681,38 @@ func (e *Env) RegisterJDKUtilIO() {
 			ifaces = append(ifaces, "Ljava/util/SortedMap;", "Ljava/util/NavigableMap;")
 		}
 		v.RegisterHostClass(cls, super, ifaces...)
+		copySourceMapEntries := func(v *vm.VM, srcObj *vm.Object) ([]javaMapEntry, *vm.Object) {
+			if srcObj == nil {
+				return nil, nil
+			}
+			if usesAbstractMapEntrySet(v, srcObj) {
+				cp, _, exc := snapshotCustomEntrySet(v, srcObj)
+				return cp, exc
+			}
+			if src, ok := srcObj.Data.(*javaMap); ok && src != nil {
+				src.mu.RLock()
+				cp := append([]javaMapEntry(nil), src.entries...)
+				src.mu.RUnlock()
+				return cp, nil
+			}
+			if hasCustomEntrySet(v, srcObj) {
+				cp, _, exc := snapshotCustomEntrySet(v, srcObj)
+				return cp, exc
+			}
+			return nil, nil
+		}
 		v.RegisterNative(cls, "<init>", "", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			m := &javaMap{}
-			if len(args) == 1 && args[0].Ref != nil {
-				if src, ok := args[0].Ref.Data.(*javaMap); ok {
-					src.mu.RLock()
-					m.entries = append([]javaMapEntry(nil), src.entries...)
-					src.mu.RUnlock()
+			self.Data = m
+			if len(args) == 1 && args[0].Ref != nil && v.IsAssignableFrom(args[0].Ref.Class, v.ResolveClass("Ljava/util/Map;")) {
+				entries, exc := copySourceMapEntries(v, args[0].Ref)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				for _, ent := range entries {
+					m.put(v, ent.key, ent.val)
 				}
 			}
-			self.Data = m
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(cls, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1645,21 +1728,23 @@ func (e *Env) RegisterJDKUtilIO() {
 		})
 		v.RegisterNative(cls, "putAll", "(Ljava/util/Map;)V", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
 			if args[0].Ref != nil {
-				if src, ok := args[0].Ref.Data.(*javaMap); ok {
-					m := getMap(self)
-					src.mu.RLock()
-					cp := append([]javaMapEntry(nil), src.entries...)
-					src.mu.RUnlock()
-					for _, ent := range cp {
-						m.put(v, ent.key, ent.val)
-					}
+				entries, exc := copySourceMapEntries(v, args[0].Ref)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				m := getMap(self)
+				for _, ent := range entries {
+					m.put(v, ent.key, ent.val)
 				}
 			}
 			return vm.NullVal(), nil
 		})
 		v.RegisterNative(cls, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			if hasCustomEntrySet(v, self) {
-				entries, ok := snapshotCustomEntrySet(v, self)
+			if usesAbstractMapEntrySet(v, self) {
+				entries, ok, exc := snapshotCustomEntrySet(v, self)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
 				if ok {
 					for _, ent := range entries {
 						if objEq(v, args[0].Ref, ent.key) {
@@ -1673,8 +1758,11 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.RefVal(val), nil
 		})
 		v.RegisterNative(cls, "containsKey", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			if hasCustomEntrySet(v, self) {
-				entries, ok := snapshotCustomEntrySet(v, self)
+			if usesAbstractMapEntrySet(v, self) {
+				entries, ok, exc := snapshotCustomEntrySet(v, self)
+				if exc != nil {
+					return vm.BoolVal(false), exc
+				}
 				if ok {
 					for _, ent := range entries {
 						if objEq(v, args[0].Ref, ent.key) {
@@ -1703,12 +1791,19 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.RefVal(getMap(self).remove(v, args[0].Ref)), nil
 		})
 		v.RegisterNative(cls, "size", "()I", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			if hasCustomEntrySet(v, self) {
-				esVal, exc := v.CallVirtual(self, "entrySet", "()Ljava/util/Set;")
-				if exc != nil || esVal.Ref == nil {
-					return vm.IntVal(0), exc
+			if usesAbstractMapEntrySet(v, self) {
+				seenES, overflow, leaveES := enterActiveEntrySet(self)
+				if overflow {
+					return vm.IntVal(0), v.NewThrowable("Ljava/lang/StackOverflowError;", "AbstractMap.entrySet recursion limit")
 				}
-				return v.CallVirtual(esVal.Ref, "size", "()I")
+				if !seenES {
+					defer leaveES()
+					esVal, exc := v.CallVirtual(self, "entrySet", "()Ljava/util/Set;")
+					if exc != nil || esVal.Ref == nil {
+						return vm.IntVal(0), exc
+					}
+					return v.CallVirtual(esVal.Ref, "size", "()I")
+				}
 			}
 			m := getMap(self)
 			m.mu.RLock()
@@ -1717,7 +1812,7 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.IntVal(int32(n)), nil
 		})
 		v.RegisterNative(cls, "isEmpty", "()Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
-			if hasCustomEntrySet(v, self) {
+			if usesAbstractMapEntrySet(v, self) {
 				sz, exc := v.CallVirtual(self, "size", "()I")
 				return vm.BoolVal(sz.Int() == 0), exc
 			}
@@ -1735,9 +1830,9 @@ func (e *Env) RegisterJDKUtilIO() {
 			m.mu.Unlock()
 			return vm.NullVal(), nil
 		})
-		snapshotMapEntries := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool) {
+		snapshotMapEntries := func(v *vm.VM, obj *vm.Object) ([]javaMapEntry, bool, *vm.Object) {
 			if obj == nil {
-				return nil, false
+				return nil, false, nil
 			}
 			if hasCustomEntrySet(v, obj) {
 				return snapshotCustomEntrySet(v, obj)
@@ -1746,9 +1841,9 @@ func (e *Env) RegisterJDKUtilIO() {
 				m.mu.RLock()
 				cp := append([]javaMapEntry(nil), m.entries...)
 				m.mu.RUnlock()
-				return cp, true
+				return cp, true, nil
 			}
-			return nil, true
+			return nil, true, nil
 		}
 		isIdentityMap := cls == "Ljava/util/IdentityHashMap;"
 		v.RegisterNative(cls, "equals", "(Ljava/lang/Object;)Z", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
@@ -1767,7 +1862,10 @@ func (e *Env) RegisterJDKUtilIO() {
 				return vm.BoolVal(false), nil
 			}
 			defer leave()
-			cp, okMap := snapshotMapEntries(v, self)
+			cp, okMap, exc := snapshotMapEntries(v, self)
+			if exc != nil {
+				return vm.BoolVal(false), exc
+			}
 			if !okMap {
 				return vm.BoolVal(false), nil
 			}
@@ -1804,7 +1902,10 @@ func (e *Env) RegisterJDKUtilIO() {
 				return vm.IntVal(0), nil
 			}
 			defer leave()
-			cp, okMap := snapshotMapEntries(v, self)
+			cp, okMap, exc := snapshotMapEntries(v, self)
+			if exc != nil {
+				return vm.IntVal(0), exc
+			}
 			if !okMap {
 				return vm.IntVal(0), nil
 			}
@@ -2025,6 +2126,19 @@ func (e *Env) RegisterJDKUtilIO() {
 	})
 	for _, cls := range mapClasses {
 		v.RegisterNative(cls, "keySet", "()Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if usesAbstractMapEntrySet(v, self) {
+				entries, ok, exc := snapshotCustomEntrySet(v, self)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				if ok {
+					ks := make([]*vm.Object, len(entries))
+					for i, ent := range entries {
+						ks[i] = ent.key
+					}
+					return vm.RefVal(v.NewObjectWithData("Ljava/util/LinkedHashSet;", &javaList{items: ks})), nil
+				}
+			}
 			m := getMap(self)
 			m.mu.RLock()
 			ks := make([]*vm.Object, len(m.entries))
@@ -2035,6 +2149,19 @@ func (e *Env) RegisterJDKUtilIO() {
 			return vm.RefVal(v.NewObjectWithData("Ljava/util/LinkedHashSet;", &javaList{items: ks})), nil
 		})
 		v.RegisterNative(cls, "values", "()Ljava/util/Collection;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			if usesAbstractMapEntrySet(v, self) {
+				entries, ok, exc := snapshotCustomEntrySet(v, self)
+				if exc != nil {
+					return vm.NullVal(), exc
+				}
+				if ok {
+					vs := make([]*vm.Object, len(entries))
+					for i, ent := range entries {
+						vs[i] = ent.val
+					}
+					return vm.RefVal(e.NewJavaList(vs)), nil
+				}
+			}
 			m := getMap(self)
 			m.mu.RLock()
 			vs := make([]*vm.Object, len(m.entries))
@@ -9563,9 +9690,10 @@ type activeObjPair struct {
 }
 
 var (
-	recGuardMu       sync.Mutex
-	activeEqStacks   = make(map[int64][]activeObjPair)
-	activeHashStacks = make(map[int64][]*vm.Object)
+	recGuardMu           sync.Mutex
+	activeEqStacks       = make(map[int64][]activeObjPair)
+	activeHashStacks     = make(map[int64][]*vm.Object)
+	activeEntrySetStacks = make(map[int64][]*vm.Object)
 )
 
 func enterActiveEq(a, b *vm.Object) (seen bool, tooDeep bool, leave func()) {
@@ -9619,6 +9747,34 @@ func enterActiveHash(x *vm.Object) (seen bool, leave func()) {
 			delete(activeHashStacks, gid)
 		} else {
 			activeHashStacks[gid] = cur[:len(cur)-1]
+		}
+		recGuardMu.Unlock()
+	}
+}
+
+func enterActiveEntrySet(x *vm.Object) (seen bool, overflow bool, leave func()) {
+	gid := vm.CurrentGoroutineID()
+	recGuardMu.Lock()
+	st := activeEntrySetStacks[gid]
+	for _, o := range st {
+		if o == x {
+			recGuardMu.Unlock()
+			return true, false, nil
+		}
+	}
+	if len(st) >= maxRecCollectionDepth {
+		recGuardMu.Unlock()
+		return false, true, nil
+	}
+	activeEntrySetStacks[gid] = append(st, x)
+	recGuardMu.Unlock()
+	return false, false, func() {
+		recGuardMu.Lock()
+		cur := activeEntrySetStacks[gid]
+		if len(cur) <= 1 {
+			delete(activeEntrySetStacks, gid)
+		} else {
+			activeEntrySetStacks[gid] = cur[:len(cur)-1]
 		}
 		recGuardMu.Unlock()
 	}
