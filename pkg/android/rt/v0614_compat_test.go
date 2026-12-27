@@ -100,4 +100,74 @@ func TestLinkedHashMapSubclassOverridingEntrySetDoesNotRecurseOnSizeOrIsEmpty(t 
 	if entrySetCalls != 1 {
 		t.Fatalf("entrySetCalls = %d, want 1", entrySetCalls)
 	}
+
+	t.Run("AbstractMap propagates entrySet exceptions", func(t *testing.T) {
+		const throwingMap = "Ltest/ThrowingAbstractMap;"
+		v.RegisterHostClass(throwingMap, "Ljava/util/AbstractMap;")
+		want := v.NewThrowable("Ljava/lang/IllegalStateException;", "entrySet failed")
+		calls := 0
+		v.RegisterNative(throwingMap, "entrySet", "()Ljava/util/Set;", func(v *vm.VM, self *vm.Object, args []vm.Val) (vm.Val, *vm.Object) {
+			calls++
+			return vm.NullVal(), want
+		})
+		src := v.NewObject(throwingMap)
+		dst := v.NewObject("Ljava/util/HashMap;")
+		for _, tc := range []struct {
+			self *vm.Object
+			name string
+			sig  string
+			args []vm.Val
+		}{
+			{src, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", []vm.Val{k}},
+			{src, "containsKey", "(Ljava/lang/Object;)Z", []vm.Val{k}},
+			{src, "keySet", "()Ljava/util/Set;", nil},
+			{src, "values", "()Ljava/util/Collection;", nil},
+			{src, "size", "()I", nil},
+			{src, "isEmpty", "()Z", nil},
+			{dst, "putAll", "(Ljava/util/Map;)V", []vm.Val{vm.RefVal(src)}},
+		} {
+			before := calls
+			_, got := v.CallVirtual(tc.self, tc.name, tc.sig, tc.args...)
+			if got != want {
+				t.Fatalf("%s returned exception %v, want original entrySet exception", tc.name, v.FormatException(got))
+			}
+			if calls != before+1 {
+				t.Fatalf("%s invoked entrySet %d times, want 1", tc.name, calls-before)
+			}
+		}
+		if size, exc := v.CallVirtual(dst, "size", "()I"); exc != nil || size.Int() != 0 {
+			t.Fatalf("failed putAll changed destination: size=%d exc=%v", size.Int(), v.FormatException(exc))
+		}
+
+		t.Run("entrySet depth limit distinguishes cycles", func(t *testing.T) {
+			var first *vm.Object
+			for i := 0; i < maxRecCollectionDepth; i++ {
+				obj := v.NewObject(throwingMap)
+				if i == 0 {
+					first = obj
+				}
+				seen, overflow, leave := enterActiveEntrySet(obj)
+				if seen || overflow || leave == nil {
+					t.Fatalf("unexpected recursion guard at depth %d", i)
+				}
+				defer leave()
+			}
+			seen, overflow, leave := enterActiveEntrySet(first)
+			if !seen || overflow || leave != nil {
+				t.Fatalf("cycle at depth limit: seen=%v overflow=%v", seen, overflow)
+			}
+			seen, overflow, leave = enterActiveEntrySet(src)
+			if seen || !overflow || leave != nil {
+				t.Fatalf("distinct object at depth limit: seen=%v overflow=%v", seen, overflow)
+			}
+			before := calls
+			_, exc := v.CallVirtual(src, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", k)
+			if exc == nil || exc.Class == nil || exc.Class.Descriptor != "Ljava/lang/StackOverflowError;" {
+				t.Fatalf("deep AbstractMap.get exception = %v, want StackOverflowError", v.FormatException(exc))
+			}
+			if calls != before {
+				t.Fatal("recursion overflow must stop before invoking entrySet")
+			}
+		})
+	})
 }

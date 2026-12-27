@@ -1064,6 +1064,14 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
       const arr = m.get(t);
       if (!arr.some((x) => x.fn === fn && x.cap === cap)) arr.push({ fn, cap });
     };
+    const removeL = (m, t, fn, opts) => {
+      if (typeof fn !== 'function') return;
+      const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+      const arr = m.get(t);
+      if (!arr) return;
+      const idx = arr.findIndex((x) => x.fn === fn && x.cap === cap);
+      if (idx >= 0) arr.splice(idx, 1);
+    };
     const fireL = (m, t, ev, capOnly) => {
       for (const entry of [...(m.get(t) || [])]) {
         if (capOnly !== undefined && entry.cap !== capOnly) continue;
@@ -1087,6 +1095,7 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     mobDoc.scrollingElement = mobDoc.documentElement;
     mobDoc.scripts = [];
     mobDoc.addEventListener = (t, fn, opts) => addL(mobDocListeners, t, fn, opts);
+    mobDoc.removeEventListener = (t, fn, opts) => removeL(mobDocListeners, t, fn, opts);
     Object.defineProperty(mobDoc, 'cookie', { configurable: true, get() { throw new Error('opaque'); }, set() { throw new Error('opaque'); } });
 
     const mobGlobal = {
@@ -1132,6 +1141,7 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
       btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
       atob: (s) => Buffer.from(s, 'base64').toString('binary'),
       addEventListener: (t, fn, opts) => addL(mobWinListeners, t, fn, opts),
+      removeEventListener: (t, fn, opts) => removeL(mobWinListeners, t, fn, opts),
       matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }),
       scrollX: 0,
       scrollY: 0,
@@ -1309,9 +1319,13 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     let specTouchActive = true;
     let drag2MousedownReachedXterm = false;
     let guardSwallowedCount = 0;
+    let persistentCalls = 0;
+    const persistentMouseDown = () => { persistentCalls++; };
+    mobCtx2.document.addEventListener('mousedown', persistentMouseDown, true);
     mobCtx2.window.addEventListener('touchstart', () => {
       if (!specTouchActive) return;
       specTouchActive = false;
+      mobCtx2.document.addEventListener('mousedown', persistentMouseDown, { capture: true });
       let oneShot = true;
       mobCtx2.document.addEventListener('mousedown', (ev) => {
         if (!oneShot) return;
@@ -1336,6 +1350,50 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     assert.equal(guardSwallowedCount, 0, 'ghost-mouse guard must skip the currently propagating real mousedown');
     assert.equal(drag2MousedownReachedXterm, true, 'Drag #2 mousedown must reach bubble listeners (xterm SelectionService)');
     fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 90, 100, fakeXtermCanvas), true);
+    assert.equal(persistentCalls, 1, 'ordinary and speculative registrations must preserve listener identity');
+
+    const mdCanvas3 = mkMouse('mousedown', 180, 150, fakeXtermCanvas);
+    drag2MousedownReachedXterm = false;
+    fireL(mobWinListeners, 'mousedown', mdCanvas3, true);
+    if (!mdCanvas3._stoppedImmediate) fireL(mobDocListeners, 'mousedown', mdCanvas3, true);
+    if (!mdCanvas3._stoppedImmediate) fireL(mobDocListeners, 'mousedown', mdCanvas3, false);
+    assert.equal(mdCanvas3.defaultPrevented, false, 'Drag #3 must not inherit the speculative ghost-mouse guard');
+    assert.equal(guardSwallowedCount, 0, 'discarded guard must not consume Drag #3');
+    assert.equal(drag2MousedownReachedXterm, true, 'Drag #3 must reach the selection listener');
+    assert.equal(persistentCalls, 2, 'persistent listener must survive speculative cleanup exactly once');
+    const desktopPointer = mkMouse('pointermove', 185, 150, fakeXtermCanvas);
+    desktopPointer.pointerType = 'mouse';
+    fireL(mobWinListeners, 'pointermove', desktopPointer, true);
+    assert.ok(!desktopPointer._stoppedImmediate, 'unclaimed desktop pointermove must pass through');
+    fireL(mobWinListeners, 'mousemove', mkMouse('mousemove', 220, 150, fakeXtermCanvas), true);
+    fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 220, 150, fakeXtermCanvas), true);
+    mobCtx2.document.removeEventListener('mousedown', persistentMouseDown, true);
+
+    let claimNextTouch = true;
+    mobCtx2.window.addEventListener('touchstart', (ev) => {
+      if (!claimNextTouch) return;
+      claimNextTouch = false;
+      ev.preventDefault();
+    }, { capture: true });
+    const claimedDown = mkMouse('mousedown', 290, 210, fakeTouchHandle);
+    fireL(mobWinListeners, 'mousedown', claimedDown, true);
+    assert.equal(claimedDown.defaultPrevented, true, 'touchstart.preventDefault must claim the gesture');
+    for (const type of ['pointermove', 'pointerup']) {
+      const pointer = mkMouse(type, 310, 210, fakeTouchHandle);
+      pointer.pointerType = 'mouse';
+      fireL(mobWinListeners, type, pointer, true);
+      assert.ok(pointer._stoppedImmediate, 'claimed touch must suppress native mouse ' + type);
+      const synth = mkMouse(type, 310, 210, fakeTouchHandle);
+      synth.pointerType = 'touch';
+      fireL(mobWinListeners, type, synth, true);
+      assert.ok(!synth._stoppedImmediate, 'touch ' + type + ' must remain visible');
+      if (type === 'pointermove') fireL(mobWinListeners, 'mousemove', mkMouse('mousemove', 310, 210, fakeTouchHandle), true);
+    }
+    fireL(mobWinListeners, 'mouseup', mkMouse('mouseup', 310, 210, fakeTouchHandle), true);
+    const afterClaim = mkMouse('pointermove', 330, 210, fakeTouchHandle);
+    afterClaim.pointerType = 'mouse';
+    fireL(mobWinListeners, 'pointermove', afterClaim, true);
+    assert.ok(!afterClaim._stoppedImmediate, 'native pointer events must resume after mouseup');
 
     // Keyboard Cmd+C / Ctrl+C copy event bridge: clipboardData.setData('text/plain', ...) forwards to host clipboard
     let copyHookActive = true;
@@ -1364,12 +1422,97 @@ const mountOpaqueSrc = extractFunction(appJs, 'mountOpaqueWebView(frame, cfg, on
     assert.equal(clipMsgs[clipMsgs.length - 1], 'copied-via-copy-event', 'copy event setData(text/plain) must bridge to host clipboardWrite');
     copyHookActive = false;
 
+    const makeCopyEvent = () => ({
+      type: 'copy',
+      target: fakeXtermCanvas,
+      defaultPrevented: false,
+      clipboardData: {
+        _data: {},
+        setData(t, v) { this._data[t] = String(v); },
+        clearData(t) { if (t === undefined) this._data = {}; else delete this._data[t]; },
+      },
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.stopped = true; },
+    });
+    const stoppedCopy = makeCopyEvent();
+    const beforeStopped = clipMsgs.length;
+    fireL(mobWinListeners, 'copy', stoppedCopy, true);
+    stoppedCopy.clipboardData.setData('text', 'stopped-copy');
+    stoppedCopy.stopPropagation();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(clipMsgs.slice(beforeStopped), ['stopped-copy'], 'copy must bridge without window bubbling');
+    const beforeClear = clipMsgs.length;
+    for (const format of [undefined, 'text/plain', 'text']) {
+      const cleared = makeCopyEvent();
+      fireL(mobWinListeners, 'copy', cleared, true);
+      cleared.clipboardData.setData('text/plain', 'must-not-leak');
+      if (format === undefined) cleared.clipboardData.clearData();
+      else cleared.clipboardData.clearData(format);
+      cleared.stopPropagation();
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(clipMsgs.length, beforeClear, 'clearData must discard recorded clipboard text');
+
+    {
+      const source = require('node:fs').readFileSync(require('node:path').resolve(__dirname, '../../web/app.js'), 'utf8');
+      const start = source.indexOf('    const origExecCommand = typeof Document');
+      const end = source.indexOf('    const isTextEditableTarget =', start);
+      assert.ok(start >= 0 && end > start, 'clipboard implementation must be available for native command simulation');
+      const writes = [];
+      let capture;
+      let handler;
+      class TestDocument {
+        execCommand(type) {
+          const ev = makeCopyEvent();
+          ev.type = type;
+          capture(ev);
+          handler(ev);
+          return false;
+        }
+      }
+      const doc = new TestDocument();
+      doc.activeElement = { tagName: 'TEXTAREA', value: 'old-selection', selectionStart: 0, selectionEnd: 13 };
+      const context = {
+        Document: TestDocument, document: doc, window: {}, alive: true,
+        lastUserActivationAt: Date.now(), USER_GESTURE_WINDOW_MS: 5000,
+        MAX_CLIPBOARD_BYTES: 2 * 1024 * 1024, clipboardByteLength: (text) => Buffer.byteLength(text),
+        NativeSetTimeout: setTimeout, defineNavigatorProp() {},
+        requestHostClipboardWrite: async (text) => { writes.push(text); },
+        installCapture(fn) { capture = fn; },
+      };
+      require('node:vm').runInNewContext(source.slice(start, end) + '\napplyClipboardShim(); installCapture(onClipboardEventCapture);', context);
+      handler = (ev) => {
+        ev.clipboardData.setData('text/plain', 'handler-selection');
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      assert.equal(doc.execCommand('copy'), true);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(writes, ['handler-selection'], 'execCommand must commit handler text exactly once');
+      handler = (ev) => ev.preventDefault();
+      assert.equal(doc.execCommand('copy'), false);
+      assert.deepEqual(writes, ['handler-selection'], 'preventDefault without text must suppress selection fallback');
+      handler = (ev) => {
+        ev.clipboardData.setData('text/plain', 'discard-this');
+        ev.clipboardData.clearData();
+      };
+      assert.equal(doc.execCommand('copy'), false);
+      assert.deepEqual(writes, ['handler-selection'], 'clearData must suppress stale selection fallback');
+      handler = () => {};
+      assert.equal(doc.execCommand('copy'), true);
+      assert.equal(doc.execCommand('cut'), false, 'failed native cut must remain false');
+      assert.deepEqual(writes, ['handler-selection', 'old-selection', 'old-selection']);
+    }
+
     // Live toggle off via MessagePort disables mouse-to-touch interception
     chMob.port1.postMessage({ type: 'touchEmulation', enabled: false });
     await new Promise((r) => setTimeout(r, 15));
     const mdOff = mkMouse('mousedown', 120, 120, fakeTouchHandle);
     fireL(mobWinListeners, 'mousedown', mdOff, true);
+    if (!mdOff._stoppedImmediate) fireL(mobDocListeners, 'mousedown', mdOff, true);
+    if (!mdOff._stoppedImmediate) fireL(mobDocListeners, 'mousedown', mdOff, false);
     assert.equal(mdOff.defaultPrevented, false, 'disabling touchEmulation must let desktop mousedown pass through');
+    assert.equal(guardSwallowedCount, 0, 'no speculative guard may survive into desktop mode');
 
     chMob.port1.close();
     chMob.port2.close();

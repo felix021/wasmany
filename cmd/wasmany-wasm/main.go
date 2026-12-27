@@ -109,7 +109,22 @@ type appSession struct {
 	extra   extraSessionState
 }
 
-var sess *appSession
+var (
+	sessMu sync.RWMutex
+	sess   *appSession
+)
+
+func currentSession() *appSession {
+	sessMu.RLock()
+	defer sessMu.RUnlock()
+	return sess
+}
+
+func setCurrentSession(s *appSession) {
+	sessMu.Lock()
+	sess = s
+	sessMu.Unlock()
+}
 
 // Only dialog clicks may enter a suspended mobile boot.
 var bootingSession *appSession
@@ -667,8 +682,8 @@ func main() {
 				return nil, err
 			}
 
-			if old := sess; old != nil {
-				sess = nil
+			if old := currentSession(); old != nil {
+				setCurrentSession(nil)
 				old.shutdown()
 			}
 			if sq := js.Global().Get("__wasmanySQLite"); sq.Type() == js.TypeObject {
@@ -693,7 +708,7 @@ func main() {
 				stopCh:           make(chan struct{}),
 			}
 			defer func() {
-				if sess != s {
+				if currentSession() != s {
 					s.shutdown()
 				}
 			}()
@@ -727,9 +742,9 @@ func main() {
 				// Publish the fully encoded initial view before callbacks
 				// can request synchronous UI while an action is running.
 				snap = s.snapshotJSON()
-				sess = s
+				setCurrentSession(s)
 			} else {
-				sess = s
+				setCurrentSession(s)
 				snap = s.snapshotJSON()
 			}
 			if s.onUIUpdate.Type() == js.TypeFunction {
@@ -1515,9 +1530,9 @@ func main() {
 			return false
 		}
 		sharedHW.SetConfig(cfg)
-		if s := sess; s != nil && s.platform == "android" {
+		if s := currentSession(); s != nil && s.platform == "android" {
 			go func() {
-				if s == sess {
+				if currentSession() == s {
 					s.refreshBuildProfileAndroid()
 				}
 			}()

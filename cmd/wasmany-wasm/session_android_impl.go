@@ -456,11 +456,18 @@ func (s *appSession) gpuStatsAndroid(out map[string]any) {
 }
 
 func (s *appSession) refreshBuildProfileAndroid() {
-	if s.android.env != nil && s.android.vm != nil {
-		s.android.vm.LockGIL()
-		defer s.android.vm.UnlockGIL()
-		s.android.env.RefreshBuildProfile()
+	env, machine := s.android.env, s.android.vm
+	if env == nil || machine == nil || machine.IsClosed() {
+		return
 	}
+	machine.LockGIL()
+	defer machine.UnlockGIL()
+	sessMu.RLock()
+	defer sessMu.RUnlock()
+	if sess != s || machine.IsClosed() {
+		return
+	}
+	env.RefreshBuildProfile()
 }
 
 func (s *appSession) saveActivityState() ([]byte, error) {

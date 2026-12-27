@@ -2379,37 +2379,43 @@
     let lastQuickTapY = 0;
     let lastUserActivationAt = 0;
     let inSpeculativeTouchStart = false;
-    let currentSpeculativeMouseDown = null;
-    let lastCopyEventText = null;
+    const listenerCapture = (options) => typeof options === 'boolean' ? options : !!(options && options.capture);
+    const commitSpeculativeMouseDown = (st) => {
+      const pending = st.pendingMouseDown;
+      st.pendingMouseDown = null;
+      if (!pending) return;
+      for (const reg of pending) {
+        if (reg.options && reg.options.signal && reg.options.signal.aborted) continue;
+        reg.add.call(reg.target, 'mousedown', reg.listener, reg.options);
+      }
+    };
 
     const wrapSpeculativeAddRemove = (targetObj) => {
       if (!targetObj || typeof targetObj.addEventListener !== 'function' || targetObj.__wasmanySpecHooked) return;
       const origETAdd = targetObj.addEventListener;
       const origETRemove = typeof targetObj.removeEventListener === 'function' ? targetObj.removeEventListener : null;
-      const specWrapMap = new WeakMap();
       try {
         Object.defineProperty(targetObj, '__wasmanySpecHooked', { value: true });
         targetObj.addEventListener = function (type, listener, options) {
-          if (inSpeculativeTouchStart && type === 'mousedown' && typeof listener === 'function') {
-            const activeDown = currentSpeculativeMouseDown;
-            let wrapped = specWrapMap.get(listener);
-            if (!wrapped) {
-              wrapped = function (ev) {
-                if (ev && ev === wrapped.__skipDown) return;
-                return listener.call(this, ev);
-              };
-              specWrapMap.set(listener, wrapped);
-            }
-            wrapped.__skipDown = activeDown;
-            return origETAdd.call(this, type, wrapped, options);
+          if (inSpeculativeTouchStart && touchState && type === 'mousedown' && listener && (typeof listener === 'function' || typeof listener === 'object')) {
+            const capture = listenerCapture(options);
+            const pending = touchState.pendingMouseDown || (touchState.pendingMouseDown = []);
+            if (pending.some((reg) => reg.target === this && reg.listener === listener && reg.capture === capture && !(reg.options && reg.options.signal && reg.options.signal.aborted))) return;
+            const savedOptions = options && typeof options === 'object'
+              ? { capture, once: !!options.once, passive: !!options.passive, signal: options.signal }
+              : capture;
+            if (savedOptions && savedOptions.signal && savedOptions.signal.aborted) return;
+            pending.push({ target: this, listener, capture, options: savedOptions, add: origETAdd });
+            return;
           }
           return origETAdd.call(this, type, listener, options);
         };
         if (origETRemove) {
           targetObj.removeEventListener = function (type, listener, options) {
-            if (type === 'mousedown' && typeof listener === 'function') {
-              const wrapped = specWrapMap.get(listener);
-              if (wrapped) origETRemove.call(this, type, wrapped, options);
+            if (type === 'mousedown' && touchState && touchState.pendingMouseDown) {
+              const capture = listenerCapture(options);
+              touchState.pendingMouseDown = touchState.pendingMouseDown.filter((reg) =>
+                reg.target !== this || reg.listener !== listener || reg.capture !== capture);
             }
             return origETRemove.call(this, type, listener, options);
           };
@@ -2481,33 +2487,68 @@
       readText: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
       read: () => Promise.reject(makeDomErr('Clipboard read is disabled in sandboxed WebView', 'NotAllowedError')),
     };
-    const onClipboardEventCapture = (e) => {
-      lastCopyEventText = null;
-      const dt = e && e.clipboardData;
-      if (dt && typeof dt.setData === 'function' && !dt.__wasmanyHooked) {
-        const origSetData = dt.setData;
-        try {
-          Object.defineProperty(dt, '__wasmanyHooked', { value: true });
-          dt.setData = function (format, data) {
-            const fmt = String(format || '').toLowerCase();
-            if (fmt === 'text/plain' || fmt === 'text') {
-              lastCopyEventText = data === undefined || data === null ? '' : String(data);
-            }
-            return origSetData.call(this, format, data);
-          };
-        } catch (_) {}
-      }
+    let activeClipboardCommand = null;
+    const clipboardTransfers = new WeakMap();
+    const isClipboardText = (format) => {
+      const fmt = String(format || '').toLowerCase();
+      return fmt === 'text/plain' || fmt === 'text';
     };
-    const onClipboardEventBubble = (e) => {
-      if (Date.now() - lastUserActivationAt > USER_GESTURE_WINDOW_MS) return;
-      let text = lastCopyEventText;
-      lastCopyEventText = null;
-      if (text === null && e && !e.defaultPrevented) {
-        text = readSelectedTextForCopy();
+    const commitClipboardEvent = (record) => {
+      if (record.committed) return false;
+      record.committed = true;
+      const dt = record.event && record.event.clipboardData;
+      if (dt && clipboardTransfers.get(dt) === record) clipboardTransfers.set(dt, null);
+      let text = record.text;
+      if (text === null && !record.touched && !(record.event && record.event.defaultPrevented)) {
+        text = record.selected;
       }
-      if (typeof text === 'string' && text.length > 0) {
-        requestHostClipboardWrite(text).catch(() => {});
+      if (typeof text !== 'string' || (!text.length && !record.touched) || !alive ||
+          Date.now() - lastUserActivationAt > USER_GESTURE_WINDOW_MS ||
+          clipboardByteLength(text) > MAX_CLIPBOARD_BYTES) return false;
+      requestHostClipboardWrite(text).catch(() => {});
+      return true;
+    };
+    const onClipboardEventCapture = (e) => {
+      const command = activeClipboardCommand;
+      const fromCommand = command && command.type === e.type && !command.record;
+      const record = {
+        event: e, text: null, touched: false, committed: false,
+        selected: fromCommand ? command.selected : readSelectedTextForCopy(),
+      };
+      if (fromCommand) command.record = record;
+      const dt = e.clipboardData;
+      if (dt && typeof dt.setData === 'function') {
+        const hooked = clipboardTransfers.has(dt);
+        clipboardTransfers.set(dt, record);
+        if (!hooked) {
+          const origSetData = dt.setData;
+          const origClearData = dt.clearData;
+          try {
+            dt.setData = function (format, data) {
+              const result = origSetData.apply(this, arguments);
+              const current = clipboardTransfers.get(this);
+              if (current && !current.committed) {
+                current.touched = true;
+                if (isClipboardText(format)) current.text = String(data);
+              }
+              return result;
+            };
+            if (typeof origClearData === 'function') {
+              dt.clearData = function (format) {
+                const result = origClearData.apply(this, arguments);
+                const current = clipboardTransfers.get(this);
+                if (current && !current.committed && (format === undefined || isClipboardText(format))) {
+                  current.touched = true;
+                  current.text = null;
+                }
+                return result;
+              };
+            }
+          } catch (_) {}
+        }
       }
+      // Native event dispatch may run microtasks between listeners.
+      if (!fromCommand) NativeSetTimeout(() => commitClipboardEvent(record), 0);
     };
     const applyClipboardShim = () => {
       defineNavigatorProp('clipboard', () => clipboardShimObj);
@@ -2516,14 +2557,21 @@
           Document.prototype.execCommand = function (cmd, showUI, value) {
             const lc = String(cmd || '').toLowerCase();
             const isCopy = lc === 'copy' || lc === 'cut';
-            const selected = isCopy ? readSelectedTextForCopy() : '';
+            const previous = activeClipboardCommand;
+            const command = isCopy ? { type: lc, selected: readSelectedTextForCopy(), record: null } : null;
+            if (command) activeClipboardCommand = command;
             let ok = false;
-            try { ok = !!origExecCommand.call(this, cmd, showUI, value); } catch (_) {}
-            if (isCopy && selected && Date.now() - lastUserActivationAt <= USER_GESTURE_WINDOW_MS) {
-              requestHostClipboardWrite(selected).catch(() => {});
-              return true;
+            try {
+              ok = !!origExecCommand.call(this, cmd, showUI, value);
+            } catch (_) {
+            } finally {
+              activeClipboardCommand = previous;
             }
-            return ok;
+            if (!command) return ok;
+            const bridged = commitClipboardEvent(command.record || {
+              event: null, text: null, touched: false, committed: false, selected: command.selected,
+            });
+            return ok || (lc === 'copy' && bridged);
           };
         } catch (_) {}
       }
@@ -2682,15 +2730,14 @@
       };
       touchState = st;
       inSpeculativeTouchStart = true;
-      currentSpeculativeMouseDown = e;
       try {
         st.startPrevented = !dispatchSynthTouch('touchstart', st, e);
       } finally {
         inSpeculativeTouchStart = false;
-        currentSpeculativeMouseDown = null;
       }
       if (st.startPrevented) {
         st.touchClaimed = true;
+        commitSpeculativeMouseDown(st);
         st.sentSynthPointer = true;
         dispatchSynthPointer('pointerdown', st, e);
       }
@@ -2711,12 +2758,14 @@
           if (Date.now() - st.startTime < 450) {
             // Immediate desktop mouse drag: cancel synthetic touch cleanly before selection starts
             // and yield to native mouse drag-selection.
+            st.pendingMouseDown = null;
             touchState = null;
             dispatchSynthTouch('touchcancel', st, e);
             return false;
           }
           // Drag started after long-press threshold: promote to claimed touch drag.
           st.touchClaimed = true;
+          commitSpeculativeMouseDown(st);
         }
       }
       if (!st.touchClaimed) return false;
@@ -2733,6 +2782,7 @@
     };
 
     const endMouseTouch = (st, e, isCancel, viaPointer) => {
+      st.pendingMouseDown = null;
       touchState = null;
       const elapsed = Date.now() - st.startTime;
       if (st.sentSynthPointer) {
@@ -2788,6 +2838,12 @@
       if (!e.isTrusted || e.pointerType !== 'mouse') return;
       const claimed = endMouseTouch(touchState, e, e.type === 'pointercancel', true);
       if (claimed) e.stopImmediatePropagation();
+    };
+    const onClaimedMousePointer = (e) => {
+      if (!mobileEnv.enabled || !touchState || !touchState.touchClaimed || !touchState.sentSynthPointer) return;
+      if (!e.isTrusted || e.pointerType !== 'mouse') return;
+      e.stopImmediatePropagation();
+      if (e.type === 'pointercancel') endMouseTouch(touchState, e, true, true);
     };
     const onTouchEmulMouseDown = (e) => {
       if (!mobileEnv.enabled || !mobileEnv.touchEmulation) return;
@@ -2931,10 +2987,11 @@
         }
         window.addEventListener('copy', onClipboardEventCapture, true);
         window.addEventListener('cut', onClipboardEventCapture, true);
-        window.addEventListener('copy', onClipboardEventBubble, false);
-        window.addEventListener('cut', onClipboardEventBubble, false);
         if (mobileEnv.enabled) {
           window.addEventListener('contextmenu', onMobileContextMenuBubble, false);
+          for (const type of ['pointermove', 'pointerup', 'pointercancel']) {
+            window.addEventListener(type, onClaimedMousePointer, true);
+          }
           window.addEventListener('mousedown', onTouchEmulMouseDown, true);
           window.addEventListener('mousemove', onTouchEmulMouseMove, true);
           window.addEventListener('mouseup', onTouchEmulMouseUp, true);

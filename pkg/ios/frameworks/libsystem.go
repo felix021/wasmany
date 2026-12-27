@@ -439,7 +439,7 @@ func (e *Env) RegisterLibSystem() {
 			return
 		}
 		threadMu.Lock()
-		if th.done {
+		if th.done || th.parked {
 			threadMu.Unlock()
 			return
 		}
@@ -469,10 +469,6 @@ func (e *Env) RegisterLibSystem() {
 		stepsBefore := rt.CPU.Steps
 		activeWorker = th
 		currentTID = th.tid
-		threadMu.Lock()
-		th.parked = false
-		th.parkCond = 0
-		threadMu.Unlock()
 		th.hasParkedSteps = false
 
 		justFinished := false
@@ -557,10 +553,12 @@ func (e *Env) RegisterLibSystem() {
 					continue
 				}
 				if th.parked && round == 0 {
-					// Periodically give parked worker threads (e.g. Tokio condvar/kevent workers)
-					// a cooperative wakeup turn to drain newly enqueued lock-free work.
-					th.parked = false
-					th.parkCond = 0
+					// Never spuriously wake a thread waiting in pthread_join on a still-running thread;
+					// only condvar/kevent waiters (or joiners whose target already finished) wake on pump.
+					if joined := threads[th.parkCond]; joined == nil || joined.done {
+						th.parked = false
+						th.parkCond = 0
+					}
 				}
 				parked := th.parked
 				threadMu.Unlock()
@@ -614,10 +612,6 @@ func (e *Env) RegisterLibSystem() {
 		}
 		threadMu.Lock()
 		done := th.done
-		if !done {
-			th.parked = false
-			th.parkCond = 0
-		}
 		threadMu.Unlock()
 		if done {
 			if retPtr != 0 {
@@ -645,12 +639,13 @@ func (e *Env) RegisterLibSystem() {
 					threadMu.Unlock()
 					break
 				}
-				th.parked = false
-				th.parkCond = 0
+				parked := th.parked
 				snapshot := append([]*darwinThread(nil), threadOrder...)
 				threadMu.Unlock()
 				prevProg := th.savedCPU.ProgressSteps()
-				stepDarwinThread(th, 4_000_000)
+				if !parked {
+					stepDarwinThread(th, 4_000_000)
+				}
 				threadMu.Lock()
 				nowDone := th.done
 				threadMu.Unlock()
@@ -675,7 +670,9 @@ func (e *Env) RegisterLibSystem() {
 					break
 				}
 			}
+			steps := rt.CPU.Steps
 			*rt.CPU = savedNestedCPU
+			rt.CPU.Steps = steps
 			currentTID = savedTID
 			activeWorker = curWorker
 		} else {
@@ -685,11 +682,12 @@ func (e *Env) RegisterLibSystem() {
 					threadMu.Unlock()
 					break
 				}
-				th.parked = false
-				th.parkCond = 0
+				parked := th.parked
 				threadMu.Unlock()
 				prevProg := th.savedCPU.ProgressSteps()
-				stepDarwinThread(th, 4_000_000)
+				if !parked {
+					stepDarwinThread(th, 4_000_000)
+				}
 				threadMu.Lock()
 				nowDone := th.done
 				threadMu.Unlock()
@@ -725,6 +723,8 @@ func (e *Env) RegisterLibSystem() {
 			wakeThreadsForCond(activeWorker.tid, true)
 			rt.CPU.X[30] = threadStopPC
 			if rt.CPU.MaxSteps > 0 {
+				activeWorker.parkedAtSteps = rt.CPU.Steps
+				activeWorker.hasParkedSteps = true
 				rt.CPU.Steps = rt.CPU.MaxSteps + 1
 			}
 		} else {

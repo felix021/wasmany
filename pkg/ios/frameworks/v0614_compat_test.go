@@ -176,4 +176,85 @@ func TestCooperativeWorkerToWorkerPthreadJoinAndExit(t *testing.T) {
 	if gotRet := m.Read64(retSlot); gotRet != 0x7b {
 		t.Fatalf("worker pthread_join harvested 0x%x, want 0x7b", gotRet)
 	}
+
+	spawn := func(fn, arg uint64) uint64 {
+		t.Helper()
+		rt.CPU.X[0] = tidSlot
+		rt.CPU.X[1] = 0
+		rt.CPU.X[2] = fn
+		rt.CPU.X[3] = arg
+		rt.SymbolHandlers["_pthread_create"](rt)
+		if rt.CPU.X[0] != 0 {
+			t.Fatalf("pthread_create = %d", rt.CPU.X[0])
+		}
+		return m.Read64(tidSlot)
+	}
+	originalJoin := rt.SymbolHandlers["_pthread_join"]
+	joinMain := func(tid uint64) uint64 {
+		rt.CPU.X[0] = tid
+		rt.CPU.X[1] = 0
+		originalJoin(rt)
+		return rt.CPU.X[0]
+	}
+
+	t.Run("nested join preserves actual child steps", func(t *testing.T) {
+		defer func() { rt.RegisterSymbol("_pthread_join", originalJoin) }()
+		child := spawn(childFn, exitStubPC)
+		parent := spawn(joinStubPC, child)
+		var nestedSteps uint64
+		var nestedResult uint64
+		calls := 0
+		rt.RegisterSymbol("_pthread_join", v0614WrapJoin(originalJoin, func(run func()) {
+			calls++
+			depth := rt.CPU.CallDepth
+			rt.CPU.CallDepth = 1
+			before := rt.CPU.Steps
+			run()
+			nestedSteps = rt.CPU.Steps - before
+			nestedResult = rt.CPU.X[0]
+			rt.CPU.CallDepth = depth
+		}))
+		if result := joinMain(parent); result != 0 {
+			t.Fatalf("main join = %d", result)
+		}
+		if calls != 1 || nestedResult != 0 {
+			t.Fatalf("nested join calls=%d result=%d", calls, nestedResult)
+		}
+		if nestedSteps == 0 || nestedSteps >= 4_000_000 {
+			t.Fatalf("nested join charged %d steps, want actual child execution", nestedSteps)
+		}
+	})
+
+	t.Run("mutual join remains parked", func(t *testing.T) {
+		defer func() { rt.RegisterSymbol("_pthread_join", originalJoin) }()
+		first := spawn(joinStubPC, 0)
+		second := spawn(joinStubPC, first)
+		calls := 0
+		rt.RegisterSymbol("_pthread_join", v0614WrapJoin(originalJoin, func(run func()) {
+			calls++
+			if rt.CPU.X[0] == 0 {
+				rt.CPU.X[0] = second
+			}
+			run()
+		}))
+		if result := joinMain(first); result != 11 {
+			t.Fatalf("mutual join = %d, want EDEADLK", result)
+		}
+		if calls != 2 {
+			t.Fatalf("mutual join ran %d times, want one attempt per worker", calls)
+		}
+		before := rt.CPU.Steps
+		if result := joinMain(second); result != 11 {
+			t.Fatalf("second mutual join = %d, want EDEADLK", result)
+		}
+		if calls != 2 || rt.CPU.Steps != before {
+			t.Fatalf("joining a parked worker retried it without a wakeup: calls=%d steps=%d", calls, rt.CPU.Steps-before)
+		}
+	})
+}
+
+func v0614WrapJoin[T any](join func(T), around func(func())) func(T) {
+	return func(runtime T) {
+		around(func() { join(runtime) })
+	}
 }
